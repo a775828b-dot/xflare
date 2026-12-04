@@ -1,0 +1,137 @@
+{
+  "initial_meminfo": {
+    "MemTotal": 395846272,
+    "MemFree": 242522684,
+    "MemAvailable": 386713996,
+    "Cached": 138640116,
+    "AnonHugePages": 0,
+    "HugePages_Total": 0,
+    "HugePages_Free": 0,
+    "Hugetlb": 0
+  },
+  "initial_numa_free_mib": {
+    "0": 912.6,
+    "1": 35679.5,
+    "2": 34390.5,
+    "3": 1865.0,
+    "4": 44145.3,
+    "5": 39467.4,
+    "6": 43638.4,
+    "7": 36739.2
+  },
+  "thp_test": {
+    "ok": true,
+    "lines": [
+      "MODE=thp_madvise WALL_S=127.436 FAILED=0",
+      "node=0 expert_gib=33.625 extra_gib=0.801 time_s=27.510 err=0",
+      "node=1 expert_gib=33.625 extra_gib=7.670 time_s=106.887 err=0",
+      "node=2 expert_gib=33.625 extra_gib=7.670 time_s=89.094 err=0",
+      "node=3 expert_gib=33.625 extra_gib=7.670 time_s=72.058 err=0",
+      "node=4 expert_gib=33.625 extra_gib=6.000 time_s=40.616 err=0",
+      "node=5 expert_gib=33.625 extra_gib=6.000 time_s=30.102 err=0",
+      "node=6 expert_gib=33.625 extra_gib=6.000 time_s=18.489 err=0",
+      "node=7 expert_gib=33.625 extra_gib=6.000 time_s=13.385 err=0",
+      "READY_PID=593561"
+    ],
+    "meminfo_loaded": {
+      "MemTotal": 395846272,
+      "MemFree": 6597312,
+      "MemAvailable": 54965536,
+      "Cached": 43285560,
+      "AnonHugePages": 260605952,
+      "HugePages_Total": 0,
+      "HugePages_Free": 0,
+      "Hugetlb": 0
+    },
+    "numa_free_mib_loaded": {
+      "0": 618.4,
+      "1": 186.9,
+      "2": 123.6,
+      "3": 244.2,
+      "4": 2187.1,
+      "5": 168.4,
+      "6": 2725.1,
+      "7": 188.9
+    },
+    "smaps": {
+      "Rss": 332202120,
+      "Pss": 332200249,
+      "Private_Dirty": 332200156,
+      "AnonHugePages": 260605952
+    },
+    "thp_pct": 78.45,
+    "reaped_s": 7.586,
+    "meminfo_after_kill": {
+      "MemTotal": 395846272,
+      "MemFree": 338747800,
+      "MemAvailable": 387297536,
+      "Cached": 43422988,
+      "AnonHugePages": 0,
+      "HugePages_Total": 0,
+      "HugePages_Free": 0,
+      "Hugetlb": 0
+    },
+    "release_helper": {
+      "rc": 0,
+      "elapsed_s": 0.188,
+      "stdout": "MODEL_MEMORY_RELEASED GPU_USED_MIB=2 MEM_AVAILABLE_MIB=378183",
+      "stderr": ""
+    }
+  },
+  "hugetlb_test": {
+    "drop_compact_s": 18.518,
+    "reserve_s": 12.478,
+    "got_per_node": {
+      "0": 17216,
+      "1": 17216,
+      "2": 17216,
+      "3": 11733,
+      "4": 17216,
+      "5": 17216,
+      "6": 17216,
+      "7": 17216
+    },
+    "ok": false
+  },
+  "final_meminfo": {
+    "MemTotal": 395846272,
+    "MemFree": 387983380,
+    "MemAvailable": 388473232,
+    "Cached": 2130196,
+    "AnonHugePages": 0,
+    "HugePages_Total": 0,
+    "HugePages_Free": 0,
+    "Hugetlb": 0
+  },
+  "thp_after_drop_caches": {
+    "drop_caches_s": 1.03,
+    "alloc_lines": [
+      "MODE=thp_madvise WALL_S=15.325 FAILED=0",
+      "node=0 expert_gib=33.625 extra_gib=0.801 time_s=4.788 err=0",
+      "node=1 expert_gib=33.625 extra_gib=7.670 time_s=14.723 err=0",
+      "node=2 expert_gib=33.625 extra_gib=7.670 time_s=7.949 err=0",
+      "node=3 expert_gib=33.625 extra_gib=7.670 time_s=3.279 err=0",
+      "node=4 expert_gib=33.625 extra_gib=6.000 time_s=10.536 err=0",
+      "node=5 expert_gib=33.625 extra_gib=6.000 time_s=6.111 err=0",
+      "node=6 expert_gib=33.625 extra_gib=6.000 time_s=8.208 err=0",
+      "node=7 expert_gib=33.625 extra_gib=6.000 time_s=5.875 err=0",
+      "READY_PID=615550"
+    ],
+    "thp_pct": 99.76,
+    "anon_huge_gib": 316.05,
+    "rss_gib": 316.81,
+    "mem_avail_mib_loaded": 55427.6,
+    "numa_free_mib_loaded": {
+      "0": 12031.2,
+      "1": 5442.6,
+      "2": 5709.2,
+      "3": 5016.1,
+      "4": 7437.5,
+      "5": 7318.9,
+      "6": 7412.7,
+      "7": 5983.5
+    },
+    "sigkill_reap_s": 1.368,
+    "release_helper_rc": 0
+  }
+}
