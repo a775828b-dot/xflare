@@ -1,0 +1,392 @@
+{
+  "date": "2026-12-05 03:09:21 +0800",
+  "defaults": {
+    "packs": "on",
+    "spec": "on",
+    "context": "524288",
+    "threads": "112",
+    "verify": "compact",
+    "recall": "on",
+    "engram": "4",
+    "elastic": "on",
+    "slots": "37",
+    "chunk": "49152",
+    "cold": "off",
+    "missgpu": "off",
+    "cpushare": "on",
+    "interleave": "72",
+    "kvoffload": "100"
+  },
+  "cmd": [
+    "/data/fast/workspaces/qwen-runtime/run-ds1017-storage.sh",
+    "--prefill-decode-interval",
+    "72",
+    "--enable-hierarchical-cache",
+    "--hicache-host-memory-mode",
+    "buffer_only",
+    "--hicache-ratio",
+    "1.25",
+    "--hicache-write-policy",
+    "write_through",
+    "--hicache-mem-layout",
+    "page_first",
+    "--hicache-io-backend",
+    "kernel",
+    "--hicache-storage-prefetch-policy",
+    "timeout",
+    "--hicache-storage-backend",
+    "dynamic",
+    "--hicache-storage-backend-extra-config",
+    "{\"backend_name\":\"xtier_nvme\",\"module_path\":\"xtier.kvstore.backend\",\"class_name\":\"XTierNVMeStorage\",\"interface_v1\":1}"
+  ],
+  "env_subset": {
+    "BATCH": "49152",
+    "CONTEXT": "524288",
+    "DSPARK": "1",
+    "KV_POOL": "1048576",
+    "SGLANG_RAGGED_VERIFY_MODE": "compact",
+    "XTIER_CACHE_ELASTIC": "1",
+    "XTIER_CACHE_ELASTIC_MAX_SLOTS": "68",
+    "XTIER_CACHE_ELASTIC_TORCH_GUARD_GIB": "1.6",
+    "XTIER_CACHE_PROFILE": "/data/fast/cold1/models/DeepSeek-V4.1-Flash-1017/xtier-seed.json",
+    "XTIER_CACHE_SLOTS": "37",
+    "XTIER_COLD": "0",
+    "XTIER_COLD_KEY": "DeepSeek-V4.1-Flash-1017",
+    "XTIER_COLD_PATHS": "",
+    "XTIER_DRAFT_PATH": "/data/fast/cold1/models/DeepSeek-V4.1-Flash-1017-draft",
+    "XTIER_ENGRAM_CACHE_GIB": "4",
+    "XTIER_GPU_PREFILL_MIN": "640",
+    "XTIER_HYBRID_PREFILL_MAX": "640",
+    "XTIER_KV_OFFLOAD": "1",
+    "XTIER_KV_SIZE_GIB": "100",
+    "XTIER_MODEL_PATH": "/data/fast/cold1/models/DeepSeek-V4.1-Flash-1017",
+    "XTIER_PREFILL_CPU_SHARE": "1",
+    "XTIER_RECALL": "1",
+    "XTIER_SERVED_MODEL": "DeepSeek-V4.1-Flash-1017",
+    "XTIER_THREADS": "112"
+  },
+  "cold_start_s": 170.386,
+  "gpu_mib_loaded": 53466,
+  "decode_speed": {
+    "c1": {
+      "run": {
+        "rc": 0,
+        "elapsed_s": 10.799,
+        "stdout": "round 0: aggregate 146.9 tok/s; per request 146.6 tok/s (ttft 0.68 s, 512 tok)\nround 1: aggregate 96.7 tok/s; per request 96.6 tok/s (ttft 1.20 s, 512 tok)\nSUMMARY {\"concurrency\": 1, \"tokens\": 512, \"per_request\": 121.6, \"aggregate\": 121.8}\n",
+        "stderr": ""
+      },
+      "data": {
+        "summary": {
+          "concurrency": 1,
+          "tokens": 512,
+          "per_request": 121.6,
+          "aggregate": 121.8
+        },
+        "rounds": [
+          {
+            "aggregate": 146.87407847355394,
+            "requests": [
+              {
+                "tokens": 512,
+                "ttft": 0.6778287887573242,
+                "decode": 146.5872150390353,
+                "first": 1796411533.0939145,
+                "last": 1796411536.5798938
+              }
+            ]
+          },
+          {
+            "aggregate": 96.74887724269323,
+            "requests": [
+              {
+                "tokens": 512,
+                "ttft": 1.1969923973083496,
+                "decode": 96.55991459182859,
+                "first": 1796411537.7791574,
+                "last": 1796411543.0712085
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "c2": {
+      "run": {
+        "rc": 0,
+        "elapsed_s": 19.208,
+        "stdout": "round 0: aggregate 154.7 tok/s; per request 107.4 tok/s (ttft 0.93 s, 512 tok), 77.2 tok/s (ttft 0.93 s, 512 tok)\nround 1: aggregate 130.2 tok/s; per request 65.0 tok/s (ttft 3.68 s, 512 tok), 90.8 tok/s (ttft 3.68 s, 512 tok)\nSUMMARY {\"concurrency\": 2, \"tokens\": 512, \"per_request\": 85.1, \"aggregate\": 142.5}\n",
+        "stderr": ""
+      },
+      "data": {
+        "summary": {
+          "concurrency": 2,
+          "tokens": 512,
+          "per_request": 85.1,
+          "aggregate": 142.5
+        },
+        "rounds": [
+          {
+            "aggregate": 154.73729014428363,
+            "requests": [
+              {
+                "tokens": 512,
+                "ttft": 0.9257166385650635,
+                "decode": 107.35754437568245,
+                "first": 1796411544.1214564,
+                "last": 1796411548.8812523
+              },
+              {
+                "tokens": 512,
+                "ttft": 0.9262170791625977,
+                "decode": 77.23087346271224,
+                "first": 1796411544.1225994,
+                "last": 1796411550.7391243
+              }
+            ]
+          },
+          {
+            "aggregate": 130.21995108543626,
+            "requests": [
+              {
+                "tokens": 512,
+                "ttft": 3.6835083961486816,
+                "decode": 64.98280762173627,
+                "first": 1796411554.4249372,
+                "last": 1796411562.2885556
+              },
+              {
+                "tokens": 512,
+                "ttft": 3.683976888656616,
+                "decode": 90.7679957562056,
+                "first": 1796411554.4260316,
+                "last": 1796411560.0557692
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "c4": {
+      "run": {
+        "rc": 0,
+        "elapsed_s": 26.437,
+        "stdout": "round 0: aggregate 152.4 tok/s; per request 67.9 tok/s (ttft 3.31 s, 512 tok), 48.5 tok/s (ttft 3.31 s, 512 tok), 41.5 tok/s (ttft 0.41 s, 512 tok), 64.8 tok/s (ttft 3.31 s, 512 tok)\nround 1: aggregate 167.2 tok/s; per request 120.5 tok/s (ttft 0.23 s, 512 tok), 54.0 tok/s (ttft 2.76 s, 512 tok), 52.6 tok/s (ttft 2.76 s, 512 tok), 78.9 tok/s (ttft 2.76 s, 512 tok)\nSUMMARY {\"concurrency\": 4, \"tokens\": 512, \"per_request\": 66.1, \"aggregate\": 159.8}\n",
+        "stderr": ""
+      },
+      "data": {
+        "summary": {
+          "concurrency": 4,
+          "tokens": 512,
+          "per_request": 66.1,
+          "aggregate": 159.8
+        },
+        "rounds": [
+          {
+            "aggregate": 152.43047346507734,
+            "requests": [
+              {
+                "tokens": 512,
+                "ttft": 3.312962770462036,
+                "decode": 67.8708407647096,
+                "first": 1796411565.7126107,
+                "last": 1796411573.2416172
+              },
+              {
+                "tokens": 512,
+                "ttft": 3.3114702701568604,
+                "decode": 48.49402362998611,
+                "first": 1796411565.7116585,
+                "last": 1796411576.2490394
+              },
+              {
+                "tokens": 512,
+                "ttft": 0.4123270511627197,
+                "decode": 41.549630857232096,
+                "first": 1796411562.8134058,
+                "last": 1796411575.1119506
+              },
+              {
+                "tokens": 512,
+                "ttft": 3.310460090637207,
+                "decode": 64.84135839766475,
+                "first": 1796411565.712293,
+                "last": 1796411573.5930655
+              }
+            ]
+          },
+          {
+            "aggregate": 167.24896798910206,
+            "requests": [
+              {
+                "tokens": 512,
+                "ttft": 0.23027920722961426,
+                "decode": 120.4556319737023,
+                "first": 1796411576.4808462,
+                "last": 1796411580.723072
+              },
+              {
+                "tokens": 512,
+                "ttft": 2.7569596767425537,
+                "decode": 54.0293467049888,
+                "first": 1796411579.0079477,
+                "last": 1796411588.4657707
+              },
+              {
+                "tokens": 512,
+                "ttft": 2.7570552825927734,
+                "decode": 52.585309471347564,
+                "first": 1796411579.0085208,
+                "last": 1796411588.7260637
+              },
+              {
+                "tokens": 512,
+                "ttft": 2.756612539291382,
+                "decode": 78.91746715536115,
+                "first": 1796411579.0089746,
+                "last": 1796411585.4840937
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "context_speed": {
+    "run": {
+      "rc": 0,
+      "elapsed_s": 127.433,
+      "stdout": "warm-up: 16384 tokens in 17.0 s\n{\"context\": 65536, \"prompt_tokens\": 65595, \"output_tokens\": 256, \"ttft_s\": 16.62, \"prefill_tok_s\": 3946.4, \"decode_tok_s\": 90.7, \"decode_runs\": [79.3, 102.1], \"output_runs\": [256, 256], \"repeat_ttft_s\": [2.93], \"step_ms\": 31.44, \"accept_len\": 2.81, \"step_ms_runs\": [33.5, 29.38], \"accept_runs\": [2.64, 2.98]}\n{\"context\": 262144, \"prompt_tokens\": 262203, \"output_tokens\": 256, \"ttft_s\": 24.01, \"prefill_tok_s\": 10921.1, \"decode_tok_s\": 86.2, \"decode_runs\": [80.7, 91.7], \"output_runs\": [256, 256], \"repeat_ttft_s\": [2.24], \"step_ms\": 31.09, \"accept_len\": 2.66, \"step_ms_runs\": [31.28, 30.89], \"accept_runs\": [2.51, 2.81]}\n{\"context\": 512000, \"prompt_tokens\": 512059, \"output_tokens\": 256, \"ttft_s\": 31.01, \"prefill_tok_s\": 16512.9, \"decode_tok_s\": 89.4, \"decode_runs\": [87.8, 91.0], \"output_runs\": [256, 256], \"repeat_ttft_s\": [3.55], \"step_ms\": 32.6, \"accept_len\": 2.89, \"step_ms_runs\": [32.62, 32.57], \"accept_runs\": [2.84, 2.94]}\n",
+      "stderr": "[transformers] You are using a model of type `deepseek_v41` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.\n[transformers] Token indices sequence length is longer than the specified maximum sequence length for this model (1549877 > 1048576). Running this sequence through the model will result in indexing errors\n"
+    },
+    "data": [
+      {
+        "context": 65536,
+        "prompt_tokens": 65595,
+        "output_tokens": 256,
+        "ttft_s": 16.62,
+        "prefill_tok_s": 3946.4,
+        "decode_tok_s": 90.7,
+        "decode_runs": [
+          79.3,
+          102.1
+        ],
+        "output_runs": [
+          256,
+          256
+        ],
+        "repeat_ttft_s": [
+          2.93
+        ],
+        "step_ms": 31.44,
+        "accept_len": 2.81,
+        "step_ms_runs": [
+          33.5,
+          29.38
+        ],
+        "accept_runs": [
+          2.64,
+          2.98
+        ]
+      },
+      {
+        "context": 262144,
+        "prompt_tokens": 262203,
+        "output_tokens": 256,
+        "ttft_s": 24.01,
+        "prefill_tok_s": 10921.1,
+        "decode_tok_s": 86.2,
+        "decode_runs": [
+          80.7,
+          91.7
+        ],
+        "output_runs": [
+          256,
+          256
+        ],
+        "repeat_ttft_s": [
+          2.24
+        ],
+        "step_ms": 31.09,
+        "accept_len": 2.66,
+        "step_ms_runs": [
+          31.28,
+          30.89
+        ],
+        "accept_runs": [
+          2.51,
+          2.81
+        ]
+      },
+      {
+        "context": 512000,
+        "prompt_tokens": 512059,
+        "output_tokens": 256,
+        "ttft_s": 31.01,
+        "prefill_tok_s": 16512.9,
+        "decode_tok_s": 89.4,
+        "decode_runs": [
+          87.8,
+          91.0
+        ],
+        "output_runs": [
+          256,
+          256
+        ],
+        "repeat_ttft_s": [
+          3.55
+        ],
+        "step_ms": 32.6,
+        "accept_len": 2.89,
+        "step_ms_runs": [
+          32.62,
+          32.57
+        ],
+        "accept_runs": [
+          2.84,
+          2.94
+        ]
+      }
+    ]
+  },
+  "interleave_probe": {
+    "run": {
+      "rc": 0,
+      "elapsed_s": 145.418,
+      "stdout": "alone {\"ttft_s\": 26.788, \"prompt_tokens\": 228882}\nmix {\"b_ttft_s\": 33.759, \"b_prompt_tokens\": 228880, \"a_chunks_per_s_before\": 31.2, \"a_chunks_per_s_during\": 9.21, \"a_chunks_per_s_after\": 30.8, \"a_longest_wait_during_s\": 5.139, \"a_tokens_per_chunk\": 4.44, \"a_ended_before_b_first_token\": false}\n",
+      "stderr": ""
+    },
+    "data": {
+      "alone": {
+        "ttft_s": 26.788,
+        "prompt_tokens": 228882
+      },
+      "mix": {
+        "b_ttft_s": 33.759,
+        "b_prompt_tokens": 228880,
+        "a_chunks_per_s_before": 31.2,
+        "a_chunks_per_s_during": 9.21,
+        "a_chunks_per_s_after": 30.8,
+        "a_longest_wait_during_s": 5.139,
+        "a_tokens_per_chunk": 4.44,
+        "a_ended_before_b_first_token": false
+      }
+    }
+  },
+  "agent_bench_r1": {
+    "run": {
+      "rc": 2,
+      "elapsed_s": 0.103,
+      "stdout": "",
+      "stderr": "usage: agent_bench.py [-h] [--url URL] [--model MODEL] [--tokenizer TOKENIZER]\n                      [--repo REPO] [--lsglang LSGLANG] [--out OUT]\n                      [--sessions SESSIONS] [--context-limit CONTEXT_LIMIT]\n                      [--steps STEPS] [--max-tokens MAX_TOKENS]\n                      [--temperature TEMPERATURE] [--seed SEED] [--dry-run]\n                      label\nagent_bench.py: error: --tokenizer and --lsglang are required (or set MODEL and LSGLANG)\n"
+    },
+    "data": null
+  },
+  "gpu_mib_peak_end": 72618,
+  "cleanup": {
+    "rc": 0,
+    "elapsed_s": 0.175,
+    "stdout": "MODEL_MEMORY_RELEASED GPU_USED_MIB=2 MEM_AVAILABLE_MIB=379546\n",
+    "stderr": ""
+  },
+  "gpu_mib_after": 2
+}

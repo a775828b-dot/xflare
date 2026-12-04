@@ -7,3 +7,5 @@ description = "Model-agnostic 8-NUMA AVX-512 (BF16+VBMI) hybrid MoE CPU engine f
 
 [dependencies]
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

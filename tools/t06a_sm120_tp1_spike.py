@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""T0.6a (Project Hard Go/No-Go) & T0.7 (VRAM Accounting):
+Export a single-GPU SM120 TP1 DeepSeek-V4.1-Flash Core via Ignition (Option A: standard b12x path,
+zero sm103_* kernels) and verify native export + exact memory_report.
+
+Usage:
+  # Minimal fast Go/No-Go spike (S=4 hot slots, context=4096, prefill=512, no-dspark):
+  python tools/t06a_sm120_tp1_spike.py --mode spike
+
+  # Full T0.7 VRAM accounting (S=60 hot slots, context=524288, prefill=4096, DSpark=7, bs=4):
+  python tools/t06a_sm120_tp1_spike.py --mode full --hot-slots 60 --kv-pages 4096
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
+
+import torch
+from ignition.cli.config import Configuration
+from ignition.development import publisher as dev_publisher
+from ignition.parameters import SpeculationParameters
+from ignition.preparation.core_snapshot import export_options
+from ignition.preparation.core_storage import CoreStorage
+from ignition.preparation.model_core import export_core
+from ignition.preparation.module_images import ModuleImages
+from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, RECIPE
+from xflare_recipes.deepseek41 import XFlareTP1Config, prepare_rank_tp1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=("spike", "full"), default="spike")
+    ap.add_argument("--model", default="/data/fast/cold1/models/DeepSeek-V4.1-Flash-1017")
+    ap.add_argument("--hot-slots", type=int, default=None)
+    ap.add_argument("--hot-profile", default="/data/fast/cold1/models/DeepSeek-V4.1-Flash-1017/xtier-seed.json")
+    ap.add_argument("--weighted-knapsack", action="store_true", help="Allocate variable per-layer hot slots via knapsack.layer_weights")
+    ap.add_argument("--host-mode", choices=("stub", "mailbox"), default="stub")
+    ap.add_argument("--context", type=int, default=None)
+    ap.add_argument("--prefill-chunk", type=int, default=None)
+    ap.add_argument("--kv-pages", type=int, default=None)
+    ap.add_argument("--max-active", type=int, default=None)
+    ap.add_argument("--dspark", action="store_true", default=None)
+    ap.add_argument("--no-dspark", dest="dspark", action="store_false")
+    ap.add_argument("--export-dir", default="/data/fast/nvme1/xflare-env/cores/t06a-spike")
+    ap.add_argument("--report-out", default="/data/fast/workspaces/xflare/bench/results/t06a-sm120-tp1-20261205.json")
+    ap.add_argument("--autotune-effort", choices=("off", "default"), default="off")
+    ap.add_argument("--skip-export", action="store_true", help="Only run prepare_rank_tp1 + memory_report")
+    args = ap.parse_args()
+
+    is_spike = args.mode == "spike"
+    hot_slots = args.hot_slots if args.hot_slots is not None else (8 if is_spike else 60)
+    context = args.context if args.context is not None else (4096 if is_spike else 524288)
+    prefill_chunk = args.prefill_chunk if args.prefill_chunk is not None else (512 if is_spike else 4096)
+    max_active = args.max_active if args.max_active is not None else (1 if is_spike else 4)
+    use_dspark = args.dspark if args.dspark is not None else (not is_spike)
+
+    env_root = Path("/data/fast/nvme1/xflare-env")
+    kernel_cache = env_root / "kernel-cache"
+    core_cache = env_root / "core-cache"
+    staging_dir = env_root / "export-staging"
+    for d in (kernel_cache, core_cache, staging_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    spec = (
+        SpeculationParameters(
+            draft_tokens=7,
+            max_draft_tokens=7,
+            token_capacity=128,
+            packed_verification=True,
+            draft_prefix_selection="gpu",
+            graph_budget=32,
+        )
+        if use_dspark
+        else None
+    )
+    params = replace(
+        RECIPE.parameters,
+        max_concurrency=max_active,
+        prefill_chunk=prefill_chunk,
+        speculation=spec,
+        vision=None,
+        prompt_logprobs=None,
+        compile_workers=16,
+        autotune_effort=args.autotune_effort,
+    )
+    cfg = XFlareTP1Config(
+        parameters=params,
+        devices=(0,),
+        context=context,
+        minimum_pages=8,
+        kv_pages=args.kv_pages,
+        kernel_cache=kernel_cache,
+        retain_graphs=not args.skip_export,
+        hot_slots=hot_slots,
+        hot_profile_path=args.hot_profile if Path(args.hot_profile).is_file() else None,
+        weighted_knapsack=args.weighted_knapsack,
+        host_mode=args.host_mode,
+        include_vision=False,
+    )
+
+    t0 = time.monotonic()
+    print(
+        f"[T0.6a] Starting SM120 TP1 prepare: mode={args.mode}, hot_slots={hot_slots}, "
+        f"context={context}, prefill_chunk={prefill_chunk}, max_active={max_active}, dspark={use_dspark}",
+        flush=True,
+    )
+
+    def progress(msg):
+        print(f"  [{time.monotonic() - t0:6.1f}s] {msg}", flush=True)
+
+    recorder = ModuleImages()
+    torch.cuda.set_device(0)
+    storage = CoreStorage(world=1, local_ranks=1)
+    with recorder:
+        with storage:
+            prepared = prepare_rank_tp1(args.model, cfg, progress=progress, core_storage=storage)
+
+    prep_s = round(time.monotonic() - t0, 2)
+    report = dict(prepared.memory_report)
+    report["prepare_elapsed_s"] = prep_s
+    print(f"\n[T0.6a] PREPARE_OK in {prep_s}s!", flush=True)
+    for k in (
+        "weights_bytes", "kv_bytes", "continuation_bytes", "operator_scratch_bytes",
+        "completion_output_bytes", "mapped_host_bytes", "allocated_bytes", "reserved_bytes",
+        "free_device_bytes", "total_device_bytes", "graphs", "pages", "page_bytes",
+    ):
+        v = report.get(k)
+        if isinstance(v, int) and k.endswith("_bytes"):
+            print(f"  {k:26s} = {v / (1 << 30):7.3f} GiB ({v:,} B)", flush=True)
+        else:
+            print(f"  {k:26s} = {v}", flush=True)
+
+    export_info = None
+    if not args.skip_export:
+        t_exp = time.monotonic()
+        export_path = Path(args.export_dir)
+        if export_path.exists():
+            import shutil
+            shutil.rmtree(export_path)
+        configuration = Configuration.load(None)
+        pub = dev_publisher(configuration)
+        options = {
+            "model_id": Path(args.model).name,
+            "served_names": ["DeepSeek-V4.1-Flash-1017"],
+            "reserve_bytes": 1 << 30,
+            "queue_capacity": 4 * max_active,
+            "frontend_workers": max_active,
+            "max_body_bytes": 64 << 20,
+            "context_hint": "XFlare SM120 TP1",
+            "capacity_hint": "XFlare SM120 TP1",
+        }
+        with export_options(core_cache, kernel_cache=kernel_cache):
+            with prepared:
+                res = export_core(
+                    prepared,
+                    recorder,
+                    storage,
+                    export_path,
+                    options=options,
+                    publisher=pub,
+                    progress=progress,
+                    staging=staging_dir,
+                    form="directory",
+                )
+        exp_s = round(time.monotonic() - t_exp, 2)
+        export_info = {
+            "path": str(export_path),
+            "entry_path": str(getattr(res, "entry_path", export_path)),
+            "elapsed_s": exp_s,
+            "result": str(res),
+        }
+        print(f"[T0.6a] EXPORT_OK in {exp_s}s -> {export_path} ({export_info['entry_path']})", flush=True)
+    else:
+        prepared.close()
+        for region in storage.host_regions:
+            region.close()
+
+    out_payload = {"mode": args.mode, "memory_report": report, "export": export_info, "status": "PASS"}
+    out_p = Path(args.report_out)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps(out_payload, indent=2) + "\n")
+    print(f"[T0.6a] Saved report to {out_p}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

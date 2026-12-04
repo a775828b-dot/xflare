@@ -1,0 +1,1120 @@
+# SPDX-License-Identifier: Apache-2.0
+"""SM120 Single-GPU (TP1) DeepSeek-V4.1-Flash recipe for XFlare.
+
+Reuses upstream `hyperflare_recipes.recipes.deepseek41` attention, MLA, compressed KV (`890 B/tok`),
+mHC, Engram, DSpark, and `b12x` kernels verbatim while unlocking `world_size=1` on SM120 via
+`HybridMoeRuntime` (`S` native MXFP4 hot slots/layer in VRAM + Node-0 Mapped-Host mailbox).
+"""
+
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass, field, replace
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
+from hyperflare_recipes.components.deepseek_vision import (
+    PrefillVisionInputs,
+    PreparedVision,
+    PreparedVisionGeneration,
+    VisionInputs,
+    VisionScratch,
+    VisionState,
+)
+from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
+from hyperflare_recipes.components.image_specs import DEEPSEEK41_IMAGE_SPEC
+from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.paged_generation import PreparedGeneration
+from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
+from hyperflare_recipes.components.paged_resume import PreparedResume
+from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.prompt_logprobs import (
+    PreparedScoredPrefill,
+    PromptScoring,
+    prefill_graph_count,
+    prefill_modes,
+    terminal_prefill_capacities,
+)
+from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+from hyperflare_recipes.components.weights import MLPWeights
+from hyperflare_recipes.recipes.deepseek41.attention import (
+    HIERARCHICAL_INDEXER_QUERY_ROWS,
+    INDEXER_QUERY_ROWS,
+)
+from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+    _CONTEXT,
+    _forward_factories,
+    _prepare_speculation_catalog,
+)
+from hyperflare_recipes.recipes.deepseek41.config import ModelConfig
+from hyperflare_recipes.recipes.deepseek41.contract import (
+    INPUT_VOCABULARY,
+    PATCH_CAPACITIES,
+    prepare as prepare_contract,
+)
+from hyperflare_recipes.recipes.deepseek41.decoder import DraftScratch, Scratch
+from hyperflare_recipes.recipes.deepseek41.engram import LookaheadInputs, Tables
+from hyperflare_recipes.recipes.deepseek41.pool import (
+    ContinuationPool,
+    PAGE_TOKENS,
+    continuation_layout,
+    page_bytes,
+)
+from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, RECIPE
+from hyperflare_recipes.recipes.deepseek41.weights import (
+    DSparkWeights,
+    DeepSeekWeightLoader,
+    ExpertWeights,
+    LayerWeights,
+    ModelWeights,
+)
+from ignition.components.capacity import (
+    batch_capacities,
+    prefill_capacities,
+    request_capacity,
+    serving_modes,
+    speculative_token_capacity,
+)
+from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
+from ignition.components.state_transfer import StateCommands
+from ignition.preparation.bootstrap import BasePreparationConfig
+from ignition.preparation.capture import capture_forwards
+from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+from ignition.preparation.collectives import CollectivePreparation
+from ignition.preparation.disposable import storage_ranges
+from ignition.preparation.execution import GraphSignature
+from ignition.preparation.frontend import PromptEncoder, prepare_frontend
+from ignition.preparation.host_memory import release_unused, virtual_device_memory
+from ignition.preparation.model import PreparedModel
+from ignition.preparation.persistent import allocated_tensor_bytes, persistent_copy
+from ignition.preparation.rebuild_manifest import declare_weights
+from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
+from ignition.progress import phase
+
+from .hybrid_moe import (
+    HybridLayerExperts,
+    HybridMoeConfig,
+    HybridMoeRuntime,
+    install_prepared_routed_experts_hook,
+)
+
+
+def load_hot_expert_profile(
+    profile_path: Path | str | None,
+    *,
+    num_layers: int,
+    num_experts: int,
+    hot_slots: int,
+    weighted_knapsack: bool = False,
+) -> list[list[int]]:
+    """Load per-layer hot expert rankings from `.safetensors` (`knapsack.priority_order` +
+    optional `knapsack.layer_weights`) or `.json` (`xtier-seed.json`), or fall back to `[0..S-1]`."""
+    default_ids = list(range(min(hot_slots, num_experts)))
+    if profile_path is None or not Path(profile_path).is_file():
+        return [list(default_ids) for _ in range(num_layers)]
+    p = Path(profile_path)
+    if p.suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        raw = load_file(str(p))
+        po = raw["knapsack.priority_order"].to(torch.int64).tolist()
+        alloc = [hot_slots] * num_layers
+        if weighted_knapsack and "knapsack.layer_weights" in raw:
+            lw = raw["knapsack.layer_weights"].float().tolist()
+            total_w = sum(lw)
+            budget = hot_slots * num_layers
+            # Clamp minimum per layer >= 8 so b12x route_topk (top_k=6) always fits cleanly
+            alloc = [max(8, min(num_experts, int(round(w / total_w * budget)))) for w in lw]
+            diff = budget - sum(alloc)
+            if diff != 0:
+                order = sorted(range(num_layers), key=lambda i: lw[i], reverse=(diff > 0))
+                for idx in order[: abs(diff)]:
+                    alloc[idx] += 1 if diff > 0 else -1
+        return [[int(x) for x in po[l][: alloc[l]]] for l in range(num_layers)]
+
+    raw = json.loads(p.read_text())
+    # Native `xtier-seed.json` format: {"layer_ids": [...], "counts": [[384], ...]}
+    if isinstance(raw, dict) and "layer_ids" in raw and "counts" in raw:
+        lids = raw["layer_ids"]
+        cnts = raw["counts"]
+        lmap = {int(lid): idx for idx, lid in enumerate(lids)}
+        out = []
+        for l in range(num_layers):
+            if l in lmap:
+                row = cnts[lmap[l]]
+                ranked = sorted(range(len(row)), key=lambda e: row[e], reverse=True)
+                out.append(ranked[:hot_slots])
+            else:
+                out.append(list(default_ids))
+        return out
+
+    out: list[list[int]] = []
+    # Support common seed layouts: {"layers": {"0": [...]}} or {"0": [...]} or list[list[int]]
+    layers_obj = raw.get("layers", raw) if isinstance(raw, dict) else raw
+    for l in range(num_layers):
+        entry = None
+        if isinstance(layers_obj, list) and l < len(layers_obj):
+            entry = layers_obj[l]
+        elif isinstance(layers_obj, dict):
+            entry = layers_obj.get(str(l)) or layers_obj.get(l)
+        if isinstance(entry, dict):
+            # e.g. {"order": [...]} or {"hot": [...]} or {"scores": [...]}
+            entry = entry.get("order") or entry.get("hot") or entry.get("experts")
+        if isinstance(entry, list) and len(entry) >= hot_slots:
+            out.append([int(x) for x in entry[:hot_slots]])
+        else:
+            out.append(list(default_ids))
+    return out
+
+
+class XFlareDeepSeekWeightLoader(DeepSeekWeightLoader):
+    """Selective TP1 checkpoint loader: reads only the `S` GPU-hot experts per layer."""
+
+    def __init__(
+        self,
+        manifest,
+        device,
+        *,
+        shard,
+        hot_ids_per_layer: list[list[int]],
+        hybrid_runtime: HybridMoeRuntime,
+        progress=None,
+        dspark: bool = False,
+        include_vision: bool = True,
+    ) -> None:
+        self.hot_ids_per_layer = hot_ids_per_layer
+        self.hybrid_runtime = hybrid_runtime
+        self.include_vision = include_vision
+        self._hot_prefix_set: set[str] = set()
+        for layer, eids in enumerate(hot_ids_per_layer):
+            for eid in eids:
+                self._hot_prefix_set.add(f"layers.{layer}.ffn.experts.{eid}.")
+        super().__init__(
+            manifest,
+            device,
+            shard=shard,
+            progress=progress,
+            dspark=dspark,
+            expert_scale_compression=None,
+            engram_full_projection=False,
+            tiered_packer=None,
+        )
+
+    def _selected_names(self):
+        selected = set()
+        for name in super()._selected_names():
+            if not self.include_vision and name.startswith(("vision.", "aligner.", "image_")):
+                continue
+            if ".ffn.experts." in name and name.startswith("layers."):
+                # Only ingest the `S` GPU-hot experts per layer; all 384 stay on host/NVMe!
+                # Extract "layers.<L>.ffn.experts.<E>."
+                parts = name.split(".")
+                if len(parts) >= 5:
+                    pref = ".".join(parts[:5]) + "."
+                    if pref not in self._hot_prefix_set:
+                        continue
+            selected.add(name)
+        return selected
+
+    def load_layer(self, layer, *, draft=False):
+        if draft:
+            return super().load_layer(layer, draft=True)
+        prefix = f"layers.{layer}"
+        text, shard = self.config.text, self.shard
+        attn = prefix + ".attn"
+        first, last = shard.padded_partition(8)
+        heads = first * 8 * 512, last * 8 * 512
+        groups = first * 1024, last * 1024
+        result = {
+            "qkv_a": self.load_linear_group((attn + ".wq_a", attn + ".wkv")),
+            "q_b": self.load_linear_group((attn + ".wq_b",), row_ranges=(heads,), pad=True),
+            "output": self.load_attention_output(attn, groups, pad=True),
+            "q_norm": self.load_tensor(attn + ".q_norm.weight"),
+            "kv_norm": self.load_tensor(attn + ".kv_norm.weight"),
+            "sink": self.load_padded_tensor(attn + ".attn_sink", rows=(first * 8, last * 8)),
+        }
+        if layer in text["kv_source_layer_ids"]:
+            ratio = text["compress_ratios"][layer]
+            result["compressor"] = {
+                "values": self.load_tensor(attn + ".compressor.wkv.weight"),
+                "norm": self.load_tensor(attn + ".compressor.norm.weight", dtype=torch.float32),
+            }
+            if ratio == 2:
+                result["compressor"]["gates"] = self.load_tensor(attn + ".compressor.wgate.weight")
+            result["index_k"] = self.load_tensor(attn + ".indexer.wk.weight")
+            result["index_norm"] = self.load_tensor(attn + ".indexer.k_norm.weight")
+        if layer in text["index_source_layer_ids"]:
+            result["index_q"] = self.load_linear(attn + ".indexer.wq_b")
+            result["index_weights"] = self.load_tensor(attn + ".indexer.weights_proj.weight")
+
+        ffn = prefix + ".ffn"
+        interval = shard.partition(text["moe_intermediate_size"], alignment=32)
+        hot_eids = self.hot_ids_per_layer[layer]
+        hot_weights = self.load_experts(
+            [f"{ffn}.experts.{eid}" for eid in hot_eids],
+            interval,
+            scale_compression=None,
+        )
+        hot_slot_map = self.hybrid_runtime.register_layer_map(layer, hot_eids)
+        experts = HybridLayerExperts(
+            layer=layer,
+            hot_weights=hot_weights,
+            hot_slot_map=hot_slot_map,
+            num_total_experts=text["n_routed_experts"],
+            hot_slots=len(hot_eids),
+            runtime=self.hybrid_runtime,
+        )
+
+        shared_down = (
+            self.load_linear_group((ffn + ".shared_experts.w2",), column_range=interval, k_alignment=64)
+            if should_pack_unpadded_k64(interval[1] - interval[0], self.device)
+            else self.load_linear(ffn + ".shared_experts.w2", columns=interval)
+        )
+        shared = MLPWeights(
+            self.load_linear_group(
+                (ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
+                row_ranges=(interval, interval),
+            ),
+            shared_down,
+        )
+        routed = ExpertWeights(
+            self.load_tensor(ffn + ".gate.weight"),
+            self.load_tensor(ffn + ".gate.bias"),
+            experts,
+            shared,
+            self.load_tensor(ffn + ".gate.bias_vl") if (self.include_vision and self.config.vision is not None) else None,
+        )
+        residual = {
+            name: self.load_tensor(prefix + "." + name)
+            for name in (
+                "hc_attn_fn", "hc_attn_base", "hc_attn_scale",
+                "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale",
+                "attn_norm.weight", "ffn_norm.weight",
+            )
+        }
+        engram = None
+        if layer in text["engram_layer_ids"]:
+            engram = {
+                "projection": self.load_linear_columns(
+                    prefix + ".engram.wkv",
+                    ((head * 256, (head + 1) * 256) for head in range(0, 24)),
+                ),
+                "weight": persistent_copy(
+                    self.load_tensor(prefix + ".engram.q_weight", dtype=torch.float32, temporary=True)
+                    * self.load_tensor(prefix + ".engram.k_weight", dtype=torch.float32, temporary=True)
+                ),
+            }
+        return LayerWeights(result, routed, residual, engram)
+
+
+def load_tp1_model_weights(
+    manifest,
+    device: torch.device,
+    *,
+    shard: TensorParallelShard,
+    hot_ids_per_layer: list[list[int]],
+    hybrid_runtime: HybridMoeRuntime,
+    progress=None,
+    dspark: bool = False,
+    confidence: bool = False,
+    draft_head_quantization: str | None = None,
+    markov_head_quantization: str | None = None,
+    include_vision: bool = False,
+) -> ModelWeights:
+    config = ModelConfig.load(manifest.metadata_path)
+    before = allocated_tensor_bytes(device)
+    with XFlareDeepSeekWeightLoader(
+        manifest,
+        device,
+        shard=shard,
+        hot_ids_per_layer=hot_ids_per_layer,
+        hybrid_runtime=hybrid_runtime,
+        progress=progress,
+        dspark=dspark,
+        include_vision=include_vision,
+    ) as loader:
+        embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
+        head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
+        layers = tuple(loader.load_layer(i) for i in range(config.layers))
+        draft = (
+            DSparkWeights.load(
+                loader,
+                confidence=confidence,
+                vocabulary_parallel_sampling=False,
+                markov_head_quantization=markov_head_quantization,
+            )
+            if dspark
+            else None
+        )
+        if draft is not None:
+            if draft_head_quantization == "nvfp4":
+                draft = replace(draft, draft_head=nvfp4_draft_head(head))
+            elif draft_head_quantization == "mxfp8":
+                draft = replace(draft, draft_head=mxfp8_draft_head(head))
+            if markov_head_quantization == "nvfp4":
+                draft = replace(draft, markov_head=nvfp4_draft_head(draft.markov_head))
+            elif markov_head_quantization == "fp8":
+                draft = replace(draft, markov_head=fp8_markov_head(draft.markov_head))
+        vision = (
+            {
+                name: loader.load_tensor(name)
+                for name in loader._sources
+                if name.startswith(("vision.", "aligner.", "image_"))
+            }
+            if (include_vision and config.vision is not None)
+            else None
+        )
+    return ModelWeights(
+        config, shard, embedding, norm, head, layers, draft,
+        allocated_tensor_bytes(device) - before, vision, None,
+    )
+
+
+@dataclass(frozen=True)
+class XFlareTP1Config(BasePreparationConfig):
+    """SM120 TP1 preparation config (no artificial SM103-only single-GPU block)."""
+
+    parameters: DeepSeek41Parameters = field(default_factory=lambda: RECIPE.parameters)
+    devices: tuple[int, ...] = (0,)
+    hosts: tuple[str, ...] | None = None
+    context: int = 524288
+    minimum_pages: int = 8
+    kv_pages: int | None = None
+    draft_checkpoint: str | None = None
+    speculation_reference_graphs: bool = False
+    sm103: Any = None
+    hot_slots: int = 4
+    hot_profile_path: str | None = None
+    weighted_knapsack: bool = False
+    host_mode: str = "stub"
+    include_vision: bool = False
+
+    @property
+    def native_dense_activations(self) -> bool:
+        return self.parameters.native_dense_activations.enabled
+
+    @property
+    def dspark(self) -> bool:
+        return self.parameters.speculation is not None
+
+    @property
+    def speculative_method(self) -> str | None:
+        return None if self.parameters.speculation is None else self.parameters.speculation.method
+
+    @property
+    def is_dfly2(self) -> bool:
+        return self.dspark and self.speculative_method == "dfly2"
+
+    @property
+    def draft_body_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_body_quantization
+
+    @property
+    def draft_head_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_head_quantization
+
+    @property
+    def markov_head_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.markov_head_quantization
+
+    @property
+    def vocabulary_parallel_sampling(self) -> bool:
+        return False
+
+    @property
+    def stream_overlap(self) -> bool:
+        return self.parameters.stream_overlap.enabled
+
+    @property
+    def expert_scale_compression(self) -> str | None:
+        return None  # Native b12x MXFP4
+
+    @property
+    def mla_compute_mode(self) -> str:
+        return self.parameters.mla_compute_mode
+
+    @property
+    def row_shard_prefill(self) -> bool:
+        return False
+
+    @property
+    def row_shard_attention(self) -> bool:
+        return False
+
+    @property
+    def packed_verification(self) -> bool:
+        return bool(self.parameters.speculation and self.parameters.speculation.packed_verification)
+
+    @property
+    def draft_prefix_selection(self) -> str:
+        if self.parameters.speculation is None:
+            return "cpu"
+        return self.parameters.speculation.draft_prefix_selection
+
+    @property
+    def request_capacity(self) -> int:
+        return request_capacity(self.max_active)
+
+    @property
+    def prefill_capacities(self) -> tuple[int, ...]:
+        return prefill_capacities(self.prefill_chunk_size)
+
+    @property
+    def batch_capacities(self) -> tuple[int, ...]:
+        return tuple(reversed(batch_capacities(self.max_active)))
+
+    @property
+    def draft_tokens(self) -> int:
+        return max(self.speculative_widths) - 1 if self.dspark else 0
+
+    @property
+    def draft_block_size(self) -> int:
+        return self.draft_tokens
+
+    @property
+    def speculative_shapes(self):
+        from ignition.components.capacity import speculative_shapes
+
+        return (
+            tuple(
+                (batch, width)
+                for batch, width in speculative_shapes(
+                    self.max_active, self.speculative_widths, self.speculative_token_capacity
+                )
+                if width == 1
+            )
+            if self.dspark
+            else ()
+        )
+
+    @property
+    def packed_speculative_shapes(self):
+        from ignition.components.capacity import packed_speculative_shapes
+
+        return (
+            packed_speculative_shapes(
+                self.max_active,
+                max(self.speculative_widths),
+                self.speculative_token_capacity,
+                self.speculative_graph_budget,
+            )
+            if self.draft_tokens
+            else ()
+        )
+
+    @property
+    def decode_tokens(self) -> int:
+        return max(
+            self.request_capacity,
+            max((tokens for _, tokens in self.packed_speculative_shapes), default=0),
+        )
+
+    @property
+    def completion_token_capacity(self) -> int:
+        return max(self.speculative_widths) if self.dspark else 1
+
+
+@torch.no_grad()
+@with_autotune_effort
+def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_storage=None) -> PreparedModel:
+    """Prepare a single-GPU SM120 TP1 DeepSeek-V4.1-Flash Core using standard b12x + HybridMoE."""
+    install_prepared_routed_experts_hook()
+    if core_storage is None:
+        raise ValueError("XFlare TP1 preparation requires core_storage")
+    if len(config.devices) != 1:
+        raise ValueError(f"XFlare TP1 expects exactly 1 GPU, got {config.devices}")
+
+    snapshot = Path(snapshot).resolve()
+    shard = TensorParallelShard(0, 1)
+    device = torch.device("cuda", config.devices[0])
+    torch.cuda.set_device(device)
+    cap = torch.cuda.get_device_capability(device)
+    if cap == (10, 3):
+        raise ValueError("XFlare SM120 TP1 path targets SM120/SM121 (b12x), not SM103")
+
+    with phase(progress, "Inspect checkpoint"):
+        manifest = inspect_indexed_checkpoint(snapshot)
+    metadata_path = manifest.metadata_path
+    from hyperflare_recipes.components.model import validate_max_position_embeddings
+    validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
+
+    coordinator = None
+    hybrid_cfg = HybridMoeConfig(
+        num_layers=40,
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=2304,
+        top_k=6,
+        hot_slots=config.hot_slots,
+        host_mode=config.host_mode,
+    )
+    hybrid_rt = HybridMoeRuntime(hybrid_cfg, device=device, core_storage=core_storage)
+    hot_ids = load_hot_expert_profile(
+        config.hot_profile_path,
+        num_layers=40,
+        num_experts=384,
+        hot_slots=config.hot_slots,
+        weighted_knapsack=config.weighted_knapsack,
+    )
+
+    with core_storage.transient():
+        weights = load_tp1_model_weights(
+            manifest,
+            device,
+            shard=shard,
+            hot_ids_per_layer=hot_ids,
+            hybrid_runtime=hybrid_rt,
+            progress=progress,
+            dspark=config.dspark,
+            confidence=config.draft_tokens > 0,
+            draft_head_quantization=config.draft_head_quantization,
+            markov_head_quantization=config.markov_head_quantization,
+            include_vision=config.include_vision,
+        )
+        release_unused()
+
+    transient = contextlib.ExitStack()
+    transient.enter_context(core_storage.transient())
+    if progress is not None:
+        progress(f"Resident TP1 model tensors ({config.hot_slots} hot slots/layer): {weights.allocated_bytes / (1 << 30):.3f} GiB")
+
+    sequence = torch.zeros(1, dtype=torch.int64, device=device)
+    frame = torch.zeros(1, dtype=torch.int32, device=device)
+    tables = Tables.prepare(
+        manifest,
+        weights.config,
+        tokens=max(config.prefill_chunk_size, config.decode_tokens),
+        device=device,
+        sequence=sequence,
+        frame=frame,
+        host_allocator=core_storage.host_allocate,
+        progress=progress,
+        shard=shard,
+    )
+
+    with phase(progress, "Allocate model state"):
+        layout = continuation_layout(weights.config, dspark=config.dspark, dfly2=False)
+        snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
+        if snapshots < 1:
+            raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
+        slots, blocks = config.request_capacity, config.context // PAGE_TOKENS
+        execution_rows = slots * (max(config.speculative_widths) if config.dspark else 1)
+        state_rows = snapshots + execution_rows
+        pages = (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
+        if config.kv_pages is not None:
+            pages = config.kv_pages
+        bytes_per_page = page_bytes(weights.config)
+        total_memory = virtual_device_memory(device, None, tuning_replica=config.tuning_replica)
+        pool = ContinuationPool.allocate(
+            weights.config,
+            state_rows + 1,
+            pages,
+            device,
+            storage=core_storage,
+            maximum_pages=total_memory // bytes_per_page,
+            maximum_rows=total_memory // layout.row_bytes,
+            backed_slots=min(state_rows + 1, 1 + execution_rows + slots),
+            dspark=config.dspark,
+            dfly2=False,
+        )
+        requests = DeviceRequestState.allocate(device, vocab_size=129280, capacity=slots)
+        inputs = BatchInputs.allocate(config.prefill_chunk_size, blocks, device, capacity=slots)
+        admission = AdmissionBuffers.allocate(device, vocab_size=129280, capacity=slots)
+        commands = StateCommands.allocate(device, capacity=slots)
+        completion = CompletionOutputs.allocate(
+            (2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device
+        )
+        verification_samples = (
+            slots * max(config.speculative_widths)
+            if config.packed_verification
+            else config.decode_tokens
+        )
+        collective = prefill_collective = vocabulary_collective = result_collective = draft_vocabulary_collective = None
+        tables = replace(tables, readiness_runtime=None)
+
+        identity_payload = {
+            "config": json.loads((metadata_path / "config.json").read_text()),
+            "headers": [s.header_sha256 for s in manifest.shards],
+            "world_size": 1,
+            "contract": "xflare.deepseek41.tp1.v1",
+            "hot_slots": config.hot_slots,
+            "host_mode": config.host_mode,
+        }
+        identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
+        session = RecordedPreparationSession(
+            compile_workers=config.compile_workers,
+            autotune_effort=config.autotune_effort,
+            tuning_replica=config.tuning_replica,
+            native_dense_activations=config.native_dense_activations,
+            lock_gpu_clocks=config.lock_gpu_clocks,
+            device=device,
+            checkpoint=identity,
+            workload_schema="deepseek41-text",
+            numerical_policy="default",
+            coordinator=coordinator,
+            headroom_bytes=config.headroom_bytes,
+            benchmark_storage=core_storage,
+        )
+        session.__enter__()
+        session.register_benchmark_resource("continuations", pool, restore=pool.clear_for_preparation)
+        arena = ScratchArena(device, overlap=config.stream_overlap)
+        session.register_scratch(arena)
+        examples = {}
+        candidate_tokens = config.prefill_chunk_size
+        if (
+            weights.config.decoder_start is not None
+            and weights.config.text["candidate_source_layer_id"] >= weights.config.decoder_start
+        ):
+            candidate_tokens = min(candidate_tokens, 128)
+        prefill_storage = Scratch.allocate(
+            config.prefill_chunk_size, 1, 1, device, candidate_tokens=candidate_tokens
+        )
+        scored_storage = (
+            Scratch.allocate(config.prefill_chunk_size, 1, 1, device, candidate_tokens=config.prefill_chunk_size)
+            if config.prompt_logprobs
+            else None
+        )
+        decoder_storage = Scratch.allocate(config.decode_tokens, verification_samples, 1, device)
+        vision_state = vision_inputs = vision_prefill = vision_max = vision_storage = feature_pool = None
+        if weights.vision is not None:
+            vision_inputs = VisionInputs.allocate(device, patches=max(PATCH_CAPACITIES))
+            vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
+            feature_pool = core_storage.scratch_pool()
+            with feature_pool:
+                feature_arena = torch.zeros(
+                    (config.image_concurrency, 4096, weights.vision["image_start"].numel()),
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+            vision_state = VisionState(
+                weights.vision,
+                inputs,
+                vision_prefill,
+                requests,
+                features=4096,
+                token_base=129280,
+                sentinel_names=("image_start", "image_start", "image_newline", "image_end"),
+                feature_type=1,
+                image_slots=config.image_concurrency,
+                arena=feature_arena,
+            )
+            vision_storage = {}
+
+        decoder_factory, draft_factory = _forward_factories(
+            config.mla_compute_mode,
+            vision=vision_state,
+            draft_vocabulary_runtime=None,
+            kv_runtime=None,
+            examples=examples,
+            row_shard_prefill=False,
+            row_shard_attention=False,
+            dfly2=False,
+        )
+        buffers = dict(
+            inputs.buffers(),
+            **tables.buffers(),
+            **commands.buffers(),
+            **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
+            state_pool=pool.backing,
+            memory_capacity=pool.memory_capacity,
+            sampling_grammar_mask=requests.grammar_mask,
+            frame_index=frame,
+            submission_sequence=sequence,
+            **completion.buffers(),
+        )
+        hybrid_rt.register_buffers(buffers)
+        lookahead_inputs = (
+            LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
+            if tables.prefetch_mailboxes
+            else None
+        )
+        if lookahead_inputs is not None:
+            buffers.update(lookahead_inputs.buffers())
+        if vision_state is not None:
+            buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
+
+        forwards, signatures, metadata, scratch = {}, {}, {}, {}
+        speculation = None
+        if config.dspark:
+            from hyperflare_recipes.components.dspark import DSparkForwards, SpeculativePreparation
+
+            speculation = SpeculativePreparation(
+                weights,
+                tables,
+                pool,
+                requests,
+                inputs,
+                decoder_storage,
+                draft_tokens=config.draft_tokens,
+                completion=completion,
+                frame=frame,
+                sequence=sequence,
+                session=session,
+                workspace=arena,
+                runtime=None,
+                vocabulary_runtime=None,
+                markov_runtime=None,
+                coordinator=coordinator,
+                result_runtime=None,
+                block_proposal_broadcast=True,
+                vocabulary_parallel_sampling=False,
+                sampling_runtime=None,
+                logprob_runtime=None,
+                forwards=DSparkForwards(
+                    decoder_factory, DraftScratch, _CONTEXT, draft_factory, PreparedMarkov
+                ),
+                block_size=None,
+                logit_offset=0,
+            )
+
+    scoring = PromptScoring.allocate(
+        config, device, buffers, frame=frame, group=None, ipc=None, runtime=None, coordinator=coordinator
+    )
+    del manifest
+    from ignition.preparation import runtime_core_pb2 as _pb2
+
+    modes = serving_modes(config.dspark, config.mtp_only)
+    has_terminal_prefill = hasattr(_pb2, "TERMINAL_PREFILL") and weights.config.decoder_start is not None
+    terminal_capacities = frozenset(
+        terminal_prefill_capacities(config.prefill_capacities, has_terminal_op=has_terminal_prefill)
+    )
+    count = (
+        len(modes)
+        * (
+            prefill_graph_count(config.prefill_capacities, scoring)
+            + len(terminal_capacities)
+            + 4 * len(config.batch_capacities)
+        )
+        + len(config.speculative_shapes)
+        + len(config.packed_speculative_shapes)
+        + (len(config.batch_capacities) if False in modes else 0)
+    )
+    count += len(PATCH_CAPACITIES) if vision_state is not None else 0
+    catalog_bytes: dict[str, int] = {}
+    catalog_previous = torch.cuda.memory_allocated(device)
+
+    with phase(progress, "Construct SM120 TP1 graph catalog", total=count) as stage:
+        def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0, draft_tokens=None):
+            nonlocal catalog_previous
+            if kind == "scored_prefill":
+                forward = PreparedScoredPrefill(forward, requests, inputs)
+                fields = (*fields, "prompt_target_tokens")
+            forwards[name] = forward
+            signatures[name] = GraphSignature(
+                kind,
+                rows,
+                tokens,
+                tuple(fields),
+                speculation_enabled=enabled,
+                packed_token_capacity=packed_tokens,
+                draft_tokens=draft_tokens,
+                confidence_width=draft_tokens if "speculative_prefix_limits" in fields else 0,
+            )
+            allocated = torch.cuda.memory_allocated(device)
+            catalog_bytes[kind] = catalog_bytes.get(kind, 0) + allocated - catalog_previous
+            catalog_previous = allocated
+            stage.update(advance=1)
+
+        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        for enabled in modes:
+            suffix = "-no-mtp" if config.dspark and not enabled else ""
+            mode_weights = weights if enabled else replace(weights, draft=None)
+            for kind, mode, capacities in prefill_modes(
+                config.prefill_capacities, () if enabled else config.batch_capacities, scoring
+            ):
+                for capacity in capacities:
+                    variants = (
+                        (("prefill", True, False), ("terminal_prefill", False, True))
+                        if kind == "prefill" and capacity in terminal_capacities
+                        else ((kind, False, True),)
+                    )
+                    for graph_kind, encoder_only, sample in variants:
+                        rows = 1 if mode == "prefill" else capacity
+                        name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                        metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
+                        storage = prefill_storage if mode == "prefill" else decoder_storage
+                        if graph_kind == "scored_prefill":
+                            storage = scored_storage
+                        scratch[name] = storage.rows(capacity, rows)
+                        decoder = decoder_factory(
+                            mode_weights,
+                            tables,
+                            scratch[name],
+                            metadata[name],
+                            pool,
+                            mode=mode,
+                            scoring=scoring if graph_kind == "scored_prefill" else None,
+                            runtime=None,
+                            suffix_runtime=None,
+                            vocabulary_runtime=None,
+                            coordinator=coordinator,
+                            session=session,
+                            name=name,
+                            workspace=arena,
+                            encoder_only=encoder_only,
+                            lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
+                        )
+                        batch = PreparedBatch(
+                            inputs,
+                            requests,
+                            metadata[name],
+                            mode=mode,
+                            shard=shard,
+                            pool=pool,
+                            input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
+                            validate_prefill=(
+                                vision_state.validate_prefill
+                                if vision_state is not None and mode == "prefill"
+                                else None
+                            ),
+                        )
+                        forward = PreparedGeneration(
+                            decoder,
+                            batch,
+                            completion,
+                            frame,
+                            sequence,
+                            runtime=None,
+                            coordinator=coordinator,
+                            session=session,
+                            name=name + ".generation",
+                            workspace=arena,
+                            context_factory=_CONTEXT,
+                            sample=sample,
+                        )
+                        fields = (
+                            (*forward_inputs, "vision_token_indices", "vision_feature_slot")
+                            if mode == "prefill" and vision_state is not None
+                            else forward_inputs
+                        )
+                        if graph_kind == "prefill" and lookahead_inputs is not None:
+                            fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
+                        add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
+
+        confidence = _prepare_speculation_catalog(
+            config,
+            speculation,
+            add=add,
+            buffers=buffers,
+            forward_inputs=forward_inputs,
+            host_allocate=core_storage.host_allocate,
+            device=device,
+        )
+        if vision_state is not None:
+            vision_max = VisionScratch.allocate(max(PATCH_CAPACITIES), device, hidden=5120)
+            for capacity in reversed(PATCH_CAPACITIES):
+                name = f"vision{capacity}"
+                vision_storage[capacity] = vision_max.rows(capacity)
+                encoder = PreparedVision(
+                    weights.vision, vision_storage[capacity], vision_inputs,
+                    session=session, workspace=arena, name=name
+                )
+                add(
+                    name,
+                    PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
+                    "vision",
+                    1,
+                    capacity,
+                    (*vision_inputs.buffers(), "vision_feature_slot"),
+                )
+        row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+        for enabled in modes:
+            suffix = "-no-mtp" if config.dspark and not enabled else ""
+            mode_weights = weights if enabled else replace(weights, draft=None)
+            for capacity in config.batch_capacities:
+                name = f"resume{capacity}" + suffix
+                forward = PreparedResume(
+                    mode_weights, requests, pool, inputs, completion, frame, sequence,
+                    rows=capacity, runtime=None, vocabulary_runtime=None,
+                    coordinator=coordinator, session=session, name=name,
+                    logits_dtype=torch.float32, workspace=arena,
+                )
+                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                for mode in ("init", "restore", "snapshot"):
+                    name = f"{mode}{capacity}" + suffix
+                    forward = PreparedMaintenance(
+                        mode, requests, pool, commands, inputs, completion, frame, sequence,
+                        runtime=None, coordinator=coordinator, session=session, name=name,
+                        capacity=capacity, admission_buffers=admission, draft_state=enabled,
+                    )
+                    fields = (
+                        row_inputs
+                        if mode == "snapshot"
+                        else ("request_state_rows", *admission.__dataclass_fields__)
+                    )
+                    add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
+
+    transient.close()
+    release_unused()
+    torch.cuda.empty_cache()
+
+    def materialize():
+        if feature_pool is not None:
+            feature_pool.materialize()
+        pool.clear_for_preparation()
+
+    if feature_pool is not None:
+        feature_pool.release_backing()
+    try:
+        with phase(progress, "Prepare and tune SM120 kernels") as stage, core_storage.transient():
+            tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
+        if speculation is not None:
+            speculation.release_examples()
+        metadata.clear()
+        scratch.clear()
+        examples.clear()
+        vision_max = vision_storage = None
+        prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
+        arena.release_preparation()
+        release_unused()
+        graphs, compiled = capture_forwards(
+            forwards,
+            signatures,
+            session=session,
+            device=device,
+            stream=stream,
+            pool=graph_pool,
+            collective=None,
+            coordinator=coordinator,
+            compile_decoder=config.compile_decoder,
+            progress=progress,
+            cache_root=config.kernel_cache,
+            retain_graphs=config.retain_graphs,
+            materialize=materialize,
+            warmup_storage=core_storage,
+            compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"),
+        )
+    except Exception:
+        hybrid_rt.close()
+        raise
+    finally:
+        if feature_pool is not None:
+            feature_pool.materialize()
+
+    session.freeze()
+    pool.clear_for_preparation()
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    release_unused()
+    free, total = torch.cuda.mem_get_info(device)
+
+    assets = {role: {"path": str(path)} for role, path in (("tokenizer", metadata_path / "tokenizer.json"),)}
+    buffers["request_pending_token"] = requests.pending_token
+    server_config = {
+        "identity": identity,
+        "model_id": snapshot.name,
+        "max_sequence_tokens": config.context,
+        "prefill_chunk_size": config.prefill_chunk_size,
+        "pages": pages,
+        "state_rows": state_rows,
+        "snapshots": snapshots,
+        "page_tokens": PAGE_TOKENS,
+        "frontend": prepare_frontend(
+            metadata_path,
+            eos_token_ids=[1],
+            prompt_encoder=PromptEncoder.DEEPSEEK_V41,
+            image_spec=DEEPSEEK41_IMAGE_SPEC if vision_state is not None else None,
+        ),
+        "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
+        "assets": assets,
+        "model_contract": prepare_contract(
+            signatures,
+            buffers,
+            pool,
+            image_slots=config.image_concurrency,
+            page_tokens=PAGE_TOKENS,
+            draft_lag=0 if config.dspark else None,
+            embedding_tables=range(len(tables.sources)),
+        ),
+    }
+    memory = {
+        "rank": 0,
+        "world_size": 1,
+        "device": config.devices[0],
+        "sm_capability": list(cap),
+        "hot_slots": config.hot_slots,
+        "host_mode": config.host_mode,
+        "catalog_operand_bytes": catalog_bytes,
+        "weights_bytes": weights.allocated_bytes,
+        "mapped_host_bytes": hybrid_cfg.mailbox_bytes,
+        "expert_scale_compression": None,
+        "mla_compute_mode": config.mla_compute_mode,
+        "dspark": config.dspark,
+        "target_logits_dtype": "float32",
+        "draft_logits_dtype": "bfloat16" if config.dspark else None,
+        "offloaded_bytes": sum(tables.partition(ordinal, 0).rows * 264 for ordinal in range(len(tables.sources))),
+        "continuation_bytes": pool.backing.nbytes,
+        "state_rows": state_rows,
+        "pages": pages,
+        "page_bytes": bytes_per_page,
+        "page_tokens": PAGE_TOKENS,
+        "kv_bytes": pages * bytes_per_page,
+        "completion_output_bytes": completion.nbytes,
+        "operator_scratch_bytes": arena.nbytes,
+        "graphs": len(graphs),
+        "graph_names": sorted(graphs.keys()),
+        "prefill_capacities": list(config.prefill_capacities),
+        "free_device_bytes": free,
+        "total_device_bytes": total,
+        "headroom_bytes": config.headroom_bytes,
+        "allocated_bytes": torch.cuda.memory_allocated(device),
+        "reserved_bytes": torch.cuda.memory_reserved(device),
+        "compiled_decoder": config.compile_decoder,
+    }
+    if config.dspark:
+        from ignition.components.capacity import speculative_token_capacity
+        server_config.update(
+            speculative_widths=config.speculative_widths,
+            speculative_token_capacity=speculative_token_capacity(
+                config.max_active, max(config.speculative_widths), config.speculative_token_capacity
+            ),
+            speculative_fixed_width=config.speculative_fixed_width,
+        )
+        memory.update(
+            speculative_shapes=list(config.speculative_shapes),
+            packed_speculative_shapes=list(config.packed_speculative_shapes),
+        )
+
+    disposable = [tables.buffers()]
+    if vision_state is not None:
+        disposable.append(vision_state.arena)
+    for forward in forwards.values():
+        if isinstance(forward, PreparedScoredPrefill):
+            forward = forward.forward
+        if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
+            disposable.append(forward.completion.scratch_tensors)
+
+    weight_components = ("embedding", "norm", "head", "vision", "draft")
+    model = PreparedModel(
+        rebuild_weights=declare_weights(weights, components=weight_components),
+        device=config.devices[0],
+        graphs=graphs,
+        buffers=buffers,
+        signatures=signatures,
+        max_active=config.max_active,
+        session=session,
+        server_config=server_config,
+        memory_report=memory,
+        export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()), *storage_ranges(disposable), *completion.zero_ranges()),
+        export_events=tables.events(),
+        embedding_catalog=tables.resident_catalog(),
+        core_data=tables,
+        resources=(
+            scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
+            compiled, stream, graph_pool, session, coordinator, speculation, confidence,
+            vision_state, vision_inputs, vision_prefill, feature_pool, hybrid_rt,
+        ),
+        close_resources=tuple(c for c in (scoring, hybrid_rt) if c is not None),
+    )
+    if confidence is not None:
+        model.proposal_confidence = confidence.host_view
+    return model
