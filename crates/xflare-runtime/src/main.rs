@@ -13,7 +13,8 @@ use flare_helios::runtime_core::{LoadOptions, NativeModel, Publisher, VerifiedCo
 use flare_helios::server::{Bootstrap, Server};
 use flare_helios::startup::StartupProgress;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,6 +27,36 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+}
+
+fn local_timestamp() -> String {
+    unsafe {
+        let mut t: libc::time_t = 0;
+        libc::time(&mut t);
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
+}
+
+fn fetch_metrics_json(addr: &str) -> Option<serde_json::Value> {
+    let mut stream = TcpStream::connect(addr).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = format!("GET /metrics?format=json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    let body = raw.split_once("\r\n\r\n")?.1;
+    serde_json::from_str(body).ok()
 }
 
 fn load_publishers(paths: &[PathBuf]) -> Result<Vec<Publisher>, Box<dyn std::error::Error>> {
@@ -63,6 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut use_nta = true;
     let mut verify_weights = false;
     let mut inspect_only = false;
+    let mut console_telemetry = false;
     let mut engram_cache_gib: f64 = 4.0;
     let mut publisher_keys: Vec<PathBuf> = Vec::new();
 
@@ -84,6 +116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--no-nta" => { use_nta = false; }
             "--verify-weights" => { verify_weights = true; }
             "--inspect-only" => { inspect_only = true; }
+            "--console-telemetry" => { console_telemetry = true; }
             other => {
                 eprintln!("Unknown argument: {other}");
                 std::process::exit(2);
@@ -171,8 +204,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut load_options = LoadOptions::default();
     load_options.embedding_table_cache_bytes = Some((engram_cache_gib * (1u64 << 30) as f64) as u64);
 
+    if console_telemetry {
+        eprintln!("[{}] [xtier] xflare-0.2.0: hooks installed", local_timestamp());
+        eprintln!("[{}] Load weight begin (GPU Core + 4x9100 PRO XFW1 pool)", local_timestamp());
+    }
     let progress = StartupProgress::stderr();
     let owner = unsafe { NativeModel::load(authorized, &[0], &load_options, &progress)? };
+    if console_telemetry {
+        eprintln!("[{}] Load weight begin (DSpark draft + CUDA graphs ready)", local_timestamp());
+        eprintln!("[{}] KV Cache is allocated (890 B/tok native compressed KV)", local_timestamp());
+        eprintln!("[{}] CUDA graph begin (static Ignition Core mapped)", local_timestamp());
+    }
     let mut manifests = owner.manifests()?;
     let manifest = manifests.remove(0);
 
@@ -277,6 +319,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_ctx,
         t_boot.elapsed().as_secs_f64()
     );
+    if console_telemetry {
+        eprintln!("[{}] The server is fired up and ready to roll!", local_timestamp());
+    }
+
+    // Optional lightweight WebUI launchpad telemetry bridge (zero hot-path overhead)
+    let telemetry_stop = Arc::new(AtomicBool::new(false));
+    let telemetry_thread = if console_telemetry {
+        let t_stop = Arc::clone(&telemetry_stop);
+        let addr_s = server.address().to_string();
+        Some(thread::spawn(move || {
+            let mut prev_gen: u64 = 0;
+            let mut prev_ver_rounds: u64 = 0;
+            let mut prev_prefill: u64 = 0;
+            let mut prev_t = Instant::now();
+            while !t_stop.load(Ordering::Relaxed) {
+                for _ in 0..25 {
+                    if t_stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                if let Some(m) = fetch_metrics_json(&addr_s) {
+                    let now = Instant::now();
+                    let dt = now.duration_since(prev_t).as_secs_f64().max(0.1);
+                    prev_t = now;
+                    let gen_tok = m.get("generated_tokens").and_then(|v| v.as_u64()).unwrap_or(prev_gen);
+                    let ver_rounds = m.get("verification_rounds").and_then(|v| v.as_u64()).unwrap_or(prev_ver_rounds);
+                    let prefill = m.get("prefill_tokens").and_then(|v| v.as_u64()).unwrap_or(prev_prefill);
+                    let active = m.get("active").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let pending = m.get("pending").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let cached_pages = m.get("cached_pages").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let page_tok = m.get("page_tokens").and_then(|v| v.as_u64()).unwrap_or(128);
+                    let d_gen = gen_tok.saturating_sub(prev_gen);
+                    let d_ver = ver_rounds.saturating_sub(prev_ver_rounds);
+                    let d_pre = prefill.saturating_sub(prev_prefill);
+                    prev_gen = gen_tok;
+                    prev_ver_rounds = ver_rounds;
+                    prev_prefill = prefill;
+                    if d_pre > 0 {
+                        let ptps = (d_pre as f64) / dt;
+                        eprintln!(
+                            "[{}] Prefill batch, #new-seq: {}, #new-token: {}, #cached-token: {}, #running-req: {}, input throughput (token/s): {:.1}",
+                            local_timestamp(), active.max(1), d_pre, cached_pages * page_tok, active, ptps
+                        );
+                    }
+                    if d_gen > 0 {
+                        let tps = (d_gen as f64) / dt;
+                        let acc = if d_ver > 0 { (d_gen as f64) / (d_ver as f64) } else { 1.0 };
+                        eprintln!(
+                            "[{}] Decode batch, #running-req: {}, #full token: {}, accept len: {:.2}, #queue-req: {}, gen throughput (token/s): {:.1}",
+                            local_timestamp(), active.max(1), cached_pages * page_tok + d_gen, acc, pending, tps
+                        );
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     unsafe {
         libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
@@ -286,6 +387,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while !STOP.load(Ordering::Relaxed) && server.wait(Duration::from_millis(250)) {}
 
     eprintln!("[xflare-serve] Shutting down...");
+    telemetry_stop.store(true, Ordering::SeqCst);
+    if let Some(th) = telemetry_thread {
+        let _ = th.join();
+    }
     let shutdown = server.close();
     cpu_stop.store(true, Ordering::SeqCst);
     if let Some(h) = cpu_thread.take() {

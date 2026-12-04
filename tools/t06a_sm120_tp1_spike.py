@@ -52,6 +52,11 @@ def main() -> int:
     ap.add_argument("--export-dir", default="/data/fast/nvme1/xflare-env/cores/t06a-spike")
     ap.add_argument("--report-out", default="/data/fast/workspaces/xflare/bench/results/t06a-sm120-tp1-20261205.json")
     ap.add_argument("--autotune-effort", choices=("off", "default"), default="off")
+    ap.add_argument("--headroom-mib", type=int, default=512, help="Tuning VRAM headroom in MiB (512 MiB for TP1; _TUNING_GROWTH_BYTES=1 GiB is added on top)")
+    ap.add_argument("--draft-head-quant", choices=("none", "nvfp4", "mxfp8"), default="none")
+    ap.add_argument("--markov-head-quant", choices=("none", "nvfp4", "fp8"), default="none")
+    ap.add_argument("--native-dense", action="store_true", help="Enable SM120 native FP8/MXFP8 dense activations")
+    ap.add_argument("--mla-compute-mode", choices=("bf16", "auto"), default="bf16")
     ap.add_argument("--skip-export", action="store_true", help="Only run prepare_rank_tp1 + memory_report")
     args = ap.parse_args()
 
@@ -81,6 +86,11 @@ def main() -> int:
         if use_dspark
         else None
     )
+    draft_q = replace(
+        RECIPE.parameters.draft_quantization,
+        draft_head_quantization=None if args.draft_head_quant == "none" else args.draft_head_quant,
+        markov_head_quantization=None if args.markov_head_quant == "none" else args.markov_head_quant,
+    )
     params = replace(
         RECIPE.parameters,
         max_concurrency=max_active,
@@ -90,6 +100,9 @@ def main() -> int:
         prompt_logprobs=None,
         compile_workers=16,
         autotune_effort=args.autotune_effort,
+        draft_quantization=draft_q,
+        native_dense_activations=replace(RECIPE.parameters.native_dense_activations, enabled=args.native_dense),
+        mla_compute_mode=args.mla_compute_mode,
     )
     cfg = XFlareTP1Config(
         parameters=params,
@@ -103,6 +116,7 @@ def main() -> int:
         hot_profile_path=args.hot_profile if Path(args.hot_profile).is_file() else None,
         weighted_knapsack=args.weighted_knapsack,
         host_mode=args.host_mode,
+        headroom_bytes=args.headroom_mib << 20,
         include_vision=False,
     )
 

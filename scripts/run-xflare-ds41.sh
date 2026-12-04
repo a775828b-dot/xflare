@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Launch pure-Rust XFlare (`xflare-serve`) for DeepSeek-V4.1-Flash-1017 under WebUI / xtier-dev.scope.
+#
+# Environment variables (set by deploy/xflare_console_models.py or caller):
+#   PORT                     Listening port (default 39504, matching :8000 Usage Proxy backend)
+#   XFLARE_SERVED_MODEL      Served OpenAI model name (default DeepSeek-V4.1-Flash-1017)
+#   XFLARE_CORE              Path to exported SM120 TP1 Ignition Core directory
+#   XFLARE_POOL              Path to 4x9100 PRO striped XFW1 pool manifest.json
+#   XFLARE_SEED_PROFILE      Path to 40-layer hot/cold-tail profile JSON
+#   XFLARE_HOT_SLOTS         GPU-resident hot slots/layer in the Core (default 67)
+#   XFLARE_LANES_PER_NODE    CPU worker threads per NUMA node (default 8 = 64 physical cores)
+#   XFLARE_PRESTASH_K        L3 attention-window pre-stash experts/layer (default 6)
+#   XFLARE_ENGRAM_CACHE_GIB  Host RAM Engram embedding cache in GiB (default 4)
+#   XFLARE_ENV_ROOT          Toolchain/runtime root on nvme1 (default /data/fast/nvme1/xflare-env)
+
+set -euo pipefail
+
+ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
+PORT="${PORT:-39504}"
+SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1017}"
+CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/phase2b-ds41-s67-fp4}"
+POOL="${XFLARE_POOL:-/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1017/manifest.json}"
+SEED="${XFLARE_SEED_PROFILE:-${ENV_ROOT}/xflare-seed-40l.json}"
+HOT_SLOTS="${XFLARE_HOT_SLOTS:-67}"
+LANES="${XFLARE_LANES_PER_NODE:-8}"
+PRESTASH_K="${XFLARE_PRESTASH_K:-6}"
+ENGRAM_GIB="${XFLARE_ENGRAM_CACHE_GIB:-4}"
+
+# Fallback to phase2-ds41-s66-tuned if phase2b Core is not yet exported
+if [[ ! -d "${CORE}" && -d "${ENV_ROOT}/cores/phase2-ds41-s66-tuned" ]]; then
+  CORE="${ENV_ROOT}/cores/phase2-ds41-s66-tuned"
+  HOT_SLOTS=66
+fi
+
+BIN="${ENV_ROOT}/target/release/xflare-serve"
+if [[ ! -x "${BIN}" ]]; then
+  echo "[xflare] FATAL: xflare-serve binary not found at ${BIN}" >&2
+  exit 1
+fi
+
+# Prevent multi-hundred-GB core dumps on fatal signals (SIGKILL-safe THP cleanup)
+ulimit -c 0 || true
+
+# Verify required NVMe mounts exist before starting
+for i in 1 2 3 4; do
+  if ! mountpoint -q "/data/fast/cold${i}"; then
+    echo "[xflare] FATAL: 9100 PRO /data/fast/cold${i} not mounted" >&2
+    exit 1
+  fi
+done
+for i in 1 2; do
+  if ! mountpoint -q "/data/fast/p5800x${i}"; then
+    echo "[xflare] FATAL: Optane /data/fast/p5800x${i} not mounted" >&2
+    exit 1
+  fi
+done
+
+if [[ -f "${ENV_ROOT}/env.sh" ]]; then
+  # shellcheck disable=SC1090
+  source "${ENV_ROOT}/env.sh"
+fi
+
+# Drop stale page cache best-effort so MADV_HUGEPAGE + MADV_POPULATE_WRITE hits 100% 2 MiB THP
+if sudo -n true 2>/dev/null; then
+  sudo -n sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null || true
+fi
+
+EXTRA_ARGS=()
+if [[ -f "${SEED}" ]]; then
+  EXTRA_ARGS+=(--seed-profile "${SEED}")
+fi
+
+echo "[xflare] Starting pure-Rust xflare-serve on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}/node, prestash_k=${PRESTASH_K}, engram=${ENGRAM_GIB} GiB)"
+exec "${BIN}" \
+  --core "${CORE}" \
+  --pool "${POOL}" \
+  --bind "127.0.0.1:${PORT}" \
+  --served-model-name "${SERVED}" \
+  --lanes-per-node "${LANES}" \
+  --hot-slots "${HOT_SLOTS}" \
+  --prestash-k "${PRESTASH_K}" \
+  --engram-cache-gib "${ENGRAM_GIB}" \
+  --no-nta \
+  --console-telemetry \
+  "${EXTRA_ARGS[@]}"
