@@ -1,0 +1,25 @@
+# Rust & C++/CUDA build artifacts
+/target/
+/build/
+**/*.rs.bk
+*.so
+*.o
+*.a
+
+# Python & Ignition caches
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Model weights, cores, logs
+*.safetensors
+*.pack
+*.log
+/logs/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
