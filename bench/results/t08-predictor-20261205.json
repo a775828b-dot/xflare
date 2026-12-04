@@ -1,0 +1,187 @@
+{
+  "date": "2026-12-05 03:44:39 +0800",
+  "predictor_path": "/data/fast/nvme1/xflare-env/predictors/deepseek41/deepseek41_model.safetensors",
+  "predictor_mib": 184.39,
+  "bf16_shared_mib": 54.29,
+  "bf16_per_layer_mib": 3.12,
+  "geometry": {
+    "d_model": 1024,
+    "hidden": 5120,
+    "e_dim": 128,
+    "d_attn": 256
+  },
+  "knapsack": {
+    "layer_weights": [
+      0.0297,
+      0.0247,
+      0.0242,
+      0.0224,
+      0.0233,
+      0.0245,
+      0.0206,
+      0.0229,
+      0.0242,
+      0.023,
+      0.0249,
+      0.0262,
+      0.022,
+      0.0259,
+      0.0224,
+      0.0274,
+      0.0223,
+      0.023,
+      0.0196,
+      0.0276,
+      0.0251,
+      0.0226,
+      0.0253,
+      0.0271,
+      0.0279,
+      0.025,
+      0.0253,
+      0.028,
+      0.025,
+      0.0258,
+      0.0274,
+      0.0262,
+      0.0264,
+      0.0285,
+      0.0254,
+      0.0258,
+      0.025,
+      0.0253,
+      0.0249,
+      0.0272
+    ],
+    "layer_weights_min_max": [
+      0.0196,
+      0.0297
+    ],
+    "priority_order_shape": [
+      40,
+      384
+    ],
+    "predictor.k_dma": [
+      1
+    ],
+    "predictor.k_nvme": [
+      4
+    ]
+  },
+  "cpu_latency": {
+    "thr1_T1_us_per_layer": 7881.0,
+    "thr1_T6_us_per_layer": 12488.5,
+    "thr1_T8_us_per_layer": 12478.0,
+    "thr4_T1_us_per_layer": 5561.8,
+    "thr4_T6_us_per_layer": 5986.9,
+    "thr4_T8_us_per_layer": 6348.7,
+    "thr8_T1_us_per_layer": 5586.9,
+    "thr8_T6_us_per_layer": 4394.5,
+    "thr8_T8_us_per_layer": 4533.8
+  },
+  "gpu_latency": {
+    "gpu_bf16_graph_T1_us_per_layer": 195.0,
+    "gpu_bf16_graph_T6_us_per_layer": 266.9,
+    "gpu_bf16_graph_T8_us_per_layer": 269.3
+  },
+  "mxfp8_sensitivity": {
+    "mean_logit_cos_sim": 0.99976,
+    "min_logit_cos_sim": 0.99902,
+    "mean_top10_overlap": 0.9769
+  },
+  "trace_stats": {
+    "d1_npz_keys": {
+      "t": [
+        420372
+      ],
+      "wall": [
+        420372
+      ],
+      "gate": [
+        420372
+      ],
+      "down": [
+        420372
+      ],
+      "layer": [
+        420372
+      ],
+      "m": [
+        420372
+      ],
+      "k": [
+        420372
+      ],
+      "groups": [
+        420372
+      ],
+      "active": [
+        420372
+      ],
+      "seq": [
+        420372
+      ],
+      "idoff": [
+        420372
+      ],
+      "ids": [
+        15250032
+      ],
+      "L": [],
+      "win_req": [
+        11677
+      ],
+      "experts": [],
+      "pre_t": [
+        2664
+      ],
+      "pre_layer": [
+        2664
+      ],
+      "pre_m": [
+        2664
+      ],
+      "pre_counts": [
+        2664,
+        384
+      ],
+      "pre_req": [
+        2664
+      ],
+      "req_json": [
+        52
+      ]
+    },
+    "total_real_decode_routes": 15133392,
+    "knapsack_uniform_S37_hit": 0.1472,
+    "knapsack_weighted_S37_hit": 0.1439,
+    "oracle_static_S37_hit": 0.4191,
+    "knapsack_uniform_S56_hit": 0.2043,
+    "knapsack_weighted_S56_hit": 0.2024,
+    "oracle_static_S56_hit": 0.5139,
+    "knapsack_uniform_S60_hit": 0.2154,
+    "knapsack_weighted_S60_hit": 0.2146,
+    "oracle_static_S60_hit": 0.531,
+    "knapsack_uniform_S64_hit": 0.225,
+    "knapsack_weighted_S64_hit": 0.2249,
+    "oracle_static_S64_hit": 0.5475,
+    "knapsack_uniform_S68_hit": 0.2368,
+    "knapsack_weighted_S68_hit": 0.2351,
+    "oracle_static_S68_hit": 0.5633,
+    "knapsack_uniform_S72_hit": 0.247,
+    "knapsack_weighted_S72_hit": 0.2472,
+    "oracle_static_S72_hit": 0.5785,
+    "knapsack_uniform_S76_hit": 0.2573,
+    "knapsack_weighted_S76_hit": 0.2575,
+    "oracle_static_S76_hit": 0.5931,
+    "xtier_seed_top_keys": [
+      "model",
+      "experts",
+      "windows",
+      "sets",
+      "layer_ids",
+      "layers",
+      "counts"
+    ]
+  }
+}

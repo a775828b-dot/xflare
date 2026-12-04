@@ -14,6 +14,9 @@
 
 #![allow(clippy::too_many_arguments)]
 
+pub mod mailbox;
+pub mod xfw;
+
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::arch::x86_64::*;
 use std::ffi::c_void;
@@ -23,8 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
 pub const MAX_NODES: usize = 16;
-pub const MAX_TOKENS: usize = 24;
-pub const MAX_ROUTES: usize = 192; // 24 tokens * 8 top_k max
+pub const MAX_TOKENS: usize = 256;
+pub const MAX_ROUTES: usize = 1536; // 256 tokens * 6 top_k max
 
 /// Activation function kind (model-agnostic).
 #[derive(Clone, Copy, Debug)]
@@ -126,58 +129,109 @@ const fn build_mxfp4_lut() -> Mxfp4Lut {
 
 static MXFP4_LUT: Mxfp4Lut = build_mxfp4_lut();
 
-/// Unpack 32 MXFP4 weights (16 packed bytes + 1 UE8M0 scale byte) into two 256-bit BF16 vectors
-/// `(even_16, odd_16)` using zero-cross-lane `vpmovzxbw` + 256-bit `vpermw`.
-/// Measured 0.71 ns/block (M=1) and 0.96 ns/block (M=2) on Zen 4 EPYC 9334.
+#[repr(C, align(64))]
+struct Aligned64Bytes([u8; 64]);
+
+const fn build_vbmi_shift() -> Aligned64Bytes {
+    let mut t = [0u8; 64];
+    let mut b = 0usize;
+    while b < 64 {
+        let j = b / 2;
+        t[b] = ((8 * ((j / 2) % 8) + 4 * (j % 2) + 63) & 63) as u8;
+        b += 1;
+    }
+    Aligned64Bytes(t)
+}
+
+const fn build_vbmi_select() -> Aligned64Bytes {
+    let mut t = [0u8; 64];
+    let mut b = 0usize;
+    while b < 64 {
+        t[b] = (b % 2) as u8;
+        b += 1;
+    }
+    Aligned64Bytes(t)
+}
+
+static VBMI_SHIFT: Aligned64Bytes = build_vbmi_shift();
+static VBMI_SELECT: Aligned64Bytes = build_vbmi_select();
+
+/// Ultra-fast 4-instruction AVX-512 VBMI MXFP4 unpacker (32 weights -> 1 ZMM BF16 in natural order 0..31):
+/// `vpermq` + `vpmultishiftqb` + `vpternlogd` + `vpermb` (only 2 shuffle uops/block, 16+ GB/s/core on Zen 4!).
 #[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
-unsafe fn unpack_mxfp4_32_256(p: *const u8, scale: u8, mask0f: __m256i) -> (__m256bh, __m256bh) {
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
+unsafe fn unpack_mxfp4_32_vbmi(
+    p: *const u8,
+    scale: u8,
+    qperm: __m512i,
+    shift_tbl: __m512i,
+    sel_tbl: __m512i,
+    mask1e: __m512i,
+) -> __m512bh {
     unsafe {
-        let bytes16 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p as *const __m128i));
-        let lut = _mm256_load_si256(MXFP4_LUT.tbl[scale as usize].as_ptr() as *const __m256i);
-        let lo_idx = _mm256_and_si256(bytes16, mask0f);
-        let hi_idx = _mm256_srli_epi16(bytes16, 4);
-        let w_lo = _mm256_permutexvar_epi16(lo_idx, lut);
-        let w_hi = _mm256_permutexvar_epi16(hi_idx, lut);
-        (
-            std::mem::transmute::<__m256i, __m256bh>(w_lo),
-            std::mem::transmute::<__m256i, __m256bh>(w_hi),
-        )
+        let raw = _mm512_castsi128_si512(_mm_loadu_si128(p as *const __m128i));
+        let v = _mm512_permutexvar_epi64(qperm, raw);
+        let shifted = _mm512_multishift_epi64_epi8(shift_tbl, v);
+        let idx = _mm512_ternarylogic_epi32(shifted, mask1e, sel_tbl, 0xEA); // (a & b) | c
+        let lut = _mm512_castsi256_si512(
+            _mm256_load_si256(MXFP4_LUT.tbl[scale as usize].as_ptr() as *const __m256i),
+        );
+        std::mem::transmute::<__m512i, __m512bh>(_mm512_permutexvar_epi8(idx, lut))
     }
 }
 
-#[repr(C, align(64))]
-struct EvenOddPerm([i16; 32]);
-
-static EVEN_ODD_PERM: EvenOddPerm = EvenOddPerm([
-    0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
-    1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31,
-]);
-
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn hsum256_ps(v: __m256) -> f32 {
-    let hi = _mm256_extractf128_ps(v, 1);
-    let lo = _mm256_castps256_ps128(v);
-    let sum = _mm_add_ps(lo, hi);
-    let shuf = _mm_movehdup_ps(sum);
-    let s2 = _mm_add_ps(sum, shuf);
-    let shuf2 = _mm_movehl_ps(shuf, s2);
-    _mm_cvtss_f32(_mm_add_ss(s2, shuf2))
+/// Guided dynamic row-range claimer: starts with long contiguous chunks (`remaining / (2 * lanes)`)
+/// to saturate DDR5 row buffers & Zen 4 L2 stream prefetchers, shrinking to `grain` at the tail.
+#[inline(always)]
+fn claim_guided(counter: &AtomicI32, total: usize, grain: usize, unit: usize, lanes: usize) -> Option<(usize, usize)> {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        if (cur as usize) >= total {
+            return None;
+        }
+        let rem = total - (cur as usize);
+        let raw = (rem / (2 * lanes).max(1)) / unit * unit;
+        let size = raw.max(grain).min(rem);
+        let next = (cur as usize + size) as i32;
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some((cur as usize, cur as usize + size)),
+            Err(actual) => cur = actual,
+        }
+    }
 }
 
-/// Exact 32-wide block-32 MXFP8 (`E4M3FN + UE8M0`) -> BF16 decode stored in even/odd split order
-/// `[e0,e2..e30, e1,e3..e31]` for zero-overhead 256-bit `vpermw` against native b12x MXFP4 weights.
+/// Exact 32-wide block-32 MXFP8 (`E4M3FN + UE8M0`) -> BF16 decode in natural order 0..31.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
 pub unsafe fn unpack_mxfp8_32_to_bf16_evenodd(p: *const u8, scale: u8, dst: *mut u16) {
     unsafe {
-        let mut tmp = [0u16; 32];
-        unpack_mxfp8_32_to_bf16(p, scale, tmp.as_mut_ptr());
-        let v = _mm512_loadu_si512(tmp.as_ptr() as *const __m512i);
-        let perm = _mm512_load_si512(EVEN_ODD_PERM.0.as_ptr() as *const __m512i);
-        let eo = _mm512_permutexvar_epi16(perm, v);
-        _mm512_storeu_si512(dst as *mut __m512i, eo);
+        unpack_mxfp8_32_to_bf16(p, scale, dst);
+    }
+}
+
+/// Convert `len` FP32 values -> BF16 using AVX-512 BF16 (`vcvtne2ps2bf16` / `vcvtneps2bf16`).
+#[inline]
+#[target_feature(enable = "avx512f,avx512bf16")]
+unsafe fn pack_f32_to_bf16_avx512(src: *const f32, dst: *mut u16, len: usize) {
+    unsafe {
+        let mut i = 0usize;
+        while i + 32 <= len {
+            let a = _mm512_loadu_ps(src.add(i));
+            let b = _mm512_loadu_ps(src.add(i + 16));
+            let packed = _mm512_cvtne2ps_pbh(b, a);
+            _mm512_storeu_si512(dst.add(i) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(packed));
+            i += 32;
+        }
+        if i + 16 <= len {
+            let a = _mm512_loadu_ps(src.add(i));
+            let packed = _mm512_cvtneps_pbh(a);
+            _mm256_storeu_si256(dst.add(i) as *mut __m256i, std::mem::transmute::<__m256bh, __m256i>(packed));
+            i += 16;
+        }
+        while i < len {
+            *dst.add(i) = f32_to_bf16(*src.add(i));
+            i += 1;
+        }
     }
 }
 
@@ -271,7 +325,7 @@ impl NumaTopology {
     }
 }
 
-fn pin_current_thread(cpu: usize) {
+pub(crate) fn pin_current_thread(cpu: usize) {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut set);
@@ -294,6 +348,16 @@ unsafe impl Sync for NumaBuffer {}
 
 impl NumaBuffer {
     pub fn alloc_on_node(node: usize, len: usize, use_hugetlb: bool) -> std::io::Result<Self> {
+        Self::alloc_inner(node, len, use_hugetlb, true)
+    }
+
+    /// Allocate a `MPOL_BIND` + `MADV_HUGEPAGE` mapping without faulting pages yet so caller
+    /// threads on the target NUMA node can fault + `O_DIRECT` DMA-fill sub-slices in parallel.
+    pub fn alloc_on_node_unfaulted(node: usize, len: usize) -> std::io::Result<Self> {
+        Self::alloc_inner(node, len, false, false)
+    }
+
+    fn alloc_inner(node: usize, len: usize, use_hugetlb: bool, populate: bool) -> std::io::Result<Self> {
         const TWO_MB: usize = 2 << 20;
         let aligned_len = (len + TWO_MB - 1) & !(TWO_MB - 1);
         let mut flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
@@ -336,14 +400,16 @@ impl NumaBuffer {
         if !use_hugetlb {
             unsafe {
                 libc::madvise(aligned_ptr as *mut c_void, aligned_len, libc::MADV_HUGEPAGE);
-                // MADV_POPULATE_WRITE = 23 (Linux 5.14+)
-                if libc::madvise(aligned_ptr as *mut c_void, aligned_len, 23) != 0 {
-                    for off in (0..aligned_len).step_by(4096) {
-                        ptr::write_volatile(aligned_ptr.add(off), 0);
+                if populate {
+                    // MADV_POPULATE_WRITE = 23 (Linux 5.14+)
+                    if libc::madvise(aligned_ptr as *mut c_void, aligned_len, 23) != 0 {
+                        for off in (0..aligned_len).step_by(4096) {
+                            ptr::write_volatile(aligned_ptr.add(off), 0);
+                        }
                     }
                 }
             }
-        } else {
+        } else if populate {
             unsafe {
                 for off in (0..aligned_len).step_by(TWO_MB) {
                     ptr::write_volatile(aligned_ptr.add(off), 0);
@@ -448,12 +514,14 @@ struct SharedExec {
     lanes_per_node: usize,
     use_nta_for_cold: AtomicBool,
     shutdown: AtomicBool,
+    abort_prestash: AtomicBool,
 
     // Job doorbell (1 cache line)
     job_seq: AlignedAtomicU64,
     task_kind: AtomicU32,
 
     // Active job payload (written before job_seq.store(Release))
+    num_tokens_active: AtomicU32,
     num_groups: AtomicU32,
     groups: [ExpertGroup; MAX_ROUTES],
     prestash_count: AtomicU32,
@@ -462,8 +530,9 @@ struct SharedExec {
     // Input activations (unpacked BF16 [MAX_TOKENS, H]) and shared intermediate [MAX_ROUTES, I] BF16
     x_bf16: *mut u16,
     mid_bf16: *mut u16,
-    // Output pointer (disjoint H/num_nodes slices per node!)
+    // Output pointers (disjoint H/num_nodes slices per node!)
     out_f32: AtomicU64,
+    out_bf16: AtomicU64, // optional: if non-zero, Phase B lanes zero out_f32 & pack directly -> out_bf16!
 
     // Per-node dynamic work claimers for Phase A (Gate/Up) & Phase B (Down)
     node_phase_a_next: [AlignedAtomicI32; MAX_NODES],
@@ -499,16 +568,16 @@ fn fast_silu(x: f32) -> f32 {
 }
 
 /// Phase A kernel: Gate/Up + GatedAct for one expert group (`M` tokens) on `rows [r0..r1)` of this NUMA node.
-/// Uses 256-bit `vpmovzxbw + vpermw + vdpbf16ps` with `R=2` row blocking for `M <= 2`.
+/// Uses 4-instruction AVX-512 VBMI unpack (`vpermq + vpmultishiftqb + vpternlogd + vpermb`) + `_mm512_dpbf16_ps`.
 #[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
 unsafe fn run_gate_up_tile<const M: usize>(
     exec: &SharedExec,
     node: usize,
     grp: &ExpertGroup,
     r0: usize,
     r1: usize,
-    use_nta: bool,
+    _use_nta: bool,
 ) {
     unsafe {
         let h = exec.geom.hidden;
@@ -518,7 +587,10 @@ unsafe fn run_gate_up_tile<const M: usize>(
         let row_bytes = exec.geom.gate_up_row_bytes();
         let shard = &exec.shards[node];
         let base_ptr = shard.gate_up_ptr(grp.expert_id as usize);
-        let mask0f = _mm256_set1_epi16(0x000f);
+        let qperm = _mm512_setr_epi64(0, 0, 0, 0, 1, 1, 1, 1);
+        let shift_tbl = _mm512_load_si512(VBMI_SHIFT.0.as_ptr() as *const __m512i);
+        let sel_tbl = _mm512_load_si512(VBMI_SELECT.0.as_ptr() as *const __m512i);
+        let mask1e = _mm512_set1_epi8(0x1E);
 
         let mut xs: [*const u16; M] = [ptr::null(); M];
         for t in 0..M {
@@ -531,9 +603,7 @@ unsafe fn run_gate_up_tile<const M: usize>(
         };
 
         let mut r = r0;
-        if M == 1 {
-            // M=1: R=2 rows x 2 matrices (gate+up) x 2 (lo/hi) = 8 YMM accumulators -> 0 spills!
-            let x0 = xs[0];
+        if M <= 4 {
             while r + 2 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let sg0 = row0;
@@ -545,127 +615,52 @@ unsafe fn run_gate_up_tile<const M: usize>(
                 let su1 = row1.add(n_blocks);
                 let w1 = row1.add(2 * n_blocks);
 
-                let mut ag0l = _mm256_setzero_ps();
-                let mut ag0h = _mm256_setzero_ps();
-                let mut au0l = _mm256_setzero_ps();
-                let mut au0h = _mm256_setzero_ps();
-                let mut ag1l = _mm256_setzero_ps();
-                let mut ag1h = _mm256_setzero_ps();
-                let mut au1l = _mm256_setzero_ps();
-                let mut au1h = _mm256_setzero_ps();
+                let mut ag0 = [_mm512_setzero_ps(); M];
+                let mut au0 = [_mm512_setzero_ps(); M];
+                let mut ag1 = [_mm512_setzero_ps(); M];
+                let mut au1 = [_mm512_setzero_ps(); M];
 
                 for b in 0..n_blocks {
-                    if (b & 1) == 0 && b + 16 < n_blocks {
-                        let pf0 = w0.add((b + 16) * 32) as *const i8;
-                        let pf1 = w1.add((b + 16) * 32) as *const i8;
-                        if use_nta {
-                            _mm_prefetch(pf0, _MM_HINT_NTA);
-                            _mm_prefetch(pf1, _MM_HINT_NTA);
-                        } else {
-                            _mm_prefetch(pf0, _MM_HINT_T0);
-                            _mm_prefetch(pf1, _MM_HINT_T0);
-                        }
-                    }
                     let c = b * 32;
-                    let xlb = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(x0.add(c) as *const __m256i));
-                    let xhb = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(x0.add(c + 16) as *const __m256i));
+                    let mut xv = [_mm512_setzero_si512(); M];
+                    for t in 0..M {
+                        xv[t] = _mm512_loadu_si512(xs[t].add(c) as *const __m512i);
+                    }
                     let wp0 = w0.add(b * 32);
-                    let (wg0l, wg0h) = unpack_mxfp4_32_256(wp0, *sg0.add(b), mask0f);
-                    let (wu0l, wu0h) = unpack_mxfp4_32_256(wp0.add(16), *su0.add(b), mask0f);
-                    ag0l = _mm256_dpbf16_ps(ag0l, wg0l, xlb);
-                    ag0h = _mm256_dpbf16_ps(ag0h, wg0h, xhb);
-                    au0l = _mm256_dpbf16_ps(au0l, wu0l, xlb);
-                    au0h = _mm256_dpbf16_ps(au0h, wu0h, xhb);
+                    let wg0 = unpack_mxfp4_32_vbmi(wp0, *sg0.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    let wu0 = unpack_mxfp4_32_vbmi(wp0.add(16), *su0.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    for t in 0..M {
+                        let xb = std::mem::transmute::<__m512i, __m512bh>(xv[t]);
+                        ag0[t] = _mm512_dpbf16_ps(ag0[t], wg0, xb);
+                        au0[t] = _mm512_dpbf16_ps(au0[t], wu0, xb);
+                    }
                     let wp1 = w1.add(b * 32);
-                    let (wg1l, wg1h) = unpack_mxfp4_32_256(wp1, *sg1.add(b), mask0f);
-                    let (wu1l, wu1h) = unpack_mxfp4_32_256(wp1.add(16), *su1.add(b), mask0f);
-                    ag1l = _mm256_dpbf16_ps(ag1l, wg1l, xlb);
-                    ag1h = _mm256_dpbf16_ps(ag1h, wg1h, xhb);
-                    au1l = _mm256_dpbf16_ps(au1l, wu1l, xlb);
-                    au1h = _mm256_dpbf16_ps(au1h, wu1h, xhb);
+                    let wg1 = unpack_mxfp4_32_vbmi(wp1, *sg1.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    let wu1 = unpack_mxfp4_32_vbmi(wp1.add(16), *su1.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    for t in 0..M {
+                        let xb = std::mem::transmute::<__m512i, __m512bh>(xv[t]);
+                        ag1[t] = _mm512_dpbf16_ps(ag1[t], wg1, xb);
+                        au1[t] = _mm512_dpbf16_ps(au1[t], wu1, xb);
+                    }
                 }
 
                 let col0 = node * i_n + r;
-                let dst_col0 = (col0 & !31) + ((col0 & 1) << 4) + ((col0 & 31) >> 1);
-                let col1 = col0 + 1;
-                let dst_col1 = (col1 & !31) + ((col1 & 1) << 4) + ((col1 & 31) >> 1);
-                let mut g0 = hsum256_ps(_mm256_add_ps(ag0l, ag0h));
-                let mut u0 = hsum256_ps(_mm256_add_ps(au0l, au0h));
-                let mut g1 = hsum256_ps(_mm256_add_ps(ag1l, ag1h));
-                let mut u1 = hsum256_ps(_mm256_add_ps(au1l, au1h));
-                if limit > 0.0 {
-                    u0 = u0.clamp(-limit, limit);
-                    if g0 > limit { g0 = limit; }
-                    u1 = u1.clamp(-limit, limit);
-                    if g1 > limit { g1 = limit; }
-                }
-                let row_off = (grp.row_base as usize) * i_total;
-                *exec.mid_bf16.add(row_off + dst_col0) = f32_to_bf16(fast_silu(g0) * u0);
-                *exec.mid_bf16.add(row_off + dst_col1) = f32_to_bf16(fast_silu(g1) * u1);
-                r += 2;
-            }
-        } else if M == 2 {
-            // M=2: R=1 row x 2 matrices (gate+up) x 2 tokens x 2 (lo/hi) = 8 scalar YMM accumulators -> 0 spills!
-            let x0 = xs[0];
-            let x1 = xs[1];
-            while r < r1 {
-                let row_ptr = base_ptr.add(r * row_bytes);
-                let sg_ptr = row_ptr;
-                let su_ptr = row_ptr.add(n_blocks);
-                let w_ptr = row_ptr.add(2 * n_blocks);
-
-                let mut ag0l = _mm256_setzero_ps();
-                let mut ag0h = _mm256_setzero_ps();
-                let mut au0l = _mm256_setzero_ps();
-                let mut au0h = _mm256_setzero_ps();
-                let mut ag1l = _mm256_setzero_ps();
-                let mut ag1h = _mm256_setzero_ps();
-                let mut au1l = _mm256_setzero_ps();
-                let mut au1h = _mm256_setzero_ps();
-
-                for b in 0..n_blocks {
-                    if (b & 1) == 0 && b + 16 < n_blocks {
-                        let pf = w_ptr.add((b + 16) * 32) as *const i8;
-                        if use_nta {
-                            _mm_prefetch(pf, _MM_HINT_NTA);
-                        } else {
-                            _mm_prefetch(pf, _MM_HINT_T0);
-                        }
+                for t in 0..M {
+                    let mut g0 = _mm512_reduce_add_ps(ag0[t]);
+                    let mut u0 = _mm512_reduce_add_ps(au0[t]);
+                    let mut g1 = _mm512_reduce_add_ps(ag1[t]);
+                    let mut u1 = _mm512_reduce_add_ps(au1[t]);
+                    if limit > 0.0 {
+                        u0 = u0.clamp(-limit, limit);
+                        if g0 > limit { g0 = limit; }
+                        u1 = u1.clamp(-limit, limit);
+                        if g1 > limit { g1 = limit; }
                     }
-                    let c = b * 32;
-                    let x0l = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(x0.add(c) as *const __m256i));
-                    let x0h = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(x0.add(c + 16) as *const __m256i));
-                    let x1l = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(x1.add(c) as *const __m256i));
-                    let x1h = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(x1.add(c + 16) as *const __m256i));
-                    let wp = w_ptr.add(b * 32);
-                    let (wgl, wgh) = unpack_mxfp4_32_256(wp, *sg_ptr.add(b), mask0f);
-                    let (wul, wuh) = unpack_mxfp4_32_256(wp.add(16), *su_ptr.add(b), mask0f);
-                    ag0l = _mm256_dpbf16_ps(ag0l, wgl, x0l);
-                    ag0h = _mm256_dpbf16_ps(ag0h, wgh, x0h);
-                    au0l = _mm256_dpbf16_ps(au0l, wul, x0l);
-                    au0h = _mm256_dpbf16_ps(au0h, wuh, x0h);
-                    ag1l = _mm256_dpbf16_ps(ag1l, wgl, x1l);
-                    ag1h = _mm256_dpbf16_ps(ag1h, wgh, x1h);
-                    au1l = _mm256_dpbf16_ps(au1l, wul, x1l);
-                    au1h = _mm256_dpbf16_ps(au1h, wuh, x1h);
+                    let row_off = (grp.row_base as usize + t) * i_total + col0;
+                    *exec.mid_bf16.add(row_off) = f32_to_bf16(fast_silu(g0) * u0);
+                    *exec.mid_bf16.add(row_off + 1) = f32_to_bf16(fast_silu(g1) * u1);
                 }
-
-                let col = node * i_n + r;
-                let dst_col = (col & !31) + ((col & 1) << 4) + ((col & 31) >> 1);
-                let mut g0 = hsum256_ps(_mm256_add_ps(ag0l, ag0h));
-                let mut u0 = hsum256_ps(_mm256_add_ps(au0l, au0h));
-                let mut g1 = hsum256_ps(_mm256_add_ps(ag1l, ag1h));
-                let mut u1 = hsum256_ps(_mm256_add_ps(au1l, au1h));
-                if limit > 0.0 {
-                    u0 = u0.clamp(-limit, limit);
-                    if g0 > limit { g0 = limit; }
-                    u1 = u1.clamp(-limit, limit);
-                    if g1 > limit { g1 = limit; }
-                }
-                let base0 = (grp.row_base as usize) * i_total;
-                *exec.mid_bf16.add(base0 + dst_col) = f32_to_bf16(fast_silu(g0) * u0);
-                *exec.mid_bf16.add(base0 + i_total + dst_col) = f32_to_bf16(fast_silu(g1) * u1);
-                r += 1;
+                r += 2;
             }
         }
 
@@ -675,54 +670,43 @@ unsafe fn run_gate_up_tile<const M: usize>(
             let su_ptr = row_ptr.add(n_blocks);
             let w_ptr = row_ptr.add(2 * n_blocks);
 
-            let mut ag = [_mm256_setzero_ps(); M];
-            let mut au = [_mm256_setzero_ps(); M];
+            let mut ag = [_mm512_setzero_ps(); M];
+            let mut au = [_mm512_setzero_ps(); M];
 
             for b in 0..n_blocks {
-                if (b & 1) == 0 && b + 16 < n_blocks {
-                    let pf = w_ptr.add((b + 16) * 32) as *const i8;
-                    if use_nta {
-                        _mm_prefetch(pf, _MM_HINT_NTA);
-                    } else {
-                        _mm_prefetch(pf, _MM_HINT_T0);
-                    }
-                }
                 let wp = w_ptr.add(b * 32);
-                let (wgl, wgh) = unpack_mxfp4_32_256(wp, *sg_ptr.add(b), mask0f);
-                let (wul, wuh) = unpack_mxfp4_32_256(wp.add(16), *su_ptr.add(b), mask0f);
+                let wg = unpack_mxfp4_32_vbmi(wp, *sg_ptr.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                let wu = unpack_mxfp4_32_vbmi(wp.add(16), *su_ptr.add(b), qperm, shift_tbl, sel_tbl, mask1e);
                 let c = b * 32;
                 for t in 0..M {
-                    let xlb = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(xs[t].add(c) as *const __m256i));
-                    let xhb = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(xs[t].add(c + 16) as *const __m256i));
-                    ag[t] = _mm256_dpbf16_ps(ag[t], wgl, xlb);
-                    au[t] = _mm256_dpbf16_ps(au[t], wul, xlb);
-                    ag[t] = _mm256_dpbf16_ps(ag[t], wgh, xhb);
-                    au[t] = _mm256_dpbf16_ps(au[t], wuh, xhb);
+                    let xb = std::mem::transmute::<__m512i, __m512bh>(
+                        _mm512_loadu_si512(xs[t].add(c) as *const __m512i),
+                    );
+                    ag[t] = _mm512_dpbf16_ps(ag[t], wg, xb);
+                    au[t] = _mm512_dpbf16_ps(au[t], wu, xb);
                 }
             }
 
             let col = node * i_n + r;
-            let dst_col = (col & !31) + ((col & 1) << 4) + ((col & 31) >> 1);
             for t in 0..M {
-                let mut g = hsum256_ps(ag[t]);
-                let mut u = hsum256_ps(au[t]);
+                let mut g = _mm512_reduce_add_ps(ag[t]);
+                let mut u = _mm512_reduce_add_ps(au[t]);
                 if limit > 0.0 {
                     u = u.clamp(-limit, limit);
                     if g > limit { g = limit; }
                 }
-                let val = fast_silu(g) * u;
-                let dst = exec.mid_bf16.add((grp.row_base as usize + t) * i_total + dst_col);
-                *dst = f32_to_bf16(val);
+                let dst = exec.mid_bf16.add((grp.row_base as usize + t) * i_total + col);
+                *dst = f32_to_bf16(fast_silu(g) * u);
             }
             r += 1;
         }
     }
 }
 
-/// Phase B kernel: Down projection using 256-bit `vpmovzxbw + vpermw + vdpbf16ps` with
-/// `R=4` split-accumulator row blocking for `M <= 2` and `R=2` for `M <= 4`.
+/// Phase B kernel: Down projection using 4-instruction AVX-512 VBMI unpack + `_mm512_dpbf16_ps`
+/// (`R=4` up to `M<=4`, `R=2` for `M=5..8`, 0 register spills).
 #[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
 unsafe fn run_down_tile<const M: usize>(
     exec: &SharedExec,
     node: usize,
@@ -730,7 +714,7 @@ unsafe fn run_down_tile<const M: usize>(
     r0: usize,
     r1: usize,
     out_ptr: *mut f32,
-    use_nta: bool,
+    _use_nta: bool,
 ) {
     unsafe {
         let h = exec.geom.hidden;
@@ -740,7 +724,10 @@ unsafe fn run_down_tile<const M: usize>(
         let row_bytes = exec.geom.down_row_bytes();
         let shard = &exec.shards[node];
         let base_ptr = shard.down_ptr(grp.expert_id as usize);
-        let mask0f = _mm256_set1_epi16(0x000f);
+        let qperm = _mm512_setr_epi64(0, 0, 0, 0, 1, 1, 1, 1);
+        let shift_tbl = _mm512_load_si512(VBMI_SHIFT.0.as_ptr() as *const __m512i);
+        let sel_tbl = _mm512_load_si512(VBMI_SELECT.0.as_ptr() as *const __m512i);
+        let mask1e = _mm512_set1_epi8(0x1E);
 
         let mut mids: [*const u16; M] = [ptr::null(); M];
         for t in 0..M {
@@ -748,7 +735,7 @@ unsafe fn run_down_tile<const M: usize>(
         }
 
         let mut r = r0;
-        if M <= 2 {
+        if M <= 4 {
             while r + 4 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let row1 = row0.add(row_bytes);
@@ -759,56 +746,27 @@ unsafe fn run_down_tile<const M: usize>(
                 let w2 = row2.add(n_blocks);
                 let w3 = row3.add(n_blocks);
 
-                let mut a0l = [_mm256_setzero_ps(); M];
-                let mut a0h = [_mm256_setzero_ps(); M];
-                let mut a1l = [_mm256_setzero_ps(); M];
-                let mut a1h = [_mm256_setzero_ps(); M];
-                let mut a2l = [_mm256_setzero_ps(); M];
-                let mut a2h = [_mm256_setzero_ps(); M];
-                let mut a3l = [_mm256_setzero_ps(); M];
-                let mut a3h = [_mm256_setzero_ps(); M];
+                let mut a0 = [_mm512_setzero_ps(); M];
+                let mut a1 = [_mm512_setzero_ps(); M];
+                let mut a2 = [_mm512_setzero_ps(); M];
+                let mut a3 = [_mm512_setzero_ps(); M];
 
                 for b in 0..n_blocks {
-                    if (b & 3) == 0 && b + 16 < n_blocks {
-                        let off = (b + 16) * 16;
-                        if use_nta {
-                            _mm_prefetch(w0.add(off) as *const i8, _MM_HINT_NTA);
-                            _mm_prefetch(w1.add(off) as *const i8, _MM_HINT_NTA);
-                            _mm_prefetch(w2.add(off) as *const i8, _MM_HINT_NTA);
-                            _mm_prefetch(w3.add(off) as *const i8, _MM_HINT_NTA);
-                        } else {
-                            _mm_prefetch(w0.add(off) as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(w1.add(off) as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(w2.add(off) as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(w3.add(off) as *const i8, _MM_HINT_T0);
-                        }
-                    }
                     let c = b * 32;
-                    let mut ml = [_mm256_setzero_si256(); M];
-                    let mut mh = [_mm256_setzero_si256(); M];
+                    let mut mv = [_mm512_setzero_si512(); M];
                     for t in 0..M {
-                        ml[t] = _mm256_loadu_si256(mids[t].add(c) as *const __m256i);
-                        mh[t] = _mm256_loadu_si256(mids[t].add(c + 16) as *const __m256i);
+                        mv[t] = _mm512_loadu_si512(mids[t].add(c) as *const __m512i);
                     }
-                    let (wd0l, wd0h) = unpack_mxfp4_32_256(w0.add(b * 16), *row0.add(b), mask0f);
-                    let (wd1l, wd1h) = unpack_mxfp4_32_256(w1.add(b * 16), *row1.add(b), mask0f);
+                    let wd0 = unpack_mxfp4_32_vbmi(w0.add(b * 16), *row0.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    let wd1 = unpack_mxfp4_32_vbmi(w1.add(b * 16), *row1.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    let wd2 = unpack_mxfp4_32_vbmi(w2.add(b * 16), *row2.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    let wd3 = unpack_mxfp4_32_vbmi(w3.add(b * 16), *row3.add(b), qperm, shift_tbl, sel_tbl, mask1e);
                     for t in 0..M {
-                        let mlb = std::mem::transmute::<__m256i, __m256bh>(ml[t]);
-                        let mhb = std::mem::transmute::<__m256i, __m256bh>(mh[t]);
-                        a0l[t] = _mm256_dpbf16_ps(a0l[t], wd0l, mlb);
-                        a0h[t] = _mm256_dpbf16_ps(a0h[t], wd0h, mhb);
-                        a1l[t] = _mm256_dpbf16_ps(a1l[t], wd1l, mlb);
-                        a1h[t] = _mm256_dpbf16_ps(a1h[t], wd1h, mhb);
-                    }
-                    let (wd2l, wd2h) = unpack_mxfp4_32_256(w2.add(b * 16), *row2.add(b), mask0f);
-                    let (wd3l, wd3h) = unpack_mxfp4_32_256(w3.add(b * 16), *row3.add(b), mask0f);
-                    for t in 0..M {
-                        let mlb = std::mem::transmute::<__m256i, __m256bh>(ml[t]);
-                        let mhb = std::mem::transmute::<__m256i, __m256bh>(mh[t]);
-                        a2l[t] = _mm256_dpbf16_ps(a2l[t], wd2l, mlb);
-                        a2h[t] = _mm256_dpbf16_ps(a2h[t], wd2h, mhb);
-                        a3l[t] = _mm256_dpbf16_ps(a3l[t], wd3l, mlb);
-                        a3h[t] = _mm256_dpbf16_ps(a3h[t], wd3h, mhb);
+                        let mb = std::mem::transmute::<__m512i, __m512bh>(mv[t]);
+                        a0[t] = _mm512_dpbf16_ps(a0[t], wd0, mb);
+                        a1[t] = _mm512_dpbf16_ps(a1[t], wd1, mb);
+                        a2[t] = _mm512_dpbf16_ps(a2[t], wd2, mb);
+                        a3[t] = _mm512_dpbf16_ps(a3[t], wd3, mb);
                     }
                 }
 
@@ -816,44 +774,33 @@ unsafe fn run_down_tile<const M: usize>(
                 for t in 0..M {
                     let wt = grp.weights[t];
                     let base_out = out_ptr.add((grp.tokens[t] as usize) * h + out_col);
-                    *base_out += hsum256_ps(_mm256_add_ps(a0l[t], a0h[t])) * wt;
-                    *base_out.add(1) += hsum256_ps(_mm256_add_ps(a1l[t], a1h[t])) * wt;
-                    *base_out.add(2) += hsum256_ps(_mm256_add_ps(a2l[t], a2h[t])) * wt;
-                    *base_out.add(3) += hsum256_ps(_mm256_add_ps(a3l[t], a3h[t])) * wt;
+                    *base_out += _mm512_reduce_add_ps(a0[t]) * wt;
+                    *base_out.add(1) += _mm512_reduce_add_ps(a1[t]) * wt;
+                    *base_out.add(2) += _mm512_reduce_add_ps(a2[t]) * wt;
+                    *base_out.add(3) += _mm512_reduce_add_ps(a3[t]) * wt;
                 }
                 r += 4;
             }
-        } else if M <= 4 {
+        } else {
             while r + 2 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let row1 = row0.add(row_bytes);
                 let w0 = row0.add(n_blocks);
                 let w1 = row1.add(n_blocks);
 
-                let mut a0 = [_mm256_setzero_ps(); M];
-                let mut a1 = [_mm256_setzero_ps(); M];
+                let mut a0 = [_mm512_setzero_ps(); M];
+                let mut a1 = [_mm512_setzero_ps(); M];
 
                 for b in 0..n_blocks {
-                    if (b & 3) == 0 && b + 16 < n_blocks {
-                        let off = (b + 16) * 16;
-                        if use_nta {
-                            _mm_prefetch(w0.add(off) as *const i8, _MM_HINT_NTA);
-                            _mm_prefetch(w1.add(off) as *const i8, _MM_HINT_NTA);
-                        } else {
-                            _mm_prefetch(w0.add(off) as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(w1.add(off) as *const i8, _MM_HINT_T0);
-                        }
-                    }
                     let c = b * 32;
-                    let (wd0l, wd0h) = unpack_mxfp4_32_256(w0.add(b * 16), *row0.add(b), mask0f);
-                    let (wd1l, wd1h) = unpack_mxfp4_32_256(w1.add(b * 16), *row1.add(b), mask0f);
+                    let wd0 = unpack_mxfp4_32_vbmi(w0.add(b * 16), *row0.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    let wd1 = unpack_mxfp4_32_vbmi(w1.add(b * 16), *row1.add(b), qperm, shift_tbl, sel_tbl, mask1e);
                     for t in 0..M {
-                        let mlb = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(mids[t].add(c) as *const __m256i));
-                        let mhb = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(mids[t].add(c + 16) as *const __m256i));
-                        a0[t] = _mm256_dpbf16_ps(a0[t], wd0l, mlb);
-                        a1[t] = _mm256_dpbf16_ps(a1[t], wd1l, mlb);
-                        a0[t] = _mm256_dpbf16_ps(a0[t], wd0h, mhb);
-                        a1[t] = _mm256_dpbf16_ps(a1[t], wd1h, mhb);
+                        let mb = std::mem::transmute::<__m512i, __m512bh>(
+                            _mm512_loadu_si512(mids[t].add(c) as *const __m512i),
+                        );
+                        a0[t] = _mm512_dpbf16_ps(a0[t], wd0, mb);
+                        a1[t] = _mm512_dpbf16_ps(a1[t], wd1, mb);
                     }
                 }
 
@@ -861,8 +808,8 @@ unsafe fn run_down_tile<const M: usize>(
                 for t in 0..M {
                     let wt = grp.weights[t];
                     let base_out = out_ptr.add((grp.tokens[t] as usize) * h + out_col);
-                    *base_out += hsum256_ps(a0[t]) * wt;
-                    *base_out.add(1) += hsum256_ps(a1[t]) * wt;
+                    *base_out += _mm512_reduce_add_ps(a0[t]) * wt;
+                    *base_out.add(1) += _mm512_reduce_add_ps(a1[t]) * wt;
                 }
                 r += 2;
             }
@@ -873,29 +820,21 @@ unsafe fn run_down_tile<const M: usize>(
             let sd_ptr = row_ptr;
             let w_ptr = row_ptr.add(n_blocks);
 
-            let mut acc = [_mm256_setzero_ps(); M];
+            let mut acc = [_mm512_setzero_ps(); M];
             for b in 0..n_blocks {
-                if (b & 3) == 0 && b + 16 < n_blocks {
-                    let pf = w_ptr.add((b + 16) * 16) as *const i8;
-                    if use_nta {
-                        _mm_prefetch(pf, _MM_HINT_NTA);
-                    } else {
-                        _mm_prefetch(pf, _MM_HINT_T0);
-                    }
-                }
-                let (wdl, wdh) = unpack_mxfp4_32_256(w_ptr.add(b * 16), *sd_ptr.add(b), mask0f);
+                let wd = unpack_mxfp4_32_vbmi(w_ptr.add(b * 16), *sd_ptr.add(b), qperm, shift_tbl, sel_tbl, mask1e);
                 let c = b * 32;
                 for t in 0..M {
-                    let mlb = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(mids[t].add(c) as *const __m256i));
-                    let mhb = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(mids[t].add(c + 16) as *const __m256i));
-                    acc[t] = _mm256_dpbf16_ps(acc[t], wdl, mlb);
-                    acc[t] = _mm256_dpbf16_ps(acc[t], wdh, mhb);
+                    let mb = std::mem::transmute::<__m512i, __m512bh>(
+                        _mm512_loadu_si512(mids[t].add(c) as *const __m512i),
+                    );
+                    acc[t] = _mm512_dpbf16_ps(acc[t], wd, mb);
                 }
             }
 
             let out_col = node * h_n + r;
             for t in 0..M {
-                let val = hsum256_ps(acc[t]) * grp.weights[t];
+                let val = _mm512_reduce_add_ps(acc[t]) * grp.weights[t];
                 let cell = out_ptr.add((grp.tokens[t] as usize) * h + out_col);
                 *cell += val;
             }
@@ -971,8 +910,6 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
     let lanes = exec.lanes_per_node as u32;
     let i_n = exec.geom.inter / exec.num_nodes;
     let h_n = exec.geom.hidden / exec.num_nodes;
-    const GU_GRAIN: usize = 18; // 288 / 18 = 16 tiles/expert/node (exact multiple of 8, divisible by R=2)
-    const DN_GRAIN: usize = 16; // 640 / 16 = 40 tiles/expert/node (exact multiple of 8, divisible by R=4)
 
     let kind = exec.task_kind.load(Ordering::Relaxed);
     if kind == TaskKind::EmptyPing as u32 {
@@ -990,12 +927,24 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
         let chunk = ((bytes / exec.lanes_per_node) + 255) & !255;
         let start = lane * chunk;
         let end = (start + chunk).min(bytes);
-        for k in 0..cnt {
+        const STRIPE: usize = 65536; // check abort every 64 KiB (~2-3 us)
+        'outer: for k in 0..cnt {
+            if exec.abort_prestash.load(Ordering::Relaxed) {
+                break;
+            }
             let eid = exec.prestash_experts[k] as usize;
             if start < end {
-                unsafe {
-                    let p = shard.gate_up_ptr(eid).add(start);
-                    *blackhole ^= prestash_range_into_l3(p, end - start);
+                let mut cur = start;
+                while cur < end {
+                    if exec.abort_prestash.load(Ordering::Relaxed) {
+                        break 'outer;
+                    }
+                    let step = (end - cur).min(STRIPE);
+                    unsafe {
+                        let p = shard.gate_up_ptr(eid).add(cur);
+                        *blackhole ^= prestash_range_into_l3(p, step);
+                    }
+                    cur += step;
                 }
             }
         }
@@ -1009,23 +958,23 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
     if kind == TaskKind::MoeForward as u32 {
         let n_groups = exec.num_groups.load(Ordering::Relaxed) as usize;
         let use_nta_cfg = exec.use_nta_for_cold.load(Ordering::Relaxed);
+        let lanes_usize = exec.lanes_per_node;
 
-        // --- Phase A: Gate/Up + GatedAct (dynamic tile claiming per node) ---
-        let gu_tiles_per_grp = (i_n + GU_GRAIN - 1) / GU_GRAIN;
-        let total_gu_tiles = (n_groups * gu_tiles_per_grp) as i32;
-        loop {
-            let idx = exec.node_phase_a_next[node].0.fetch_add(1, Ordering::Relaxed);
-            if idx >= total_gu_tiles {
-                break;
-            }
-            let g = (idx as usize) / gu_tiles_per_grp;
-            let t_idx = (idx as usize) % gu_tiles_per_grp;
-            let r0 = t_idx * GU_GRAIN;
-            let r1 = (r0 + GU_GRAIN).min(i_n);
-            let grp = &exec.groups[g];
-            let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
-            unsafe {
-                dispatch_gate_up(exec, node, grp, r0, r1, use_nta);
+        // --- Phase A: Gate/Up + GatedAct (guided dynamic claim: long bursts -> fine 8-row tail) ---
+        let total_gu_rows = n_groups * i_n;
+        while let Some((mut q, q_end)) =
+            claim_guided(&exec.node_phase_a_next[node].0, total_gu_rows, 8, 2, lanes_usize)
+        {
+            while q < q_end {
+                let g = q / i_n;
+                let r0 = q % i_n;
+                let r1 = (r0 + (q_end - q)).min(i_n);
+                let grp = &exec.groups[g];
+                let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
+                unsafe {
+                    dispatch_gate_up(exec, node, grp, r0, r1, use_nta);
+                }
+                q += r1 - r0;
             }
         }
 
@@ -1040,23 +989,40 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
             }
         }
 
-        // --- Phase B: Down projection (disjoint H/num_nodes output columns per node!) ---
+        // --- Phase B: Down projection (race-free, zero-RFO, guided dynamic contiguous row chunks!) ---
+        let h = exec.geom.hidden;
         let out_ptr = exec.out_f32.load(Ordering::Relaxed) as *mut f32;
-        let dn_tiles_per_grp = (h_n + DN_GRAIN - 1) / DN_GRAIN;
-        let total_dn_tiles = (n_groups * dn_tiles_per_grp) as i32;
-        loop {
-            let idx = exec.node_phase_b_next[node].0.fetch_add(1, Ordering::Relaxed);
-            if idx >= total_dn_tiles {
-                break;
+        let out_bf16_ptr = exec.out_bf16.load(Ordering::Relaxed) as *mut u16;
+        let n_tok = exec.num_tokens_active.load(Ordering::Relaxed) as usize;
+        while let Some((r0, r1)) =
+            claim_guided(&exec.node_phase_b_next[node].0, h_n, 8, 4, lanes_usize)
+        {
+            let out_col = node * h_n + r0;
+            let width = r1 - r0;
+            if !out_bf16_ptr.is_null() {
+                unsafe {
+                    for t in 0..n_tok {
+                        ptr::write_bytes(out_ptr.add(t * h + out_col), 0, width);
+                    }
+                }
             }
-            let g = (idx as usize) / dn_tiles_per_grp;
-            let t_idx = (idx as usize) % dn_tiles_per_grp;
-            let r0 = t_idx * DN_GRAIN;
-            let r1 = (r0 + DN_GRAIN).min(h_n);
-            let grp = &exec.groups[g];
-            let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
-            unsafe {
-                dispatch_down(exec, node, grp, r0, r1, out_ptr, use_nta);
+            for g in 0..n_groups {
+                let grp = &exec.groups[g];
+                let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
+                unsafe {
+                    dispatch_down(exec, node, grp, r0, r1, out_ptr, use_nta);
+                }
+            }
+            if !out_bf16_ptr.is_null() {
+                unsafe {
+                    for t in 0..n_tok {
+                        pack_f32_to_bf16_avx512(
+                            out_ptr.add(t * h + out_col),
+                            out_bf16_ptr.add(t * h + out_col),
+                            width,
+                        );
+                    }
+                }
             }
         }
 
@@ -1084,6 +1050,32 @@ fn worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) {
         }
         last_seq = seq;
         run_worker_job(&exec, node, lane, seq, &mut blackhole);
+    }
+}
+
+/// Configuration for `HostExpertEngine::serve_mailbox_loop_with_config`.
+#[derive(Clone, Debug)]
+pub struct MailboxServeConfig {
+    pub num_layers: usize,
+    /// Number of GPU-resident hot slots per layer (used with `seed_profile_path` to warm-start cold-tail L3 pre-stash).
+    pub hot_slots: usize,
+    /// Number of predicted cold experts to pre-stash into L3 during GPU attention window (0 = Phase 1 off, 4..6 = Phase 2 on).
+    pub prestash_k: usize,
+    /// Optional path to 40-layer profile JSON (`xflare-seed-40l.json`) to warm-start cold-tail L3 pre-stash from Step 1.
+    pub seed_profile_path: Option<std::path::PathBuf>,
+    /// Optional path to dump per-layer `[L][E]` CPU miss histogram JSON on shutdown.
+    pub dump_profile_path: Option<std::path::PathBuf>,
+}
+
+impl Default for MailboxServeConfig {
+    fn default() -> Self {
+        Self {
+            num_layers: 40,
+            hot_slots: 68,
+            prestash_k: 0,
+            seed_profile_path: None,
+            dump_profile_path: None,
+        }
     }
 }
 
@@ -1124,6 +1116,33 @@ impl HostExpertEngine {
             shards.push(h.join().unwrap()?);
         }
 
+        Self::from_shards(geom, shards, lanes_per_node, use_nta_for_cold)
+    }
+
+    /// Load a full multi-layer `XFW1` striped NUMA weight pool in parallel and launch worker pool.
+    pub fn from_xfw_pool(
+        manifest_path: &std::path::Path,
+        lanes_per_node: usize,
+        use_nta_for_cold: bool,
+    ) -> std::io::Result<(xfw::XfwPoolManifest, Self)> {
+        let (manifest, hdr, shards) = xfw::load_pool_parallel(manifest_path)?;
+        let engine = Self::from_shards(hdr.geometry(), shards, lanes_per_node, use_nta_for_cold)?;
+        Ok((manifest, engine))
+    }
+
+    /// Construct a `HostExpertEngine` from pre-allocated/loaded per-NUMA `NodeWeightShard`s.
+    pub fn from_shards(
+        geom: MoeGeometry,
+        shards: Vec<NodeWeightShard>,
+        lanes_per_node: usize,
+        use_nta_for_cold: bool,
+    ) -> std::io::Result<Self> {
+        let topo = NumaTopology::detect();
+        let num_nodes = topo.num_nodes;
+        assert_eq!(shards.len(), num_nodes);
+        assert_eq!(geom.inter % num_nodes, 0);
+        assert_eq!(geom.hidden % num_nodes, 0);
+
         let x_bf16 = unsafe {
             alloc_zeroed(Layout::from_size_align(MAX_TOKENS * geom.hidden * 2, 64).unwrap()) as *mut u16
         };
@@ -1137,8 +1156,10 @@ impl HostExpertEngine {
             lanes_per_node,
             use_nta_for_cold: AtomicBool::new(use_nta_for_cold),
             shutdown: AtomicBool::new(false),
+            abort_prestash: AtomicBool::new(false),
             job_seq: AlignedAtomicU64(AtomicU64::new(0)),
             task_kind: AtomicU32::new(0),
+            num_tokens_active: AtomicU32::new(0),
             num_groups: AtomicU32::new(0),
             groups: [ExpertGroup::default(); MAX_ROUTES],
             prestash_count: AtomicU32::new(0),
@@ -1146,6 +1167,7 @@ impl HostExpertEngine {
             x_bf16,
             mid_bf16,
             out_f32: AtomicU64::new(0),
+            out_bf16: AtomicU64::new(0),
             node_phase_a_next: std::array::from_fn(|_| AlignedAtomicI32(AtomicI32::new(0))),
             node_phase_a_done_lanes: std::array::from_fn(|_| AlignedAtomicU32(AtomicU32::new(0))),
             node_phase_a_seq: std::array::from_fn(|_| AlignedAtomicU64(AtomicU64::new(0))),
@@ -1155,19 +1177,36 @@ impl HostExpertEngine {
             shards,
         });
 
+        // Pick per-node CPUs: when SMT is enabled (e.g. 16 CPUs = 8 phys + 8 SMT) and lanes < 16
+        // is even (12 or 14), pair physical cores with their SMT siblings so 1-2 full physical cores
+        // per NUMA node stay 100% free for Helios / CUDA / Engram / OS (zero CFS preemption!).
+        let pick_cpu = |cpus: &[usize], l: usize| -> usize {
+            let half = cpus.len() / 2;
+            if cpus.len() >= 16 && lanes_per_node > half && lanes_per_node < cpus.len() && (lanes_per_node % 2 == 0) {
+                let phys_used = lanes_per_node / 2;
+                if l < phys_used {
+                    cpus[l]
+                } else {
+                    cpus[half + (l - phys_used)]
+                }
+            } else {
+                cpus[l % cpus.len()]
+            }
+        };
+
         let mut handles = Vec::with_capacity(num_nodes * lanes_per_node - 1);
         for n in 0..num_nodes {
             let cpus = &topo.node_cpus[n];
             let spawn_lanes = if n == 0 { lanes_per_node - 1 } else { lanes_per_node };
             for l in 0..spawn_lanes {
-                let cpu = cpus[l % cpus.len()];
+                let cpu = pick_cpu(cpus, l);
                 let e = Arc::clone(&exec);
                 handles.push(thread::spawn(move || worker_main(e, n, l, cpu)));
             }
         }
 
-        // Pin dispatcher as (node=0, lane=lanes_per_node-1) -> 0 SMT collision at lanes=8!
-        let disp_cpu = topo.node_cpus[0][(lanes_per_node - 1) % topo.node_cpus[0].len()];
+        // Pin dispatcher as (node=0, lane=lanes_per_node-1)
+        let disp_cpu = pick_cpu(&topo.node_cpus[0], lanes_per_node - 1);
         pin_current_thread(disp_cpu);
 
         Ok(Self { exec, handles, seq: 0, blackhole: 0 })
@@ -1194,6 +1233,7 @@ impl HostExpertEngine {
     /// Pre-stash `experts` into all 8 CCDs' L2/L3 caches during GPU attention idle window.
     pub fn prestash_l3(&mut self, experts: &[u16]) {
         let cnt = experts.len().min(32);
+        self.exec.abort_prestash.store(false, Ordering::Relaxed);
         self.seq += 1;
         let seq = self.seq;
         unsafe {
@@ -1211,6 +1251,79 @@ impl HostExpertEngine {
                 std::hint::spin_loop();
             }
         }
+    }
+
+    /// Interruptible L3 pre-stash: runs on all 8 NUMA nodes during the GPU attention window and
+    /// aborts within ~3 us if `doorbell_seq` advances above `last_seq`! Returns `true` if aborted early.
+    pub fn prestash_l3_interruptible(
+        &mut self,
+        experts: &[u16],
+        doorbell_seq: &AtomicU64,
+        last_seq: u64,
+    ) -> bool {
+        let cnt = experts.len().min(32);
+        if cnt == 0 {
+            return false;
+        }
+        self.exec.abort_prestash.store(false, Ordering::Relaxed);
+        self.seq += 1;
+        let seq = self.seq;
+        unsafe {
+            let p = self.exec.prestash_experts.as_ptr() as *mut u16;
+            for (i, &e) in experts.iter().take(cnt).enumerate() {
+                *p.add(i) = e;
+            }
+        }
+        self.exec.prestash_count.store(cnt as u32, Ordering::Relaxed);
+        self.exec.task_kind.store(TaskKind::PrestashL3 as u32, Ordering::Relaxed);
+        self.exec.job_seq.0.store(seq, Ordering::Release);
+
+        // Dispatcher runs its own lane (node=0, lane=lanes-1) while polling GPU doorbell every 64 KiB!
+        let lanes = self.exec.lanes_per_node as u32;
+        let shard = &self.exec.shards[0];
+        let bytes = shard.gate_up_bytes_per_expert + shard.down_bytes_per_expert;
+        let chunk = ((bytes / self.exec.lanes_per_node) + 255) & !255;
+        let start = (self.exec.lanes_per_node - 1) * chunk;
+        let end = (start + chunk).min(bytes);
+        const STRIPE: usize = 65536;
+        let mut aborted = false;
+
+        'disp: for k in 0..cnt {
+            if doorbell_seq.load(Ordering::Acquire) != last_seq {
+                self.exec.abort_prestash.store(true, Ordering::Release);
+                aborted = true;
+                break;
+            }
+            let eid = self.exec.prestash_experts[k] as usize;
+            let mut cur = start;
+            while cur < end {
+                if doorbell_seq.load(Ordering::Acquire) != last_seq {
+                    self.exec.abort_prestash.store(true, Ordering::Release);
+                    aborted = true;
+                    break 'disp;
+                }
+                let step = (end - cur).min(STRIPE);
+                unsafe {
+                    let p = shard.gate_up_ptr(eid).add(cur);
+                    self.blackhole ^= prestash_range_into_l3(p, step);
+                }
+                cur += step;
+            }
+        }
+        if self.exec.node_phase_b_done_lanes[0].0.fetch_add(1, Ordering::AcqRel) + 1 == lanes {
+            self.exec.node_phase_b_done_lanes[0].0.store(0, Ordering::Relaxed);
+            self.exec.node_done_seq[0].0.store(seq, Ordering::Release);
+        }
+        for n in 0..self.exec.num_nodes {
+            while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
+                if !aborted && doorbell_seq.load(Ordering::Acquire) != last_seq {
+                    self.exec.abort_prestash.store(true, Ordering::Release);
+                    aborted = true;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        aborted
     }
 
     /// Execute full two-phase hybrid CPU MoE forward over `routes`.
@@ -1237,6 +1350,46 @@ impl HostExpertEngine {
                 }
             }
         }
+        self.execute_grouped_routes(num_tokens, routes, out_f32, ptr::null_mut());
+    }
+
+    /// Execute full two-phase hybrid CPU MoE forward directly from raw contiguous BF16 activations.
+    /// If `out_bf16_opt` is non-null, Phase B tiles zero their own L1-local `out_f32` slices and
+    /// pack directly into `out_bf16_opt` in parallel (zero cross-NUMA RFO, zero single-thread pack!).
+    pub fn forward_bf16_direct(
+        &mut self,
+        num_tokens: usize,
+        active_tok_mask: [u64; 4],
+        x_bf16: &[u16],
+        routes: &[CpuRoute],
+        out_f32: &mut [f32],
+        out_bf16_opt: *mut u16,
+    ) {
+        let h = self.exec.geom.hidden;
+        unsafe {
+            for t in 0..num_tokens {
+                let w = t >> 6;
+                if w < 4 && (active_tok_mask[w] & (1u64 << (t & 63))) == 0 {
+                    continue;
+                }
+                ptr::copy_nonoverlapping(x_bf16.as_ptr().add(t * h), self.exec.x_bf16.add(t * h), h);
+            }
+        }
+        self.execute_grouped_routes(num_tokens, routes, out_f32, out_bf16_opt);
+    }
+
+    /// Execute full two-phase hybrid CPU MoE forward directly from raw contiguous BF16 activations.
+    pub fn forward_bf16(
+        &mut self,
+        num_tokens: usize,
+        x_bf16: &[u16],
+        routes: &[CpuRoute],
+        out_f32: &mut [f32],
+    ) {
+        self.forward_bf16_direct(num_tokens, [u64::MAX; 4], x_bf16, routes, out_f32, ptr::null_mut());
+    }
+
+    fn execute_grouped_routes(&mut self, num_tokens: usize, routes: &[CpuRoute], out_f32: &mut [f32], out_bf16_opt: *mut u16) {
 
         // 2. Group routes by expert_id (up to MAX_GROUP_M tokens per group)
         let mut n_groups = 0usize;
@@ -1287,8 +1440,10 @@ impl HostExpertEngine {
             self.exec.node_phase_a_next[n].0.store(0, Ordering::Relaxed);
             self.exec.node_phase_b_next[n].0.store(0, Ordering::Relaxed);
         }
+        self.exec.num_tokens_active.store(num_tokens as u32, Ordering::Relaxed);
         self.exec.num_groups.store(n_groups as u32, Ordering::Relaxed);
         self.exec.out_f32.store(out_f32.as_mut_ptr() as u64, Ordering::Relaxed);
+        self.exec.out_bf16.store(out_bf16_opt as u64, Ordering::Relaxed);
 
         self.seq += 1;
         let seq = self.seq;
@@ -1306,6 +1461,334 @@ impl HostExpertEngine {
 
     pub fn num_nodes(&self) -> usize {
         self.exec.num_nodes
+    }
+
+    /// Serve requests arriving through the Node-0 Mapped-Host `XFlareMailbox` until `stop` is set.
+    pub fn serve_mailbox_loop(&mut self, mb: &mailbox::XFlareMailbox, stop: &AtomicBool) {
+        self.serve_mailbox_loop_with_config(mb, stop, MailboxServeConfig::default());
+    }
+
+    /// Configurable mailbox server with real-time X-ray telemetry, 40-layer miss histogram dump,
+    /// and optional Phase 2 interruptible attention-window L3 pre-stashing (`prestash_k`).
+    pub fn serve_mailbox_loop_with_config(
+        &mut self,
+        mb: &mailbox::XFlareMailbox,
+        stop: &AtomicBool,
+        cfg: MailboxServeConfig,
+    ) {
+        let h = self.exec.geom.hidden;
+        let num_experts = self.exec.geom.num_experts;
+        let num_layers = cfg.num_layers.max(1);
+        let mut out_f32 = vec![0.0f32; mailbox::MAX_MAILBOX_TOKENS * h];
+        let mut last_seq = mb.door.doorbell_seq.load(Ordering::Acquire);
+
+        // Rolling exponentially-decayed miss score table `[L][E]` for attention-window L3 pre-stash
+        let mut miss_scores = vec![vec![0.0f32; num_experts]; num_layers];
+        let mut miss_counts = vec![vec![0u64; num_experts]; num_layers];
+
+        // Optional cold-tail warm-start from `seed_profile_path` (ranks S..S+24 -> L3 pre-stash hits from Step 1!)
+        if let Some(ref seed_path) = cfg.seed_profile_path {
+            if let Ok(text) = std::fs::read_to_string(seed_path) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    let mut seeded_layers = 0usize;
+                    if let (Some(lids), Some(counts)) = (v.get("layer_ids").and_then(|x| x.as_array()), v.get("counts").and_then(|x| x.as_array())) {
+                        for (idx, lid_val) in lids.iter().enumerate() {
+                            let Some(lid) = lid_val.as_u64().map(|x| x as usize) else { continue; };
+                            if lid >= num_layers || idx >= counts.len() {
+                                continue;
+                            }
+                            let Some(row) = counts[idx].as_array() else { continue; };
+                            let mut pairs: Vec<(usize, f64)> = row
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(e, c)| if e < num_experts { Some((e, c.as_f64().unwrap_or(0.0))) } else { None })
+                                .collect();
+                            pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                            let start = cfg.hot_slots.min(pairs.len());
+                            let end = (start + 24).min(pairs.len());
+                            let top_cold = pairs.get(start).map(|x| x.1).unwrap_or(1.0).max(1e-9);
+                            for &(e, cnt) in &pairs[start..end] {
+                                if cnt > 0.0 {
+                                    // Gentle initial prior (max 8.0) so live workload adapts smoothly within ~10 steps
+                                    miss_scores[lid][e] = (8.0 * (cnt / top_cold)) as f32;
+                                }
+                            }
+                            seeded_layers += 1;
+                        }
+                    }
+                    if seeded_layers > 0 {
+                        eprintln!(
+                            "[xflare-cpu] Cold-tail L3 warm-start loaded from {:?} ({} layers, skipping top {} GPU hot slots)",
+                            seed_path, seeded_layers, cfg.hot_slots
+                        );
+                    }
+                }
+            }
+        }
+        let mut last_prestashed_layer: usize = usize::MAX;
+        let mut last_prestashed = [u16::MAX; 32];
+        let mut last_prestashed_cnt: usize = 0;
+
+        // Telemetry counters
+        let mut total_calls: u64 = 0;
+        let mut decode_calls: u64 = 0;
+        let mut decode_tokens: u64 = 0;
+        let mut decode_routes: u64 = 0;
+        let mut decode_unique: u64 = 0;
+        let mut decode_cpu_ns: u64 = 0;
+        let mut decode_unpack_ns: u64 = 0;
+        let mut decode_pack_ns: u64 = 0;
+        let mut decode_max_us: f64 = 0.0;
+        let mut inter_layer_ns: u64 = 0;
+        let mut inter_layer_cnt: u64 = 0;
+        let mut inter_step_ns: u64 = 0;
+        let mut inter_step_cnt: u64 = 0;
+        let mut last_done_instant: Option<std::time::Instant> = None;
+        let mut last_done_layer: usize = usize::MAX;
+        let mut decode_cpu_samples_us: Vec<f32> = Vec::with_capacity(16384);
+        let mut prestash_calls: u64 = 0;
+        let mut prestash_aborts: u64 = 0;
+        let mut prestash_hits: u64 = 0;
+
+        while !stop.load(Ordering::Relaxed) {
+            let seq = mb.door.doorbell_seq.load(Ordering::Acquire);
+            if seq == last_seq {
+                std::hint::spin_loop();
+                continue;
+            }
+            last_seq = seq;
+
+            if mb.abort.abort_flag.load(Ordering::Acquire) != 0 {
+                mb.abort.abort_flag.store(0, Ordering::Release);
+            }
+
+            let cmd = mb.door.cmd;
+            let layer_id = (mb.door.layer_id as usize).min(num_layers - 1);
+            let num_tokens = (mb.door.num_tokens as usize).min(mailbox::MAX_MAILBOX_TOKENS);
+            let num_routes = (mb.door.num_routes as usize).min(mailbox::MAX_MAILBOX_ROUTES);
+
+            match cmd {
+                mailbox::MAILBOX_CMD_EMPTY_PING => {
+                    mb.done.status.store(0, Ordering::Relaxed);
+                    mb.done.done_seq.store(seq, Ordering::Release);
+                }
+                mailbox::MAILBOX_CMD_PRESTASH_L3 => {
+                    let mut eids = [0u16; 32];
+                    let cnt = num_routes.min(32);
+                    for i in 0..cnt {
+                        eids[i] = mb.routes[i].expert_id;
+                    }
+                    self.prestash_l3(&eids[..cnt]);
+                    mb.done.status.store(0, Ordering::Relaxed);
+                    mb.done.done_seq.store(seq, Ordering::Release);
+                }
+                mailbox::MAILBOX_CMD_MOE_FORWARD => {
+                    let t0 = std::time::Instant::now();
+                    if num_tokens <= 32 {
+                        if let Some(prev_t) = last_done_instant {
+                            let gap_ns = t0.duration_since(prev_t).as_nanos() as u64;
+                            if gap_ns < 50_000_000 { // ignore idle gaps > 50 ms between requests
+                                if layer_id == last_done_layer + 1 {
+                                    inter_layer_ns += gap_ns;
+                                    inter_layer_cnt += 1;
+                                } else if last_done_layer == num_layers - 1 && layer_id == 0 {
+                                    inter_step_ns += gap_ns;
+                                    inter_step_cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                    let mut unique_cnt = 0usize;
+                    let mut t_after_zero_ns = 0u64;
+                    let mut t_before_pack_ns = 0u64;
+                    if num_routes > 0 && num_tokens > 0 {
+                        let out_len = num_tokens * h;
+                        let layer_off = layer_id * num_experts;
+                        let mut routes_local = [CpuRoute::default(); mailbox::MAX_MAILBOX_ROUTES];
+                        let mut seen = [0u64; 8]; // bitset up to 512 experts
+                        let mut active_tok_mask = [0u64; 4]; // bitset up to 256 tokens
+                        let ps_match = last_prestashed_layer == layer_id;
+
+                        for i in 0..num_routes {
+                            let mut r = mb.routes[i];
+                            let tid = r.token_id as usize;
+                            if tid < 256 {
+                                active_tok_mask[tid >> 6] |= 1u64 << (tid & 63);
+                            }
+                            let local_e = r.expert_id as usize;
+                            if local_e < num_experts {
+                                miss_counts[layer_id][local_e] += 1;
+                                if num_tokens <= 32 {
+                                    miss_scores[layer_id][local_e] += 1.0;
+                                }
+                                let w = local_e >> 6;
+                                let bit = 1u64 << (local_e & 63);
+                                if w < 8 && (seen[w] & bit) == 0 {
+                                    seen[w] |= bit;
+                                    unique_cnt += 1;
+                                    if ps_match && last_prestashed[..last_prestashed_cnt].contains(&(r.expert_id)) {
+                                        prestash_hits += 1;
+                                    }
+                                }
+                                if ps_match && last_prestashed[..last_prestashed_cnt].contains(&(r.expert_id)) {
+                                    r.flags |= 1; // temporal read (already in L3!)
+                                }
+                            }
+                            r.expert_id = (local_e + layer_off) as u16;
+                            routes_local[i] = r;
+                        }
+                        t_after_zero_ns = t0.elapsed().as_nanos() as u64;
+
+                        // Direct-pack Phase B: each NUMA lane zeroes its own L1 tile & packs directly -> mb.out_bf16!
+                        self.forward_bf16_direct(
+                            num_tokens,
+                            active_tok_mask,
+                            &mb.x_bf16[..num_tokens * h],
+                            &routes_local[..num_routes],
+                            &mut out_f32[..out_len],
+                            mb.out_bf16.as_ptr() as *mut u16,
+                        );
+                        t_before_pack_ns = t0.elapsed().as_nanos() as u64;
+                    }
+                    mb.done.status.store(0, Ordering::Relaxed);
+                    mb.done.done_seq.store(seq, Ordering::Release);
+                    let t_done = std::time::Instant::now();
+                    last_done_instant = Some(t_done);
+                    last_done_layer = layer_id;
+
+                    let elapsed_ns = t_done.duration_since(t0).as_nanos() as u64;
+                    total_calls += 1;
+                    if num_tokens <= 32 {
+                        decode_calls += 1;
+                        decode_tokens += num_tokens as u64;
+                        decode_routes += num_routes as u64;
+                        decode_unique += unique_cnt as u64;
+                        decode_cpu_ns += elapsed_ns;
+                        decode_unpack_ns += t_after_zero_ns;
+                        decode_pack_ns += elapsed_ns.saturating_sub(t_before_pack_ns);
+                        let us = elapsed_ns as f64 / 1000.0;
+                        if decode_cpu_samples_us.len() < 16384 {
+                            decode_cpu_samples_us.push(us as f32);
+                        }
+                        if us > decode_max_us {
+                            decode_max_us = us;
+                        }
+                        // Periodic gentle decay of rolling scores
+                        if (decode_calls & 1023) == 0 {
+                            for row in miss_scores.iter_mut() {
+                                for v in row.iter_mut() {
+                                    *v *= 0.85;
+                                }
+                            }
+                        }
+                        // Phase 2: Interruptible attention-window L3 pre-stash for Layer (L+1)!
+                        if cfg.prestash_k > 0 {
+                            let next_l = (layer_id + 1) % num_layers;
+                            let k = cfg.prestash_k.min(16);
+                            let scores = &miss_scores[next_l];
+                            // Fast O(E * K) top-K selection (E=384, K=5 -> < 0.3 us!)
+                            let mut top_idx = [0u16; 16];
+                            let mut top_val = [0.0f32; 16];
+                            let mut found = 0usize;
+                            for (e, &sc) in scores.iter().enumerate() {
+                                if sc <= 0.0 {
+                                    continue;
+                                }
+                                if found < k {
+                                    top_idx[found] = e as u16;
+                                    top_val[found] = sc;
+                                    found += 1;
+                                } else {
+                                    let mut min_j = 0usize;
+                                    for j in 1..k {
+                                        if top_val[j] < top_val[min_j] {
+                                            min_j = j;
+                                        }
+                                    }
+                                    if sc > top_val[min_j] {
+                                        top_idx[min_j] = e as u16;
+                                        top_val[min_j] = sc;
+                                    }
+                                }
+                            }
+                            if found > 0 {
+                                let next_off = (next_l * num_experts) as u16;
+                                let mut global_ids = [0u16; 16];
+                                for j in 0..found {
+                                    last_prestashed[j] = top_idx[j];
+                                    global_ids[j] = next_off + top_idx[j];
+                                }
+                                last_prestashed_layer = next_l;
+                                last_prestashed_cnt = found;
+                                prestash_calls += 1;
+                                if self.prestash_l3_interruptible(&global_ids[..found], &mb.door.doorbell_seq, last_seq) {
+                                    prestash_aborts += 1;
+                                }
+                            } else {
+                                last_prestashed_layer = usize::MAX;
+                                last_prestashed_cnt = 0;
+                            }
+                        }
+                        if decode_calls % 4000 == 0 {
+                            let avg_us = (decode_cpu_ns as f64) / (decode_calls as f64 * 1000.0);
+                            let avg_r = (decode_routes as f64) / (decode_calls as f64);
+                            let avg_u = (decode_unique as f64) / (decode_calls as f64);
+                            eprintln!(
+                                "[xflare-cpu] decode_calls={} avg_cpu={:.1}us max={:.1}us avg_routes={:.2} avg_uniq={:.2} prestash={}(aborts={},hits={})",
+                                decode_calls, avg_us, decode_max_us, avg_r, avg_u, prestash_calls, prestash_aborts, prestash_hits
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    mb.done.status.store(2, Ordering::Relaxed);
+                    mb.done.done_seq.store(seq, Ordering::Release);
+                }
+            }
+        }
+
+        if total_calls > 0 {
+            let dc = decode_calls.max(1) as f64;
+            let avg_us = (decode_cpu_ns as f64) / (dc * 1000.0);
+            let avg_zero_us = (decode_unpack_ns as f64) / (dc * 1000.0);
+            let avg_pack_us = (decode_pack_ns as f64) / (dc * 1000.0);
+            let avg_tok = (decode_tokens as f64) / dc;
+            let avg_r = (decode_routes as f64) / dc;
+            let avg_u = (decode_unique as f64) / dc;
+            let avg_gap_us = if inter_layer_cnt > 0 { (inter_layer_ns as f64) / (inter_layer_cnt as f64 * 1000.0) } else { 0.0 };
+            let avg_step_gap_us = if inter_step_cnt > 0 { (inter_step_ns as f64) / (inter_step_cnt as f64 * 1000.0) } else { 0.0 };
+            let est_step_ms = (40.0 * avg_us + 39.0 * avg_gap_us + avg_step_gap_us) / 1000.0;
+            let (p50, p95, p99) = if !decode_cpu_samples_us.is_empty() {
+                decode_cpu_samples_us.sort_by(|a, b| a.total_cmp(b));
+                let n = decode_cpu_samples_us.len();
+                (
+                    decode_cpu_samples_us[n * 50 / 100],
+                    decode_cpu_samples_us[n * 95 / 100],
+                    decode_cpu_samples_us[n * 99 / 100],
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            eprintln!(
+                "[xflare-cpu SUMMARY] total_calls={} decode_calls={} avg_tok={:.2} avg_routes={:.2} avg_uniq={:.2} | avg_cpu={:.1}us (p50={:.1} p95={:.1} p99={:.1} prep={:.1} pack={:.1} max={:.1}us) | gpu_inter_layer={:.1}us gpu_inter_step={:.1}us | est_step={:.2}ms | prestash={}(aborts={},hits={})",
+                total_calls, decode_calls, avg_tok, avg_r, avg_u,
+                avg_us, p50, p95, p99, avg_zero_us, avg_pack_us, decode_max_us,
+                avg_gap_us, avg_step_gap_us, est_step_ms,
+                prestash_calls, prestash_aborts, prestash_hits
+            );
+        }
+        if let Some(ref dump_path) = cfg.dump_profile_path {
+            let payload = serde_json::json!({
+                "num_layers": num_layers,
+                "num_experts": num_experts,
+                "decode_calls": decode_calls,
+                "miss_counts": miss_counts,
+            });
+            if let Ok(s) = serde_json::to_string(&payload) {
+                let _ = std::fs::write(dump_path, s);
+                eprintln!("[xflare-cpu] Dumped 40-layer miss histogram -> {:?}", dump_path);
+            }
+        }
     }
 
     /// Reference scalar FP32 verification of a single route against the exact packed shard.

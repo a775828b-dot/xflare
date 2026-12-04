@@ -1,0 +1,90 @@
+//! Lock-free Node-0 Mapped-Host Mailbox ABI shared between SM120 CUDA Graphs (`csrc/hybrid_moe/`)
+//! and the pure-Rust 8-NUMA CPU Expert Engine (`crates/xflare-cpu`).
+//!
+//! Layout invariants (verified in T0.5 at 2.18 us empty / 3.58 us full round-trip):
+//! - Allocated via Ignition `core_storage.host_allocate("xflare_mailbox", ...)` as a single 2 MiB
+//!   Node-0 Mapped-Host region so Helios maps it at the recorded CPU==GPU UVA on startup.
+//! - Cache-line isolated control words: `doorbell_seq` (GPU->CPU, CL0), `done_seq` (CPU->GPU, CL1),
+//!   `abort_flag` (GPU->CPU hardware `globaltimer` timeout indicator, CL2).
+//! - Payload buffers follow at 64B alignment (100% model-agnostic raw BF16 activations, no
+//!   backend-specific FP8 scale swizzle dependency):
+//!   - `x_bf16`: `[MAX_MAILBOX_TOKENS, MAX_MAILBOX_HIDDEN]` BF16 activation words
+//!   - `routes`: `[MAX_MAILBOX_ROUTES]` `CpuRoute` entries (expert_id, token_id, flags, weight)
+//!   - `out_bf16`: `[MAX_MAILBOX_TOKENS, MAX_MAILBOX_HIDDEN]` BF16 CPU-computed output
+
+use crate::CpuRoute;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+pub const MAILBOX_MAGIC: u32 = 0x5846_4C52; // "XFLR"
+pub const MAILBOX_ABI_VERSION: u32 = 3;
+pub const MAX_MAILBOX_TOKENS: usize = 256;
+pub const MAX_MAILBOX_HIDDEN: usize = 5120;
+pub const MAX_MAILBOX_ROUTES: usize = 1536;
+pub const MAILBOX_ALLOC_BYTES: usize = 8 * 1024 * 1024; // 8 MiB (4 THP pages on Node 0; 4x faster prefill chunks!)
+
+pub const MAILBOX_CMD_MOE_FORWARD: u32 = 1;
+pub const MAILBOX_CMD_PRESTASH_L3: u32 = 2;
+pub const MAILBOX_CMD_EMPTY_PING: u32 = 3;
+
+#[repr(C, align(64))]
+pub struct DoorbellLine {
+    pub doorbell_seq: AtomicU64,
+    pub cmd: u32,
+    pub layer_id: u32,
+    pub num_tokens: u32,
+    pub num_routes: u32,
+    pub hidden_size: u32,
+    pub flags: u32,
+    pub _pad: [u64; 4],
+}
+
+#[repr(C, align(64))]
+pub struct DoneLine {
+    pub done_seq: AtomicU64,
+    pub status: AtomicU32, // 0 = OK, 1 = GPU_TIMEOUT, 2 = CPU_ERR
+    pub _pad: [u32; 13],
+}
+
+#[repr(C, align(64))]
+pub struct AbortLine {
+    pub abort_flag: AtomicU32,
+    pub magic: AtomicU32,
+    pub abi_version: AtomicU32,
+    pub timeout_count: AtomicU32,
+    pub _pad: [u32; 12],
+}
+
+#[repr(C, align(64))]
+pub struct XFlareMailbox {
+    pub door: DoorbellLine,
+    pub done: DoneLine,
+    pub abort: AbortLine,
+    pub x_bf16: [u16; MAX_MAILBOX_TOKENS * MAX_MAILBOX_HIDDEN],
+    pub routes: [CpuRoute; MAX_MAILBOX_ROUTES],
+    pub out_bf16: [u16; MAX_MAILBOX_TOKENS * MAX_MAILBOX_HIDDEN],
+}
+
+impl XFlareMailbox {
+    pub const fn byte_size() -> usize {
+        std::mem::size_of::<Self>()
+    }
+
+    /// Initialize header fields on startup (called once by `xflare-runtime` before serving).
+    pub fn init_header(&self) {
+        self.door.doorbell_seq.store(0, Ordering::Relaxed);
+        self.done.done_seq.store(0, Ordering::Relaxed);
+        self.done.status.store(0, Ordering::Relaxed);
+        self.abort.abort_flag.store(0, Ordering::Relaxed);
+        self.abort.timeout_count.store(0, Ordering::Relaxed);
+        self.abort.abi_version.store(MAILBOX_ABI_VERSION, Ordering::Relaxed);
+        // Publish magic with Release so GPU kernels enable live CPU mailbox handshakes.
+        self.abort.magic.store(MAILBOX_MAGIC, Ordering::Release);
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<DoorbellLine>() == 64);
+    assert!(std::mem::size_of::<DoneLine>() == 64);
+    assert!(std::mem::size_of::<AbortLine>() == 64);
+    assert!(std::mem::size_of::<XFlareMailbox>() <= MAILBOX_ALLOC_BYTES);
+};

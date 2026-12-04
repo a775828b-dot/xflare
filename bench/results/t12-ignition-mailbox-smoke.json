@@ -1,0 +1,66 @@
+{
+  "mode": "spike",
+  "memory_report": {
+    "rank": 0,
+    "world_size": 1,
+    "device": 0,
+    "sm_capability": [
+      12,
+      0
+    ],
+    "hot_slots": 8,
+    "host_mode": "mailbox",
+    "catalog_operand_bytes": {
+      "prefill": 18401792,
+      "terminal_prefill": 82230272,
+      "decode": 94720,
+      "resume": 527360,
+      "init": 0,
+      "restore": 0,
+      "snapshot": 0
+    },
+    "weights_bytes": 16283639024,
+    "mapped_host_bytes": 2097152,
+    "expert_scale_compression": null,
+    "mla_compute_mode": "bf16",
+    "dspark": false,
+    "target_logits_dtype": "float32",
+    "draft_logits_dtype": null,
+    "offloaded_bytes": 202758032400,
+    "continuation_bytes": 4298566144,
+    "state_rows": 1512,
+    "pages": 6,
+    "page_bytes": 113920,
+    "page_tokens": 128,
+    "kv_bytes": 683520,
+    "completion_output_bytes": 2856,
+    "operator_scratch_bytes": 0,
+    "graphs": 10,
+    "graph_names": [
+      "decode1",
+      "init1",
+      "prefill128",
+      "prefill256",
+      "prefill512",
+      "restore1",
+      "resume1",
+      "snapshot1",
+      "terminal_prefill256",
+      "terminal_prefill512"
+    ],
+    "prefill_capacities": [
+      128,
+      256,
+      512
+    ],
+    "free_device_bytes": 59119763456,
+    "total_device_bytes": 76368052224,
+    "headroom_bytes": 4294967296,
+    "allocated_bytes": 95666176,
+    "reserved_bytes": 310378496,
+    "compiled_decoder": true,
+    "prepare_elapsed_s": 132.21
+  },
+  "export": null,
+  "status": "PASS"
+}

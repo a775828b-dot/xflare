@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "xflare-runtime"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Pure-Rust XFlare inference server combining upstream Helios static CUDA Graph execution with xflare-cpu 8-NUMA AVX-512 MoE"
+
+[[bin]]
+name = "xflare-serve"
+path = "src/main.rs"
+
+[dependencies]
+xflare-cpu = { path = "../xflare-cpu" }
+flare-helios = { path = "/data/fast/nvme1/xflare-env/src/hyperflare-inference/helios", features = ["runtime-core", "server"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

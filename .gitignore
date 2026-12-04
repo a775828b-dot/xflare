@@ -23,3 +23,8 @@ __pycache__/
 Thumbs.db
 .idea/
 .vscode/
+
+crates/*/target/
+__pycache__/
+*.pyc
+*.so
