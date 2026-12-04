@@ -647,6 +647,10 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             "contract": "xflare.deepseek41.tp1.v1",
             "hot_slots": config.hot_slots,
             "host_mode": config.host_mode,
+            "draft_head_quantization": config.draft_head_quantization,
+            "markov_head_quantization": config.markov_head_quantization,
+            "native_dense_activations": config.native_dense_activations,
+            "mla_compute_mode": config.mla_compute_mode,
         }
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
