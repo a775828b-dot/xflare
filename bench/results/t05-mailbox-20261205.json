@@ -1,0 +1,30 @@
+{
+  "date": "2026-12-05",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell (SM120)",
+  "cuda": "13.2.86",
+  "empty_roundtrip_10k_us": {
+    "p50": 2.18,
+    "p95": 2.27,
+    "p99": 3.74,
+    "max": 46.05,
+    "gate_us": 8.0
+  },
+  "full_6tok_100k_stress_us": {
+    "p50": 3.58,
+    "p95": 4.96,
+    "p99": 5.12,
+    "checksum_bad": 0,
+    "status": 0
+  },
+  "fault_injection_50ms": {
+    "hang_elapsed_ms": 50.95,
+    "abort_flag": 1,
+    "last_status": 1
+  },
+  "post_recovery": {
+    "elapsed_us": 1.98,
+    "abort_flag": 0,
+    "last_status": 0
+  },
+  "result": "PASS"
+}

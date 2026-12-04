@@ -1,0 +1,9 @@
+[package]
+name = "xflare-cpu"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Model-agnostic 8-NUMA AVX-512 (BF16+VBMI) hybrid MoE CPU engine for XFlare"
+
+[dependencies]
+libc = "0.2"
