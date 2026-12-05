@@ -11,7 +11,7 @@
 
 | 项目 | 位置 / 实测值 |
 |---|---|
-| **代码仓库（`.23`）** | `/data/fast/workspaces/xflare`（`HEAD = 3a6e2f4`） |
+| **服务器代码仓库** | `/data/fast/workspaces/xflare`（`HEAD = 3a6e2f4`） |
 | **独立工具链与 Core 根目录** | `/data/fast/nvme1/xflare-env`（CUDA 13.2.86 + Rust 1.94 + `uv` venv + `core-cache` 硬链接去重；当前剩余 `26 GiB`） |
 | **纯 Rust 生产二进制** | `/data/fast/nvme1/xflare-env/target/release/xflare-serve`（零运行期 Python、零 fork 上游 Helios） |
 | **四盘条带化专家池（`XFW1`）** | `/data/fast/cold{1..4}/xflare-pools/DeepSeek-V4.1-Flash-1017/`（`268.95 GiB`，**官方与无限制版 100% 共用**） |

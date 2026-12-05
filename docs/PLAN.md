@@ -1,6 +1,6 @@
 # XFlare 分阶段计划执行与最终验收总表（v1.0 · 生产交付版）
 
-> 目标机型：`192.168.3.23`（1× RTX PRO 5000 72 GB SM120 + 2× `AMD Eng Sample 100-000000897-03` 64C/128T Zen 4 NPS4 377 GiB DDR5-4800 + 4× Samsung 9100 PRO + 2× Optane P5800X + 1× 990 PRO）  
+> 目标机型：单卡 Blackwell 推理主机（1× RTX PRO 5000 72 GB SM120 + 2× `AMD Eng Sample 100-000000897-03` 64C/128T Zen 4 NPS4 377 GiB DDR5-4800 + 4× Samsung 9100 PRO + 2× Optane P5800X + 1× 990 PRO）  
 > 首发模型：`DeepSeek-V4.1-Flash-1017`（官方版 + 无限制版，共享同一份 `268.95 GiB` 四盘条带化 `XFW1` 路由专家池；KV 唯一锁定 HyperFlare 原生 `890 B/tok`）  
 > 上游基线：`NVIDIA/hyperflare-inference` 与 `local-inference-lab/hyperflare-recipes`（2026-12 主线，零改动上游与 `/data/fast/workspaces/xtier`）  
 > 交付日期：`2026-12-05`

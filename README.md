@@ -28,7 +28,7 @@
 
 ## 同机实测成绩对比（DeepSeek-V4.1-Flash-1017）
 
-> 测试平台：`192.168.3.23` · `1× RTX PRO 5000 72 GB Blackwell (SM120)` · `2× AMD Eng Sample 100-000000897-03 (64C/128T Zen 4, 8-NUMA NPS4, 256 MiB L3)` · `377 GiB DDR5-4800` · `4× Samsung 9100 PRO 1 TB` + `2× Optane P5800X 400 GB`。  
+> 测试平台：单卡 Blackwell 推理主机 · `1× RTX PRO 5000 72 GB Blackwell (SM120)` · `2× AMD Eng Sample 100-000000897-03 (64C/128T Zen 4, 8-NUMA NPS4, 256 MiB L3)` · `377 GiB DDR5-4800` · `4× Samsung 9100 PRO 1 TB` + `2× Optane P5800X 400 GB`。  
 > 所有对照均在同一台机器、同日（`2026-12-05`）、相同 `low_cpu.sh` 压测脚本下冻结产出，原始 JSON 均存档于 `bench/`。
 
 ### 1. 综合核心指标（XFlare vs XTier `v0.1.15` 同机冻结基线）
@@ -111,7 +111,7 @@ Step T+2 (Layer 39 结束后 DSpark 闲窗): Stage 3 (~18 µs)
 
 ---
 
-## 快速上手（服务器 `192.168.3.23`）
+## 快速上手（本机部署）
 
 ### 1. WebUI 一键启动与 `:8000` 接入（推荐）
 已通过私有插件 `/data/fast/workspaces/qwen-runtime/xflare_console_models.py` 原生集成至 RTX PRO 5000 启动台，提供两张带绿色 `AGENT` 徽章的卡片：

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""T0.0: Freeze live XTier v0.1.15 baseline on 192.168.3.23 using exact WebUI console defaults.
+"""T0.0: Freeze live XTier v0.1.15 baseline on the target RTX PRO 5000 host using exact WebUI console defaults.
 Never modifies /data/fast/workspaces/xtier or /data/fast/workspaces/qwen-runtime.
 All benchmark clients run via /data/fast/workspaces/xtier/tools/low_cpu.sh (CPUWeight=1).
 """
