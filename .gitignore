@@ -28,3 +28,4 @@ crates/*/target/
 __pycache__/
 *.pyc
 *.so
+bench/results/ppl/*.top.json

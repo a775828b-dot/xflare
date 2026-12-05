@@ -1,0 +1,10 @@
+{
+  "target_k": 64,
+  "cold_prompt_tokens": 73485,
+  "cold_ttft_s": 12.945,
+  "cold_prefill_tps": 5676.5,
+  "niah_pass": true,
+  "cached_hit_tokens": 73483,
+  "cached_ttft_s": 0.435,
+  "cached_decode_tps": 97.23
+}

@@ -1,0 +1,270 @@
+{
+  "summary": {
+    "sessions": 11,
+    "total_active_prompt_tokens": 4649528,
+    "mean_cold_ttft_s": 59.766,
+    "mean_revisit_ttft_s": 0.4574,
+    "max_revisit_ttft_s": 0.4839,
+    "total_host_hits": 11,
+    "all_cached_hits_gt_95pct": true,
+    "min_mem_avail_gib": 71.68,
+    "metrics_start": {
+      "host_hits": 0,
+      "cached_pages": 11965
+    },
+    "metrics_mid": {
+      "host_hits": 0,
+      "cached_pages": 23193
+    },
+    "metrics_end": {
+      "host_hits": 11,
+      "cached_pages": 23196
+    }
+  },
+  "cold": [
+    {
+      "prompt_tokens": 419504,
+      "cached_tokens": 1,
+      "completion_tokens": 24,
+      "ttft_s": 59.3275,
+      "total_s": 59.7642,
+      "reply_head": "We need answer confirm secret session code briefly. Need mention code XFLARE-SES",
+      "session": 0,
+      "mem_avail_gib": 72.48
+    },
+    {
+      "prompt_tokens": 420185,
+      "cached_tokens": 1,
+      "completion_tokens": 24,
+      "ttft_s": 59.8322,
+      "total_s": 60.2762,
+      "reply_head": "We need answer briefly confirm secret session code. We must include code. The us",
+      "session": 1,
+      "mem_avail_gib": 72.69
+    },
+    {
+      "prompt_tokens": 419982,
+      "cached_tokens": 1,
+      "completion_tokens": 24,
+      "ttft_s": 60.0446,
+      "total_s": 60.3996,
+      "reply_head": "We need answer to user. They gave huge archive and ask \"Confirm the secret sessi",
+      "session": 2,
+      "mem_avail_gib": 72.29
+    },
+    {
+      "prompt_tokens": 420699,
+      "cached_tokens": 1,
+      "completion_tokens": 24,
+      "ttft_s": 59.7825,
+      "total_s": 60.1119,
+      "reply_head": "We need answer to user. They provided massive archive and ask at end: \"Confirm t",
+      "session": 3,
+      "mem_avail_gib": 72.16
+    },
+    {
+      "prompt_tokens": 420045,
+      "cached_tokens": 1,
+      "completion_tokens": 24,
+      "ttft_s": 59.6187,
+      "total_s": 59.9846,
+      "reply_head": "We need answer to user. Need inspect prompt. It's huge archive. At end: \"End of ",
+      "session": 4,
+      "mem_avail_gib": 71.98
+    },
+    {
+      "prompt_tokens": 421167,
+      "cached_tokens": 1,
+      "completion_tokens": 24,
+      "ttft_s": 59.9274,
+      "total_s": 60.184,
+      "reply_head": "We need answer to user. They provided massive archive and ask \"Confirm the secre",
+      "session": 5,
+      "mem_avail_gib": 72.29
+    },
+    {
+      "prompt_tokens": 423852,
+      "cached_tokens": 1,
+      "completion_tokens": 24,
+      "ttft_s": 59.5427,
+      "total_s": 59.8852,
+      "reply_head": "We need answer confirm secret session code briefly. Need include code. They say ",
+      "session": 6,
+      "mem_avail_gib": 72.05
+    },
+    {
+      "prompt_tokens": 426591,
+      "cached_tokens": 1,
+      "completion_tokens": 24,
+      "ttft_s": 59.993,
+      "total_s": 60.4645,
+      "reply_head": "The user is asking me to analyze CI regression, but at the end they say \"End of ",
+      "session": 7,
+      "mem_avail_gib": 72.02
+    },
+    {
+      "prompt_tokens": 425937,
+      "cached_tokens": 1,
+      "completion_tokens": 24,
+      "ttft_s": 59.671,
+      "total_s": 60.0425,
+      "reply_head": "We need answer user asks confirm secret session code briefly. Need use provided ",
+      "session": 8,
+      "mem_avail_gib": 72.23
+    },
+    {
+      "prompt_tokens": 426945,
+      "cached_tokens": 1,
+      "completion_tokens": 24,
+      "ttft_s": 59.9747,
+      "total_s": 60.2403,
+      "reply_head": "We need answer briefly confirm secret session code XFLARE-SESS-09-1252. Need no ",
+      "session": 9,
+      "mem_avail_gib": 71.87
+    },
+    {
+      "prompt_tokens": 424621,
+      "cached_tokens": 1,
+      "completion_tokens": 24,
+      "ttft_s": 59.7121,
+      "total_s": 60.0435,
+      "reply_head": "The user is asking me to confirm the secret session code briefly. They provided ",
+      "session": 10,
+      "mem_avail_gib": 71.82
+    }
+  ],
+  "revisit": [
+    {
+      "prompt_tokens": 419536,
+      "cached_tokens": 419502,
+      "completion_tokens": 24,
+      "ttft_s": 0.4786,
+      "total_s": 0.7733,
+      "reply_head": "We need answer code. Ensure exact: XFLARE-SESS-00-19. Brief. XFL",
+      "session": 0,
+      "delta_host_hits": 1,
+      "code_matched": true,
+      "mem_avail_gib": 71.71
+    },
+    {
+      "prompt_tokens": 420216,
+      "cached_tokens": 420183,
+      "completion_tokens": 24,
+      "ttft_s": 0.4665,
+      "total_s": 0.7483,
+      "reply_head": "We need answer secret code. Need concise. Session #1 code: XFLARE-SESS-01-156.",
+      "session": 1,
+      "delta_host_hits": 1,
+      "code_matched": true,
+      "mem_avail_gib": 71.72
+    },
+    {
+      "prompt_tokens": 420015,
+      "cached_tokens": 419980,
+      "completion_tokens": 24,
+      "ttft_s": 0.4466,
+      "total_s": 0.6813,
+      "reply_head": "We need answer only code. The secret session code stated: XFLARE-SESS-02-293. Th",
+      "session": 2,
+      "delta_host_hits": 1,
+      "code_matched": true,
+      "mem_avail_gib": 71.75
+    },
+    {
+      "prompt_tokens": 420732,
+      "cached_tokens": 420697,
+      "completion_tokens": 24,
+      "ttft_s": 0.4594,
+      "total_s": 0.7179,
+      "reply_head": "We need answer. Need confirm secret session code for session #3 only. The secret",
+      "session": 3,
+      "delta_host_hits": 1,
+      "code_matched": false,
+      "mem_avail_gib": 71.7
+    },
+    {
+      "prompt_tokens": 420082,
+      "cached_tokens": 420043,
+      "completion_tokens": 24,
+      "ttft_s": 0.4473,
+      "total_s": 0.6778,
+      "reply_head": "We need answer only secret session code for session #4. It is given at top: XFLA",
+      "session": 4,
+      "delta_host_hits": 1,
+      "code_matched": false,
+      "mem_avail_gib": 71.75
+    },
+    {
+      "prompt_tokens": 421198,
+      "cached_tokens": 421165,
+      "completion_tokens": 24,
+      "ttft_s": 0.4421,
+      "total_s": 0.6702,
+      "reply_head": "We need answer: confirm secret session code briefly. They ask repeat code for se",
+      "session": 5,
+      "delta_host_hits": 1,
+      "code_matched": false,
+      "mem_avail_gib": 71.69
+    },
+    {
+      "prompt_tokens": 423883,
+      "cached_tokens": 423850,
+      "completion_tokens": 24,
+      "ttft_s": 0.45,
+      "total_s": 0.6814,
+      "reply_head": "We need answer only code. The secret session code from prompt: XFLARE-SESS-06-84",
+      "session": 6,
+      "delta_host_hits": 1,
+      "code_matched": false,
+      "mem_avail_gib": 71.68
+    },
+    {
+      "prompt_tokens": 426626,
+      "cached_tokens": 426589,
+      "completion_tokens": 24,
+      "ttft_s": 0.4839,
+      "total_s": 0.6665,
+      "reply_head": "The user is asking me to repeat the secret session code for session #7. Looking ",
+      "session": 7,
+      "delta_host_hits": 1,
+      "code_matched": false,
+      "mem_avail_gib": 71.7
+    },
+    {
+      "prompt_tokens": 425967,
+      "cached_tokens": 425935,
+      "completion_tokens": 24,
+      "ttft_s": 0.4465,
+      "total_s": 0.6866,
+      "reply_head": "We need answer code. Need be careful only session #8 code: XFLARE-SESS-08-1115",
+      "session": 8,
+      "delta_host_hits": 1,
+      "code_matched": true,
+      "mem_avail_gib": 71.72
+    },
+    {
+      "prompt_tokens": 426982,
+      "cached_tokens": 426943,
+      "completion_tokens": 18,
+      "ttft_s": 0.4636,
+      "total_s": 0.6423,
+      "reply_head": "We need answer code only.XFLARE-SESS-09-1252",
+      "session": 9,
+      "delta_host_hits": 1,
+      "code_matched": true,
+      "mem_avail_gib": 71.7
+    },
+    {
+      "prompt_tokens": 424652,
+      "cached_tokens": 424619,
+      "completion_tokens": 24,
+      "ttft_s": 0.4471,
+      "total_s": 0.6442,
+      "reply_head": "The user is asking me to repeat the secret session code for session #10. They wa",
+      "session": 10,
+      "delta_host_hits": 1,
+      "code_matched": false,
+      "mem_avail_gib": 71.69
+    }
+  ]
+}

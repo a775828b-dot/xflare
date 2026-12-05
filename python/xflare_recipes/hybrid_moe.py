@@ -94,8 +94,9 @@ class HybridMoeRuntime:
         self.stage_experts_pair: tuple[Any, Any] | None = None
         self.stage_tensors_pair: tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None = None
         self.suppress_stage: bool = False
-        # Shared preparation-only example route buffers keyed by (tokens, top_k) to avoid 40x VRAM duplication!
+        # Shared preparation-only example buffers keyed by shape to avoid 40x VRAM duplication!
         self._example_routes: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._example_mxfp8: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
         # ABI v6 Hardware-Copy-Engine DMA uses Socket-0 MPOL_INTERLEAVE(Node 0..3) pinned RAM in Rust,
         # eliminating the 573.75 MiB Node-0 Mapped-Host slab and SM copy kernel completely!
         if config.stage_prefill and config.host_mode == "mailbox" and not getattr(config, "stage_dma", True):
@@ -119,8 +120,24 @@ class HybridMoeRuntime:
             self._example_routes[key] = pair
         return pair
 
+    def get_example_mxfp8(self, tokens: int, hidden: int) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (tokens, hidden)
+        pair = self._example_mxfp8.get(key)
+        if pair is None:
+            a_fp8 = torch.zeros((tokens, hidden), dtype=torch.float8_e4m3fn, device=self.device)
+            a_sc = torch.full((tokens, hidden // 32), 127, dtype=torch.uint8, device=self.device)
+            pair = (a_fp8, a_sc)
+            self._example_mxfp8[key] = pair
+        return pair
+
     def release_examples(self) -> None:
         self._example_routes.clear()
+        for a_fp8, a_sc in self._example_mxfp8.values():
+            if a_fp8.is_cuda and a_fp8.untyped_storage().nbytes() > 0:
+                a_fp8.untyped_storage().resize_(0)
+            if a_sc.is_cuda and a_sc.untyped_storage().nbytes() > 0:
+                a_sc.untyped_storage().resize_(0)
+        self._example_mxfp8.clear()
 
     def register_stage_experts(self, stage_experts: Any, stage_experts_1: Any = None) -> None:
         """Bind shared `S_stage=16` GPU `b12x` staging weight container(s) (double-buffered for ABI v6 DMA)."""
@@ -326,9 +343,30 @@ class PreparedHybridRoutedExperts:
         ex_out = output[: self.moe_chunk_tokens]
         ex_ids, ex_weights = self.runtime.get_example_routes(self.moe_chunk_tokens, self.top_k)
 
+        # P6.3 Single-Pass Pre-Quantized MXFP8 (`22x -> 1x`): for Stage-DMA prefill (`T >= stage_min_tokens`),
+        # prepare `hot` and `stage_moe_pair` with `input_format="mxfp8"` so BF16 activations are quantized
+        # ONCE per layer (0.75 ms overlapped behind Tile 0 DMA) instead of 22x across hot + 21 cold tiles!
+        self.use_prequant_stage = (
+            not self.runtime.suppress_stage
+            and self.host_mode == "mailbox"
+            and self.runtime.config.stage_prefill
+            and self.runtime.stage_experts_pair is not None
+            and self.runtime.stage_tensors_pair is not None
+            and self.tokens >= self.runtime.config.stage_min_tokens
+            and a_scales is None
+            and source.dtype == torch.bfloat16
+            and int(source.shape[1]) % 32 == 0
+        )
+        if self.use_prequant_stage:
+            ex_moe_src, ex_moe_scales = self.runtime.get_example_mxfp8(
+                self.moe_chunk_tokens, int(source.shape[1])
+            )
+        else:
+            ex_moe_src, ex_moe_scales = ex_src, a_scales
+
         # Wrap ONE unmodified b12x PreparedRoutedExperts bound directly to this layer's S hot slots!
         self.hot = PreparedRoutedExperts(
-            ex_src,
+            ex_moe_src,
             layer_experts.hot_weights,
             ex_ids,
             ex_weights,
@@ -339,7 +377,7 @@ class PreparedHybridRoutedExperts:
             router_plan=None,
             a4_prefill=a4_prefill,
             activation_mode=activation_mode,
-            a_scales=a_scales,
+            a_scales=ex_moe_scales,
             reserve_sms=reserve_sms,
         )
         self.plan = self.hot.plan
@@ -352,6 +390,8 @@ class PreparedHybridRoutedExperts:
         self.stage_tensors_pair: tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None = None
         self.tile_eids: list[torch.Tensor] = []
         self.tile_maps: list[torch.Tensor] = []
+        self.next_layer_tile0: torch.Tensor | None = None
+        self.next_layer_flag: int = 0
         if (
             not self.runtime.suppress_stage
             and self.host_mode == "mailbox"
@@ -361,19 +401,30 @@ class PreparedHybridRoutedExperts:
             and self.tokens >= self.runtime.config.stage_min_tokens
         ):
             m0 = PreparedRoutedExperts(
-                ex_src, self.runtime.stage_experts_pair[0], ex_ids, ex_weights, ex_out,
+                ex_moe_src, self.runtime.stage_experts_pair[0], ex_ids, ex_weights, ex_out,
                 session=session, name=f"{name}.stage0", workspace=workspace, router_plan=None,
-                a4_prefill=a4_prefill, activation_mode=activation_mode, a_scales=a_scales, reserve_sms=reserve_sms,
+                a4_prefill=a4_prefill, activation_mode=activation_mode, a_scales=ex_moe_scales, reserve_sms=reserve_sms,
             )
             m1 = PreparedRoutedExperts(
-                ex_src, self.runtime.stage_experts_pair[1], ex_ids, ex_weights, ex_out,
+                ex_moe_src, self.runtime.stage_experts_pair[1], ex_ids, ex_weights, ex_out,
                 session=session, name=f"{name}.stage1", workspace=workspace, router_plan=None,
-                a4_prefill=a4_prefill, activation_mode=activation_mode, a_scales=a_scales, reserve_sms=reserve_sms,
+                a4_prefill=a4_prefill, activation_mode=activation_mode, a_scales=ex_moe_scales, reserve_sms=reserve_sms,
             )
             self.stage_moe_pair = (m0, m1)
             self.stage_tensors_pair = self.runtime.stage_tensors_pair
             self.tile_eids = self.runtime.layer_tile_eids[self.layer]
             self.tile_maps = self.runtime.layer_tile_maps[self.layer]
+            # Cross-layer L+1 Tile 0 (and L19 -> L0 chunk wrap-around) lookahead -> 99.9%+ hit rate!
+            if self.layer < 19 and (self.layer + 1) in self.runtime.layer_tile_eids:
+                nxt_tiles = self.runtime.layer_tile_eids[self.layer + 1]
+                if nxt_tiles:
+                    self.next_layer_tile0 = nxt_tiles[0]
+                    self.next_layer_flag = 2
+            elif self.layer == 19 and 0 in self.runtime.layer_tile_eids:
+                nxt_tiles = self.runtime.layer_tile_eids[0]
+                if nxt_tiles:
+                    self.next_layer_tile0 = nxt_tiles[0]
+                    self.next_layer_flag = 3
         elif (
             not self.runtime.suppress_stage
             and self.host_mode == "mailbox"
@@ -440,6 +491,10 @@ class PreparedHybridRoutedExperts:
         prequant_a_values: torch.Tensor | None = None,
         prequant_a_scales: torch.Tensor | None = None,
         a_scales: torch.Tensor | None = None,
+        out_buf: torch.Tensor | None = None,
+        out_chunks: list[torch.Tensor] | None = None,
+        shared_scratch_buf: torch.Tensor | None = None,
+        stage_tmp_buf: torch.Tensor | None = None,
     ) -> torch.Tensor:
         del router_logits, selected_logits, image_mask, num_valid_tokens
         if self.host_mode == "mailbox" and self.tokens <= MAX_SINGLE_SHOT_TOKENS:
@@ -525,47 +580,229 @@ class PreparedHybridRoutedExperts:
             w_f32 = weights.to(torch.float32)
             num_tiles = len(self.tile_eids)
             if num_tiles > 0:
-                nxt0 = self.tile_eids[1] if num_tiles > 1 else self.tile_eids[0]
+                if num_tiles > 1:
+                    nxt0, hn0 = self.tile_eids[1], 1
+                elif self.next_layer_tile0 is not None:
+                    nxt0, hn0 = self.next_layer_tile0, self.next_layer_flag
+                else:
+                    nxt0, hn0 = self.tile_eids[0], 0
                 torch.ops.xflare.hybrid_stage_dma_request(
                     self.mailbox_view, self.dev_seq_state,
                     self.tile_eids[0], nxt0,
                     s0_w1, s0_s1, s0_w2, s0_s2, s1_w1, s1_s1, s1_w2, s1_s2,
-                    1 if num_tiles > 1 else 0, self.layer, 0,
+                    hn0, self.layer, 0,
                 )
+            use_mxfp8 = (
+                bool(getattr(self.hot, "prequantized_input", False))
+                and bool(getattr(self.stage_moe_pair[0], "prequantized_input", False))
+                and bool(getattr(self.stage_moe_pair[1], "prequantized_input", False))
+            )
             local_ids = torch.empty_like(ids_i32)
             local_weights = torch.empty_like(w_f32)
             torch.ops.xflare.hybrid_stage_remap(ids_i32, w_f32, self.hot_slot_map, local_ids, local_weights)
-            if self.moe_split == 1:
-                out = self.hot(
-                    source, local_ids, local_weights,
-                    prequant_a_values=prequant_a_values, prequant_a_scales=prequant_a_scales, a_scales=a_scales,
+            direct_ok = (
+                getattr(self.hot, "output", True) is None
+                and not getattr(self.hot, "integrated_routing", False)
+                and not getattr(self.hot, "grouped_output", False)
+                and prequant_a_values is None
+                and a_scales is None
+                and getattr(self.stage_moe_pair[0], "output", True) is None
+                and getattr(self.stage_moe_pair[1], "output", True) is None
+            )
+            max_ws = (
+                max(
+                    self.hot.workspace_nbytes,
+                    self.stage_moe_pair[0].workspace_nbytes,
+                    self.stage_moe_pair[1].workspace_nbytes,
                 )
+                if direct_ok
+                else 0
+            )
+            owned_scratch = False
+            if direct_ok:
+                if shared_scratch_buf is not None and shared_scratch_buf.nbytes >= max_ws:
+                    shared_scratch = shared_scratch_buf
+                else:
+                    shared_scratch = torch.empty(max_ws, dtype=torch.uint8, device=source.device)
+                    owned_scratch = True
+            else:
+                shared_scratch = None
+            if use_mxfp8:
+                need_fp8 = int(source.shape[0]) * int(source.shape[1])
+                need_sc = int(source.shape[0]) * (int(source.shape[1]) // 32)
+                ws_off = (max_ws + 255) & ~255
+                sc_off = (ws_off + need_fp8 + 255) & ~255
+                if shared_scratch is not None and shared_scratch.nbytes >= sc_off + need_sc:
+                    # Zero-extra-VRAM aliasing in idle tail of `moe_shared_scratch` (saves 645 MiB at 128K!)
+                    a_fp8 = shared_scratch[ws_off : ws_off + need_fp8].view(torch.float8_e4m3fn).view(source.shape)
+                    a_sc = shared_scratch[sc_off : sc_off + need_sc].view((source.shape[0], source.shape[1] // 32))
+                else:
+                    a_fp8 = torch.empty(source.shape, dtype=torch.float8_e4m3fn, device=source.device)
+                    a_sc = torch.empty(
+                        (source.shape[0], source.shape[1] // 32), dtype=torch.uint8, device=source.device
+                    )
+                torch.ops.xflare.hybrid_quantize_bf16_to_mxfp8(source, a_fp8, a_sc)
+            else:
+                a_fp8 = a_sc = None
+
+            if self.moe_split == 1:
+                target_out = out_chunks[0] if (out_chunks is not None and len(out_chunks) == 1) else out_buf
+                if direct_ok and shared_scratch is not None:
+                    from b12x.moe.fused_moe import prepared_moe_mxfp8_out, prepared_moe_out
+
+                    out = target_out if target_out is not None else torch.empty_like(source)
+                    hot_storage = [
+                        torch.empty_strided(s, st, dtype=dt, device=source.device)
+                        for s, st, dt in self.hot.scale_layouts
+                    ]
+                    if use_mxfp8:
+                        prepared_moe_mxfp8_out(
+                            a_fp8, a_sc, local_weights, local_ids, out,
+                            shared_scratch[: self.hot.workspace_nbytes],
+                            self.hot.scale_inputs, hot_storage, self.hot.plan.handle,
+                            True, None, None, None, None, None, False, self.hot.precision.get("a4_prefill"),
+                        )
+                    else:
+                        prepared_moe_out(
+                            source, local_weights, local_ids, out,
+                            shared_scratch[: self.hot.workspace_nbytes],
+                            self.hot.scale_inputs, hot_storage, self.hot.plan.handle,
+                            True, None, None, None, None, None, False, self.hot.precision.get("a4_prefill"),
+                        )
+                    del hot_storage
+                else:
+                    out = self.hot(
+                        a_fp8 if use_mxfp8 else source, local_ids, local_weights,
+                        prequant_a_values=prequant_a_values, prequant_a_scales=prequant_a_scales,
+                        a_scales=a_sc if use_mxfp8 else a_scales,
+                    )
+                    if target_out is not None:
+                        target_out.copy_(out)
+                        out = target_out
             else:
                 H = self.moe_chunk_tokens
-                out = torch.empty_like(source)
-                for p in range(self.moe_split):
-                    p0, p1 = p * H, (p + 1) * H
-                    ho = self.hot(source[p0:p1], local_ids[p0:p1], local_weights[p0:p1])
-                    out[p0:p1].copy_(ho)
-                    del ho
+                use_chunks = out_chunks is not None and len(out_chunks) == self.moe_split
+                out = None if use_chunks else (out_buf if out_buf is not None else torch.empty_like(source))
+                if direct_ok and shared_scratch is not None:
+                    from b12x.moe.fused_moe import prepared_moe_mxfp8_out, prepared_moe_out
+
+                    hot_storage = [
+                        torch.empty_strided(s, st, dtype=dt, device=source.device)
+                        for s, st, dt in self.hot.scale_layouts
+                    ]
+                    hot_a4 = self.hot.precision.get("a4_prefill")
+                    for p in range(self.moe_split):
+                        p0, p1 = p * H, (p + 1) * H
+                        dst_p = out_chunks[p] if use_chunks else out[p0:p1]
+                        if use_mxfp8:
+                            prepared_moe_mxfp8_out(
+                                a_fp8[p0:p1], a_sc[p0:p1], local_weights[p0:p1], local_ids[p0:p1], dst_p,
+                                shared_scratch[: self.hot.workspace_nbytes],
+                                self.hot.scale_inputs, hot_storage, self.hot.plan.handle,
+                                True, None, None, None, None, None, False, hot_a4,
+                            )
+                        else:
+                            prepared_moe_out(
+                                source[p0:p1], local_weights[p0:p1], local_ids[p0:p1], dst_p,
+                                shared_scratch[: self.hot.workspace_nbytes],
+                                self.hot.scale_inputs, hot_storage, self.hot.plan.handle,
+                                True, None, None, None, None, None, False, hot_a4,
+                            )
+                    del hot_storage
+                else:
+                    for p in range(self.moe_split):
+                        p0, p1 = p * H, (p + 1) * H
+                        ho = self.hot(
+                            a_fp8[p0:p1] if use_mxfp8 else source[p0:p1],
+                            local_ids[p0:p1],
+                            local_weights[p0:p1],
+                            a_scales=a_sc[p0:p1] if use_mxfp8 else None,
+                        )
+                        dst_p = out_chunks[p] if use_chunks else out[p0:p1]
+                        dst_p.copy_(ho)
+                        del ho
+            del local_ids, local_weights
             stage_ids = torch.empty_like(ids_i32)
             stage_weights = torch.empty_like(w_f32)
+            owned_tmp = False
+            if direct_ok and shared_scratch is not None:
+                if stage_tmp_buf is not None and stage_tmp_buf.shape == (self.moe_chunk_tokens, source.shape[1]):
+                    stage_out_tmp = stage_tmp_buf
+                else:
+                    stage_out_tmp = torch.empty(
+                        (self.moe_chunk_tokens, source.shape[1]), dtype=source.dtype, device=source.device
+                    )
+                    owned_tmp = True
+            else:
+                stage_out_tmp = None
+            use_chunks = self.moe_split > 1 and out_chunks is not None and len(out_chunks) == self.moe_split
             for t in range(num_tiles):
                 buf_id = t & 1
                 torch.ops.xflare.hybrid_stage_wait(self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS)
                 if t + 1 < num_tiles:
-                    nxt = self.tile_eids[t + 2] if t + 2 < num_tiles else self.tile_eids[t + 1]
+                    if t + 2 < num_tiles:
+                        nxt, hn = self.tile_eids[t + 2], 1
+                    elif self.next_layer_tile0 is not None:
+                        nxt, hn = self.next_layer_tile0, self.next_layer_flag
+                    else:
+                        nxt, hn = self.tile_eids[t + 1], 0
                     torch.ops.xflare.hybrid_stage_dma_request(
                         self.mailbox_view, self.dev_seq_state,
                         self.tile_eids[t + 1], nxt,
                         s0_w1, s0_s1, s0_w2, s0_s2, s1_w1, s1_s1, s1_w2, s1_s2,
-                        1 if t + 2 < num_tiles else 0, self.layer, (t + 1) & 1,
+                        hn, self.layer, (t + 1) & 1,
                     )
                 torch.ops.xflare.hybrid_stage_remap(ids_i32, w_f32, self.tile_maps[t], stage_ids, stage_weights)
-                if self.moe_split == 1:
+                if direct_ok and shared_scratch is not None and stage_out_tmp is not None:
+                    from b12x.moe.fused_moe import prepared_moe_mxfp8_out, prepared_moe_out
+
+                    H = self.moe_chunk_tokens
+                    sm = self.stage_moe_pair[buf_id]
+                    st_storage = [
+                        torch.empty_strided(s, st, dtype=dt, device=source.device)
+                        for s, st, dt in sm.scale_layouts
+                    ]
+                    sm_a4 = sm.precision.get("a4_prefill")
+                    sm_ws = shared_scratch[: sm.workspace_nbytes]
+                    if self.moe_split == 1:
+                        if use_mxfp8:
+                            prepared_moe_mxfp8_out(
+                                a_fp8, a_sc, stage_weights, stage_ids, stage_out_tmp,
+                                sm_ws, sm.scale_inputs, st_storage, sm.plan.handle,
+                                True, None, None, None, None, None, False, sm_a4,
+                            )
+                        else:
+                            prepared_moe_out(
+                                source, stage_weights, stage_ids, stage_out_tmp,
+                                sm_ws, sm.scale_inputs, st_storage, sm.plan.handle,
+                                True, None, None, None, None, None, False, sm_a4,
+                            )
+                        out.add_(stage_out_tmp)
+                    else:
+                        for p in range(self.moe_split):
+                            p0, p1 = p * H, (p + 1) * H
+                            if use_mxfp8:
+                                prepared_moe_mxfp8_out(
+                                    a_fp8[p0:p1], a_sc[p0:p1], stage_weights[p0:p1], stage_ids[p0:p1], stage_out_tmp,
+                                    sm_ws, sm.scale_inputs, st_storage, sm.plan.handle,
+                                    True, None, None, None, None, None, False, sm_a4,
+                                )
+                            else:
+                                prepared_moe_out(
+                                    source[p0:p1], stage_weights[p0:p1], stage_ids[p0:p1], stage_out_tmp,
+                                    sm_ws, sm.scale_inputs, st_storage, sm.plan.handle,
+                                    True, None, None, None, None, None, False, sm_a4,
+                                )
+                            if use_chunks:
+                                out_chunks[p].add_(stage_out_tmp)
+                            else:
+                                out[p0:p1].add_(stage_out_tmp)
+                    del st_storage
+                elif self.moe_split == 1:
                     stage_out = self.stage_moe_pair[buf_id](
-                        source, stage_ids, stage_weights,
-                        prequant_a_values=prequant_a_values, prequant_a_scales=prequant_a_scales, a_scales=a_scales,
+                        a_fp8 if use_mxfp8 else source, stage_ids, stage_weights,
+                        prequant_a_values=prequant_a_values, prequant_a_scales=prequant_a_scales,
+                        a_scales=a_sc if use_mxfp8 else a_scales,
                     )
                     out.add_(stage_out)
                     del stage_out
@@ -573,10 +810,24 @@ class PreparedHybridRoutedExperts:
                     H = self.moe_chunk_tokens
                     for p in range(self.moe_split):
                         p0, p1 = p * H, (p + 1) * H
-                        so = self.stage_moe_pair[buf_id](source[p0:p1], stage_ids[p0:p1], stage_weights[p0:p1])
-                        out[p0:p1].add_(so)
+                        so = self.stage_moe_pair[buf_id](
+                            a_fp8[p0:p1] if use_mxfp8 else source[p0:p1],
+                            stage_ids[p0:p1],
+                            stage_weights[p0:p1],
+                            a_scales=a_sc[p0:p1] if use_mxfp8 else None,
+                        )
+                        if use_chunks:
+                            out_chunks[p].add_(so)
+                        else:
+                            out[p0:p1].add_(so)
                         del so
-            return out
+            if use_mxfp8:
+                del a_fp8, a_sc
+            if owned_scratch:
+                del shared_scratch
+            if owned_tmp:
+                del stage_out_tmp
+            return out_chunks[0] if use_chunks else out
 
         # Phase 3 legacy fallback: SM copy kernel from Mapped-Host staging slab
         if self.stage_moe is not None and self.stage_tensors is not None and self.stage_slab_view is not None:

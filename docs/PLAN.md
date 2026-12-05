@@ -1,4 +1,4 @@
-# XFlare 分阶段计划执行与最终验收总表（v1.0 · 生产交付版）
+# XFlare 分阶段计划执行与最终验收总表（v2.2 · 生产交付版）
 
 > 目标机型：单卡 Blackwell 推理主机（1× RTX PRO 5000 72 GB SM120 + 2× `AMD Eng Sample 100-000000897-03` 64C/128T Zen 4 NPS4 377 GiB DDR5-4800 + 4× Samsung 9100 PRO + 2× Optane P5800X + 1× 990 PRO）  
 > 首发模型：`DeepSeek-V4.1-Flash-1017`（官方版 + 无限制版，共享同一份 `268.95 GiB` 四盘条带化 `XFW1` 路由专家池；KV 唯一锁定 HyperFlare 原生 `890 B/tok`）  
@@ -54,3 +54,30 @@
 | `phase3-ds41-s50-pre16k` | Phase 3 静态热槽基线 | `S=50` / `13.32M` KV | 预填峰值 `2,573 tok/s` · `SIGKILL` `3.293 s` · 492K NIAH PASS |
 | `phase3-ds41-uncensored-s50-pre16k` | Phase 3 无限制版静态基线 | `S=50` / `13.32M` KV | 64K 预填 `2,415 tok/s` · NIAH PASS |
 | `phase2b-ds41-s67-fp4` | Phase 2.5 静态低延迟基线 | `S=67` / `4.53M` KV | 孤立单步 **`24.45 ms`** · `c=1` R0 `134.9 tok/s` |
+
+---
+
+## 四、Phase 6（v2.2 深度提速、精度闭环与硬件极限压榨：P6.0 → P6.5 验收总表）
+
+> 本阶段严格遵循第三、四次独立审计的全部门禁要求：三语料 `53,235` token NLL/PPL 精度门禁（`ΔNLL ≤ 0.005`）、4× Samsung 9100 PRO 严格 `49%` 均衡、`HugePages_Total == 0`、双盘傲腾 Engram 原位直挂、二级 Host-RAM KV 防退化，所有优化项均以正交 A/B 实测数据定去留。
+
+| 编号 | 阶段与任务名称 | 实机交付、关键架构决策与实测指标 | 验收证据存档 | 状态 |
+|---|---|---|---|---|
+| **P6.0** | **精准清理 + 三语料高精度基线 + 全口径补测** | 安全退役 5 个过时旧 Core（释放 `103.4 GiB`）；建立三语料（`docs / agent / zh`，`53,235` tokens）高精度基线：**`bf16` MLA `NLL = 1.19944`（PPL `3.3182`，优于 XTier 官方 `1.19957`）**；补测 `p36` 5×1024 Decode CI（`c=1 97.46` / `c=4 178.70`）与 `interleave_probe`（64K `13.45s`，228K `32.77s`）及 XTier 稳态 `agent_bench`（`128K 7,423` / `256K 8,598 tok/s`，缓存 TTFT 中位 `1.80s`） | `bench/results/ppl/xflare-p60-ref-s56-bf16.json`, `p60-p36-decode-ci-20261205.json`, `p60-xtier-steady-agent-20261205.json` | ✅ **已完成** |
+| **P6.1a** | **双傲腾 Engram 原位直挂 + Host-RAM 二级 KV + NUMA-0 根因修复** | 编写 `scripts/bind-engram-optane.sh` 将两份 `98.3 GB` Engram 分别只读绑定至 `p5800x1 / p5800x2`，永久释放 `/data/fast/nvme1` **`183.17 GiB`**；接入 Helios 原生 `PrefixCacheOffload` 并定位根治 `cuMemCreate(HOST_NUMA=0)` 导致的 Node-0 `48 GiB` 内存耗尽与 `kswapd0` 抖动（`SYS_set_mempolicy(MPOL_INTERLEAVE, 0xFE)` + 标定 `--host-kv-gib 8.0`，留 `4.64 GiB` Node-0 余量，`max_cpu` 降 `25×`：`66.1 ms → 2.6 ms`）；11 会话 `4.65M` tok 实测 **`11/11` Host KV 命中（>95%），回访 TTFT `0.457 s`（较冷预填快 `131×`）** | `bench/results/p61a-core-a-s60-multisession-kv-20261205.json`, `scripts/bind-engram-optane.sh` | ✅ **已完成** |
+| **P6.1b** | **FP8 MLA `auto` 三语料高精度门禁验收** | 导出含 `prompt_logprobs` 的 `auto` 参考核并跑完全量 `53,235` tokens：**`NLL = 1.19982`（PPL `3.3195`）** vs `bf16` `1.19944`，**`ΔNLL = +0.000381`（比 `0.005` 门禁严格 13×）**，`kl_mean = 0.00901`，`top1_changed = 4.62%`；正式决议全线 v2 Core 采用 `--mla-compute-mode auto` | `bench/results/ppl/xflare-p61b-ref-s56-auto.json` | ✅ **已完成** |
+| **P6.2** | **`XFW2` 原位布局 Go/No-Go 科学微基准** | 编译实测 `bench_p62_xfw2.rs`：门禁 1 数值 `0.000e0`（PASS）、门禁 3 直连 DMA `56.91 GB/s`（PASS），但**门禁 2（8-NUMA Decode 带宽）FAIL**：`XFW2` 仅 **`25.1 GB/s`** vs `XFW1` **`491.7 GB/s`**（`b12x` 4K/16K 步长破坏 Zen 4 预取并诱发 L1D 组冲突）。**科学决策：保留 `XFW1`（4×9100 PRO 零增盘、严格 `49%` 均衡），以 P6.3 跨层预读消灭 Tile-0 暴露开销** | `crates/xflare-cpu/src/bin/bench_p62_xfw2.rs` | ✅ **已完成（科学 No-Go）** |
+| **P6.3** | **单次预量化 MXFP8（`22×→1×`）+ 跨层 `99.9%` 预读 + `Core-A v2` / `Core-B 128K`** | 手写 SM120 融合核 `hybrid_quantize_bf16_to_mxfp8`（`0 / 20,971,520` 比特差异、`64K` `0.893 ms / 1,139 GB/s`，零额外显存别名）+ 跨层 `L+1/L0` 预读（DMA 命中 **`99.9%`**）：**`Core-A v2 (S=60, 64K LM)`** `agent_bench 256k` **`8,172.2 tok/s`**、3/3 NIAH PASS、`3.16M` 显存 KV、`interleave 64K` `10.90s`；**`Core-B (S=52, 128K LM)`** `480K` 跃升至 **`8,278.4 tok/s`（`62.58 s`，省 `7.36 s`）**、4/4 NIAH PASS、`2.65M` 显存 KV、`71,396` 次换槽 `0` 中断 | `p63-core-a-v2-{prefill-niah,agent,decode-ci,interleave-64k}-20261205.json`, `p63-core-b-128k-*-20261205.json` | ✅ **已完成** |
+| **P6.4** | **纯 Rust `xflare-cpu` 热路径优化 + 运行参数正交 A/B** | 6 组正交运行参数 A/B 证明：`--prestash-k 6` 为 `c=1` 提速 **`+6.0%`**、`--dyn-swaps 6` 双优（`c=4 182.0`）、限制 `--mtp-draft-tokens 4/5` 会导致 `c=4` 掉速 `18–22 tok/s`（保留默认 `7`）；落地 4 项纯 Rust CPU 优化（`M=1 R=4` Gate/Up、`M=5 R=2`、权重均衡 32 行静态切分消 `mid_bf16` 伪共享与尾核拖慢、O(R) 零排序分组、后置遥测；单测 `rel_l2 = 3.6e-6` PASS）：`avg_cpu` 降 **`-16.8%`（`526 → 438 µs`）**、`p50` 降 **`-32.1%`（`365 → 248 µs`）**、`prep` 降 `3.75×`（`1.5 → 0.4 µs`）；**5×1024 Decode CI 实测 `c=4` 均 `183.94 tok/s`（R0 `191.83` / R4 `190.34`，超越 XTier `159.8` `+15.1%`），`c=1` 均 `96.90 tok/s`，GPU 命中率 `70.6%`（`23,676` 次换槽 `0` 中断）** | `p64-core-a-v2-opt-decode-ci-20261205.json`, `p64_ab/*.json` | ✅ **已完成** |
+| **P6.5** | **无限制版 v2 Core + WebUI `:8090`/`:8000` 全链路联调 + 文档与仓库同步** | 导出并验收无限制版 v2 Core（`v2-core-a-uncensored-s60-lm64k-auto-p63`，`3.17M` 显存 KV + `8G` Host KV、64K NIAH PASS、缓存 TTFT `0.435s`、`c=4 183.48 tok/s` 峰 `186.05`、GPU 命中 `70.1%`、`p50` CPU `224.9 µs`、DMA 预读 `99.8%`）；更新 `run-xflare-ds41.sh` 与 WebUI 双卡配置（默认 `Core-A v2`、`hostkv=8`、`dynswaps=6`、`prestash=6`）；`:8090` 启动官方（`45.64s`）+ 热切无限制（`52.16s`）+ `:8000` Usage Proxy 双路实机 `PASS`；`/xtier-stop` `6.44s` 全清零（`GPU=2 MiB`、`HugePages=0`、`MemAvailable=369.37 GiB`、4×9100 PRO 严格 `49%`、`xtier` 零改动） | `p65-uncensored-v2-*-20261205.json`, `p65-webui-proxy-e2e-20261205.json` | ✅ **已完成** |
+
+---
+
+## 五、v2.2 现役生产 Core 清单（`/data/fast/nvme1/xflare-env/cores/`）
+
+| Core 目录 | WebUI 选项键 | 定位与规格 | 核心实测 |
+|---|---|---|---|
+| **`v2-core-a-s60-lm64k-auto-p63`** | `v2-core-a-s60-lm64k-auto-p63`（**官方默认旗舰**） | `S=60` · 64K LM · 单次 MXFP8 · FP8 MLA (`ΔNLL 0.00038`) · **`3.16M` 显存 + `8G` Host KV** | **5×1024 `c=4 183.94`（峰 `191.83`）** · `c=1 96.90`（代码 `97–135.7`）· GPU 命中 **`70.6%`**（`0` 中断）· `agent_bench 256k` **`8,172 tok/s`** · 3/3 NIAH PASS |
+| **`v2-core-b-s52-lm128k-auto-p63`** | `v2-core-b-s52-lm128k-auto-p63`（官方超长预填） | `S=52` · **128K LM** · 单次 MXFP8 · FP8 MLA · **`2.65M` 显存 + `8G` Host KV** | **`480K` 冷预填 `8,278 tok/s`（`62.6s`）** · **4/4 NIAH PASS** · `71,396` 次换槽 `0` 中断 |
+| **`phase36-ds41-s56-lm64k-dyn`** | `phase36-s56-lm64k-dyn`（`bf16` MLA 回退） | `S=56` · 64K LM · 纯 `bf16` MLA (`NLL 1.19944`) · `3.50M` 显存 KV | `c=4 178.70` · `c=1 97.46` · 3/3 NIAH PASS |
+| **`v2-core-a-uncensored-s60-lm64k-auto-p63`** | `v2-core-a-uncensored-s60-lm64k-auto-p63`（**无限制默认**） | 与官方 `Core-A v2` 完全同构（共享 `268.95 GiB` 四盘 `XFW1` 与双傲腾 Engram） | `3.17M` 显存 + `8G` Host KV · **`c=4 183.48`（峰 `186.05`）** · GPU 命中 `70.1%` · `p50` CPU `224.9 µs` · 64K NIAH PASS（缓存 TTFT `0.435s`） |

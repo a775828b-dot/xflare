@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 import torch
 from ignition.cli.config import Configuration
 from ignition.development import publisher as dev_publisher
-from ignition.parameters import SpeculationParameters
+from ignition.parameters import PromptLogprobsParameters, SpeculationParameters
 from ignition.preparation.core_snapshot import export_options
 from ignition.preparation.core_storage import CoreStorage
 from ignition.preparation.model_core import export_core
@@ -62,6 +62,10 @@ def main() -> int:
     ap.add_argument("--layer-major-prefill", action="store_true", help="Enable Phase 3.6 Option C Layer-Major superblock prefill for T>16384 (24K..64K)")
     ap.add_argument("--mtp-only", action="store_true", help="Skip duplicate -no-mtp graphs (saves ~1.5 GiB CUDA Graph driver VRAM + 2x faster capture)")
     ap.add_argument("--dynamic-hot-swap", action="store_true", help="Enable Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swapping")
+    ap.add_argument("--prompt-logprobs", action="store_true", help="Capture scored_prefill graphs for exact prompt token NLL/PPL & top-k logprobs evaluation")
+    ap.add_argument("--snapshot-budget-mib", type=int, default=4096, help="Continuation snapshot pool budget in MiB (default 4096; v2.2 Core-A uses 256)")
+    ap.add_argument("--reserve-mib", type=int, default=1024, help="Exported server reserve_bytes in MiB (default 1024; v2.2 Core-A uses 512)")
+    ap.add_argument("--staging-dir", default="/data/fast/nvme1/xflare-env/export-staging", help="Temporary export staging directory (may reside on Optane P5800X)")
     ap.add_argument("--skip-export", action="store_true", help="Only run prepare_rank_tp1 + memory_report")
     args = ap.parse_args()
 
@@ -75,7 +79,7 @@ def main() -> int:
     env_root = Path("/data/fast/nvme1/xflare-env")
     kernel_cache = env_root / "kernel-cache"
     core_cache = env_root / "core-cache"
-    staging_dir = env_root / "export-staging"
+    staging_dir = Path(args.staging_dir)
     for d in (kernel_cache, core_cache, staging_dir):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -103,7 +107,7 @@ def main() -> int:
         prefill_chunk=prefill_chunk,
         speculation=spec,
         vision=None,
-        prompt_logprobs=None,
+        prompt_logprobs=PromptLogprobsParameters(enabled=True) if args.prompt_logprobs else None,
         compile_workers=16,
         autotune_effort=args.autotune_effort,
         draft_quantization=draft_q,
@@ -126,6 +130,7 @@ def main() -> int:
         stage_dma=not args.no_stage_dma,
         layer_major_prefill=args.layer_major_prefill,
         dynamic_hot_swap=args.dynamic_hot_swap,
+        snapshot_budget_bytes=args.snapshot_budget_mib << 20,
         headroom_bytes=args.headroom_mib << 20,
         include_vision=False,
     )
@@ -174,7 +179,7 @@ def main() -> int:
         options = {
             "model_id": Path(args.model).name,
             "served_names": ["DeepSeek-V4.1-Flash-1017"],
-            "reserve_bytes": 1 << 30,
+            "reserve_bytes": args.reserve_mib << 20,
             "queue_capacity": 4 * max_active,
             "frontend_workers": max_active,
             "max_body_bytes": 64 << 20,

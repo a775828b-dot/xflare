@@ -7,11 +7,13 @@
 #   XFLARE_CORE              Path to exported SM120 TP1 Ignition Core directory
 #   XFLARE_POOL              Path to 4x9100 PRO striped XFW1 pool manifest.json
 #   XFLARE_SEED_PROFILE      Path to 40-layer hot/cold-tail profile JSON
-#   XFLARE_HOT_SLOTS         GPU-resident hot slots/layer in the Core (default 67)
+#   XFLARE_HOT_SLOTS         GPU-resident hot slots/layer in the Core (default 60)
 #   XFLARE_LANES_PER_NODE    CPU worker threads per NUMA node (default 8 = 64 physical cores)
 #   XFLARE_PRESTASH_K        L3 attention-window pre-stash experts/layer (default 6)
-#   XFLARE_DYN_SWAPS         Phase 3.5 zero-sync inter-step async DMA hot-slot swaps/step (default 4)
+#   XFLARE_DYN_SWAPS         Phase 3.5 zero-sync inter-step async DMA hot-slot swaps/step (default 6)
 #   XFLARE_ENGRAM_CACHE_GIB  Host RAM Engram embedding cache in GiB (default 4)
+#   XFLARE_ENGRAM_WORKERS    Parallel Optane/NVMe Engram reader workers (default 0 = Helios auto)
+#   XFLARE_HOST_KV_GIB       Helios native DDR5 Host-RAM secondary KV offload pool in GiB (default 8 = ~9M tok, NUMA-0 safe)
 #   XFLARE_ENV_ROOT          Toolchain/runtime root on nvme1 (default /data/fast/nvme1/xflare-env)
 
 set -euo pipefail
@@ -19,28 +21,21 @@ set -euo pipefail
 ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
 PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1017}"
-CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/phase36-ds41-s56-lm64k-dyn}"
+CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v2-core-a-s60-lm64k-auto-p63}"
 POOL="${XFLARE_POOL:-/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1017/manifest.json}"
 SEED="${XFLARE_SEED_PROFILE:-${ENV_ROOT}/xflare-seed-40l.json}"
-HOT_SLOTS="${XFLARE_HOT_SLOTS:-56}"
+HOT_SLOTS="${XFLARE_HOT_SLOTS:-60}"
 LANES="${XFLARE_LANES_PER_NODE:-8}"
 PRESTASH_K="${XFLARE_PRESTASH_K:-6}"
-DYN_SWAPS="${XFLARE_DYN_SWAPS:-4}"
+DYN_SWAPS="${XFLARE_DYN_SWAPS:-6}"
 ENGRAM_GIB="${XFLARE_ENGRAM_CACHE_GIB:-4}"
+ENGRAM_WORKERS="${XFLARE_ENGRAM_WORKERS:-0}"
+HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-8}"
 
 # Fallback cleanly if default Core is not present
-if [[ ! -d "${CORE}" && -d "${ENV_ROOT}/cores/phase35-ds41-s50-pre16k-dyn" ]]; then
-  CORE="${ENV_ROOT}/cores/phase35-ds41-s50-pre16k-dyn"
-  HOT_SLOTS=50
-elif [[ ! -d "${CORE}" && -d "${ENV_ROOT}/cores/phase3-ds41-s50-pre16k" ]]; then
-  CORE="${ENV_ROOT}/cores/phase3-ds41-s50-pre16k"
-  HOT_SLOTS=50
-elif [[ ! -d "${CORE}" && -d "${ENV_ROOT}/cores/phase35-ds41-s67-dyn" ]]; then
-  CORE="${ENV_ROOT}/cores/phase35-ds41-s67-dyn"
-  HOT_SLOTS=67
-elif [[ ! -d "${CORE}" && -d "${ENV_ROOT}/cores/phase2b-ds41-s67-fp4" ]]; then
-  CORE="${ENV_ROOT}/cores/phase2b-ds41-s67-fp4"
-  HOT_SLOTS=67
+if [[ ! -d "${CORE}" && -d "${ENV_ROOT}/cores/phase36-ds41-s56-lm64k-dyn" ]]; then
+  CORE="${ENV_ROOT}/cores/phase36-ds41-s56-lm64k-dyn"
+  HOT_SLOTS=56
 fi
 
 BIN="${ENV_ROOT}/target/release/xflare-serve"
@@ -76,12 +71,23 @@ if sudo -n true 2>/dev/null; then
   sudo -n sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null || true
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -x "${SCRIPT_DIR}/bind-engram-optane.sh" ]]; then
+  "${SCRIPT_DIR}/bind-engram-optane.sh" --ensure "${CORE}" || true
+fi
+
 EXTRA_ARGS=()
 if [[ -f "${SEED}" ]]; then
   EXTRA_ARGS+=(--seed-profile "${SEED}")
 fi
+if [[ "${HOST_KV_GIB}" != "0" ]]; then
+  EXTRA_ARGS+=(--host-kv-gib "${HOST_KV_GIB}")
+fi
+if [[ "${ENGRAM_WORKERS}" != "0" ]]; then
+  EXTRA_ARGS+=(--engram-workers "${ENGRAM_WORKERS}")
+fi
 
-echo "[xflare] Starting pure-Rust xflare-serve on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}/node, prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}, engram=${ENGRAM_GIB} GiB)"
+echo "[xflare] Starting pure-Rust xflare-serve on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}/node, prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}, engram=${ENGRAM_GIB} GiB/${ENGRAM_WORKERS}w, host_kv=${HOST_KV_GIB} GiB)"
 exec "${BIN}" \
   --core "${CORE}" \
   --pool "${POOL}" \

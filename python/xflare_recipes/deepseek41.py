@@ -489,6 +489,13 @@ class XFlareTP1Config(BasePreparationConfig):
 
     @property
     def prefill_capacities(self) -> tuple[int, ...]:
+        if self.layer_major_prefill and self.prefill_chunk_size > 65536:
+            # Keep 64K graph ladder compact + add 96K & 128K superblocks (only +4 graphs -> ~800 MiB saved!)
+            base = prefill_capacities(65536)
+            extra = tuple(c for c in (98304, 131072) if c <= self.prefill_chunk_size)
+            if self.prefill_chunk_size not in extra:
+                extra = (*extra, self.prefill_chunk_size)
+            return (*base, *extra)
         return prefill_capacities(self.prefill_chunk_size)
 
     @property
@@ -905,6 +912,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                                 lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
                                 vision=vision_state,
                                 sub_chunk=SUB_CHUNK_TOKENS,
+                                max_capacity=max(config.prefill_capacities),
                             )
                         else:
                             storage = prefill_storage if mode == "prefill" else decoder_storage
@@ -954,7 +962,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                             session=session,
                             name=name + ".generation",
                             workspace=arena,
-                            context_factory=_CONTEXT,
+                            context_factory=PreparedContext if graph_kind == "scored_prefill" else _CONTEXT,
                             sample=sample,
                         )
                         fields = (
@@ -1036,6 +1044,12 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
         if speculation is not None:
             speculation.release_examples()
+        hybrid_rt.release_examples()
+        freed_lm_disp = 0
+        for _t in examples.pop("_lm_disposable_storages", ()):
+            if _t.is_cuda and _t.untyped_storage().nbytes() > 0:
+                freed_lm_disp += _t.untyped_storage().nbytes()
+                _t.untyped_storage().resize_(0)
         metadata.clear()
         scratch.clear()
         examples.clear()
@@ -1043,6 +1057,12 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
         arena.release_preparation()
         release_unused()
+        torch.cuda.empty_cache()
+        if progress is not None and freed_lm_disp:
+            progress(
+                f"Released {freed_lm_disp / (1 << 20):.1f} MiB LM example storages "
+                f"(PyTorch alloc={torch.cuda.memory_allocated(device) / (1 << 30):.2f} GiB)"
+            )
         graphs, compiled = capture_forwards(
             forwards,
             signatures,
