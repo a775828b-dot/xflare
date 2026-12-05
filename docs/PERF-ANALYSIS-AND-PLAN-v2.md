@@ -18,7 +18,7 @@
 
 ## 一、真实磁盘账本（按 inode Venn 共享集合实测，严格保持 4×9100 PRO 均衡）
 
-在 `.23` 上逐 inode 核验 `/data/fast/nvme1/xflare-env/cores/*` 共享关系与全部 NVMe 挂载点：
+在测试主机上逐 inode 核验 `/data/fast/nvme1/xflare-env/cores/*` 共享关系与全部 NVMe 挂载点：
 
 ### 1. `/data/fast/nvme1`（990 PRO）现有 `391.46 GiB` Core 精确去重账本
 - **全 7 Core 共享底座**：`199.03 GiB`（`engram-0/1-weights` `2×91.6 GiB` + `engram-scales` `5.8 GiB` + `misc` `10.2 GiB`）——留在 `/data/fast/nvme1/xflare-env/core-cache` 可被所有 v2.1 新 Core 通过硬链接 **0 额外空间复用**（无需重复拷贝 `199 GiB`！）。
