@@ -435,4 +435,24 @@ def ensure_custom_ops_registered() -> None:
     ) -> None:
         return None
 
+    @torch.library.custom_op(
+        "xflare::hybrid_quantize_bf16_to_mxfp8",
+        mutates_args=("out_fp8", "out_scales"),
+    )
+    def _hybrid_quantize_bf16_to_mxfp8(
+        x_bf16: torch.Tensor,
+        out_fp8: torch.Tensor,
+        out_scales: torch.Tensor,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_quantize_bf16_to_mxfp8(x_bf16.contiguous(), out_fp8, out_scales)
+
+    @_hybrid_quantize_bf16_to_mxfp8.register_fake
+    def _hybrid_quantize_bf16_to_mxfp8_fake(
+        x_bf16: torch.Tensor,
+        out_fp8: torch.Tensor,
+        out_scales: torch.Tensor,
+    ) -> None:
+        return None
+
     _OPS_REGISTERED = True

@@ -97,6 +97,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut inspect_only = false;
     let mut console_telemetry = false;
     let mut engram_cache_gib: f64 = 4.0;
+    let mut engram_workers: Option<usize> = None;
+    let mut host_kv_gib: f64 = 0.0;
+    let mut mtp_draft_tokens: Option<usize> = None;
     let mut scheduler_policy: Option<String> = None;
     let mut spec_fixed_width: Option<usize> = None;
     let mut adaptive_alpha: Option<f64> = None;
@@ -117,6 +120,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--seed-profile" => { i += 1; seed_profile = Some(PathBuf::from(&args[i])); }
             "--dump-profile" => { i += 1; dump_profile = Some(PathBuf::from(&args[i])); }
             "--engram-cache-gib" => { i += 1; engram_cache_gib = args[i].parse()?; }
+            "--engram-workers" => { i += 1; engram_workers = Some(args[i].parse()?); }
+            "--host-kv-gib" => { i += 1; host_kv_gib = args[i].parse()?; }
+            "--mtp-draft-tokens" => { i += 1; mtp_draft_tokens = Some(args[i].parse()?); }
             "--scheduler-policy" => { i += 1; scheduler_policy = Some(args[i].clone()); }
             "--spec-fixed-width" => { i += 1; spec_fixed_width = Some(args[i].parse()?); }
             "--adaptive-alpha" => { i += 1; adaptive_alpha = Some(args[i].parse()?); }
@@ -218,13 +224,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut load_options = LoadOptions::default();
     load_options.embedding_table_cache_bytes = Some((engram_cache_gib * (1u64 << 30) as f64) as u64);
+    if let Some(w) = engram_workers {
+        load_options.embedding_table_workers = Some(w);
+    }
+    if host_kv_gib > 0.0 {
+        let bytes = (host_kv_gib * (1u64 << 30) as f64) as u64;
+        load_options.prefix_cache.memory_bytes = Some(bytes);
+        eprintln!(
+            "[xflare-serve] Enabled Helios native Host-RAM KV Offload: {:.2} GiB ({} B)",
+            host_kv_gib, bytes
+        );
+    }
+    if let Some(dt) = mtp_draft_tokens {
+        load_options.mtp_draft_tokens = Some(dt);
+    }
 
     if console_telemetry {
         eprintln!("[{}] [xtier] xflare-0.2.0: hooks installed", local_timestamp());
         eprintln!("[{}] Load weight begin (GPU Core + 4x9100 PRO XFW1 pool)", local_timestamp());
     }
+    // Interleave Helios host allocations (Engram scales/row-cache + Host-RAM KV Offload) across
+    // NUMA Nodes 1..7 (`0xFE`, or all nodes if < 2) so Node 0 never suffers pinned-memory exhaustion
+    // / `kswapd0` preemption alongside its 33.75 GiB XFW1 shard + OS page cache + PCIe mailbox!
+    let numa_nodes = std::fs::read_dir("/sys/devices/system/node")
+        .ok()
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|s| s.starts_with("node") && s[4..].chars().all(|c| c.is_ascii_digit()))
+                })
+                .count()
+        })
+        .unwrap_or(1);
+    const MPOL_DEFAULT: libc::c_int = 0;
+    const MPOL_INTERLEAVE: libc::c_int = 3;
+    const SYS_SET_MEMPOLICY: libc::c_long = 238;
+    if numa_nodes >= 2 {
+        let mask: u64 = ((1u64 << numa_nodes.min(64)) - 1) & !1u64; // Nodes 1..N-1 (protect Node 0!)
+        let rc = unsafe {
+            libc::syscall(
+                SYS_SET_MEMPOLICY,
+                MPOL_INTERLEAVE,
+                &mask as *const u64,
+                64usize,
+            )
+        };
+        if rc == 0 {
+            eprintln!(
+                "[xflare-serve] Set Helios host-alloc NUMA policy: MPOL_INTERLEAVE mask=0x{:x} ({} nodes, protecting Node 0)",
+                mask,
+                numa_nodes - 1
+            );
+        }
+    }
     let progress = StartupProgress::stderr();
     let owner = unsafe { NativeModel::load(authorized, &[0], &load_options, &progress)? };
+    if numa_nodes >= 2 {
+        unsafe {
+            let _ = libc::syscall(SYS_SET_MEMPOLICY, MPOL_DEFAULT, std::ptr::null::<u64>(), 0usize);
+        }
+    }
     if console_telemetry {
         eprintln!("[{}] Load weight begin (DSpark draft + CUDA graphs ready)", local_timestamp());
         eprintln!("[{}] KV Cache is allocated (890 B/tok native compressed KV)", local_timestamp());

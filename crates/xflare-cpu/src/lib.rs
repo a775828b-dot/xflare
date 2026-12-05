@@ -537,8 +537,13 @@ struct SharedExec {
     stage_layout: stage::StageSlabLayout,
     single_layout: stage::StageSlabLayout,
 
-    // Input activations (unpacked BF16 [MAX_TOKENS, H]) and shared intermediate [MAX_ROUTES, I] BF16
+    // Input activations (internal BF16 scratch [MAX_TOKENS, H] OR zero-copy external pointer `x_bf16_ext`)
+    // and shared intermediate [MAX_ROUTES, I] BF16
     x_bf16: *mut u16,
+    x_bf16_ext: AtomicU64,
+    active_tok_mask: [AtomicU64; 4],
+    use_static_partition: AtomicBool,
+    phase_a_lane_q: [AtomicU32; 17],
     mid_bf16: *mut u16,
     // Output pointers (disjoint H/num_nodes slices per node!)
     out_f32: AtomicU64,
@@ -547,8 +552,9 @@ struct SharedExec {
     // Per-node dynamic work claimers for Phase A (Gate/Up) & Phase B (Down)
     node_phase_a_next: [AlignedAtomicI32; MAX_NODES],
     node_phase_a_done_lanes: [AlignedAtomicU32; MAX_NODES],
-    // Cross-NUMA Phase A completion flags (1 cache line per node)
+    // Cross-NUMA Phase A completion flags (1 cache line per node) + local CCD release flag (8x less XGMI traffic!)
     node_phase_a_seq: [AlignedAtomicU64; MAX_NODES],
+    node_phase_a_all_seq: [AlignedAtomicU64; MAX_NODES],
 
     node_phase_b_next: [AlignedAtomicI32; MAX_NODES],
     node_phase_b_done_lanes: [AlignedAtomicU32; MAX_NODES],
@@ -602,9 +608,11 @@ unsafe fn run_gate_up_tile<const M: usize>(
         let sel_tbl = _mm512_load_si512(VBMI_SELECT.0.as_ptr() as *const __m512i);
         let mask1e = _mm512_set1_epi8(0x1E);
 
+        let x_ext = exec.x_bf16_ext.load(Ordering::Relaxed) as *const u16;
+        let x_base = if x_ext.is_null() { exec.x_bf16 as *const u16 } else { x_ext };
         let mut xs: [*const u16; M] = [ptr::null(); M];
         for t in 0..M {
-            xs[t] = exec.x_bf16.add((grp.tokens[t] as usize) * h);
+            xs[t] = x_base.add((grp.tokens[t] as usize) * h);
         }
 
         let limit = match exec.geom.act {
@@ -613,7 +621,94 @@ unsafe fn run_gate_up_tile<const M: usize>(
         };
 
         let mut r = r0;
-        if M <= 4 {
+        if M == 1 {
+            let x0 = xs[0];
+            while r + 4 <= r1 {
+                let row0 = base_ptr.add(r * row_bytes);
+                let sg0 = row0;
+                let su0 = row0.add(n_blocks);
+                let w0 = row0.add(2 * n_blocks);
+
+                let row1 = row0.add(row_bytes);
+                let sg1 = row1;
+                let su1 = row1.add(n_blocks);
+                let w1 = row1.add(2 * n_blocks);
+
+                let row2 = row1.add(row_bytes);
+                let sg2 = row2;
+                let su2 = row2.add(n_blocks);
+                let w2 = row2.add(2 * n_blocks);
+
+                let row3 = row2.add(row_bytes);
+                let sg3 = row3;
+                let su3 = row3.add(n_blocks);
+                let w3 = row3.add(2 * n_blocks);
+
+                let mut ag0 = _mm512_setzero_ps();
+                let mut au0 = _mm512_setzero_ps();
+                let mut ag1 = _mm512_setzero_ps();
+                let mut au1 = _mm512_setzero_ps();
+                let mut ag2 = _mm512_setzero_ps();
+                let mut au2 = _mm512_setzero_ps();
+                let mut ag3 = _mm512_setzero_ps();
+                let mut au3 = _mm512_setzero_ps();
+
+                for b in 0..n_blocks {
+                    let c = b * 32;
+                    let xb = std::mem::transmute::<__m512i, __m512bh>(
+                        _mm512_loadu_si512(x0.add(c) as *const __m512i),
+                    );
+                    let wp0 = w0.add(c);
+                    let wg0 = unpack_mxfp4_32_vbmi(wp0, *sg0.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    let wu0 = unpack_mxfp4_32_vbmi(wp0.add(16), *su0.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    ag0 = _mm512_dpbf16_ps(ag0, wg0, xb);
+                    au0 = _mm512_dpbf16_ps(au0, wu0, xb);
+
+                    let wp1 = w1.add(c);
+                    let wg1 = unpack_mxfp4_32_vbmi(wp1, *sg1.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    let wu1 = unpack_mxfp4_32_vbmi(wp1.add(16), *su1.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    ag1 = _mm512_dpbf16_ps(ag1, wg1, xb);
+                    au1 = _mm512_dpbf16_ps(au1, wu1, xb);
+
+                    let wp2 = w2.add(c);
+                    let wg2 = unpack_mxfp4_32_vbmi(wp2, *sg2.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    let wu2 = unpack_mxfp4_32_vbmi(wp2.add(16), *su2.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    ag2 = _mm512_dpbf16_ps(ag2, wg2, xb);
+                    au2 = _mm512_dpbf16_ps(au2, wu2, xb);
+
+                    let wp3 = w3.add(c);
+                    let wg3 = unpack_mxfp4_32_vbmi(wp3, *sg3.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    let wu3 = unpack_mxfp4_32_vbmi(wp3.add(16), *su3.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                    ag3 = _mm512_dpbf16_ps(ag3, wg3, xb);
+                    au3 = _mm512_dpbf16_ps(au3, wu3, xb);
+                }
+
+                let mut g0 = _mm512_reduce_add_ps(ag0);
+                let mut u0 = _mm512_reduce_add_ps(au0);
+                let mut g1 = _mm512_reduce_add_ps(ag1);
+                let mut u1 = _mm512_reduce_add_ps(au1);
+                let mut g2 = _mm512_reduce_add_ps(ag2);
+                let mut u2 = _mm512_reduce_add_ps(au2);
+                let mut g3 = _mm512_reduce_add_ps(ag3);
+                let mut u3 = _mm512_reduce_add_ps(au3);
+                if limit > 0.0 {
+                    u0 = u0.clamp(-limit, limit);
+                    if g0 > limit { g0 = limit; }
+                    u1 = u1.clamp(-limit, limit);
+                    if g1 > limit { g1 = limit; }
+                    u2 = u2.clamp(-limit, limit);
+                    if g2 > limit { g2 = limit; }
+                    u3 = u3.clamp(-limit, limit);
+                    if g3 > limit { g3 = limit; }
+                }
+                let row_off = (grp.row_base as usize) * i_total + node * i_n + r;
+                *exec.mid_bf16.add(row_off) = f32_to_bf16(fast_silu(g0) * u0);
+                *exec.mid_bf16.add(row_off + 1) = f32_to_bf16(fast_silu(g1) * u1);
+                *exec.mid_bf16.add(row_off + 2) = f32_to_bf16(fast_silu(g2) * u2);
+                *exec.mid_bf16.add(row_off + 3) = f32_to_bf16(fast_silu(g3) * u3);
+                r += 4;
+            }
+        } else if M <= 5 {
             while r + 2 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let sg0 = row0;
@@ -1035,12 +1130,16 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
         let n_groups = exec.num_groups.load(Ordering::Relaxed) as usize;
         let use_nta_cfg = exec.use_nta_for_cold.load(Ordering::Relaxed);
         let lanes_usize = exec.lanes_per_node;
+        let static_part = exec.use_static_partition.load(Ordering::Relaxed);
 
-        // --- Phase A: Gate/Up + GatedAct (guided dynamic claim: long bursts -> fine 8-row tail) ---
+        // --- Phase A: Gate/Up + GatedAct ---
+        // For decode batches (`n_groups <= 24`), weight-balanced 32-row/4-row-aligned static
+        // partitioning eliminates ALL atomic CAS contention, cross-NUMA RFO resets, `mid_bf16`
+        // false sharing, and `M=4..6` vs `M=1` tail-lane stalls at the Phase A barrier!
         let total_gu_rows = n_groups * i_n;
-        while let Some((mut q, q_end)) =
-            claim_guided(&exec.node_phase_a_next[node].0, total_gu_rows, 8, 2, lanes_usize)
-        {
+        if static_part {
+            let mut q = exec.phase_a_lane_q[lane].load(Ordering::Relaxed) as usize;
+            let q_end = exec.phase_a_lane_q[lane + 1].load(Ordering::Relaxed) as usize;
             while q < q_end {
                 let g = q / i_n;
                 let r0 = q % i_n;
@@ -1052,33 +1151,75 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
                 }
                 q += r1 - r0;
             }
+        } else {
+            while let Some((mut q, q_end)) =
+                claim_guided(&exec.node_phase_a_next[node].0, total_gu_rows, 8, 2, lanes_usize)
+            {
+                while q < q_end {
+                    let g = q / i_n;
+                    let r0 = q % i_n;
+                    let r1 = (r0 + (q_end - q)).min(i_n);
+                    let grp = &exec.groups[g];
+                    let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
+                    unsafe {
+                        dispatch_gate_up(exec, node, grp, r0, r1, use_nta);
+                    }
+                    q += r1 - r0;
+                }
+            }
         }
 
-        // Local node Phase A completion + Cross-NUMA Phase A barrier!
+        // 2-level hierarchical Phase A barrier: ONLY the node leader (last local lane) polls the
+        // 7 remote NUMA nodes across XGMI, then releases sibling lanes via CCD-local L3! (8x less XGMI traffic!)
         if exec.node_phase_a_done_lanes[node].0.fetch_add(1, Ordering::AcqRel) + 1 == lanes {
             exec.node_phase_a_done_lanes[node].0.store(0, Ordering::Relaxed);
             exec.node_phase_a_seq[node].0.store(seq, Ordering::Release);
-        }
-        for other in 0..exec.num_nodes {
-            while exec.node_phase_a_seq[other].0.load(Ordering::Acquire) < seq {
+            for other in 0..exec.num_nodes {
+                if other != node {
+                    while exec.node_phase_a_seq[other].0.load(Ordering::Acquire) < seq {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+            exec.node_phase_a_all_seq[node].0.store(seq, Ordering::Release);
+        } else {
+            while exec.node_phase_a_all_seq[node].0.load(Ordering::Acquire) < seq {
                 std::hint::spin_loop();
             }
         }
 
-        // --- Phase B: Down projection (race-free, zero-RFO, guided dynamic contiguous row chunks!) ---
+        // --- Phase B: Down projection (race-free, zero-RFO, active-token-aware BF16 pack!) ---
         let h = exec.geom.hidden;
         let out_ptr = exec.out_f32.load(Ordering::Relaxed) as *mut f32;
         let out_bf16_ptr = exec.out_bf16.load(Ordering::Relaxed) as *mut u16;
         let n_tok = exec.num_tokens_active.load(Ordering::Relaxed) as usize;
-        while let Some((r0, r1)) =
-            claim_guided(&exec.node_phase_b_next[node].0, h_n, 8, 4, lanes_usize)
-        {
+        let mask0 = exec.active_tok_mask[0].load(Ordering::Relaxed);
+        let mask1 = exec.active_tok_mask[1].load(Ordering::Relaxed);
+        let mask2 = exec.active_tok_mask[2].load(Ordering::Relaxed);
+        let mask3 = exec.active_tok_mask[3].load(Ordering::Relaxed);
+        let tok_active = |t: usize| -> bool {
+            let m = match t >> 6 {
+                0 => mask0,
+                1 => mask1,
+                2 => mask2,
+                3 => mask3,
+                _ => 0,
+            };
+            (m & (1u64 << (t & 63))) != 0
+        };
+
+        let run_phase_b_slice = |r0: usize, r1: usize| {
             let out_col = node * h_n + r0;
             let width = r1 - r0;
             if !out_bf16_ptr.is_null() {
                 unsafe {
                     for t in 0..n_tok {
-                        ptr::write_bytes(out_ptr.add(t * h + out_col), 0, width);
+                        if tok_active(t) {
+                            ptr::write_bytes(out_ptr.add(t * h + out_col), 0, width);
+                        } else {
+                            // Zero inactive token directly in BF16 output (half the bytes, zero FP32 traffic!)
+                            ptr::write_bytes(out_bf16_ptr.add(t * h + out_col), 0, width);
+                        }
                     }
                 }
             }
@@ -1092,13 +1233,34 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
             if !out_bf16_ptr.is_null() {
                 unsafe {
                     for t in 0..n_tok {
-                        pack_f32_to_bf16_avx512(
-                            out_ptr.add(t * h + out_col),
-                            out_bf16_ptr.add(t * h + out_col),
-                            width,
-                        );
+                        if tok_active(t) {
+                            pack_f32_to_bf16_avx512(
+                                out_ptr.add(t * h + out_col),
+                                out_bf16_ptr.add(t * h + out_col),
+                                width,
+                            );
+                        }
                     }
                 }
+            }
+        };
+
+        if static_part {
+            let quads = h_n / 4;
+            let r0 = ((lane * quads) / lanes_usize) * 4;
+            let r1 = if lane + 1 == lanes_usize {
+                h_n
+            } else {
+                (((lane + 1) * quads) / lanes_usize) * 4
+            };
+            if r0 < r1 {
+                run_phase_b_slice(r0, r1);
+            }
+        } else {
+            while let Some((r0, r1)) =
+                claim_guided(&exec.node_phase_b_next[node].0, h_n, 8, 4, lanes_usize)
+            {
+                run_phase_b_slice(r0, r1);
             }
         }
 
@@ -1171,6 +1333,7 @@ pub struct HostExpertEngine {
     handles: Vec<JoinHandle<()>>,
     seq: u64,
     blackhole: u64,
+    slot_lut: [u16; 512],
 }
 
 impl HostExpertEngine {
@@ -1254,12 +1417,17 @@ impl HostExpertEngine {
             stage_layout: stage::StageSlabLayout::for_geometry(geom, stage::STAGE_TILE_EXPERTS),
             single_layout: stage::StageSlabLayout::for_geometry(geom, 1),
             x_bf16,
+            x_bf16_ext: AtomicU64::new(0),
+            active_tok_mask: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
+            use_static_partition: AtomicBool::new(false),
+            phase_a_lane_q: std::array::from_fn(|_| AtomicU32::new(0)),
             mid_bf16,
             out_f32: AtomicU64::new(0),
             out_bf16: AtomicU64::new(0),
             node_phase_a_next: std::array::from_fn(|_| AlignedAtomicI32(AtomicI32::new(0))),
             node_phase_a_done_lanes: std::array::from_fn(|_| AlignedAtomicU32(AtomicU32::new(0))),
             node_phase_a_seq: std::array::from_fn(|_| AlignedAtomicU64(AtomicU64::new(0))),
+            node_phase_a_all_seq: std::array::from_fn(|_| AlignedAtomicU64(AtomicU64::new(0))),
             node_phase_b_next: std::array::from_fn(|_| AlignedAtomicI32(AtomicI32::new(0))),
             node_phase_b_done_lanes: std::array::from_fn(|_| AlignedAtomicU32(AtomicU32::new(0))),
             node_done_seq: std::array::from_fn(|_| AlignedAtomicU64(AtomicU64::new(0))),
@@ -1298,7 +1466,7 @@ impl HostExpertEngine {
         let disp_cpu = pick_cpu(&topo.node_cpus[0], lanes_per_node - 1);
         pin_current_thread(disp_cpu);
 
-        Ok(Self { exec, handles, seq: 0, blackhole: 0 })
+        Ok(Self { exec, handles, seq: 0, blackhole: 0, slot_lut: [u16::MAX; 512] })
     }
 
     pub fn set_nta_for_cold(&self, enabled: bool) {
@@ -1489,12 +1657,13 @@ impl HostExpertEngine {
                 }
             }
         }
-        self.execute_grouped_routes(num_tokens, routes, out_f32, ptr::null_mut());
+        self.exec.x_bf16_ext.store(0, Ordering::Relaxed);
+        self.execute_grouped_routes(num_tokens, [u64::MAX; 4], routes, out_f32, ptr::null_mut());
     }
 
     /// Execute full two-phase hybrid CPU MoE forward directly from raw contiguous BF16 activations.
-    /// If `out_bf16_opt` is non-null, Phase B tiles zero their own L1-local `out_f32` slices and
-    /// pack directly into `out_bf16_opt` in parallel (zero cross-NUMA RFO, zero single-thread pack!).
+    /// Zero-copy read directly from `x_bf16` (pinned Mapped-Host RAM), eliminating single-threaded
+    /// `memcpy` before waking workers; Phase B tiles zero & pack active tokens directly -> `out_bf16_opt`!
     pub fn forward_bf16_direct(
         &mut self,
         num_tokens: usize,
@@ -1504,17 +1673,8 @@ impl HostExpertEngine {
         out_f32: &mut [f32],
         out_bf16_opt: *mut u16,
     ) {
-        let h = self.exec.geom.hidden;
-        unsafe {
-            for t in 0..num_tokens {
-                let w = t >> 6;
-                if w < 4 && (active_tok_mask[w] & (1u64 << (t & 63))) == 0 {
-                    continue;
-                }
-                ptr::copy_nonoverlapping(x_bf16.as_ptr().add(t * h), self.exec.x_bf16.add(t * h), h);
-            }
-        }
-        self.execute_grouped_routes(num_tokens, routes, out_f32, out_bf16_opt);
+        self.exec.x_bf16_ext.store(x_bf16.as_ptr() as u64, Ordering::Relaxed);
+        self.execute_grouped_routes(num_tokens, active_tok_mask, routes, out_f32, out_bf16_opt);
     }
 
     /// Execute full two-phase hybrid CPU MoE forward directly from raw contiguous BF16 activations.
@@ -1528,17 +1688,29 @@ impl HostExpertEngine {
         self.forward_bf16_direct(num_tokens, [u64::MAX; 4], x_bf16, routes, out_f32, ptr::null_mut());
     }
 
-    fn execute_grouped_routes(&mut self, num_tokens: usize, routes: &[CpuRoute], out_f32: &mut [f32], out_bf16_opt: *mut u16) {
+    fn execute_grouped_routes(
+        &mut self,
+        num_tokens: usize,
+        active_tok_mask: [u64; 4],
+        routes: &[CpuRoute],
+        out_f32: &mut [f32],
+        out_bf16_opt: *mut u16,
+    ) {
 
-        // 2. Group routes by expert_id (up to MAX_GROUP_M tokens per group)
+        // 2. O(R) direct-indexed grouping by expert_id (up to MAX_GROUP_M tokens/group, zero sort!)
         let mut n_groups = 0usize;
         let mut row_cursor = 0usize;
+        let mut touched_keys = [0u16; MAX_ROUTES];
+        let mut n_touched = 0usize;
         let groups_mut = unsafe {
             std::slice::from_raw_parts_mut(self.exec.groups.as_ptr() as *mut ExpertGroup, MAX_ROUTES)
         };
         for r in routes {
+            let key = (r.expert_id as usize) & 511;
             let mut placed = false;
-            for g in groups_mut[..n_groups].iter_mut() {
+            let slot = self.slot_lut[key];
+            if slot != u16::MAX {
+                let g = &mut groups_mut[slot as usize];
                 if g.expert_id == r.expert_id && (g.m as usize) < MAX_GROUP_M {
                     let idx = g.m as usize;
                     g.tokens[idx] = r.token_id;
@@ -1546,7 +1718,19 @@ impl HostExpertEngine {
                     g.m += 1;
                     g.is_l3_hot |= r.flags & 1;
                     placed = true;
-                    break;
+                } else {
+                    // Rare collision or >MAX_GROUP_M overflow: linear fallback
+                    for g2 in groups_mut[..n_groups].iter_mut() {
+                        if g2.expert_id == r.expert_id && (g2.m as usize) < MAX_GROUP_M {
+                            let idx = g2.m as usize;
+                            g2.tokens[idx] = r.token_id;
+                            g2.weights[idx] = r.weight;
+                            g2.m += 1;
+                            g2.is_l3_hot |= r.flags & 1;
+                            placed = true;
+                            break;
+                        }
+                    }
                 }
             }
             if !placed {
@@ -1566,21 +1750,79 @@ impl HostExpertEngine {
                         a
                     },
                 };
+                if slot == u16::MAX {
+                    self.slot_lut[key] = n_groups as u16;
+                    touched_keys[n_touched] = key as u16;
+                    n_touched += 1;
+                }
                 n_groups += 1;
             }
         }
-        if n_groups > 1 {
-            groups_mut[..n_groups].sort_unstable_by_key(|g| g.expert_id);
+        for &k in &touched_keys[..n_touched] {
+            self.slot_lut[k as usize] = u16::MAX;
         }
         for g in groups_mut[..n_groups].iter_mut() {
             g.row_base = row_cursor as u16;
             row_cursor += g.m as usize;
         }
 
-        // 3. Reset per-node work claimers and ring doorbell
-        for n in 0..self.exec.num_nodes {
-            self.exec.node_phase_a_next[n].0.store(0, Ordering::Relaxed);
-            self.exec.node_phase_b_next[n].0.store(0, Ordering::Relaxed);
+        // 3. For decode batches (n_groups <= 24), compute weight-balanced Phase-A static slices
+        // aligned to 32 rows (64 B cache line in `mid_bf16` -> zero false sharing!) when n_groups >= 6
+        // or 4 rows (`R=4` Gate/Up aligned!) when n_groups < 6.
+        let lanes = self.exec.lanes_per_node;
+        let i_n = self.exec.geom.inter / self.exec.num_nodes;
+        let total_gu_rows = n_groups * i_n;
+        let static_part = n_groups <= 24 && lanes <= 16;
+        self.exec.use_static_partition.store(static_part, Ordering::Relaxed);
+        if static_part {
+            let align = if n_groups >= 6 && (i_n % 32) == 0 { 32usize } else { 4usize };
+            let mut total_cost = 0usize;
+            for g in &groups_mut[..n_groups] {
+                total_cost += (2 + g.m as usize) * i_n;
+            }
+            self.exec.phase_a_lane_q[0].store(0, Ordering::Relaxed);
+            if total_cost == 0 {
+                for l in 1..=lanes {
+                    self.exec.phase_a_lane_q[l].store(0, Ordering::Relaxed);
+                }
+            } else {
+                let mut cur_g = 0usize;
+                let mut cur_r = 0usize;
+                let mut acc_cost = 0usize;
+                let mut prev_q = 0usize;
+                for l in 1..lanes {
+                    let target = (l * total_cost) / lanes;
+                    while cur_g < n_groups {
+                        let w = 2 + groups_mut[cur_g].m as usize;
+                        let rem_r = i_n - cur_r;
+                        let rem_c = rem_r * w;
+                        if acc_cost + rem_c <= target {
+                            acc_cost += rem_c;
+                            cur_g += 1;
+                            cur_r = 0;
+                        } else {
+                            let need_r = (target.saturating_sub(acc_cost) + w / 2) / w;
+                            cur_r = (cur_r + need_r).min(i_n);
+                            acc_cost += need_r * w;
+                            break;
+                        }
+                    }
+                    let raw_q = (cur_g * i_n + cur_r).min(total_gu_rows);
+                    let aligned_q = ((raw_q + align / 2) / align * align)
+                        .clamp(prev_q, total_gu_rows);
+                    self.exec.phase_a_lane_q[l].store(aligned_q as u32, Ordering::Relaxed);
+                    prev_q = aligned_q;
+                }
+                self.exec.phase_a_lane_q[lanes].store(total_gu_rows as u32, Ordering::Relaxed);
+            }
+        } else {
+            for n in 0..self.exec.num_nodes {
+                self.exec.node_phase_a_next[n].0.store(0, Ordering::Relaxed);
+                self.exec.node_phase_b_next[n].0.store(0, Ordering::Relaxed);
+            }
+        }
+        for w in 0..4 {
+            self.exec.active_tok_mask[w].store(active_tok_mask[w], Ordering::Relaxed);
         }
         self.exec.num_tokens_active.store(num_tokens as u32, Ordering::Relaxed);
         self.exec.num_groups.store(n_groups as u32, Ordering::Relaxed);
@@ -1699,6 +1941,10 @@ impl HostExpertEngine {
         );
         let mut stage_dma: Option<swap::StageDmaEngine> = None;
         let mut stage_dma_failed = false;
+        // Pre-allocate scratch arrays ONCE outside hot loop (avoids 15 KiB stack memset on every decode layer!)
+        let mut miss_local_eids = vec![0u16; mailbox::MAX_MAILBOX_ROUTES];
+        let mut routes_local = vec![CpuRoute::default(); mailbox::MAX_MAILBOX_ROUTES];
+        let mut hot_hits_snap = [0u32; mailbox::MAX_HOT_SLOTS_TRACKED];
 
         while !stop.load(Ordering::Relaxed) {
             let seq = mb.door.doorbell_seq.load(Ordering::Acquire);
@@ -1737,14 +1983,6 @@ impl HostExpertEngine {
                     if layer_id == 0 && slab_id == 0 {
                         // Ensure any in-flight inter-step tile-map DMA has 100% landed before 16K prefill reads tiles
                         swapper.try_flush_pending(true, None);
-            if let Some(ref eng) = stage_dma {
-                eprintln!(
-                    "[xflare-stage-dma SUMMARY] total_tiles={} lookahead_hits={} ({:.1}%)",
-                    eng.total_tiles,
-                    eng.lookahead_hits,
-                    if eng.total_tiles > 0 { 100.0 * eng.lookahead_hits as f64 / eng.total_tiles as f64 } else { 0.0 },
-                );
-            }
                     }
                     let layout = self.exec.stage_layout;
                     if cfg.stage_slab_addr != 0 && cfg.stage_slab_nbytes >= layout.total_bytes {
@@ -1793,7 +2031,13 @@ impl HostExpertEngine {
                             if (r.flags & 1) == 0 {
                                 cur_ids[pos] = layer_off + r.expert_id;
                             } else {
-                                next_ids[pos] = layer_off + r.expert_id;
+                                // flags=1: same layer; flags=3: layer+1 tile 0; flags=5: layer 0 tile 0 (next chunk)
+                                let next_layer_off = match r.flags {
+                                    3 => ((layer_id + 1).min(num_layers - 1) * num_experts) as u16,
+                                    5 => 0u16,
+                                    _ => layer_off,
+                                };
+                                next_ids[pos] = next_layer_off + r.expert_id;
                                 has_next = true;
                             }
                         }
@@ -1824,32 +2068,17 @@ impl HostExpertEngine {
                             }
                         }
                     }
-                    let mut unique_cnt = 0usize;
                     let mut t_after_zero_ns = 0u64;
                     let mut t_before_pack_ns = 0u64;
                     let door_flags = mb.door.flags;
-                    let mut miss_local_eids = [0u16; mailbox::MAX_MAILBOX_ROUTES];
-                    let mut miss_local_cnt = 0usize;
-                    let mut hot_hits_snap = [0u32; mailbox::MAX_HOT_SLOTS_TRACKED];
                     if num_tokens <= 32 && (door_flags & 1) != 0 {
                         hot_hits_snap.copy_from_slice(&mb.hot_hits);
                     }
+                    let mut active_routes = 0usize;
                     if num_routes > 0 && num_tokens > 0 {
                         let out_len = num_tokens * h;
                         let layer_off = layer_id * num_experts;
-                        let mut routes_local = [CpuRoute::default(); mailbox::MAX_MAILBOX_ROUTES];
-                        let mut seen = [0u64; 8]; // bitset up to 512 experts
                         let mut active_tok_mask = [0u64; 4]; // bitset up to 256 tokens
-                        let ps_match = last_prestashed_layer == layer_id;
-
-                        // Fast per-layer EMA (alpha=0.65 -> half-life ~1.6 steps, proven +48% to +110%
-                        // more L3 hits on 15.25M real DS4.1 routes; 384 f32s = 1.5 KiB in L1, < 0.05 us!)
-                        if num_tokens <= 32 {
-                            for v in miss_scores[layer_id].iter_mut() {
-                                *v *= 0.65;
-                            }
-                        }
-
                         for i in 0..num_routes {
                             let mut r = mb.routes[i];
                             let tid = r.token_id as usize;
@@ -1857,31 +2086,10 @@ impl HostExpertEngine {
                                 active_tok_mask[tid >> 6] |= 1u64 << (tid & 63);
                             }
                             let local_e = r.expert_id as usize;
-                            if local_e < num_experts {
-                                if num_tokens <= 32 && miss_local_cnt < mailbox::MAX_MAILBOX_ROUTES {
-                                    miss_local_eids[miss_local_cnt] = local_e as u16;
-                                    miss_local_cnt += 1;
-                                }
-                                miss_counts[layer_id][local_e] += 1;
-                                let w = local_e >> 6;
-                                let bit = 1u64 << (local_e & 63);
-                                if w < 8 && (seen[w] & bit) == 0 {
-                                    seen[w] |= bit;
-                                    unique_cnt += 1;
-                                    if num_tokens <= 32 {
-                                        miss_scores[layer_id][local_e] += 1.0;
-                                    }
-                                    if ps_match && last_prestashed[..last_prestashed_cnt].contains(&(r.expert_id)) {
-                                        prestash_hits += 1;
-                                    }
-                                }
-                                if ps_match && last_prestashed[..last_prestashed_cnt].contains(&(r.expert_id)) {
-                                    r.flags |= 1; // temporal read (already in L3!)
-                                }
-                            }
                             r.expert_id = (local_e + layer_off) as u16;
                             routes_local[i] = r;
                         }
+                        active_routes = num_routes;
                         t_after_zero_ns = t0.elapsed().as_nanos() as u64;
 
                         // Direct-pack Phase B: each NUMA lane zeroes its own L1 tile & packs directly -> mb.out_bf16!
@@ -1900,6 +2108,42 @@ impl HostExpertEngine {
                     let t_done = std::time::Instant::now();
                     last_done_instant = Some(t_done);
                     last_done_layer = layer_id;
+
+                    // Post-done_seq telemetry & EMA updates (0 us added to GPU wake-up latency!)
+                    let mut unique_cnt = 0usize;
+                    let mut miss_local_cnt = 0usize;
+                    if active_routes > 0 {
+                        let layer_off = layer_id * num_experts;
+                        let mut seen = [0u64; 8];
+                        let ps_match = last_prestashed_layer == layer_id;
+                        if num_tokens <= 32 {
+                            for v in miss_scores[layer_id].iter_mut() {
+                                *v *= 0.65;
+                            }
+                        }
+                        for i in 0..active_routes {
+                            let local_e = (routes_local[i].expert_id as usize).saturating_sub(layer_off);
+                            if local_e < num_experts {
+                                if num_tokens <= 32 && miss_local_cnt < mailbox::MAX_MAILBOX_ROUTES {
+                                    miss_local_eids[miss_local_cnt] = local_e as u16;
+                                    miss_local_cnt += 1;
+                                }
+                                miss_counts[layer_id][local_e] += 1;
+                                let w = local_e >> 6;
+                                let bit = 1u64 << (local_e & 63);
+                                if w < 8 && (seen[w] & bit) == 0 {
+                                    seen[w] |= bit;
+                                    unique_cnt += 1;
+                                    if num_tokens <= 32 {
+                                        miss_scores[layer_id][local_e] += 1.0;
+                                    }
+                                    if ps_match && last_prestashed[..last_prestashed_cnt].contains(&(local_e as u16)) {
+                                        prestash_hits += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     let elapsed_ns = t_done.duration_since(t0).as_nanos() as u64;
                     total_calls += 1;
@@ -2188,5 +2432,65 @@ impl Drop for HostExpertEngine {
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod p64_tests {
+    use super::*;
+
+    #[test]
+    fn test_p64_gate_up_r4_and_balanced_partition_parity() {
+        let geom = MoeGeometry {
+            hidden: 5120,
+            inter: 2304,
+            num_experts: 32,
+            act: GatedAct::ClampedSwiGlu { limit: 7.0 },
+        };
+        let mut engine = HostExpertEngine::new_synthetic(geom, 32, 8, false, false).unwrap();
+        let num_tokens = 12usize;
+        let h_blks = geom.hidden / 32;
+        let mut x_mxfp8 = vec![0u8; num_tokens * geom.hidden];
+        let x_scales = vec![125u8; num_tokens * h_blks];
+        let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+        for b in x_mxfp8.iter_mut() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            // Signed E4M3FN values in [-1.75, +1.75] (bit 7 = sign, bits 0..5 = mag)
+            *b = ((rng >> 32) as u8) & 0xBF;
+        }
+        // Mixed-M routes spanning M=1, M=2, M=3, M=5, M=6 across 10 experts (tests R=4, R=2, R=1, 32-row balanced split)
+        let mut routes = Vec::new();
+        for e in 0..5u16 {
+            routes.push(CpuRoute { expert_id: e, token_id: (e % 12) as u8, flags: 0, weight: 0.25 });
+        }
+        for t in 0..2u8 {
+            routes.push(CpuRoute { expert_id: 5, token_id: t, flags: 0, weight: 0.3 });
+        }
+        for t in 0..5u8 {
+            routes.push(CpuRoute { expert_id: 6, token_id: t + 2, flags: 0, weight: 0.2 });
+        }
+        for t in 0..6u8 {
+            routes.push(CpuRoute { expert_id: 7, token_id: t + 4, flags: 0, weight: 0.15 });
+        }
+        for e in 8..10u16 {
+            routes.push(CpuRoute { expert_id: e, token_id: 11, flags: 0, weight: 0.4 });
+        }
+        let ref_out = engine.forward_scalar_ref(&x_mxfp8, &x_scales, &routes, num_tokens);
+        let mut simd_out = vec![0.0f32; num_tokens * geom.hidden];
+        engine.forward_mxfp8(num_tokens, &x_mxfp8, &x_scales, &routes, &mut simd_out);
+        let mut max_abs = 0.0f32;
+        let mut sum_sq_err = 0.0f64;
+        let mut sum_sq_ref = 0.0f64;
+        for (&a, &b) in ref_out.iter().zip(simd_out.iter()) {
+            let d = (a - b).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            sum_sq_err += (d as f64) * (d as f64);
+            sum_sq_ref += (a as f64) * (a as f64);
+        }
+        let rel_l2 = (sum_sq_err / sum_sq_ref.max(1e-30)).sqrt();
+        println!("P6.4 parity OK: max_abs={max_abs:.6e}, rel_l2={rel_l2:.6e}, ref_rms={:.4}", (sum_sq_ref / ref_out.len() as f64).sqrt());
+        assert!(rel_l2 < 1e-5, "P6.4 parity failed: max_abs={max_abs}, rel_l2={rel_l2}");
     }
 }

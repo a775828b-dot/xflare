@@ -18,6 +18,7 @@
 //        dispatching each chunk's misses to CPU, waiting with hardware timeout, and accumulating into `out`.
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
@@ -914,13 +915,14 @@ __global__ void hybrid_stage_dma_request_kernel(
     // Optional lookahead tile packed in routes[valid..] with flags=1 so Rust repacks tile (t+1)
     // in parallel WHILE Hardware Copy Engine DMAs tile t -> 100% PCIe 5.0 54.9 GB/s line rate!
     if (has_next) {
+        const uint8_t next_flag = (has_next == 2) ? 3u : ((has_next == 3) ? 5u : 1u);
         for (int i = 0; i < cnt; ++i) {
             int32_t eid = __ldcg(&next_tile_expert_ids[i]);
             if (eid >= 0) {
                 CpuRoute r;
                 r.expert_id = static_cast<uint16_t>(eid);
                 r.token_id = static_cast<uint8_t>(i);
-                r.flags = 1u; // lookahead tile
+                r.flags = next_flag; // 1=same layer, 3=layer+1 tile0, 5=layer0 tile0 (next chunk)
                 r.weight = 1.0f;
                 mb->routes[valid++] = r;
             }
@@ -967,6 +969,98 @@ void hybrid_stage_dma_request(
     );
 }
 
+// P6.3 Single-Pass Bit-Exact SM120 BF16 -> MXFP8 (E4M3FN + UE8M0 block-32) Quantizer.
+// Matches `b12x._lib.intrinsics.quantization.quantize_block_fp8_mx` (`pow2_ceil_ue8m0(max_abs / 448.0)`
+// + `cvt.rn.satfinite.e4m3x2.f32`). Eliminates 21/22 redundant BF16->MXFP8 passes in Layer-Major prefill!
+__global__ void hybrid_quantize_bf16_to_mxfp8_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ out_fp8,
+    uint8_t* __restrict__ out_scales,
+    int64_t total_blocks
+) {
+    // 4 threads per 32-element block (each thread loads 8 BF16 = 16 B uint4 -> 100% coalesced 128B warp reads!)
+    const int64_t tid_blocks = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 2) + (threadIdx.x >> 2);
+    const int64_t stride_blocks = static_cast<int64_t>(gridDim.x) * (blockDim.x >> 2);
+    const int lane4 = threadIdx.x & 3;
+    for (int64_t blk = tid_blocks; blk < total_blocks; blk += stride_blocks) {
+        const uint4 raw = reinterpret_cast<const uint4*>(src + blk * 32)[lane4];
+        const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+        const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+        const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&raw.z);
+        const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&raw.w);
+        const float2 f0 = __bfloat1622float2(b0);
+        const float2 f1 = __bfloat1622float2(b1);
+        const float2 f2 = __bfloat1622float2(b2);
+        const float2 f3 = __bfloat1622float2(b3);
+
+        float amax = fmaxf(
+            fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
+            fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)))
+        );
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+        const float scale_f = amax * (1.0f / 448.0f);
+        uint8_t scale_byte = 127u;
+        float inv_scale = 0.0f;
+        if (scale_f > 0.0f) {
+            uint32_t bits = __float_as_uint(scale_f);
+            uint32_t exp = (bits >> 23) & 0xFFu;
+            if ((bits & 0x007FFFFFu) != 0u) {
+                exp += 1u;
+            }
+            if (exp == 0u) {
+                exp = 1u;
+            }
+            if (exp > 254u) {
+                exp = 254u;
+            }
+            scale_byte = static_cast<uint8_t>(exp);
+            inv_scale = (exp == 254u)
+                ? __uint_as_float(0x00400000u)
+                : __uint_as_float((254u - exp) << 23);
+        }
+
+        const __nv_fp8x2_storage_t q0 = __nv_cvt_float2_to_fp8x2(
+            make_float2(f0.x * inv_scale, f0.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+        const __nv_fp8x2_storage_t q1 = __nv_cvt_float2_to_fp8x2(
+            make_float2(f1.x * inv_scale, f1.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+        const __nv_fp8x2_storage_t q2 = __nv_cvt_float2_to_fp8x2(
+            make_float2(f2.x * inv_scale, f2.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+        const __nv_fp8x2_storage_t q3 = __nv_cvt_float2_to_fp8x2(
+            make_float2(f3.x * inv_scale, f3.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+
+        uint2 packed;
+        packed.x = static_cast<uint32_t>(q0) | (static_cast<uint32_t>(q1) << 16);
+        packed.y = static_cast<uint32_t>(q2) | (static_cast<uint32_t>(q3) << 16);
+        reinterpret_cast<uint2*>(out_fp8 + blk * 32)[lane4] = packed;
+        if (lane4 == 0) {
+            out_scales[blk] = scale_byte;
+        }
+    }
+}
+
+void hybrid_quantize_bf16_to_mxfp8(
+    torch::Tensor x_bf16,
+    torch::Tensor out_fp8,
+    torch::Tensor out_scales
+) {
+    const int64_t total_elems = x_bf16.numel();
+    const int64_t total_blocks = total_elems / 32;
+    if (total_blocks <= 0) return;
+    constexpr int threads = 256;
+    constexpr int blocks_per_cta = threads / 4;
+    const int64_t grid_n = (total_blocks + blocks_per_cta - 1) / blocks_per_cta;
+    const int grid = static_cast<int>(grid_n < 65535 ? grid_n : 65535);
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_quantize_bf16_to_mxfp8_kernel<<<grid, threads, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr<at::BFloat16>()),
+        reinterpret_cast<uint8_t*>(out_fp8.data_ptr()),
+        reinterpret_cast<uint8_t*>(out_scales.data_ptr()),
+        total_blocks
+    );
+}
+
 } // namespace xflare
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -980,4 +1074,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("hybrid_stage_wait", &xflare::hybrid_stage_wait, "XFlare Phase 3 Wait for Staged Tile Ready");
     m.def("hybrid_stage_copy_to_gpu", &xflare::hybrid_stage_copy_to_gpu, "XFlare Phase 3 PCIe 5.0 Mapped-Host -> GPU b12x Copy");
     m.def("hybrid_stage_remap", &xflare::hybrid_stage_remap, "XFlare Phase 3 Multi-Block Cold Tile Route Remap");
+    m.def("hybrid_quantize_bf16_to_mxfp8", &xflare::hybrid_quantize_bf16_to_mxfp8, "XFlare P6.3 Single-Pass Bit-Exact BF16 -> MXFP8 Quantizer");
 }

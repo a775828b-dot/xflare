@@ -1,0 +1,123 @@
+{
+  "tag": "xflare-p60-ref-s56-bf16",
+  "rows": [
+    {
+      "corpus": "docs",
+      "seg": 0,
+      "n": 4095,
+      "nll": 1.3333707814105993,
+      "elapsed_s": 9.046
+    },
+    {
+      "corpus": "docs",
+      "seg": 1,
+      "n": 4095,
+      "nll": 1.5331939040522873,
+      "elapsed_s": 8.928
+    },
+    {
+      "corpus": "docs",
+      "seg": 2,
+      "n": 4095,
+      "nll": 1.0996749207213685,
+      "elapsed_s": 8.88
+    },
+    {
+      "corpus": "docs",
+      "seg": 3,
+      "n": 4095,
+      "nll": 0.6651317456703046,
+      "elapsed_s": 9.258
+    },
+    {
+      "corpus": "docs",
+      "seg": 4,
+      "n": 4095,
+      "nll": 1.2783001195234547,
+      "elapsed_s": 9.234
+    },
+    {
+      "corpus": "docs",
+      "seg": 5,
+      "n": 4095,
+      "nll": 1.1400504371913216,
+      "elapsed_s": 8.774
+    },
+    {
+      "corpus": "agent",
+      "seg": 0,
+      "n": 4095,
+      "nll": 1.5371523674300012,
+      "elapsed_s": 10.153
+    },
+    {
+      "corpus": "agent",
+      "seg": 1,
+      "n": 4095,
+      "nll": 1.0279168453845349,
+      "elapsed_s": 10.567
+    },
+    {
+      "corpus": "agent",
+      "seg": 2,
+      "n": 4095,
+      "nll": 0.8617987026079524,
+      "elapsed_s": 10.246
+    },
+    {
+      "corpus": "agent",
+      "seg": 3,
+      "n": 4095,
+      "nll": 0.9242577409569597,
+      "elapsed_s": 10.205
+    },
+    {
+      "corpus": "agent",
+      "seg": 4,
+      "n": 4095,
+      "nll": 1.4140488041189565,
+      "elapsed_s": 10.875
+    },
+    {
+      "corpus": "agent",
+      "seg": 5,
+      "n": 4095,
+      "nll": 0.7803123441516844,
+      "elapsed_s": 9.579
+    },
+    {
+      "corpus": "zh",
+      "seg": 0,
+      "n": 4095,
+      "nll": 1.997454675387987,
+      "elapsed_s": 8.748
+    }
+  ],
+  "summary": {
+    "docs": {
+      "segments": 6,
+      "tokens": 24570,
+      "nll": 1.17495,
+      "ppl": 3.238
+    },
+    "agent": {
+      "segments": 6,
+      "tokens": 24570,
+      "nll": 1.09091,
+      "ppl": 2.977
+    },
+    "zh": {
+      "segments": 1,
+      "tokens": 4095,
+      "nll": 1.99745,
+      "ppl": 7.3703
+    },
+    "all": {
+      "segments": 13,
+      "tokens": 53235,
+      "nll": 1.19944,
+      "ppl": 3.3182
+    },
+    "elapsed_s": 125.35
+  }
+}

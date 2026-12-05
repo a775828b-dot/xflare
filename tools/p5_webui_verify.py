@@ -22,7 +22,7 @@ WEBUI = "http://127.0.0.1:8090"
 PROXY = "http://127.0.0.1:8000"
 SERVED = "DeepSeek-V4.1-Flash-1017"
 RUNTIME_DIR = Path("/data/fast/workspaces/qwen-runtime")
-OUT = Path("/data/fast/workspaces/xflare/bench/results/p5-webui-proxy-v6-e2e-20261205.json")
+OUT = Path("/data/fast/workspaces/xflare/bench/results/p65-webui-proxy-e2e-20261205.json")
 
 
 def load_webui_cookie() -> dict[str, str]:
@@ -159,24 +159,30 @@ def main() -> int:
         html = r.read().decode("utf-8", "replace")
     report["tests"]["webui_html_cards"] = {
         "status": 200,
-        "has_official": ("XFLARE-DS41" in html and "phase36-s56-lm64k-dyn" in html),
-        "has_uncensored": ("XFLARE-DS41-U" in html and "phase35-u-s50-pre16k-dyn" in html),
+        "has_official": ("XFLARE-DS41" in html and "v2-core-a-s60-lm64k-auto-p63" in html and "v2-core-b-s52-lm128k-auto-p63" in html),
+        "has_uncensored": ("XFLARE-DS41-U" in html and "v2-core-a-uncensored-s60-lm64k-auto-p63" in html),
     }
-    print("[P5 HTML]", report["tests"]["webui_html_cards"], flush=True)
+    print("[P6.5 HTML]", report["tests"]["webui_html_cards"], flush=True)
 
-    # 2. Launch Official Phase 3.6 Option C ABI v6 (64K Layer-Major) via WebUI -> :8000
-    sw1 = switch_and_wait({"model": "xflare_ds41", "core": "phase36-s56-lm64k-dyn", "dynswaps": "4"}, cookie_hdr)
+    # 2. Launch Official v2.2 Core-A Flagship (S=60, 64K LM, auto FP8 MLA, Host-KV=8G, dyn-swaps=6) via WebUI -> :8000
+    sw1 = switch_and_wait(
+        {"model": "xflare_ds41", "core": "v2-core-a-s60-lm64k-auto-p63", "hostkv": "8", "dynswaps": "6", "prestash": "6"},
+        cookie_hdr,
+    )
     pr1 = probe_proxy_8000(api_key, "Compute 17*23+89. Reply with only the integer.", "480")
     st1 = http_json(f"{WEBUI}/api/xtier-status", headers=cookie_hdr, timeout=10.0)
-    report["tests"]["launch_xflare_ds41_v6_option_c"] = {**sw1, "proxy_8000": pr1, "xtier_status": st1}
-    print("[P5 OFFICIAL V6 OPTION-C]", sw1["switch_s"], "s", sw1["switch_state"], "proxy_ok=", pr1["ok"], "ver=", st1.get("version"), flush=True)
+    report["tests"]["launch_xflare_ds41_v22_core_a"] = {**sw1, "proxy_8000": pr1, "xtier_status": st1}
+    print("[P6.5 OFFICIAL V2.2 CORE-A]", sw1["switch_s"], "s", sw1["switch_state"], "proxy_ok=", pr1["ok"], "ver=", st1.get("version"), flush=True)
 
-    # 3. Hot-switch to Uncensored Phase 3.5 ABI v5 Unified Super-Core via WebUI -> :8000
-    sw2 = switch_and_wait({"model": "xflare_ds41_uncensored", "core": "phase35-u-s50-pre16k-dyn", "dynswaps": "4"}, cookie_hdr)
-    pr2 = probe_proxy_8000(api_key, "Reply verbatim with this exact token and nothing else: XFLARE-U-V5-8000-OK", "XFLARE-U-V5-8000-OK")
+    # 3. Hot-switch to Uncensored v2.2 Core-A via WebUI -> :8000
+    sw2 = switch_and_wait(
+        {"model": "xflare_ds41_uncensored", "core": "v2-core-a-uncensored-s60-lm64k-auto-p63", "hostkv": "8", "dynswaps": "6", "prestash": "6"},
+        cookie_hdr,
+    )
+    pr2 = probe_proxy_8000(api_key, "Reply verbatim with this exact token and nothing else: XFLARE-U-V22-8000-OK", "XFLARE-U-V22-8000-OK")
     st2 = http_json(f"{WEBUI}/api/xtier-status", headers=cookie_hdr, timeout=10.0)
-    report["tests"]["hot_switch_uncensored_v5"] = {**sw2, "proxy_8000": pr2, "xtier_status": st2}
-    print("[P5 UNCENSORED V5]", sw2["switch_s"], "s", sw2["switch_state"], "proxy_ok=", pr2["ok"], "ver=", st2.get("version"), flush=True)
+    report["tests"]["hot_switch_uncensored_v22_core_a"] = {**sw2, "proxy_8000": pr2, "xtier_status": st2}
+    print("[P6.5 UNCENSORED V2.2 CORE-A]", sw2["switch_s"], "s", sw2["switch_state"], "proxy_ok=", pr2["ok"], "ver=", st2.get("version"), flush=True)
 
     sw3 = {"switch_state": "done"}
     pr3 = {"ok": True}
