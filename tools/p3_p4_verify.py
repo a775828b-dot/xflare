@@ -131,7 +131,10 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=39504)
     ap.add_argument("--lanes-per-node", type=int, default=8)
     ap.add_argument("--prestash-k", type=int, default=6)
+    ap.add_argument("--dyn-swaps", type=int, default=0)
     ap.add_argument("--contexts", default="64,256,480", help="Context sizes in K tokens for prefill + cached decode + needle")
+    ap.add_argument("--concurrencies", default="1,2,4", help="Comma-separated decode_speed concurrencies")
+    ap.add_argument("--skip-interleave", action="store_true")
     ap.add_argument("--skip-agent-bench", action="store_true")
     ap.add_argument("--tag", default="p3-s50-pre16k")
     ap.add_argument("--test-sigkill", action="store_true")
@@ -158,12 +161,13 @@ def main() -> int:
         "--lanes-per-node", str(args.lanes_per_node),
         "--hot-slots", str(args.hot_slots),
         "--prestash-k", str(args.prestash_k),
+        "--dyn-swaps", str(args.dyn_swaps),
         "--no-nta",
         "--console-telemetry",
         "--seed-profile", args.seed_profile,
     ]
 
-    results: dict = {"date": time.strftime("%Y-%m-%d %H:%M:%S %z"), "tag": args.tag, "core": args.core, "hot_slots": args.hot_slots}
+    results: dict = {"date": time.strftime("%Y-%m-%d %H:%M:%S %z"), "tag": args.tag, "core": args.core, "hot_slots": args.hot_slots, "dyn_swaps": args.dyn_swaps}
     srv_proc = None
     try:
         log_f = open(log_path, "w")
@@ -191,9 +195,9 @@ def main() -> int:
         if e2e_p.is_file():
             results["e2e"] = json.loads(e2e_p.read_text())
 
-        # 2. Decode speed c=1, 2, 4
+        # 2. Decode speed
         results["decode_speed"] = {}
-        for conc in (1, 2, 4):
+        for conc in [int(x) for x in args.concurrencies.split(",") if x.strip()]:
             dp = out_dir / f"{args.tag}-decode-c{conc}.json"
             rc, out = run_cmd([
                 "bash", LOW_CPU, "python3", f"{XTIER_BENCH}/decode_speed.py",
@@ -244,15 +248,16 @@ def main() -> int:
 
         # 4. interleave_probe @ 64K & 200K
         results["interleave"] = {}
-        for tok in (65536, 200000):
-            ip = out_dir / f"{args.tag}-interleave-{tok // 1024}k.json"
-            rc, out = run_cmd([
-                "bash", LOW_CPU, "python3", f"{XTIER_BENCH}/interleave_probe.py",
-                "--port", str(args.port), "--model", SERVED_NAME, "--tokens", str(tok), "--out", str(ip),
-            ], timeout=1200)
-            print(f"=== interleave_probe {tok//1024}K (rc={rc}) ===\n{out}", flush=True)
-            if ip.is_file():
-                results["interleave"][f"{tok//1024}k"] = json.loads(ip.read_text())
+        if not args.skip_interleave:
+            for tok in (65536, 200000):
+                ip = out_dir / f"{args.tag}-interleave-{tok // 1024}k.json"
+                rc, out = run_cmd([
+                    "bash", LOW_CPU, "python3", f"{XTIER_BENCH}/interleave_probe.py",
+                    "--port", str(args.port), "--model", SERVED_NAME, "--tokens", str(tok), "--out", str(ip),
+                ], timeout=1200)
+                print(f"=== interleave_probe {tok//1024}K (rc={rc}) ===\n{out}", flush=True)
+                if ip.is_file():
+                    results["interleave"][f"{tok//1024}k"] = json.loads(ip.read_text())
 
         # 5. Real agent_bench.py (64K coding session, 8 steps with OpenAI tools)
         if not args.skip_agent_bench:
@@ -319,7 +324,7 @@ def main() -> int:
         }
         if log_path.is_file():
             lines = log_path.read_text(errors="replace").splitlines()
-            results["server_summary_lines"] = [ln for ln in lines if "[xflare-cpu SUMMARY]" in ln or "[xflare-serve]" in ln][-20:]
+            results["server_summary_lines"] = [ln for ln in lines if "[xflare-cpu SUMMARY]" in ln or "[xflare-serve]" in ln or "[xflare-swap]" in ln][-25:]
         Path(args.out).write_text(json.dumps(results, indent=2) + "\n")
         print(f"[P3/P4] Saved report -> {args.out}", flush=True)
     return 0

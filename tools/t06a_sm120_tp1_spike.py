@@ -58,6 +58,7 @@ def main() -> int:
     ap.add_argument("--native-dense", action="store_true", help="Enable SM120 native FP8/MXFP8 dense activations")
     ap.add_argument("--mla-compute-mode", choices=("bf16", "auto"), default="bf16")
     ap.add_argument("--stage-prefill", action="store_true", help="Enable Phase 3 double-buffered GPU PCIe 5.0 H2D cold-expert streaming for T>=1024 prefill")
+    ap.add_argument("--dynamic-hot-swap", action="store_true", help="Enable Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swapping")
     ap.add_argument("--skip-export", action="store_true", help="Only run prepare_rank_tp1 + memory_report")
     args = ap.parse_args()
 
@@ -118,6 +119,7 @@ def main() -> int:
         weighted_knapsack=args.weighted_knapsack,
         host_mode=args.host_mode,
         stage_prefill=args.stage_prefill,
+        dynamic_hot_swap=args.dynamic_hot_swap,
         headroom_bytes=args.headroom_mib << 20,
         include_vision=False,
     )

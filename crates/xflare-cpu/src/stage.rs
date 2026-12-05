@@ -83,6 +83,40 @@ pub unsafe fn repack_expert_node_to_b12x(
     slot: usize,
     slab_base: *mut u8,
 ) {
+    unsafe {
+        repack_expert_node_range_to_b12x(
+            shard,
+            geom,
+            layout,
+            node,
+            global_eid,
+            slot,
+            slab_base,
+            0,
+            shard.inter_per_node,
+            0,
+            shard.hidden_per_node,
+        );
+    }
+}
+
+/// Repack a 32-row-aligned subset `[gu_r0..gu_r1)` and `[dn_r0..dn_r1)` of one expert's local
+/// NUMA shard so all 8 lanes per node (64 physical cores total!) pack a single expert in ~0.36 ms
+/// with zero cache-line false sharing.
+#[inline(never)]
+pub unsafe fn repack_expert_node_range_to_b12x(
+    shard: &NodeWeightShard,
+    geom: MoeGeometry,
+    layout: &StageSlabLayout,
+    node: usize,
+    global_eid: usize,
+    slot: usize,
+    slab_base: *mut u8,
+    gu_r0: usize,
+    gu_r1: usize,
+    dn_r0: usize,
+    dn_r1: usize,
+) {
     let h = geom.hidden;
     let inter = geom.inter;
     let i_n = shard.inter_per_node;
@@ -113,7 +147,7 @@ pub unsafe fn repack_expert_node_to_b12x(
         let up_row_base = node * i_n;
         let gate_row_base = inter + up_row_base;
 
-        for r in 0..i_n {
+        for r in gu_r0..gu_r1 {
             let rp = gu_base.add(r * gu_rb);
             let sg_ptr = rp;
             let su_ptr = rp.add(h_blks);
@@ -180,7 +214,7 @@ pub unsafe fn repack_expert_node_to_b12x(
         // --- 2. W2 (down): rows [0..H) ---
         let dn_base = shard.down_ptr(global_eid);
         let dn_row_base = node * h_n;
-        for r in 0..h_n {
+        for r in dn_r0..dn_r1 {
             let rp = dn_base.add(r * dn_rb);
             let sd_ptr = rp;
             let w_ptr = rp.add(i_blks);

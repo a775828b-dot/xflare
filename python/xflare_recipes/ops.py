@@ -92,6 +92,126 @@ def ensure_custom_ops_registered() -> None:
         return None
 
     @torch.library.custom_op(
+        "xflare::hybrid_moe_dispatch_v4",
+        mutates_args=("mailbox_u8", "dev_seq_state", "local_ids", "local_weights"),
+    )
+    def _hybrid_moe_dispatch_v4(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        x_bf16: torch.Tensor,
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        w1_fp4: torch.Tensor,
+        w1_bs: torch.Tensor,
+        w2_fp4: torch.Tensor,
+        w2_bs: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        layer_id: int,
+        hot_slots: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_moe_dispatch_v4(
+            mailbox_u8,
+            dev_seq_state,
+            x_bf16.contiguous(),
+            route_ids.contiguous(),
+            route_weights.contiguous(),
+            hot_slot_map,
+            w1_fp4,
+            w1_bs,
+            w2_fp4,
+            w2_bs,
+            local_ids,
+            local_weights,
+            int(layer_id),
+            int(hot_slots),
+        )
+
+    @_hybrid_moe_dispatch_v4.register_fake
+    def _hybrid_moe_dispatch_v4_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        x_bf16: torch.Tensor,
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        w1_fp4: torch.Tensor,
+        w1_bs: torch.Tensor,
+        w2_fp4: torch.Tensor,
+        w2_bs: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        layer_id: int,
+        hot_slots: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_moe_dispatch_v5",
+        mutates_args=("mailbox_u8", "dev_seq_state", "local_ids", "local_weights"),
+    )
+    def _hybrid_moe_dispatch_v5(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        x_bf16: torch.Tensor,
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        w1_fp4: torch.Tensor,
+        w1_bs: torch.Tensor,
+        w2_fp4: torch.Tensor,
+        w2_bs: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        tile_maps_2d: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        layer_id: int,
+        hot_slots: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_moe_dispatch_v5(
+            mailbox_u8,
+            dev_seq_state,
+            x_bf16.contiguous(),
+            route_ids.contiguous(),
+            route_weights.contiguous(),
+            hot_slot_map,
+            w1_fp4,
+            w1_bs,
+            w2_fp4,
+            w2_bs,
+            tile_eids_2d,
+            tile_maps_2d,
+            local_ids,
+            local_weights,
+            int(layer_id),
+            int(hot_slots),
+        )
+
+    @_hybrid_moe_dispatch_v5.register_fake
+    def _hybrid_moe_dispatch_v5_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        x_bf16: torch.Tensor,
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        w1_fp4: torch.Tensor,
+        w1_bs: torch.Tensor,
+        w2_fp4: torch.Tensor,
+        w2_bs: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        tile_maps_2d: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        layer_id: int,
+        hot_slots: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
         "xflare::hybrid_moe_combine",
         mutates_args=("mailbox_u8", "out_bf16"),
     )

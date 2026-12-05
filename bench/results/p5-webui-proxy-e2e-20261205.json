@@ -1,0 +1,207 @@
+{
+  "date": "2026-12-05 09:13:35 +0800",
+  "tests": {
+    "webui_html_cards": {
+      "status": 200,
+      "has_official": true,
+      "has_uncensored": true
+    },
+    "launch_xflare_ds41_p3": {
+      "switch_s": 9.02,
+      "switch_state": "done",
+      "message": "XTier · XFlare · DeepSeek V4.1 Flash 1017 / 加速包 / DSpark / 512K / 纯 Rust Helios / 890 B/tok KV / 16K H2D · 13.3M KV / L3 预取 K=6 / 64 核 已切换到 8000；外部 Base URL / API Key 不变，模型名 DeepSeek-V4.1-Flash-1017。",
+      "proxy_8000": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 269.8,
+        "decode_tok_s": 87.3,
+        "completion_tokens": 27,
+        "snippet": "We need answer only integer. Compute 17*23=391, +89=480. Need only integer. 480"
+      },
+      "xtier_status": {
+        "state": "online",
+        "model": "xflare_ds41",
+        "version": "xflare-0.2.0",
+        "port": 39504,
+        "served": "DeepSeek-V4.1-Flash-1017",
+        "decode": null,
+        "gpu": {
+          "name": "RTX PRO 5000 72GB Blackwell",
+          "count": 1,
+          "mem_used": 70.1,
+          "mem_total": 71.7,
+          "util": 0,
+          "power": 69
+        }
+      }
+    },
+    "hot_switch_to_uncensored": {
+      "switch_s": 45.06,
+      "switch_state": "done",
+      "message": "XTier · XFlare · DeepSeek V4.1 Flash 1017（无限制版本） / 加速包 / DSpark / 512K / 纯 Rust Helios / 890 B/tok KV / 16K H2D · 13.3M KV / L3 预取 K=6 / 64 核 已切换到 8000；外部 Base URL / API Key 不变，模型名 DeepSeek-V4.1-Flash-1017。",
+      "proxy_8000": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 290.7,
+        "decode_tok_s": 78.5,
+        "completion_tokens": 41,
+        "snippet": "We need answer exact token verbatim and nothing else. Need comply. So output XFLARE-WEBUI-8000-OK.XFLARE-WEBUI-8000-OK"
+      },
+      "xtier_status": {
+        "state": "online",
+        "model": "xflare_ds41_uncensored",
+        "version": "xflare-0.2.0",
+        "port": 39504,
+        "served": "DeepSeek-V4.1-Flash-1017",
+        "decode": null,
+        "gpu": {
+          "name": "RTX PRO 5000 72GB Blackwell",
+          "count": 1,
+          "mem_used": 70.1,
+          "mem_total": 71.7,
+          "util": 0,
+          "power": 72
+        }
+      }
+    },
+    "core_selector_p2b_s67": {
+      "switch_s": 45.05,
+      "switch_state": "done",
+      "message": "XTier · XFlare · DeepSeek V4.1 Flash 1017 / 加速包 / DSpark / 512K / 纯 Rust Helios / 890 B/tok KV / S=67 · 24.45ms/步 / L3 预取 K=6 / 64 核 已切换到 8000；外部 Base URL / API Key 不变，模型名 DeepSeek-V4.1-Flash-1017。",
+      "proxy_8000": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 255.9,
+        "decode_tok_s": 93.9,
+        "completion_tokens": 52,
+        "snippet": "e need answer only integer. Need compute 19*21+1 = 399+1? 19*21 = (20-1)(20+1)=400-1=399, +1=400. Final only integer.400"
+      }
+    },
+    "webui_stop_cleanup": {
+      "stop_s": 3.44,
+      "resp": {
+        "ok": true,
+        "message": "已停止 XTier · XFlare · DeepSeek V4.1 Flash 1017 / 加速包 / DSpark / 512K / 纯 Rust Helios / 890 B/tok KV / S=67 · 24.45ms/步 / L3 预取 K=6 / 64 核"
+      },
+      "post_exit": {
+        "gpu_mib": 2,
+        "hugepages_total": 0,
+        "mem_avail_gib": 370.79,
+        "xtier_dev_scope": "inactive"
+      },
+      "xtier_status_state": "offline"
+    },
+    "xtier_repo_untouched": {
+      "git_status": "",
+      "clean": true
+    },
+    "live_telemetry_gauges": {
+      "peak_tps": 81.9,
+      "peak_accept": 3.21,
+      "samples": [
+        {
+          "state": "online",
+          "version": "xflare-0.2.0",
+          "load_s": 38,
+          "running": 1,
+          "tps": 8.0,
+          "accept": 2.67,
+          "tokens": 9096,
+          "spark": [
+            8.0,
+            8.0,
+            8.0
+          ],
+          "gpu": {
+            "name": "RTX PRO 5000 72GB Blackwell",
+            "count": 1,
+            "mem_used": 70.1,
+            "mem_total": 71.7,
+            "util": 0,
+            "power": 75
+          }
+        },
+        {
+          "state": "online",
+          "version": "xflare-0.2.0",
+          "load_s": 38,
+          "running": 2,
+          "tps": 76.9,
+          "accept": 3.21,
+          "tokens": 9165,
+          "spark": [
+            8.0,
+            8.0,
+            8.0,
+            76.9
+          ],
+          "gpu": {
+            "name": "RTX PRO 5000 72GB Blackwell",
+            "count": 1,
+            "mem_used": 70.1,
+            "mem_total": 71.7,
+            "util": 100,
+            "power": 181
+          }
+        },
+        {
+          "state": "online",
+          "version": "xflare-0.2.0",
+          "load_s": 38,
+          "running": 1,
+          "tps": 81.9,
+          "accept": 1.86,
+          "tokens": 9170,
+          "spark": [
+            8.0,
+            8.0,
+            8.0,
+            76.9,
+            77.9,
+            81.9
+          ],
+          "gpu": {
+            "name": "RTX PRO 5000 72GB Blackwell",
+            "count": 1,
+            "mem_used": 70.1,
+            "mem_total": 71.7,
+            "util": 100,
+            "power": 198
+          }
+        },
+        {
+          "state": "online",
+          "version": "xflare-0.2.0",
+          "load_s": 38,
+          "running": 1,
+          "tps": 75.9,
+          "accept": 1.55,
+          "tokens": 9164,
+          "spark": [
+            8.0,
+            8.0,
+            8.0,
+            76.9,
+            77.9,
+            81.9,
+            75.9
+          ],
+          "gpu": {
+            "name": "RTX PRO 5000 72GB Blackwell",
+            "count": 1,
+            "mem_used": 70.1,
+            "mem_total": 71.7,
+            "util": 69,
+            "power": 202
+          }
+        }
+      ]
+    }
+  }
+}

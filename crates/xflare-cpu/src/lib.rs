@@ -16,6 +16,7 @@
 
 pub mod mailbox;
 pub mod stage;
+pub mod swap;
 pub mod xfw;
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
@@ -507,6 +508,7 @@ enum TaskKind {
     PrestashL3 = 2,
     EmptyPing = 3,
     StageB12xTile = 4,
+    RepackSingleExpert = 5,
 }
 
 /// Shared execution context polled by all worker threads (spin-first, zero OS syscall during decode).
@@ -533,6 +535,7 @@ struct SharedExec {
     stage_experts: [u16; 32],
     stage_slab_ptr: AtomicU64,
     stage_layout: stage::StageSlabLayout,
+    single_layout: stage::StageSlabLayout,
 
     // Input activations (unpacked BF16 [MAX_TOKENS, H]) and shared intermediate [MAX_ROUTES, I] BF16
     x_bf16: *mut u16,
@@ -935,18 +938,55 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
             let mut slot = lane;
             while slot < cnt {
                 let global_eid = exec.stage_experts[slot] as usize;
-                unsafe {
-                    stage::repack_expert_node_to_b12x(
-                        shard,
-                        exec.geom,
-                        &exec.stage_layout,
-                        node,
-                        global_eid,
-                        slot,
-                        slab_base,
-                    );
+                if global_eid != u16::MAX as usize {
+                    unsafe {
+                        stage::repack_expert_node_to_b12x(
+                            shard,
+                            exec.geom,
+                            &exec.stage_layout,
+                            node,
+                            global_eid,
+                            slot,
+                            slab_base,
+                        );
+                    }
                 }
                 slot += exec.lanes_per_node;
+            }
+        }
+        if exec.node_phase_b_done_lanes[node].0.fetch_add(1, Ordering::AcqRel) + 1 == lanes {
+            exec.node_phase_b_done_lanes[node].0.store(0, Ordering::Relaxed);
+            exec.node_done_seq[node].0.store(seq, Ordering::Release);
+        }
+        return;
+    }
+
+    if kind == TaskKind::RepackSingleExpert as u32 {
+        let slab_base = exec.stage_slab_ptr.load(Ordering::Relaxed) as *mut u8;
+        if !slab_base.is_null() {
+            let shard = &exec.shards[node];
+            let global_eid = exec.stage_experts[0] as usize;
+            // Partition in 32-row aligned blocks so all 8 lanes/node (64 cores) write disjoint b12x cache lines
+            let gu_blks = shard.inter_per_node / 32;
+            let gu_b0 = (lane * gu_blks) / exec.lanes_per_node;
+            let gu_b1 = ((lane + 1) * gu_blks) / exec.lanes_per_node;
+            let dn_blks = shard.hidden_per_node / 32;
+            let dn_b0 = (lane * dn_blks) / exec.lanes_per_node;
+            let dn_b1 = ((lane + 1) * dn_blks) / exec.lanes_per_node;
+            unsafe {
+                stage::repack_expert_node_range_to_b12x(
+                    shard,
+                    exec.geom,
+                    &exec.single_layout,
+                    node,
+                    global_eid,
+                    0,
+                    slab_base,
+                    gu_b0 * 32,
+                    gu_b1 * 32,
+                    dn_b0 * 32,
+                    dn_b1 * 32,
+                );
             }
         }
         if exec.node_phase_b_done_lanes[node].0.fetch_add(1, Ordering::AcqRel) + 1 == lanes {
@@ -1104,6 +1144,8 @@ pub struct MailboxServeConfig {
     /// Optional Phase 3 Node-0 Mapped-Host double-buffered `b12x` staging slab base address (0 = disabled).
     pub stage_slab_addr: usize,
     pub stage_slab_nbytes: usize,
+    /// Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swaps per decode step (0 = off, default 4).
+    pub dyn_swaps_per_step: usize,
 }
 
 impl Default for MailboxServeConfig {
@@ -1116,6 +1158,7 @@ impl Default for MailboxServeConfig {
             dump_profile_path: None,
             stage_slab_addr: 0,
             stage_slab_nbytes: 0,
+            dyn_swaps_per_step: 4,
         }
     }
 }
@@ -1209,6 +1252,7 @@ impl HostExpertEngine {
             stage_experts: [0u16; 32],
             stage_slab_ptr: AtomicU64::new(0),
             stage_layout: stage::StageSlabLayout::for_geometry(geom, stage::STAGE_TILE_EXPERTS),
+            single_layout: stage::StageSlabLayout::for_geometry(geom, 1),
             x_bf16,
             mid_bf16,
             out_f32: AtomicU64::new(0),
@@ -1259,6 +1303,29 @@ impl HostExpertEngine {
 
     pub fn set_nta_for_cold(&self, enabled: bool) {
         self.exec.use_nta_for_cold.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Repack 1 single expert across ALL 64 physical cores (8 NUMA nodes x 8 lanes) into a
+    /// `StageSlabLayout::for_geometry(geom, 1)` pinned buffer in ~0.36 ms (zero cache-line sharing).
+    pub fn repack_single_expert_b12x(&mut self, global_eid: usize, slab_base: *mut u8) {
+        self.seq += 1;
+        let seq = self.seq;
+        unsafe {
+            let dst = self.exec.stage_experts.as_ptr() as *mut u16;
+            *dst = global_eid as u16;
+        }
+        self.exec.stage_count.store(1, Ordering::Relaxed);
+        self.exec.stage_slab_ptr.store(slab_base as u64, Ordering::Relaxed);
+        self.exec.task_kind.store(TaskKind::RepackSingleExpert as u32, Ordering::Relaxed);
+        self.exec.job_seq.0.store(seq, Ordering::Release);
+
+        let disp_lane = self.exec.lanes_per_node - 1;
+        run_worker_job(&self.exec, 0, disp_lane, seq, &mut self.blackhole);
+        for n in 0..self.exec.num_nodes {
+            while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
+                std::hint::spin_loop();
+            }
+        }
     }
 
     /// Measure pure dispatch + 8-NUMA barrier + wake/complete fixed overhead (no weight reads).
@@ -1624,6 +1691,12 @@ impl HostExpertEngine {
         let mut prestash_calls: u64 = 0;
         let mut prestash_aborts: u64 = 0;
         let mut prestash_hits: u64 = 0;
+        let mut swapper = swap::DynamicHotSwapper::new(
+            self.exec.geom,
+            num_layers,
+            num_experts,
+            cfg.dyn_swaps_per_step,
+        );
 
         while !stop.load(Ordering::Relaxed) {
             let seq = mb.door.doorbell_seq.load(Ordering::Acquire);
@@ -1659,16 +1732,26 @@ impl HostExpertEngine {
                 }
                 mailbox::MAILBOX_CMD_STAGE_B12X_TILE => {
                     let slab_id = (mb.door.flags as usize) & 1;
+                    if layer_id == 0 && slab_id == 0 {
+                        // Ensure any in-flight inter-step tile-map DMA has 100% landed before 16K prefill reads tiles
+                        swapper.try_flush_pending(true, None);
+                    }
                     let layout = self.exec.stage_layout;
                     if cfg.stage_slab_addr != 0 && cfg.stage_slab_nbytes >= layout.total_bytes {
                         let cnt = num_routes.min(stage::STAGE_TILE_EXPERTS);
                         let layer_off = (layer_id * num_experts) as u16;
-                        let mut global_ids = [0u16; stage::STAGE_TILE_EXPERTS];
+                        let mut global_ids = [u16::MAX; stage::STAGE_TILE_EXPERTS];
+                        let mut max_slot = 0usize;
                         for i in 0..cnt {
-                            global_ids[i] = layer_off + mb.routes[i].expert_id;
+                            let r = mb.routes[i];
+                            let pos = (r.token_id as usize).min(stage::STAGE_TILE_EXPERTS - 1);
+                            global_ids[pos] = layer_off + r.expert_id;
+                            if pos + 1 > max_slot {
+                                max_slot = pos + 1;
+                            }
                         }
                         let slab_ptr = (cfg.stage_slab_addr + slab_id * layout.slab_bytes) as *mut u8;
-                        self.stage_b12x_tile(&global_ids[..cnt], slab_ptr);
+                        self.stage_b12x_tile(&global_ids[..max_slot], slab_ptr);
                         mb.done.status.store(0, Ordering::Relaxed);
                     } else {
                         mb.done.status.store(2, Ordering::Relaxed);
@@ -1694,6 +1777,13 @@ impl HostExpertEngine {
                     let mut unique_cnt = 0usize;
                     let mut t_after_zero_ns = 0u64;
                     let mut t_before_pack_ns = 0u64;
+                    let door_flags = mb.door.flags;
+                    let mut miss_local_eids = [0u16; mailbox::MAX_MAILBOX_ROUTES];
+                    let mut miss_local_cnt = 0usize;
+                    let mut hot_hits_snap = [0u32; mailbox::MAX_HOT_SLOTS_TRACKED];
+                    if num_tokens <= 32 && (door_flags & 1) != 0 {
+                        hot_hits_snap.copy_from_slice(&mb.hot_hits);
+                    }
                     if num_routes > 0 && num_tokens > 0 {
                         let out_len = num_tokens * h;
                         let layer_off = layer_id * num_experts;
@@ -1718,6 +1808,10 @@ impl HostExpertEngine {
                             }
                             let local_e = r.expert_id as usize;
                             if local_e < num_experts {
+                                if num_tokens <= 32 && miss_local_cnt < mailbox::MAX_MAILBOX_ROUTES {
+                                    miss_local_eids[miss_local_cnt] = local_e as u16;
+                                    miss_local_cnt += 1;
+                                }
                                 miss_counts[layer_id][local_e] += 1;
                                 let w = local_e >> 6;
                                 let bit = 1u64 << (local_e & 63);
@@ -1773,6 +1867,29 @@ impl HostExpertEngine {
                         }
                         if us > decode_max_us {
                             decode_max_us = us;
+                        }
+                        // Phase 3.5: Observe GPU hot hits + CPU misses (post-done_seq -> 0 us latency penalty!)
+                        if swapper.is_enabled() && layer_id < mailbox::MAX_HOT_LAYERS {
+                            swapper.observe_layer(
+                                layer_id,
+                                &mb.layer_hot[layer_id],
+                                &mb.layer_tiles[layer_id],
+                                (door_flags & 1) != 0,
+                                &hot_hits_snap,
+                                &miss_local_eids[..miss_local_cnt],
+                            );
+                            if layer_id == num_layers - 1 {
+                                // Run pipelined async DMA swaps strictly inside the ~3.4-3.9 ms DSpark draft window!
+                                // NEVER call CUDA driver APIs during layers 0..38 so `gpu_inter_layer` stays at 0 overhead!
+                                swapper.run_inter_step_swaps(
+                                    &mb.door.doorbell_seq,
+                                    last_seq,
+                                    &mut miss_scores,
+                                    |global_eid, slab_ptr| {
+                                        self.repack_single_expert_b12x(global_eid, slab_ptr);
+                                    },
+                                );
+                            }
                         }
                         // Phase 2: Interruptible attention-window L3 pre-stash for Layer (L+1)!
                         if cfg.prestash_k > 0 {
@@ -1840,9 +1957,16 @@ impl HostExpertEngine {
                             let avg_us = (decode_cpu_ns as f64) / (decode_calls as f64 * 1000.0);
                             let avg_r = (decode_routes as f64) / (decode_calls as f64);
                             let avg_u = (decode_unique as f64) / (decode_calls as f64);
+                            let tot_obs = swapper.total_hot_hits + swapper.total_cold_misses;
+                            let hit_pct = if tot_obs > 0 {
+                                100.0 * (swapper.total_hot_hits as f64) / (tot_obs as f64)
+                            } else {
+                                0.0
+                            };
                             eprintln!(
-                                "[xflare-cpu] decode_calls={} avg_cpu={:.1}us max={:.1}us avg_routes={:.2} avg_uniq={:.2} prestash={}(aborts={},hits={})",
-                                decode_calls, avg_us, decode_max_us, avg_r, avg_u, prestash_calls, prestash_aborts, prestash_hits
+                                "[xflare-cpu] decode_calls={} avg_cpu={:.1}us max={:.1}us avg_routes={:.2} avg_uniq={:.2} prestash={}(aborts={},hits={}) dyn_swaps={}(hit={:.1}%,aborts={})",
+                                decode_calls, avg_us, decode_max_us, avg_r, avg_u, prestash_calls, prestash_aborts, prestash_hits,
+                                swapper.total_swaps, hit_pct, swapper.total_aborts
                             );
                         }
                     }
@@ -1876,12 +2000,25 @@ impl HostExpertEngine {
             } else {
                 (0.0, 0.0, 0.0)
             };
+            swapper.try_flush_pending(true, None);
+            let tot_obs = swapper.total_hot_hits + swapper.total_cold_misses;
+            let hit_pct = if tot_obs > 0 {
+                100.0 * (swapper.total_hot_hits as f64) / (tot_obs as f64)
+            } else {
+                0.0
+            };
+            let sw_n = swapper.total_swaps.max(1) as f64;
             eprintln!(
-                "[xflare-cpu SUMMARY] total_calls={} decode_calls={} avg_tok={:.2} avg_routes={:.2} avg_uniq={:.2} | avg_cpu={:.1}us (p50={:.1} p95={:.1} p99={:.1} prep={:.1} pack={:.1} max={:.1}us) | gpu_inter_layer={:.1}us gpu_inter_step={:.1}us | est_step={:.2}ms | prestash={}(aborts={},hits={})",
+                "[xflare-cpu SUMMARY] total_calls={} decode_calls={} avg_tok={:.2} avg_routes={:.2} avg_uniq={:.2} | avg_cpu={:.1}us (p50={:.1} p95={:.1} p99={:.1} prep={:.1} pack={:.1} max={:.1}us) | gpu_inter_layer={:.1}us gpu_inter_step={:.1}us | est_step={:.2}ms | prestash={}(aborts={},hits={}) | dyn_swaps={}(gpu_hit={:.1}%,aborts={},evict={:.0}us,repack={:.0}us,dma={:.0}us,pub={:.0}us)",
                 total_calls, decode_calls, avg_tok, avg_r, avg_u,
                 avg_us, p50, p95, p99, avg_zero_us, avg_pack_us, decode_max_us,
                 avg_gap_us, avg_step_gap_us, est_step_ms,
-                prestash_calls, prestash_aborts, prestash_hits
+                prestash_calls, prestash_aborts, prestash_hits,
+                swapper.total_swaps, hit_pct, swapper.total_aborts,
+                swapper.evict_ns as f64 / (sw_n * 1000.0),
+                swapper.repack_ns as f64 / (sw_n * 1000.0),
+                swapper.dma_enq_ns as f64 / (sw_n * 1000.0),
+                swapper.pub_ns as f64 / (sw_n * 1000.0),
             );
         }
         if let Some(ref dump_path) = cfg.dump_profile_path {

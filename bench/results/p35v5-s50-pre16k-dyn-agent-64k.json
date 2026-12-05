@@ -1,0 +1,63 @@
+{
+ "label": "xflare-p35v5-s50-pre16k-dyn",
+ "args": {
+  "label": "xflare-p35v5-s50-pre16k-dyn",
+  "url": "http://127.0.0.1:39504",
+  "model": "DeepSeek-V4.1-Flash-1017",
+  "tokenizer": "/data/fast/cold1/models/DeepSeek-V4.1-Flash-1017",
+  "repo": "/data/fast/workspaces/xtier",
+  "lsglang": "/data/fast/workspaces/lsglang-pr-engram-dspark-20260920",
+  "out": "/data/fast/workspaces/xflare/bench/results/p35v5-s50-pre16k-dyn-agent-64k.json",
+  "sessions": "64k",
+  "context_limit": 524288,
+  "steps": 8,
+  "max_tokens": 4096,
+  "temperature": null,
+  "seed": null,
+  "dry_run": false,
+  "failures": []
+ },
+ "wall_s": 69.1,
+ "summary": {
+  "all": null,
+  "sessions": {},
+  "ttft_first_s": [
+   28.258
+  ],
+  "ttft_later_median_s": null,
+  "tool_call_requests": 0,
+  "cold_prefill": [
+   {
+    "session": "64k",
+    "prompt_tokens": 66220,
+    "cached_tokens": 1,
+    "ttft_s": 28.258,
+    "prefill_tps": 2343.4
+   }
+  ],
+  "output_tokens_p10_p50_p90": [
+   4096,
+   4096,
+   4096
+  ],
+  "long_output_share": 1.0
+ },
+ "rows": [
+  {
+   "prompt_tokens": 66220,
+   "cached_tokens": 1,
+   "output_tokens": 4096,
+   "ttft_s": 28.258,
+   "decode_s": 40.263,
+   "decode_tps": 101.7,
+   "verify_steps": 0.0,
+   "accept": null,
+   "step_ms": null,
+   "tool_calls": [],
+   "reasoning_chars": 15685,
+   "text_chars": 0,
+   "session": "64k",
+   "step": 0
+  }
+ ]
+}
