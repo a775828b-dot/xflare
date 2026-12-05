@@ -25,6 +25,7 @@ pub const MAILBOX_ALLOC_BYTES: usize = 8 * 1024 * 1024; // 8 MiB (4 THP pages on
 pub const MAILBOX_CMD_MOE_FORWARD: u32 = 1;
 pub const MAILBOX_CMD_PRESTASH_L3: u32 = 2;
 pub const MAILBOX_CMD_EMPTY_PING: u32 = 3;
+pub const MAILBOX_CMD_STAGE_B12X_TILE: u32 = 4;
 
 #[repr(C, align(64))]
 pub struct DoorbellLine {

@@ -57,6 +57,7 @@ def main() -> int:
     ap.add_argument("--markov-head-quant", choices=("none", "nvfp4", "fp8"), default="none")
     ap.add_argument("--native-dense", action="store_true", help="Enable SM120 native FP8/MXFP8 dense activations")
     ap.add_argument("--mla-compute-mode", choices=("bf16", "auto"), default="bf16")
+    ap.add_argument("--stage-prefill", action="store_true", help="Enable Phase 3 double-buffered GPU PCIe 5.0 H2D cold-expert streaming for T>=1024 prefill")
     ap.add_argument("--skip-export", action="store_true", help="Only run prepare_rank_tp1 + memory_report")
     args = ap.parse_args()
 
@@ -116,6 +117,7 @@ def main() -> int:
         hot_profile_path=args.hot_profile if Path(args.hot_profile).is_file() else None,
         weighted_knapsack=args.weighted_knapsack,
         host_mode=args.host_mode,
+        stage_prefill=args.stage_prefill,
         headroom_bytes=args.headroom_mib << 20,
         include_vision=False,
     )

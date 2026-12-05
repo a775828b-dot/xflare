@@ -31,6 +31,7 @@ constexpr uint32_t MAX_MAILBOX_TOKENS = 256u;
 constexpr uint32_t MAX_MAILBOX_HIDDEN = 5120u;
 constexpr uint32_t MAX_MAILBOX_ROUTES = 1536u;
 constexpr uint32_t MAILBOX_CMD_MOE_FORWARD = 1u;
+constexpr uint32_t MAILBOX_CMD_STAGE_B12X_TILE = 4u;
 constexpr uint64_t DEFAULT_TIMEOUT_NS = 50000000ULL;    // 50 ms decode timeout
 constexpr uint64_t PREFILL_TIMEOUT_NS = 4000000000ULL;  // 4 s per 256-tok prefill chunk guard
 
@@ -419,10 +420,206 @@ void hybrid_moe_chunked_cpu(
     );
 }
 
+// --- Phase 3 Double-Buffered GPU H2D Tiled Prefill Kernels ---
+
+// Non-blocking async request asking 8-NUMA CPU engine to repack <=16 cold experts into `slab_id` (0 or 1).
+__global__ void hybrid_stage_request_kernel(
+    XFlareMailbox* __restrict__ mb,
+    uint64_t* __restrict__ dev_seq_state,
+    const int32_t* __restrict__ tile_expert_ids,
+    int32_t n_experts,
+    int32_t layer_id,
+    int32_t slab_id
+) {
+    if (threadIdx.x != 0) return;
+    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC || n_experts <= 0) {
+        dev_seq_state[1] = 0ULL;
+        return;
+    }
+    const int32_t cnt = min(n_experts, 16);
+    for (int i = 0; i < cnt; ++i) {
+        CpuRoute r;
+        r.expert_id = static_cast<uint16_t>(tile_expert_ids[i]);
+        r.token_id = static_cast<uint8_t>(i);
+        r.flags = 0u;
+        r.weight = 1.0f;
+        mb->routes[i] = r;
+    }
+    uint64_t next_seq = dev_seq_state[0] + 1ULL;
+    dev_seq_state[0] = next_seq;
+    dev_seq_state[1] = next_seq;
+
+    mb->door.cmd = MAILBOX_CMD_STAGE_B12X_TILE;
+    mb->door.layer_id = static_cast<uint32_t>(layer_id);
+    mb->door.num_tokens = 0u;
+    mb->door.num_routes = static_cast<uint32_t>(cnt);
+    mb->door.hidden_size = 0u;
+    mb->door.flags = static_cast<uint32_t>(slab_id & 1);
+
+    __threadfence_system();
+    st_rel_sys_u64(&mb->door.doorbell_seq, next_seq);
+}
+
+// Wait for the in-flight `hybrid_stage_request` to finish writing into Node-0 Mapped-Host staging slab.
+__global__ void hybrid_stage_wait_kernel(
+    XFlareMailbox* __restrict__ mb,
+    const uint64_t* __restrict__ dev_seq_state,
+    uint64_t timeout_ns
+) {
+    if (threadIdx.x != 0) return;
+    const uint64_t expected = dev_seq_state[1];
+    if (expected == 0ULL) return;
+    const uint64_t t_start = read_globaltimer_ns();
+    while (ld_acq_sys_u64(&mb->done.done_seq) < expected) {
+        if ((read_globaltimer_ns() - t_start) > timeout_ns) {
+            st_rel_sys_u32(&mb->abort.abort_flag, 1u);
+            st_rel_sys_u32(&mb->done.status, 1u);
+            return;
+        }
+    }
+    __threadfence_system();
+}
+
+// High-bandwidth vectorized PCIe 5.0 Mapped-Host -> GPU VRAM copy of all 4 b12x W4A8 tensors in 1 kernel launch.
+__global__ void hybrid_stage_copy_kernel(
+    const uint8_t* __restrict__ slab_base,
+    uint8_t* __restrict__ dst_w1, size_t off_w1, size_t bytes_w1,
+    uint8_t* __restrict__ dst_s1, size_t off_s1, size_t bytes_s1,
+    uint8_t* __restrict__ dst_w2, size_t off_w2, size_t bytes_w2,
+    uint8_t* __restrict__ dst_s2, size_t off_s2, size_t bytes_s2
+) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+    auto copy_u4 = [&](uint8_t* dst, const uint8_t* src, size_t nbytes) {
+        const size_t n_u4 = nbytes >> 4;
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        for (size_t i = tid; i < n_u4; i += stride) {
+            d4[i] = s4[i];
+        }
+    };
+    copy_u4(dst_w1, slab_base + off_w1, bytes_w1);
+    copy_u4(dst_s1, slab_base + off_s1, bytes_s1);
+    copy_u4(dst_w2, slab_base + off_w2, bytes_w2);
+    copy_u4(dst_s2, slab_base + off_s2, bytes_s2);
+}
+
+// Vectorized multi-block remap of global `route_ids[T, K]` -> tile-local `[0..15]` (others -1, weight 0.0).
+__global__ void hybrid_stage_remap_kernel(
+    const int32_t* __restrict__ route_ids,
+    const float* __restrict__ route_weights,
+    const int32_t* __restrict__ tile_slot_map,
+    int32_t* __restrict__ local_ids,
+    float* __restrict__ local_weights,
+    int32_t total_routes,
+    int32_t E
+) {
+    const int32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_routes) return;
+    const int32_t eid = route_ids[idx];
+    int32_t slot = -1;
+    if (eid >= 0 && eid < E) {
+        slot = tile_slot_map[eid];
+    }
+    if (slot >= 0) {
+        local_ids[idx] = slot;
+        local_weights[idx] = route_weights[idx];
+    } else {
+        local_ids[idx] = -1;
+        local_weights[idx] = 0.0f;
+    }
+}
+
+void hybrid_stage_request(
+    torch::Tensor mailbox_u8,
+    torch::Tensor dev_seq_state,
+    torch::Tensor tile_expert_ids,
+    int64_t layer_id,
+    int64_t slab_id
+) {
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_stage_request_kernel<<<1, 32, 0, stream>>>(
+        reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
+        reinterpret_cast<uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
+        tile_expert_ids.data_ptr<int32_t>(),
+        static_cast<int32_t>(tile_expert_ids.numel()),
+        static_cast<int32_t>(layer_id),
+        static_cast<int32_t>(slab_id)
+    );
+}
+
+void hybrid_stage_wait(
+    torch::Tensor mailbox_u8,
+    torch::Tensor dev_seq_state,
+    int64_t timeout_ns
+) {
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_stage_wait_kernel<<<1, 32, 0, stream>>>(
+        reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
+        reinterpret_cast<const uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
+        timeout_ns > 0 ? static_cast<uint64_t>(timeout_ns) : PREFILL_TIMEOUT_NS
+    );
+}
+
+void hybrid_stage_copy_to_gpu(
+    torch::Tensor stage_slab_u8,
+    int64_t slab_id,
+    torch::Tensor dst_w1,
+    torch::Tensor dst_s1,
+    torch::Tensor dst_w2,
+    torch::Tensor dst_s2
+) {
+    const size_t b_w1 = static_cast<size_t>(dst_w1.nbytes());
+    const size_t b_s1 = static_cast<size_t>(dst_s1.nbytes());
+    const size_t b_w2 = static_cast<size_t>(dst_w2.nbytes());
+    const size_t b_s2 = static_cast<size_t>(dst_s2.nbytes());
+    const size_t off_w1 = 0;
+    const size_t off_s1 = (off_w1 + b_w1 + 63) & ~static_cast<size_t>(63);
+    const size_t off_w2 = (off_s1 + b_s1 + 63) & ~static_cast<size_t>(63);
+    const size_t off_s2 = (off_w2 + b_w2 + 63) & ~static_cast<size_t>(63);
+    const size_t slab_bytes = (off_s2 + b_s2 + 4095) & ~static_cast<size_t>(4095);
+    const uint8_t* slab_base = stage_slab_u8.data_ptr<uint8_t>() + static_cast<size_t>(slab_id & 1) * slab_bytes;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_stage_copy_kernel<<<256, 256, 0, stream>>>(
+        slab_base,
+        reinterpret_cast<uint8_t*>(dst_w1.data_ptr()), off_w1, b_w1,
+        reinterpret_cast<uint8_t*>(dst_s1.data_ptr()), off_s1, b_s1,
+        reinterpret_cast<uint8_t*>(dst_w2.data_ptr()), off_w2, b_w2,
+        reinterpret_cast<uint8_t*>(dst_s2.data_ptr()), off_s2, b_s2
+    );
+}
+
+void hybrid_stage_remap(
+    torch::Tensor route_ids,
+    torch::Tensor route_weights,
+    torch::Tensor tile_slot_map,
+    torch::Tensor local_ids,
+    torch::Tensor local_weights
+) {
+    const int32_t total = static_cast<int32_t>(route_ids.numel());
+    const int32_t E = static_cast<int32_t>(tile_slot_map.size(0));
+    const int32_t blocks = (total + 255) / 256;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_stage_remap_kernel<<<blocks, 256, 0, stream>>>(
+        route_ids.data_ptr<int32_t>(),
+        route_weights.data_ptr<float>(),
+        tile_slot_map.data_ptr<int32_t>(),
+        local_ids.data_ptr<int32_t>(),
+        local_weights.data_ptr<float>(),
+        total,
+        E
+    );
+}
+
 } // namespace xflare
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("hybrid_moe_dispatch", &xflare::hybrid_moe_dispatch, "XFlare SM120 Hybrid MoE Dispatch (T<=64)");
-    m.def("hybrid_moe_combine", &xflare::hybrid_moe_combine, "XFlare SM120 Hybrid MoE Timeout-Guarded Combine (T<=64)");
-    m.def("hybrid_moe_chunked_cpu", &xflare::hybrid_moe_chunked_cpu, "XFlare SM120 Hybrid MoE Chunked Prefill CPU Misses (T>64)");
+    m.def("hybrid_moe_dispatch", &xflare::hybrid_moe_dispatch, "XFlare SM120 Hybrid MoE Dispatch (T<=256)");
+    m.def("hybrid_moe_combine", &xflare::hybrid_moe_combine, "XFlare SM120 Hybrid MoE Timeout-Guarded Combine (T<=256)");
+    m.def("hybrid_moe_chunked_cpu", &xflare::hybrid_moe_chunked_cpu, "XFlare SM120 Hybrid MoE Chunked Prefill CPU Misses (T>256)");
+    m.def("hybrid_stage_request", &xflare::hybrid_stage_request, "XFlare Phase 3 Async CPU Stage Tile Request");
+    m.def("hybrid_stage_wait", &xflare::hybrid_stage_wait, "XFlare Phase 3 Wait for Staged Tile Ready");
+    m.def("hybrid_stage_copy_to_gpu", &xflare::hybrid_stage_copy_to_gpu, "XFlare Phase 3 PCIe 5.0 Mapped-Host -> GPU b12x Copy");
+    m.def("hybrid_stage_remap", &xflare::hybrid_stage_remap, "XFlare Phase 3 Multi-Block Cold Tile Route Remap");
 }

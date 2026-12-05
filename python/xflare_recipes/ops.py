@@ -155,4 +155,104 @@ def ensure_custom_ops_registered() -> None:
     ) -> None:
         return None
 
+    @torch.library.custom_op(
+        "xflare::hybrid_stage_request",
+        mutates_args=("mailbox_u8", "dev_seq_state"),
+    )
+    def _hybrid_stage_request(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        tile_expert_ids: torch.Tensor,
+        layer_id: int,
+        slab_id: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_stage_request(mailbox_u8, dev_seq_state, tile_expert_ids, int(layer_id), int(slab_id))
+
+    @_hybrid_stage_request.register_fake
+    def _hybrid_stage_request_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        tile_expert_ids: torch.Tensor,
+        layer_id: int,
+        slab_id: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_stage_wait",
+        mutates_args=("mailbox_u8",),
+    )
+    def _hybrid_stage_wait(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        timeout_ns: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_stage_wait(mailbox_u8, dev_seq_state, int(timeout_ns))
+
+    @_hybrid_stage_wait.register_fake
+    def _hybrid_stage_wait_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        timeout_ns: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_stage_copy_to_gpu",
+        mutates_args=("dst_w1", "dst_s1", "dst_w2", "dst_s2"),
+    )
+    def _hybrid_stage_copy_to_gpu(
+        stage_slab_u8: torch.Tensor,
+        slab_id: int,
+        dst_w1: torch.Tensor,
+        dst_s1: torch.Tensor,
+        dst_w2: torch.Tensor,
+        dst_s2: torch.Tensor,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_stage_copy_to_gpu(stage_slab_u8, int(slab_id), dst_w1, dst_s1, dst_w2, dst_s2)
+
+    @_hybrid_stage_copy_to_gpu.register_fake
+    def _hybrid_stage_copy_to_gpu_fake(
+        stage_slab_u8: torch.Tensor,
+        slab_id: int,
+        dst_w1: torch.Tensor,
+        dst_s1: torch.Tensor,
+        dst_w2: torch.Tensor,
+        dst_s2: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_stage_remap",
+        mutates_args=("local_ids", "local_weights"),
+    )
+    def _hybrid_stage_remap(
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        tile_slot_map: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_stage_remap(
+            route_ids.contiguous(),
+            route_weights.contiguous(),
+            tile_slot_map,
+            local_ids,
+            local_weights,
+        )
+
+    @_hybrid_stage_remap.register_fake
+    def _hybrid_stage_remap_fake(
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        tile_slot_map: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+    ) -> None:
+        return None
+
     _OPS_REGISTERED = True

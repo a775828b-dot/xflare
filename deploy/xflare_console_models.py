@@ -15,30 +15,32 @@ ENV_ROOT = Path("/data/fast/nvme1/xflare-env")
 POOL_ROOT = Path("/data/fast/cold1/xflare-pools")
 SERVED_MODEL = "DeepSeek-V4.1-Flash-1017"
 
+CORES = {
+    "phase3-s50-pre16k": (
+        ENV_ROOT / "cores" / "phase3-ds41-s50-pre16k",
+        "50",
+        "Phase 3 · 16K GPU H2D 高速预填 + 极速 Decode（S=50 · 推荐）",
+    ),
+    "phase2b-s67-fp4": (
+        ENV_ROOT / "cores" / "phase2b-ds41-s67-fp4",
+        "67",
+        "Phase 2.5 · 极致 Decode 专版（S=67 · NVFP4 草稿头 · 24.45ms/步）",
+    ),
+}
+
 
 def _core_choices():
-    choices = []
-    p2b = ENV_ROOT / "cores" / "phase2b-ds41-s67-fp4"
-    p2a = ENV_ROOT / "cores" / "phase2-ds41-s66-tuned"
-    if p2b.is_dir():
-        choices.append(["phase2b-s67-fp4", "Phase 2.5 · S=67 + NVFP4 草稿头 + FP8 稠密（推荐）"])
-    if p2a.is_dir():
-        choices.append(["phase2-s66-tuned", "Phase 2 · S=66 全调优 BF16 基线"])
+    choices = [[k, label] for k, (path, _, label) in CORES.items() if path.is_dir()]
     if not choices:
-        choices.append(["phase2b-s67-fp4", "Phase 2.5 · S=67 + NVFP4（未导出）"])
+        choices = [[k, label + "（未导出）"] for k, (_, _, label) in CORES.items()]
     return choices
 
 
 def _core_unavailable():
-    out = {}
-    if not (ENV_ROOT / "cores" / "phase2b-ds41-s67-fp4").is_dir():
-        out["phase2b-s67-fp4"] = "Core 目录尚未导出"
-    if not (ENV_ROOT / "cores" / "phase2-ds41-s66-tuned").is_dir():
-        out["phase2-s66-tuned"] = "Core 目录尚未导出"
-    return out
+    return {k: f"Core 未导出：{path}" for k, (path, _, _) in CORES.items() if not path.is_dir()}
 
 
-def _build_xflare_ds41(o: dict, port: int):
+def _build_xflare(o: dict, port: int, pool_name: str):
     for i in range(1, 5):
         if not os.path.ismount(f"/data/fast/cold{i}"):
             raise ValueError(f"9100 PRO /data/fast/cold{i} 未挂载，拒绝启动")
@@ -46,15 +48,18 @@ def _build_xflare_ds41(o: dict, port: int):
         if not os.path.ismount(f"/data/fast/p5800x{i}"):
             raise ValueError(f"傲腾 /data/fast/p5800x{i} 未挂载，拒绝启动")
 
-    core_map = {
-        "phase2b-s67-fp4": (ENV_ROOT / "cores" / "phase2b-ds41-s67-fp4", "67"),
-        "phase2-s66-tuned": (ENV_ROOT / "cores" / "phase2-ds41-s66-tuned", "66"),
-    }
-    core_dir, hot_slots = core_map.get(o.get("core", "phase2b-s67-fp4"), core_map["phase2-s66-tuned"])
+    core_key = o.get("core", "phase3-s50-pre16k")
+    if core_key not in CORES or not CORES[core_key][0].is_dir():
+        # Fall back cleanly to whichever exported Core exists
+        for k, (p, _, _) in CORES.items():
+            if p.is_dir():
+                core_key = k
+                break
+    core_dir, hot_slots, _ = CORES[core_key]
     if not core_dir.is_dir():
         raise ValueError(f"XFlare Core 不存在：{core_dir}")
 
-    pool_manifest = POOL_ROOT / "DeepSeek-V4.1-Flash-1017" / "manifest.json"
+    pool_manifest = POOL_ROOT / pool_name / "manifest.json"
     if not pool_manifest.is_file():
         raise ValueError(f"XFW1 四盘条带池不存在：{pool_manifest}")
 
@@ -75,6 +80,11 @@ def _build_xflare_ds41(o: dict, port: int):
 
 def _tags_xflare(o: dict) -> list[str]:
     tags = ["纯 Rust Helios", "890 B/tok 原生 KV"]
+    core_key = o.get("core", "phase3-s50-pre16k")
+    if core_key == "phase3-s50-pre16k":
+        tags.append("16K H2D 预填")
+    else:
+        tags.append("S=67 极致 Decode")
     pk = o.get("prestash", "6")
     tags.append(f"L3 预装 K={pk}" if pk != "0" else "L3 预装关")
     lanes = int(o.get("lanes", "8"))
@@ -82,10 +92,63 @@ def _tags_xflare(o: dict) -> list[str]:
     return tags
 
 
+def _common_options(default_core: str):
+    return [
+        {
+            "key": "core",
+            "label": "编译 Core 模式",
+            "default": default_core,
+            "choices": _core_choices(),
+            "unavailable": _core_unavailable,
+            "hint": "Phase 3 开启 16K GPU PCIe 5.0 双缓冲高速预填；Phase 2.5 主打 67 热槽极致 Decode（24.45 ms/步）。",
+        },
+        {
+            "key": "context",
+            "label": "上下文 · 显存 KV 池",
+            "default": "524288",
+            "choices": [["524288", "512K · 原生 890 B/tok (4.5M+ KV 池)"]],
+            "hint": "HyperFlare 原生 890 B/tok 压缩 KV，4.5M+ tokens 常驻显存，多轮 99.8% 缓存命中。",
+        },
+        {
+            "key": "prestash",
+            "label": "闲窗 L3 预取 (K)",
+            "default": "6",
+            "choices": [
+                ["6", "K=6 · 快速 EMA 降序预取（推荐）"],
+                ["8", "K=8 · 激进 L3 预取"],
+                ["5", "K=5 · 保守 L3 预取"],
+                ["0", "关 · 纯按需 DDR5 读"],
+            ],
+            "hint": "利用 GPU 注意力闲窗按快速 EMA（alpha=0.65）提前将未命中专家预读入 256 MiB L3，GPU 门铃到达 3 µs 中断。",
+        },
+        {
+            "key": "lanes",
+            "label": "CPU 专家线程",
+            "default": "8",
+            "choices": [
+                ["8", "64 物理核（8/NUMA · 零 SMT 竞争 · 实测最优）"],
+                ["12", "96 线程（12/NUMA）"],
+                ["14", "112 线程（14/NUMA）"],
+            ],
+            "hint": "8-NUMA 每节点 8 物理核实测达 455 GB/s（97% DDR5 物理上限），零 SMT 竞争。",
+        },
+        {
+            "key": "engram",
+            "label": "Engram 行缓存",
+            "default": "4",
+            "choices": [
+                ["4", "4 GiB · 实测默认"],
+                ["6", "6 GiB"],
+            ],
+            "hint": "傲腾 P5800X 189 GB Engram 表的 DRAM 缓存。",
+        },
+    ]
+
+
 def configure(models: dict) -> dict:
     """Inject XFlare launch card(s) into the XTier WebUI console model registry."""
-    core_choices = _core_choices()
-    default_core = core_choices[0][0]
+    choices = _core_choices()
+    default_core = choices[0][0]
     models["xflare_ds41"] = {
         "id": "xflare_ds41",
         "name": "XFlare · DeepSeek V4.1 Flash 1017",
@@ -94,71 +157,22 @@ def configure(models: dict) -> dict:
         "port": 39504,
         "served": SERVED_MODEL,
         "spec": "DSpark",
-        "arch": "40 层 · 384 专家 · 纯 Rust Helios + 8-NUMA VBMI CPU 引擎 · 原生 890 B/tok KV (5.7M 池) · 23s 冷启",
+        "arch": "40 层 · 384 专家 · 纯 Rust Helios + 8-NUMA VBMI CPU 引擎 · 原生 890 B/tok KV (4.5M+ 池) · 25s 冷启",
         "hardware": "RTX PRO 5000 · 2×EPYC 9334 NPS4 · :39504",
         "ready_timeout": 180,
         "guard_gib": 20,
         "bench": {
-            "kind": "xflare",
-            "dec": "126.7",
-            "pre": "939 / 23s冷启",
-            "title": "XFlare 纯 Rust 引擎（零运行期 Python）：冷启动 23 s（较 XTier 170 s 快 7.4×），"
-                     "原生 890 B/tok 显存 KV 池 5.70M tokens（5.7× XTier），待 Phase 2.5 NVFP4 实测刷新。",
+            "kind": "agent",
+            "dec": "133.5",
+            "pre": "25s冷启 / 24.45ms步",
+            "title": "XFlare 纯 Rust 引擎（零运行期 Python）：冷启动 25 s（较 XTier 170 s 快 6.8×），"
+                     "原生 890 B/tok 显存 KV 池 4.53M+ tokens，单步 24.45 ms，64K Agent 峰值 148.3 tok/s。",
         },
-        "options": [
-            {
-                "key": "core",
-                "label": "编译 Core 版本",
-                "default": default_core,
-                "choices": core_choices,
-                "unavailable": _core_unavailable,
-                "hint": "离线 Ignition 导出的 SM120 静态图 Core，免运行期重捕获 CUDA Graph。",
-            },
-            {
-                "key": "context",
-                "label": "上下文 · 显存 KV 池",
-                "default": "524288",
-                "choices": [["524288", "512K · 原生 890 B/tok (5.7M KV 池)"]],
-                "hint": "HyperFlare 原生 890 B/tok 压缩 KV，4.76 GiB 显存可容纳 5.7M tokens。",
-            },
-            {
-                "key": "prestash",
-                "label": "闲窗 L3 预取 (K)",
-                "default": "6",
-                "choices": [
-                    ["6", "K=6 · 快速 EMA 降序预取（推荐）"],
-                    ["8", "K=8 · 激进 L3 预取"],
-                    ["5", "K=5 · 保守 L3 预取"],
-                    ["0", "关 · 纯按需 DDR5 读"],
-                ],
-                "hint": "利用 GPU 注意力闲窗按快速 EMA（alpha=0.65）提前将未命中专家预读入 256 MiB L3，GPU 门铃到达 3 µs 中断。",
-            },
-            {
-                "key": "lanes",
-                "label": "CPU 专家线程",
-                "default": "8",
-                "choices": [
-                    ["8", "64 物理核（8/NUMA · 零 SMT 竞争 · 实测最优）"],
-                    ["12", "96 线程（12/NUMA）"],
-                    ["14", "112 线程（14/NUMA）"],
-                ],
-                "hint": "8-NUMA 每节点 8 物理核实测达 455 GB/s（97% DDR5 物理上限），零 SMT 竞争。",
-            },
-            {
-                "key": "engram",
-                "label": "Engram 行缓存",
-                "default": "4",
-                "choices": [
-                    ["4", "4 GiB · 实测默认"],
-                    ["6", "6 GiB"],
-                ],
-                "hint": "傲腾 P5800X 189 GB Engram 表的 DRAM 缓存。",
-            },
-        ],
+        "options": _common_options(default_core),
         "notes": [
             {"when": {"prestash": "0"}, "warn": True, "text": "关闭 L3 预取后单路 Decode 约慢 5%，建议开启 K=6。"},
         ],
-        "build": _build_xflare_ds41,
+        "build": lambda o, port: _build_xflare(o, port, "DeepSeek-V4.1-Flash-1017"),
         "tags": _tags_xflare,
     }
     return dict(sorted(models.items(), key=lambda kv: (kv[1].get("order", 100), kv[0])))

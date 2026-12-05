@@ -18,18 +18,18 @@ set -euo pipefail
 ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
 PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1017}"
-CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/phase2b-ds41-s67-fp4}"
+CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/phase3-ds41-s50-pre16k}"
 POOL="${XFLARE_POOL:-/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1017/manifest.json}"
 SEED="${XFLARE_SEED_PROFILE:-${ENV_ROOT}/xflare-seed-40l.json}"
-HOT_SLOTS="${XFLARE_HOT_SLOTS:-67}"
+HOT_SLOTS="${XFLARE_HOT_SLOTS:-50}"
 LANES="${XFLARE_LANES_PER_NODE:-8}"
 PRESTASH_K="${XFLARE_PRESTASH_K:-6}"
 ENGRAM_GIB="${XFLARE_ENGRAM_CACHE_GIB:-4}"
 
-# Fallback to phase2-ds41-s66-tuned if phase2b Core is not yet exported
-if [[ ! -d "${CORE}" && -d "${ENV_ROOT}/cores/phase2-ds41-s66-tuned" ]]; then
-  CORE="${ENV_ROOT}/cores/phase2-ds41-s66-tuned"
-  HOT_SLOTS=66
+# Fallback cleanly to phase2b-ds41-s67-fp4 if phase3 Core is not present
+if [[ ! -d "${CORE}" && -d "${ENV_ROOT}/cores/phase2b-ds41-s67-fp4" ]]; then
+  CORE="${ENV_ROOT}/cores/phase2b-ds41-s67-fp4"
+  HOT_SLOTS=67
 fi
 
 BIN="${ENV_ROOT}/target/release/xflare-serve"

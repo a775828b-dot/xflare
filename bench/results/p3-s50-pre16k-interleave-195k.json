@@ -1,0 +1,16 @@
+{
+ "alone": {
+  "ttft_s": 89.466,
+  "prompt_tokens": 230165
+ },
+ "mix": {
+  "b_ttft_s": 290.351,
+  "b_prompt_tokens": 230176,
+  "a_chunks_per_s_before": 105.8,
+  "a_chunks_per_s_during": 43.72,
+  "a_chunks_per_s_after": 0.0,
+  "a_longest_wait_during_s": 57.15,
+  "a_tokens_per_chunk": 1.0,
+  "a_ended_before_b_first_token": true
+ }
+}
