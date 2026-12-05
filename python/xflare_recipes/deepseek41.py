@@ -263,6 +263,15 @@ class XFlareDeepSeekWeightLoader(DeepSeekWeightLoader):
             interval,
             scale_compression=None,
         )
+        stage_weights = None
+        if layer == 0 and self.hybrid_runtime.config.stage_prefill and self.hybrid_runtime.config.host_mode == "mailbox":
+            tile_n = self.hybrid_runtime.config.stage_tile_experts
+            stage_weights = self.load_experts(
+                [f"{ffn}.experts.{eid}" for eid in hot_eids[:tile_n]],
+                interval,
+                scale_compression=None,
+            )
+            self.hybrid_runtime.register_stage_experts(stage_weights)
         hot_slot_map = self.hybrid_runtime.register_layer_map(layer, hot_eids)
         experts = HybridLayerExperts(
             layer=layer,
@@ -271,6 +280,7 @@ class XFlareDeepSeekWeightLoader(DeepSeekWeightLoader):
             num_total_experts=text["n_routed_experts"],
             hot_slots=len(hot_eids),
             runtime=self.hybrid_runtime,
+            stage_weights=stage_weights,
         )
 
         shared_down = (
@@ -395,6 +405,7 @@ class XFlareTP1Config(BasePreparationConfig):
     hot_profile_path: str | None = None
     weighted_knapsack: bool = False
     host_mode: str = "stub"
+    stage_prefill: bool = False
     include_vision: bool = False
 
     @property
@@ -555,6 +566,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         top_k=6,
         hot_slots=config.hot_slots,
         host_mode=config.host_mode,
+        stage_prefill=config.stage_prefill,
     )
     hybrid_rt = HybridMoeRuntime(hybrid_cfg, device=device, core_storage=core_storage)
     hot_ids = load_hot_expert_profile(
@@ -647,6 +659,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             "contract": "xflare.deepseek41.tp1.v1",
             "hot_slots": config.hot_slots,
             "host_mode": config.host_mode,
+            "stage_prefill": config.stage_prefill,
             "draft_head_quantization": config.draft_head_quantization,
             "markov_head_quantization": config.markov_head_quantization,
             "native_dense_activations": config.native_dense_activations,

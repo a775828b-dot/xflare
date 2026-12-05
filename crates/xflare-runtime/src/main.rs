@@ -147,6 +147,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Launch 4x9100 PRO O_DIRECT XFW1 pool loader IN PARALLEL with GPU Core loading!
     let cpu_stop = Arc::new(AtomicBool::new(false));
     let mb_addr_slot = Arc::new(AtomicUsize::new(0));
+    let stage_addr_slot = Arc::new(AtomicUsize::new(0));
+    let stage_nbytes_slot = Arc::new(AtomicUsize::new(0));
     let pool_ready = Arc::new(AtomicBool::new(false));
     let pool_failed = Arc::new(AtomicBool::new(false));
     let mut cpu_thread: Option<thread::JoinHandle<()>> = None;
@@ -155,6 +157,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(pool_path) = pool_manifest.clone() {
             let stop_flag = Arc::clone(&cpu_stop);
             let mb_slot = Arc::clone(&mb_addr_slot);
+            let stg_addr_slot = Arc::clone(&stage_addr_slot);
+            let stg_len_slot = Arc::clone(&stage_nbytes_slot);
             let ready_flag = Arc::clone(&pool_ready);
             let fail_flag = Arc::clone(&pool_failed);
             let dump_p = dump_profile.clone();
@@ -173,18 +177,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             prestash_k,
                             t_pool.elapsed().as_secs_f64()
                         );
-                        let cfg = MailboxServeConfig {
-                            num_layers: xfw_manifest.num_layers,
-                            hot_slots,
-                            prestash_k,
-                            seed_profile_path: seed_p,
-                            dump_profile_path: dump_p,
-                        };
                         ready_flag.store(true, Ordering::Release);
-                        // Wait until GPU Core finishes mapping `xflare_mailbox`
+                        // Wait until GPU Core finishes mapping `xflare_mailbox` (and optional `xflare_stage_slab`)
                         while !stop_flag.load(Ordering::Acquire) {
                             let addr = mb_slot.load(Ordering::Acquire);
                             if addr != 0 {
+                                let cfg = MailboxServeConfig {
+                                    num_layers: xfw_manifest.num_layers,
+                                    hot_slots,
+                                    prestash_k,
+                                    seed_profile_path: seed_p,
+                                    dump_profile_path: dump_p,
+                                    stage_slab_addr: stg_addr_slot.load(Ordering::Acquire),
+                                    stage_slab_nbytes: stg_len_slot.load(Ordering::Acquire),
+                                };
                                 let mb = unsafe { &*(addr as *const XFlareMailbox) };
                                 engine.serve_mailbox_loop_with_config(mb, &stop_flag, cfg);
                                 break;
@@ -265,6 +271,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("XFW1 CPU pool load failed".into());
             }
             thread::sleep(Duration::from_millis(20));
+        }
+        // Publish optional Phase 3 `xflare_stage_slab` Mapped-Host UVA before waking CPU responder
+        if let Some(stg_desc) = manifest.buffers.iter().find(|b| b.name == "xflare_stage_slab") {
+            eprintln!(
+                "[xflare-serve] Mapped Phase 3 `xflare_stage_slab` at UVA=0x{:x} ({:.2} MiB)",
+                stg_desc.address,
+                stg_desc.nbytes as f64 / (1024.0 * 1024.0)
+            );
+            stage_addr_slot.store(stg_desc.address, Ordering::Release);
+            stage_nbytes_slot.store(stg_desc.nbytes, Ordering::Release);
         }
         // Initialize header (publishes MAILBOX_MAGIC) and hand mailbox UVA to pinned CPU dispatcher!
         unsafe {

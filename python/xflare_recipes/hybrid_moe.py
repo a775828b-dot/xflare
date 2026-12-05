@@ -37,8 +37,22 @@ ensure_custom_ops_registered()
 # 256 tokens x 5120 BF16 input/output + 1536 CpuRoutes -> 4x fewer cold prefill reads!).
 DEFAULT_MAILBOX_BYTES = 8 * 1024 * 1024
 MAX_SINGLE_SHOT_TOKENS = 256
+STAGE_TILE_EXPERTS = 16
+STAGE_PREFILL_MIN_TOKENS = 6144
 DECODE_TIMEOUT_NS = 50_000_000      # 50 ms hardware %globaltimer guard
-PREFILL_TIMEOUT_NS = 4_000_000_000  # 4 s per 256-tok prefill chunk guard
+PREFILL_TIMEOUT_NS = 4_000_000_000  # 4 s per prefill chunk/tile guard
+
+
+def compute_stage_slab_bytes(hidden_size: int, intermediate_size: int, tile_experts: int = STAGE_TILE_EXPERTS) -> int:
+    """Exact byte size of one `b12x` W4A8 staging slab matching `crates/xflare-cpu/src/stage.rs`."""
+    b_w1 = tile_experts * (2 * intermediate_size) * (hidden_size // 2)
+    b_s1 = tile_experts * (2 * intermediate_size) * (hidden_size // 32)
+    b_w2 = tile_experts * hidden_size * (intermediate_size // 2)
+    b_s2 = tile_experts * hidden_size * (intermediate_size // 32)
+    off = (b_w1 + 63) & ~63
+    off = (off + b_s1 + 63) & ~63
+    off = (off + b_w2 + 63) & ~63
+    return (off + b_s2 + 4095) & ~4095
 
 
 @dataclass(frozen=True)
@@ -51,10 +65,13 @@ class HybridMoeConfig:
     hot_slots: int
     host_mode: str = "stub"  # "stub" (T0.6a/T0.7) | "mailbox" (Phase 1+)
     mailbox_bytes: int = DEFAULT_MAILBOX_BYTES
+    stage_prefill: bool = False  # Phase 3 double-buffered GPU PCIe 5.0 H2D cold-expert streaming
+    stage_tile_experts: int = STAGE_TILE_EXPERTS
+    stage_min_tokens: int = STAGE_PREFILL_MIN_TOKENS
 
 
 class HybridMoeRuntime:
-    """Owns the Node-0 Mapped-Host mailbox and per-layer GPU hot-slot lookup tables."""
+    """Owns the Node-0 Mapped-Host mailbox, optional Phase 3 staging slab, and per-layer lookup tables."""
 
     def __init__(self, config: HybridMoeConfig, *, device: torch.device, core_storage: Any) -> None:
         self.config = config
@@ -65,24 +82,83 @@ class HybridMoeRuntime:
         self.dev_seq_state = persistent_copy(seq_init)
         record_numeric_tensor(self.dev_seq_state)
         self.layer_maps: dict[int, torch.Tensor] = {}
+        self.layer_tile_eids: dict[int, list[torch.Tensor]] = {}
+        self.layer_tile_maps: dict[int, list[torch.Tensor]] = {}
+        self.stage_slab: Any = None
+        self.stage_experts: Any = None
+        self.stage_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        # Shared preparation-only example route buffers keyed by (tokens, top_k) to avoid 40x VRAM duplication!
+        self._example_routes: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        if config.stage_prefill and config.host_mode == "mailbox":
+            slab_bytes = compute_stage_slab_bytes(
+                config.hidden_size, config.intermediate_size, config.stage_tile_experts
+            )
+            self.stage_slab = core_storage.host_allocate("xflare_stage_slab", (2 * slab_bytes,), torch.uint8)
         if config.host_mode == "mailbox":
             # Load SM120 CUDA custom ops INSIDE `with ModuleImages():` so CUPTI records their cubins!
             from xflare_recipes.ops import load_hybrid_ops
 
             load_hybrid_ops()
 
+    def get_example_routes(self, tokens: int, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (tokens, top_k)
+        pair = self._example_routes.get(key)
+        if pair is None:
+            ids = torch.zeros((tokens, top_k), dtype=torch.int32, device=self.device)
+            w = torch.full((tokens, top_k), 1.0 / top_k, dtype=torch.float32, device=self.device)
+            pair = (ids, w)
+            self._example_routes[key] = pair
+        return pair
+
+    def release_examples(self) -> None:
+        self._example_routes.clear()
+
+    def register_stage_experts(self, stage_experts: Any) -> None:
+        """Bind the single model-wide shared `S_stage=16` GPU `b12x` staging weight container."""
+        self.stage_experts = stage_experts
+        # Retain canonical GPU tensor views before b12x `release_weight_views()` runs in functional().
+        self.stage_tensors = (
+            stage_experts.w1_fp4,
+            stage_experts.w1_blockscale,
+            stage_experts.w2_fp4,
+            stage_experts.w2_blockscale,
+        )
+
     def register_layer_map(self, layer: int, hot_expert_ids: list[int]) -> torch.Tensor:
         slot_map = torch.full((self.config.num_experts,), -1, dtype=torch.int32, device=self.device)
+        hot_set: set[int] = set()
         for slot, eid in enumerate(hot_expert_ids):
             if 0 <= eid < self.config.num_experts:
                 slot_map[eid] = slot
+                hot_set.add(eid)
         persisted = persistent_copy(slot_map)
         record_numeric_tensor(persisted)
         self.layer_maps[layer] = persisted
+
+        if self.config.stage_prefill and self.config.host_mode == "mailbox":
+            cold_ids = [e for e in range(self.config.num_experts) if e not in hot_set]
+            tile_sz = self.config.stage_tile_experts
+            t_eids: list[torch.Tensor] = []
+            t_maps: list[torch.Tensor] = []
+            for base in range(0, len(cold_ids), tile_sz):
+                chunk = cold_ids[base : base + tile_sz]
+                eid_t = persistent_copy(torch.tensor(chunk, dtype=torch.int32, device=self.device))
+                record_numeric_tensor(eid_t)
+                tmap = torch.full((self.config.num_experts,), -1, dtype=torch.int32, device=self.device)
+                for s_idx, ce in enumerate(chunk):
+                    tmap[ce] = s_idx
+                tmap_p = persistent_copy(tmap)
+                record_numeric_tensor(tmap_p)
+                t_eids.append(eid_t)
+                t_maps.append(tmap_p)
+            self.layer_tile_eids[layer] = t_eids
+            self.layer_tile_maps[layer] = t_maps
         return persisted
 
     def register_buffers(self, buffers: dict[str, torch.Tensor]) -> None:
         buffers["xflare_mailbox"] = self.mailbox.device_view
+        if self.stage_slab is not None:
+            buffers["xflare_stage_slab"] = self.stage_slab.device_view
 
     def zero_ranges(self) -> tuple[tuple[int, int], ...]:
         return ()
@@ -91,7 +167,7 @@ class HybridMoeRuntime:
         pass
 
 
-@weight_container(("hot_weights", "hot_slot_map"))
+@weight_container(("hot_weights", "hot_slot_map", "stage_weights"))
 @dataclass(frozen=True)
 class HybridLayerExperts:
     """Drop-in replacement for full `PackedExperts` carrying only `S` GPU-hot slots per layer."""
@@ -102,6 +178,7 @@ class HybridLayerExperts:
     num_total_experts: int
     hot_slots: int
     runtime: HybridMoeRuntime
+    stage_weights: Any = None
 
     _is_xflare_hybrid_experts: ClassVar[bool] = True
 
@@ -194,17 +271,14 @@ class PreparedHybridRoutedExperts:
         self.reduces_into_shared = False
         self.scale_plan = None
 
-        self._example_local_ids = torch.zeros((self.tokens, self.top_k), dtype=torch.int32, device=source.device)
-        self._example_local_weights = torch.full(
-            (self.tokens, self.top_k), 1.0 / self.top_k, dtype=torch.float32, device=source.device
-        )
+        ex_ids, ex_weights = self.runtime.get_example_routes(self.tokens, self.top_k)
 
         # Wrap ONE unmodified b12x PreparedRoutedExperts bound directly to this layer's S hot slots!
         self.hot = PreparedRoutedExperts(
             source,
             layer_experts.hot_weights,
-            self._example_local_ids,
-            self._example_local_weights,
+            ex_ids,
+            ex_weights,
             output,
             session=session,
             name=name,
@@ -217,18 +291,56 @@ class PreparedHybridRoutedExperts:
         )
         self.plan = self.hot.plan
 
+        # Phase 3: For large prefill (T >= stage_min_tokens), also bind ONE shared S_stage=16 b12x runner!
+        self.stage_moe: PreparedRoutedExperts | None = None
+        self.stage_slab_view: torch.Tensor | None = None
+        self.stage_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self.tile_eids: list[torch.Tensor] = []
+        self.tile_maps: list[torch.Tensor] = []
+        if (
+            self.host_mode == "mailbox"
+            and self.runtime.config.stage_prefill
+            and self.runtime.stage_experts is not None
+            and self.runtime.stage_slab is not None
+            and self.tokens >= self.runtime.config.stage_min_tokens
+        ):
+            # Reuse `output` and shared `(ex_ids, ex_weights)` — `functional()` only reads layout metadata!
+            self.stage_moe = PreparedRoutedExperts(
+                source,
+                self.runtime.stage_experts,
+                ex_ids,
+                ex_weights,
+                output,
+                session=session,
+                name=f"{name}.stage",
+                workspace=workspace,
+                router_plan=None,
+                a4_prefill=a4_prefill,
+                activation_mode=activation_mode,
+                a_scales=a_scales,
+                reserve_sms=reserve_sms,
+            )
+            self.stage_slab_view = self.runtime.stage_slab.device_view
+            self.stage_tensors = self.runtime.stage_tensors
+            self.tile_eids = self.runtime.layer_tile_eids[self.layer]
+            self.tile_maps = self.runtime.layer_tile_maps[self.layer]
+
     @property
     def binding(self):
         return getattr(self.hot, "binding", None)
 
     @property
     def accepts_prequant_mxfp8(self) -> bool:
-        return bool(getattr(self.hot, "accepts_prequant_mxfp8", False))
+        ok = bool(getattr(self.hot, "accepts_prequant_mxfp8", False))
+        if self.stage_moe is not None:
+            ok = ok and bool(getattr(self.stage_moe, "accepts_prequant_mxfp8", False))
+        return ok
 
     def functional(self, *, session: PreparationSession):
         self.hot.functional(session=session)
-        self._example_local_ids = None
-        self._example_local_weights = None
+        if self.stage_moe is not None:
+            self.stage_moe.functional(session=session)
+        self.runtime.release_examples()
         return self
 
     def __call__(
@@ -279,6 +391,59 @@ class PreparedHybridRoutedExperts:
                 out,
                 timeout_ns,
             )
+            return out
+
+        # Phase 3: Double-buffered PCIe 5.0 GPU H2D cold-expert streaming (T >= 1024 prefill!)
+        if self.stage_moe is not None and self.stage_tensors is not None and self.stage_slab_view is not None:
+            ids_i32 = ids.to(torch.int32)
+            w_f32 = weights.to(torch.float32)
+            num_tiles = len(self.tile_eids)
+            if num_tiles > 0:
+                # Start CPU repacking tile 0 into slab 0 WHILE GPU computes the S hot experts!
+                torch.ops.xflare.hybrid_stage_request(
+                    self.mailbox_view,
+                    self.dev_seq_state,
+                    self.tile_eids[0],
+                    self.layer,
+                    0,
+                )
+            local_ids = torch.empty_like(ids_i32)
+            local_weights = torch.empty_like(w_f32)
+            torch.ops.xflare.hybrid_stage_remap(ids_i32, w_f32, self.hot_slot_map, local_ids, local_weights)
+            out = self.hot(
+                source,
+                local_ids,
+                local_weights,
+                prequant_a_values=prequant_a_values,
+                prequant_a_scales=prequant_a_scales,
+                a_scales=a_scales,
+            )
+            sw1, ss1, sw2, ss2 = self.stage_tensors
+            stage_ids = torch.empty_like(ids_i32)
+            stage_weights = torch.empty_like(w_f32)
+            for t in range(num_tiles):
+                slab_id = t & 1
+                torch.ops.xflare.hybrid_stage_wait(self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS)
+                if t + 1 < num_tiles:
+                    # Double-buffer overlap: CPU packs tile (t+1) into the OTHER slab while GPU copies & computes tile t!
+                    torch.ops.xflare.hybrid_stage_request(
+                        self.mailbox_view,
+                        self.dev_seq_state,
+                        self.tile_eids[t + 1],
+                        self.layer,
+                        (t + 1) & 1,
+                    )
+                torch.ops.xflare.hybrid_stage_copy_to_gpu(self.stage_slab_view, slab_id, sw1, ss1, sw2, ss2)
+                torch.ops.xflare.hybrid_stage_remap(ids_i32, w_f32, self.tile_maps[t], stage_ids, stage_weights)
+                stage_out = self.stage_moe(
+                    source,
+                    stage_ids,
+                    stage_weights,
+                    prequant_a_values=prequant_a_values,
+                    prequant_a_scales=prequant_a_scales,
+                    a_scales=a_scales,
+                )
+                out.add_(stage_out)
             return out
 
         # Remap global expert IDs [0..E-1] (or -1 for padded rows) to GPU-hot slot [0..S-1].

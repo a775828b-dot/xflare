@@ -15,6 +15,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod mailbox;
+pub mod stage;
 pub mod xfw;
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
@@ -505,6 +506,7 @@ enum TaskKind {
     MoeForward = 1,
     PrestashL3 = 2,
     EmptyPing = 3,
+    StageB12xTile = 4,
 }
 
 /// Shared execution context polled by all worker threads (spin-first, zero OS syscall during decode).
@@ -526,6 +528,11 @@ struct SharedExec {
     groups: [ExpertGroup; MAX_ROUTES],
     prestash_count: AtomicU32,
     prestash_experts: [u16; 32],
+    // Phase 3 double-buffered GPU H2D staging parameters
+    stage_count: AtomicU32,
+    stage_experts: [u16; 32],
+    stage_slab_ptr: AtomicU64,
+    stage_layout: stage::StageSlabLayout,
 
     // Input activations (unpacked BF16 [MAX_TOKENS, H]) and shared intermediate [MAX_ROUTES, I] BF16
     x_bf16: *mut u16,
@@ -920,6 +927,35 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
         return;
     }
 
+    if kind == TaskKind::StageB12xTile as u32 {
+        let cnt = exec.stage_count.load(Ordering::Relaxed) as usize;
+        let slab_base = exec.stage_slab_ptr.load(Ordering::Relaxed) as *mut u8;
+        if !slab_base.is_null() {
+            let shard = &exec.shards[node];
+            let mut slot = lane;
+            while slot < cnt {
+                let global_eid = exec.stage_experts[slot] as usize;
+                unsafe {
+                    stage::repack_expert_node_to_b12x(
+                        shard,
+                        exec.geom,
+                        &exec.stage_layout,
+                        node,
+                        global_eid,
+                        slot,
+                        slab_base,
+                    );
+                }
+                slot += exec.lanes_per_node;
+            }
+        }
+        if exec.node_phase_b_done_lanes[node].0.fetch_add(1, Ordering::AcqRel) + 1 == lanes {
+            exec.node_phase_b_done_lanes[node].0.store(0, Ordering::Relaxed);
+            exec.node_done_seq[node].0.store(seq, Ordering::Release);
+        }
+        return;
+    }
+
     if kind == TaskKind::PrestashL3 as u32 {
         let cnt = exec.prestash_count.load(Ordering::Relaxed) as usize;
         let shard = &exec.shards[node];
@@ -1065,6 +1101,9 @@ pub struct MailboxServeConfig {
     pub seed_profile_path: Option<std::path::PathBuf>,
     /// Optional path to dump per-layer `[L][E]` CPU miss histogram JSON on shutdown.
     pub dump_profile_path: Option<std::path::PathBuf>,
+    /// Optional Phase 3 Node-0 Mapped-Host double-buffered `b12x` staging slab base address (0 = disabled).
+    pub stage_slab_addr: usize,
+    pub stage_slab_nbytes: usize,
 }
 
 impl Default for MailboxServeConfig {
@@ -1075,6 +1114,8 @@ impl Default for MailboxServeConfig {
             prestash_k: 0,
             seed_profile_path: None,
             dump_profile_path: None,
+            stage_slab_addr: 0,
+            stage_slab_nbytes: 0,
         }
     }
 }
@@ -1164,6 +1205,10 @@ impl HostExpertEngine {
             groups: [ExpertGroup::default(); MAX_ROUTES],
             prestash_count: AtomicU32::new(0),
             prestash_experts: [0u16; 32],
+            stage_count: AtomicU32::new(0),
+            stage_experts: [0u16; 32],
+            stage_slab_ptr: AtomicU64::new(0),
+            stage_layout: stage::StageSlabLayout::for_geometry(geom, stage::STAGE_TILE_EXPERTS),
             x_bf16,
             mid_bf16,
             out_f32: AtomicU64::new(0),
@@ -1221,6 +1266,33 @@ impl HostExpertEngine {
         self.seq += 1;
         let seq = self.seq;
         self.exec.task_kind.store(TaskKind::EmptyPing as u32, Ordering::Relaxed);
+        self.exec.job_seq.0.store(seq, Ordering::Release);
+        run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, &mut self.blackhole);
+        for n in 0..self.exec.num_nodes {
+            while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    /// Phase 3: Repack up to `STAGE_TILE_EXPERTS` (16) experts from 8-NUMA `XFW1` RAM directly into
+    /// bit-exact `b12x` W4A8 layout inside `slab_ptr` (Node-0 Mapped-Host PCIe 5.0 staging slab).
+    pub fn stage_b12x_tile(&mut self, global_experts: &[u16], slab_ptr: *mut u8) {
+        let cnt = global_experts.len().min(stage::STAGE_TILE_EXPERTS);
+        if cnt == 0 || slab_ptr.is_null() {
+            return;
+        }
+        self.seq += 1;
+        let seq = self.seq;
+        unsafe {
+            let p = self.exec.stage_experts.as_ptr() as *mut u16;
+            for (i, &e) in global_experts.iter().take(cnt).enumerate() {
+                *p.add(i) = e;
+            }
+        }
+        self.exec.stage_count.store(cnt as u32, Ordering::Relaxed);
+        self.exec.stage_slab_ptr.store(slab_ptr as u64, Ordering::Relaxed);
+        self.exec.task_kind.store(TaskKind::StageB12xTile as u32, Ordering::Relaxed);
         self.exec.job_seq.0.store(seq, Ordering::Release);
         run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
@@ -1583,6 +1655,24 @@ impl HostExpertEngine {
                     }
                     self.prestash_l3(&eids[..cnt]);
                     mb.done.status.store(0, Ordering::Relaxed);
+                    mb.done.done_seq.store(seq, Ordering::Release);
+                }
+                mailbox::MAILBOX_CMD_STAGE_B12X_TILE => {
+                    let slab_id = (mb.door.flags as usize) & 1;
+                    let layout = self.exec.stage_layout;
+                    if cfg.stage_slab_addr != 0 && cfg.stage_slab_nbytes >= layout.total_bytes {
+                        let cnt = num_routes.min(stage::STAGE_TILE_EXPERTS);
+                        let layer_off = (layer_id * num_experts) as u16;
+                        let mut global_ids = [0u16; stage::STAGE_TILE_EXPERTS];
+                        for i in 0..cnt {
+                            global_ids[i] = layer_off + mb.routes[i].expert_id;
+                        }
+                        let slab_ptr = (cfg.stage_slab_addr + slab_id * layout.slab_bytes) as *mut u8;
+                        self.stage_b12x_tile(&global_ids[..cnt], slab_ptr);
+                        mb.done.status.store(0, Ordering::Relaxed);
+                    } else {
+                        mb.done.status.store(2, Ordering::Relaxed);
+                    }
                     mb.done.done_seq.store(seq, Ordering::Release);
                 }
                 mailbox::MAILBOX_CMD_MOE_FORWARD => {
