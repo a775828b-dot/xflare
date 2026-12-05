@@ -1697,6 +1697,8 @@ impl HostExpertEngine {
             num_experts,
             cfg.dyn_swaps_per_step,
         );
+        let mut stage_dma: Option<swap::StageDmaEngine> = None;
+        let mut stage_dma_failed = false;
 
         while !stop.load(Ordering::Relaxed) {
             let seq = mb.door.doorbell_seq.load(Ordering::Acquire);
@@ -1735,6 +1737,14 @@ impl HostExpertEngine {
                     if layer_id == 0 && slab_id == 0 {
                         // Ensure any in-flight inter-step tile-map DMA has 100% landed before 16K prefill reads tiles
                         swapper.try_flush_pending(true, None);
+            if let Some(ref eng) = stage_dma {
+                eprintln!(
+                    "[xflare-stage-dma SUMMARY] total_tiles={} lookahead_hits={} ({:.1}%)",
+                    eng.total_tiles,
+                    eng.lookahead_hits,
+                    if eng.total_tiles > 0 { 100.0 * eng.lookahead_hits as f64 / eng.total_tiles as f64 } else { 0.0 },
+                );
+            }
                     }
                     let layout = self.exec.stage_layout;
                     if cfg.stage_slab_addr != 0 && cfg.stage_slab_nbytes >= layout.total_bytes {
@@ -1753,6 +1763,46 @@ impl HostExpertEngine {
                         let slab_ptr = (cfg.stage_slab_addr + slab_id * layout.slab_bytes) as *mut u8;
                         self.stage_b12x_tile(&global_ids[..max_slot], slab_ptr);
                         mb.done.status.store(0, Ordering::Relaxed);
+                    } else {
+                        mb.done.status.store(2, Ordering::Relaxed);
+                    }
+                    mb.done.done_seq.store(seq, Ordering::Release);
+                }
+                mailbox::MAILBOX_CMD_STAGE_DMA_TILE => {
+                    let buf_id = (mb.door.flags as usize) & 1;
+                    if layer_id == 0 && buf_id == 0 {
+                        swapper.try_flush_pending(true, None);
+                    }
+                    if stage_dma.is_none() && !stage_dma_failed {
+                        match swap::StageDmaEngine::init(self.exec.geom) {
+                            Ok(eng) => stage_dma = Some(eng),
+                            Err(e) => {
+                                eprintln!("[xflare-stage-dma] FATAL: {e}");
+                                stage_dma_failed = true;
+                            }
+                        }
+                    }
+                    if let Some(ref mut eng) = stage_dma {
+                        let layer_off = (layer_id * num_experts) as u16;
+                        let mut cur_ids = [u16::MAX; stage::STAGE_TILE_EXPERTS];
+                        let mut next_ids = [u16::MAX; stage::STAGE_TILE_EXPERTS];
+                        let mut has_next = false;
+                        for i in 0..num_routes.min(stage::STAGE_TILE_EXPERTS * 2) {
+                            let r = mb.routes[i];
+                            let pos = (r.token_id as usize).min(stage::STAGE_TILE_EXPERTS - 1);
+                            if (r.flags & 1) == 0 {
+                                cur_ids[pos] = layer_off + r.expert_id;
+                            } else {
+                                next_ids[pos] = layer_off + r.expert_id;
+                                has_next = true;
+                            }
+                        }
+                        let dst = mb.stage_bufs;
+                        let next_opt = if has_next { Some(&next_ids) } else { None };
+                        let ok = eng.execute_tile(buf_id, &cur_ids, next_opt, &dst, |ids, slab_ptr| {
+                            self.stage_b12x_tile(ids, slab_ptr);
+                        });
+                        mb.done.status.store(if ok { 0 } else { 2 }, Ordering::Relaxed);
                     } else {
                         mb.done.status.store(2, Ordering::Relaxed);
                     }
@@ -2001,6 +2051,14 @@ impl HostExpertEngine {
                 (0.0, 0.0, 0.0)
             };
             swapper.try_flush_pending(true, None);
+            if let Some(ref eng) = stage_dma {
+                eprintln!(
+                    "[xflare-stage-dma SUMMARY] total_tiles={} lookahead_hits={} ({:.1}%)",
+                    eng.total_tiles,
+                    eng.lookahead_hits,
+                    if eng.total_tiles > 0 { 100.0 * eng.lookahead_hits as f64 / eng.total_tiles as f64 } else { 0.0 },
+                );
+            }
             let tot_obs = swapper.total_hot_hits + swapper.total_cold_misses;
             let hit_pct = if tot_obs > 0 {
                 100.0 * (swapper.total_hot_hits as f64) / (tot_obs as f64)

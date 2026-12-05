@@ -1,6 +1,6 @@
-# XFlare 工程开发交接（2026-12-05 v1.0 · 生产交付版）
+# XFlare 工程开发交接（2026-12-05 v1.1 · 方案 C 终极生产交付版）
 
-> **当前状态**：**Phase 0 → Phase 5 + Phase 3.5 零同步异步 DMA 动态热槽（ABI v5）全部开发、实机验收与 WebUI/`:8000` 联调已完成并上线交付**。  
+> **当前状态**：**Phase 0 → Phase 5 + Phase 3.5 零同步异步 DMA 动态热槽（ABI v5）+ Phase 3.6 方案 C 真 Layer-Major 64K 超块预填与硬件 Copy Engine DMA（ABI v6）全部开发、实机验收与 WebUI/`:8000` 联调已完成并上线交付**。  
 > **GitHub 公开仓库**：`https://github.com/a775828b-dot/xflare`（本地镜像 `D:\claude_a\xflare`、服务器工作区 `/data/fast/workspaces/xflare`）。  
 > **严格隔离声明**：`/data/fast/workspaces/xtier`（`git status` 100% clean）、`/data/fast/workspaces/xtier-dev/env` 及上游 `hyperflare-inference` / `hyperflare-recipes` **零修改**。
 
@@ -58,7 +58,8 @@
 
 | Core 目录 | WebUI 选项键 | 定位与规格 | 核心实测数据 |
 |---|---|---|---|
-| **`phase35-ds41-s50-pre16k-dyn`** | `phase35-s50-pre16k-dyn`（官方默认） | **Phase 3.5 全能版（ABI v5）**：`S=50` + `16K H2D` + `13.32M KV` + 零同步动态热槽 | 冷启 `24.56 s` · 命中 `62.8%` · `c=4 149.9 tok/s` · 预填 `2,436–2,523 tok/s` · **492K 缓存 Decode `95.2 tok/s`** · 64K/256K/480K NIAH 3/3 PASS |
+| **`phase36-ds41-s56-lm64k-dyn`** | `phase36-s56-lm64k-dyn`（**官方首选默认**） | **Phase 3.6 方案 C 终极全能版（ABI v6）**：`S=56` + **`64K` Layer-Major + 硬件 DMA** + `3.50M KV` + 零同步动态热槽（`mtp_only=True`, 74 图） | 冷启 `31.58 s` · **64K/256K/480K 预填 `7,035 / 7,090 / 7,133 tok/s`（NIAH 3/3 PASS，DMA 预读命中 95.2%）** · **`c=1` R0 `115.0` / 均 `99.3`** · **`c=4` R1 `163.4 tok/s`** · `7,284` 次换槽 **`0` 中断** |
+| **`phase35-ds41-s50-pre16k-dyn`** | `phase35-s50-pre16k-dyn`（官方超大池） | **Phase 3.5 大池全能版（ABI v5）**：`S=50` + `16K H2D` + `13.32M KV` + 零同步动态热槽 | 冷启 `24.56 s` · 命中 `62.8%` · `c=4 149.9 tok/s` · 预填 `2,436–2,523 tok/s` · **492K 缓存 Decode `95.2 tok/s`** · 64K/256K/480K NIAH 3/3 PASS |
 | **`phase35-ds41-s67-dyn`** | `phase35-s67-dyn`（官方极致并发） | **Phase 3.5 极致 Decode**：`S=67` + `4.53M KV` + 零同步动态热槽 | 冷启 `25.11 s` · 命中 `65.6%` · **`c=4 167.2 tok/s`（超越 XTier `159.8`）** · 64K Agent 缓存 TTFT `0.38–0.47 s` |
 | **`phase35-ds41-uncensored-s50-pre16k-dyn`** | `phase35-u-s50-pre16k-dyn`（无限制默认） | **无限制版全能超级核（ABI v5）**：`S=50` + `16K H2D` + `13.32M KV` + 零同步动态热槽 | 冷启 `24.82 s` · `c=4` R1 `148.5 tok/s` · 64K 预填 `2,417 tok/s` · NIAH PASS · 与官方共享 `XFW1` 池（0 额外磁盘） |
 | `phase3-ds41-s50-pre16k` | `phase3-s50-pre16k` | Phase 3 静态热槽基线（`S=50`） | 预填峰值 `2,573 tok/s` · `SIGKILL 3.293 s` · 492K NIAH PASS |

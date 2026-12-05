@@ -19,17 +19,20 @@ set -euo pipefail
 ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
 PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1017}"
-CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/phase35-ds41-s50-pre16k-dyn}"
+CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/phase36-ds41-s56-lm64k-dyn}"
 POOL="${XFLARE_POOL:-/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1017/manifest.json}"
 SEED="${XFLARE_SEED_PROFILE:-${ENV_ROOT}/xflare-seed-40l.json}"
-HOT_SLOTS="${XFLARE_HOT_SLOTS:-50}"
+HOT_SLOTS="${XFLARE_HOT_SLOTS:-56}"
 LANES="${XFLARE_LANES_PER_NODE:-8}"
 PRESTASH_K="${XFLARE_PRESTASH_K:-6}"
 DYN_SWAPS="${XFLARE_DYN_SWAPS:-4}"
 ENGRAM_GIB="${XFLARE_ENGRAM_CACHE_GIB:-4}"
 
 # Fallback cleanly if default Core is not present
-if [[ ! -d "${CORE}" && -d "${ENV_ROOT}/cores/phase3-ds41-s50-pre16k" ]]; then
+if [[ ! -d "${CORE}" && -d "${ENV_ROOT}/cores/phase35-ds41-s50-pre16k-dyn" ]]; then
+  CORE="${ENV_ROOT}/cores/phase35-ds41-s50-pre16k-dyn"
+  HOT_SLOTS=50
+elif [[ ! -d "${CORE}" && -d "${ENV_ROOT}/cores/phase3-ds41-s50-pre16k" ]]; then
   CORE="${ENV_ROOT}/cores/phase3-ds41-s50-pre16k"
   HOT_SLOTS=50
 elif [[ ! -d "${CORE}" && -d "${ENV_ROOT}/cores/phase35-ds41-s67-dyn" ]]; then

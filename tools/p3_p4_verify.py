@@ -324,7 +324,7 @@ def main() -> int:
         }
         if log_path.is_file():
             lines = log_path.read_text(errors="replace").splitlines()
-            results["server_summary_lines"] = [ln for ln in lines if "[xflare-cpu SUMMARY]" in ln or "[xflare-serve]" in ln or "[xflare-swap]" in ln][-25:]
+            results["server_summary_lines"] = [ln for ln in lines if "[xflare-cpu SUMMARY]" in ln or "[xflare-serve]" in ln or "[xflare-swap]" in ln or "[xflare-stage-dma]" in ln][-30:]
         Path(args.out).write_text(json.dumps(results, indent=2) + "\n")
         print(f"[P3/P4] Saved report -> {args.out}", flush=True)
     return 0

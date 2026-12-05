@@ -105,6 +105,7 @@ from .hybrid_moe import (
     HybridMoeRuntime,
     install_prepared_routed_experts_hook,
 )
+from .layer_major import LayerMajorPreparedDecoder, SUB_CHUNK_TOKENS
 
 
 def load_hot_expert_profile(
@@ -265,6 +266,7 @@ class XFlareDeepSeekWeightLoader(DeepSeekWeightLoader):
         )
         self.hybrid_runtime.register_layer_weights(layer, hot_weights)
         stage_weights = None
+        stage_weights_1 = None
         if layer == 0 and self.hybrid_runtime.config.stage_prefill and self.hybrid_runtime.config.host_mode == "mailbox":
             tile_n = self.hybrid_runtime.config.stage_tile_experts
             stage_weights = self.load_experts(
@@ -272,7 +274,13 @@ class XFlareDeepSeekWeightLoader(DeepSeekWeightLoader):
                 interval,
                 scale_compression=None,
             )
-            self.hybrid_runtime.register_stage_experts(stage_weights)
+            if self.hybrid_runtime.config.stage_dma:
+                stage_weights_1 = self.load_experts(
+                    [f"{ffn}.experts.{eid}" for eid in hot_eids[:tile_n]],
+                    interval,
+                    scale_compression=None,
+                )
+            self.hybrid_runtime.register_stage_experts(stage_weights, stage_weights_1)
         hot_slot_map = self.hybrid_runtime.register_layer_map(layer, hot_eids)
         experts = HybridLayerExperts(
             layer=layer,
@@ -282,6 +290,7 @@ class XFlareDeepSeekWeightLoader(DeepSeekWeightLoader):
             hot_slots=len(hot_eids),
             runtime=self.hybrid_runtime,
             stage_weights=stage_weights,
+            stage_weights_1=stage_weights_1,
         )
 
         shared_down = (
@@ -407,6 +416,8 @@ class XFlareTP1Config(BasePreparationConfig):
     weighted_knapsack: bool = False
     host_mode: str = "stub"
     stage_prefill: bool = False
+    stage_dma: bool = True
+    layer_major_prefill: bool = False
     dynamic_hot_swap: bool = False
     include_vision: bool = False
 
@@ -569,6 +580,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         hot_slots=config.hot_slots,
         host_mode=config.host_mode,
         stage_prefill=config.stage_prefill,
+        stage_dma=config.stage_dma,
         dynamic_hot_swap=config.dynamic_hot_swap,
     )
     hybrid_rt = HybridMoeRuntime(hybrid_cfg, device=device, core_storage=core_storage)
@@ -663,8 +675,14 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             "hot_slots": config.hot_slots,
             "host_mode": config.host_mode,
             "stage_prefill": config.stage_prefill,
+            "stage_dma": config.stage_dma,
+            "layer_major_prefill": config.layer_major_prefill,
             "dynamic_hot_swap": config.dynamic_hot_swap,
-            "xflare_dispatch_abi": 5 if (config.dynamic_hot_swap and config.stage_prefill) else (4 if config.dynamic_hot_swap else 3),
+            "xflare_dispatch_abi": (
+                6
+                if (config.stage_prefill and config.stage_dma)
+                else (5 if (config.dynamic_hot_swap and config.stage_prefill) else (4 if config.dynamic_hot_swap else 3))
+            ),
             "draft_head_quantization": config.draft_head_quantization,
             "markov_head_quantization": config.markov_head_quantization,
             "native_dense_activations": config.native_dense_activations,
@@ -696,8 +714,11 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             and weights.config.text["candidate_source_layer_id"] >= weights.config.decoder_start
         ):
             candidate_tokens = min(candidate_tokens, 128)
+        standard_prefill_cap = (
+            min(config.prefill_chunk_size, SUB_CHUNK_TOKENS) if config.layer_major_prefill else config.prefill_chunk_size
+        )
         prefill_storage = Scratch.allocate(
-            config.prefill_chunk_size, 1, 1, device, candidate_tokens=candidate_tokens
+            standard_prefill_cap, 1, 1, device, candidate_tokens=min(candidate_tokens, standard_prefill_cap)
         )
         scored_storage = (
             Scratch.allocate(config.prefill_chunk_size, 1, 1, device, candidate_tokens=config.prefill_chunk_size)
@@ -862,28 +883,52 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                         rows = 1 if mode == "prefill" else capacity
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
                         metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
-                        storage = prefill_storage if mode == "prefill" else decoder_storage
-                        if graph_kind == "scored_prefill":
-                            storage = scored_storage
-                        scratch[name] = storage.rows(capacity, rows)
-                        decoder = decoder_factory(
-                            mode_weights,
-                            tables,
-                            scratch[name],
-                            metadata[name],
-                            pool,
-                            mode=mode,
-                            scoring=scoring if graph_kind == "scored_prefill" else None,
-                            runtime=None,
-                            suffix_runtime=None,
-                            vocabulary_runtime=None,
-                            coordinator=coordinator,
-                            session=session,
-                            name=name,
-                            workspace=arena,
-                            encoder_only=encoder_only,
-                            lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
-                        )
+                        if (
+                            mode == "prefill"
+                            and config.layer_major_prefill
+                            and capacity > SUB_CHUNK_TOKENS
+                            and graph_kind != "scored_prefill"
+                        ):
+                            sub_scratch = prefill_storage.rows(SUB_CHUNK_TOKENS, 1)
+                            decoder = LayerMajorPreparedDecoder(
+                                mode_weights,
+                                tables,
+                                sub_scratch,
+                                metadata[name],
+                                pool,
+                                session=session,
+                                name=name,
+                                workspace=arena,
+                                mla_compute_mode=config.mla_compute_mode,
+                                examples=examples,
+                                encoder_only=encoder_only,
+                                lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
+                                vision=vision_state,
+                                sub_chunk=SUB_CHUNK_TOKENS,
+                            )
+                        else:
+                            storage = prefill_storage if mode == "prefill" else decoder_storage
+                            if graph_kind == "scored_prefill":
+                                storage = scored_storage
+                            scratch[name] = storage.rows(capacity, rows)
+                            decoder = decoder_factory(
+                                mode_weights,
+                                tables,
+                                scratch[name],
+                                metadata[name],
+                                pool,
+                                mode=mode,
+                                scoring=scoring if graph_kind == "scored_prefill" else None,
+                                runtime=None,
+                                suffix_runtime=None,
+                                vocabulary_runtime=None,
+                                coordinator=coordinator,
+                                session=session,
+                                name=name,
+                                workspace=arena,
+                                encoder_only=encoder_only,
+                                lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
+                            )
                         batch = PreparedBatch(
                             inputs,
                             requests,
@@ -1013,7 +1058,11 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             retain_graphs=config.retain_graphs,
             materialize=materialize,
             warmup_storage=core_storage,
-            compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"),
+            compile_kinds=(
+                ("decode", "resume", "speculative", "vision")
+                if (config.layer_major_prefill or (config.stage_prefill and config.stage_dma))
+                else ("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision")
+            ),
         )
     except Exception:
         hybrid_rt.close()

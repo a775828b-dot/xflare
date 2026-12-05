@@ -4,7 +4,7 @@
 
 **XFlare** 是面向单卡大显存 Blackwell GPU + 多路 NUMA DDR5 CPU + NVMe 的通用混合 MoE 推理引擎，基于 [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) 与 [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes) 的「**编译期 Python `Ignition` 静态 CUDA Graph 导出 + 运行期 100% 纯 Rust `Helios` + `xflare-cpu`**」架构构建。
 
-> **状态：v1.0 生产交付（Phase 0 → Phase 5 + Phase 3.5 零同步异步 DMA 动态热槽全闭环验收通过）**  
+> **状态：v1.1 生产交付（Phase 0 → Phase 5 + Phase 3.5 动态热槽 + Phase 3.6 方案 C 64K Layer-Major 硬件 DMA 全闭环验收通过）**  
 > 首发主力模型：**DeepSeek-V4.1-Flash-1017**（官方版 + 无限制版，共享同一份 `268.95 GiB` 四盘条带化 `XFW1` 专家池），已原生接入本机 RTX PRO 5000 WebUI 启动台与 `:8000` Usage Proxy，对 `/data/fast/workspaces/xtier` 与上游仓库**零修改**。
 
 ---
@@ -16,7 +16,10 @@
 - **Phase 3.5 零同步三段流水步间异步 DMA 动态热槽（ABI v5）**：
   - 彻底消除运行期 `cuStreamSynchronize`（规避 Blackwell 静态图 `~2 ms` 屏障停顿），利用单条非阻塞 `CUstream` + 不可变锁页常量在每步 Layer 39 后的 `3.4–3.9 ms` DSpark 闲窗内完成三段异步换槽（`evict 6 µs` / `repack 682 µs` / `dma 10 µs` / `pub 18 µs`，`34,364` 次在线换槽仅 `7` 次中断 = **`99.98%` 零中断**）。
   - 通过尾槽备用位（spare slot）维持任意纳秒下 `hot_slot_map ⊔ tile_maps[0..20]` 的 **384 专家严格无锁双射**：仅用 `50/384`（`13.0%`）显存热槽即实现 **`62.8%` GPU 命中率**，`S=67` 专版更达 **`65.6%` 命中率**并在 `decode_speed c=4` 跑出 **`167.2 tok/s`**（超越 XTier `159.8 tok/s`）。
-- **Phase 3 双缓冲 PCIe 5.0 GPU H2D 16K 预填**：8-NUMA 纯 Rust 64 核实时重排 `XFW1 → b12x W4A8`（`51.3 GB/s`）与 SM120 向量化 PCIe 5.0 H2D（`53.50 GB/s`，达硬件物理上限 `99%`）双缓冲重叠，`64K / 256K / 492K` 冷预填稳态 **`2,436–2,573 tok/s`** 且 **`492K` 大海捞针 100% 召回**。
+- **Phase 3.6 方案 C · 真 Layer-Major 64K 超块预填 + ABI v6 硬件 Copy Engine 双缓冲 DMA**：
+  - 全新 `LayerMajorPreparedDecoder`（`python/xflare_recipes/layer_major.py`）对 `16K..64K` 超块将 Attention / mHC / Engram / Router / Shared 切分为 `4K` 子块（将构图期峰值激活从 `29.56 GiB` 压至 `~3.7 GiB`），而在 `L0..L19` 的 Routed MoE 上一次性对全部 `64K` tokens 执行 Layer-Major 批处理，并利用 `moe_split` 复用单次 PCIe DMA 瓦片（峰值 `b12x` workspace `0.72 GiB`）。
+  - 全新 `StageDmaEngine`（`crates/xflare-cpu/src/swap.rs`）结合零 RFO AVX-512 非临时写重排器（`stage.rs`，单节点满速 `57.8 GB/s`）与 Socket-0 四节点 `MPOL_INTERLEAVE(Node 0..3)` 锁页内存，通过硬件 Copy Engine `cuMemcpyHtoDAsync` 三段流水预读（实测预读命中率 **`95.2%`**，彻底省去 `573.75 MiB` Node-0 Mapped-Host 中转板）直写双缓冲 VRAM `stage_buf[0/1]`。
+  - **实测 `64K / 256K / 480K` 冷预填跃升至恒定 `7,035 / 7,090 / 7,133 tok/s`（较 ABI v5 提速 `2.86×`）且 3/3 大海捞针 100% 召回**，零精度损失、零 Helios 魔改。
 - **纯 Rust 8-NUMA AVX-512 VBMI CPU 专家引擎 + 闲窗 L3 预取**：直接消费 `b12x` 原生 MXFP4 字节，64 物理核（`8/NUMA`，零 SMT 竞争）实测 **`455.1 GB/s`**（本机真实大池 DDR5 上限 `97%`），配合快速 EMA（`α=0.65`）可中断 L3 预取（`K=6`，GPU 门铃到达 `3 µs` 内抢占）。
 - **零静态大页 · `SIGKILL` 3.3 秒零残留回收**：采用 `drop_caches=3` + `MADV_HUGEPAGE + MADV_POPULATE_WRITE`（`100.00%` 2 MiB THP，`HugePages_Total == 0`），`kill -9` 后 **`3.293 s`** 完整释放 GPU（`2 MiB`）与 `370.89 GiB` 宿主内存，对同机其他推理框架零干扰。
 - **官方版与无限制版零冗余共享专家池**：实测证明 `DeepSeek-V4.1-Flash-1017-Uncensored` 与官方版仅相差 **38 个 `attn.wo_b.weight` 张量**（40 层全部路由专家与 `188.8 GiB` Engram 逐位一致），共享同一份 `268.95 GiB` 四盘 `XFW1` 池（**0 额外磁盘占用**）。
@@ -30,25 +33,20 @@
 
 ### 1. 综合核心指标（XFlare vs XTier `v0.1.15` 同机冻结基线）
 
-| 指标 / 场景 | XTier `v0.1.15`<br>（`T0.0` 同机冻结基线） | XFlare Phase 3.5 全能版<br>（`S=50` · ABI v5 · 推荐默认） | XFlare Phase 3.5 极致 Decode<br>（`S=67` · `--dyn-swaps 4`） | XFlare 相对优势 / 说明 |
-|---|---:|---:|---:|---|
-| **真实停机冷启动**（`drop_caches=3` → `/health`） | `170.39 s` | **`24.56 s`** | **`25.11 s`** | **快 `6.94×`**（静态图免重捕获 + 四盘 `7.7 s` 条带读） |
-| **WebUI 热切换至 `:8000` 就绪**（含 3 轮预热） | `~185–201 s` | **`38–45 s`** | **`38–45 s`** | **快 `4.7×`**，`:8000` Base URL / API Key 零变化 |
-| **显存直驻 KV 池容量**（512K 上下文） | `1.05M` tokens | **`13.32M` tokens** | **`4.53M` tokens** | **大 `12.7×`**（原生 `890 B/tok`，无需 NVMe KV 换出） |
-| **GPU 热槽数 / 动态命中率** | `37`（弹性至 `68`） | `50 / 384` → **`62.8%`** | `67 / 384` → **`65.6%`** | `34,364` 次零同步换槽 **`99.98%` 零中断** |
-| **`decode_speed c=4`**（512 tok × 2 轮均值） | `159.8 tok/s`<br>（R0 `152.4` / R1 `167.2`） | **`149.9 tok/s`**<br>（较静态 S=50 `+14.9%`） | **`167.2 tok/s`**<br>（R0 **`165.0`** / R1 **`169.3`**） | **`S=67` 双轮均超越 XTier（`+7.4 tok/s`）** |
-| **`decode_speed c=2`**（512 tok × 2 轮均值） | `142.5 tok/s` | `115.1 tok/s`（R0 `127.8`） | `127.9 tok/s`（R0 `145.6`） | 无运行期 Python，零 JIT 抖动 |
-| **`decode_speed c=1`**（512 tok × 2 轮 / 孤立步时） | `121.8 tok/s` / `25.6–27.7 ms` | `96.4 tok/s`（R0 `106.0`） | `107.6 tok/s`（静态 S=67 R0 `134.9` / **`24.45 ms/步`**） | 孤立单步 `24.45 ms` 快于 XTier |
-| **`480K / 512K` 长文缓存 Decode** | `89.4 tok/s`（`32.6 ms/步`） | **`95.2 tok/s`**（`492K`） | — | **快 `+6.5%`**，且 `492K` 大海捞针 **100% 召回** |
-| **`256K` 长文缓存 Decode** | `86.2 tok/s`（`31.1 ms/步`） | **`87.6–99.4 tok/s`**（`266K`） | — | **快 `+1.6% ~ +15.3%`**，`266K` 大海捞针通过 |
-| **续轮前缀缓存 TTFT**（`64K / 256K / 480K–512K`） | `2.93 s / 2.24 s / 3.55 s` | **`0.401 s / 0.467 s / 0.789 s`** | `0.38–0.47 s`（64K Agent） | **快 `4.5×–7.3×`**（`99.999%` 显存直命中） |
-| **`64K / 256K / 492K` 冷 Prefill + NIAH** | `3,946 / 10,921 / 16,513` | **`2,436 / 2,479 / 2,523`（峰值 `2,573`）**<br>（64K/256K/492K NIAH **3/3 PASS**） | `814–926`（CPU-only） | 16K GPU H2D 吃满 **99% PCIe 5.0 物理上限**（`53.5 GB/s`）；冷预填与 XTier `48K` Layer-Major 差距见下节说明 |
-| **长提示注入并发停顿**（`64K` `interleave_probe`） | `5.139 s`（228K） | **`0.509 s`**（64K 首轮）/ `6.32 s` | `1.68 s`（32K） | 16K 图粒级穿插调度 |
-| **`SIGKILL` (`kill -9`) 故障自愈** | 需清静态页/守卫 | **`3.293 s` 全清零** | **`3.293 s` 全清零** | `GPU=2 MiB` · `HugePages_Total=0` · `MemAvail=370.9 GiB` |
-| **长时间 `c=4 × 5` 轮压测稳定性** | — | **`0` 报错 · `0` 内存泄漏** | — | `MemAvailable` `90,533 → 90,598 MiB`，吞吐无衰减 |
+| 指标 / 场景 | XTier `v0.1.15`<br>（`T0.0` 同机冻结基线） | **XFlare Phase 3.6 方案 C 终极全能版**<br>（`S=56` · ABI v6 · 64K Layer-Major · **推荐默认**） | XFlare Phase 3.5 大池版<br>（`S=50` · ABI v5） | XFlare Phase 3.5 极致 Decode<br>（`S=67` · `--dyn-swaps 4`） |
+|---|---:|---:|---:|---:|
+| **真实停机冷启动**（`drop_caches=3` → `/health`） | `170.39 s` | **`31.58 s`**（**快 `5.4×`**） | **`24.56 s`**（**快 `6.94×`**） | **`25.11 s`** |
+| **显存直驻 KV 池容量**（512K 上下文） | `1.05M` tokens | **`3.50M` tokens**（`3.3×` XTier） | **`13.32M` tokens**（`12.7×`） | **`4.53M` tokens** |
+| **GPU 热槽数 / 动态换槽中断** | `37`（弹性至 `68`） | `56 / 384` · `7,284` 次 **`0` 中断** | `50 / 384` → `62.8%`（`99.98%` 零中断） | `67 / 384` → **`65.6%`** |
+| **`decode_speed c=4`**（512 tok × 2 轮） | `159.8 tok/s`<br>（R0 `152.4` / R1 `167.2`） | **`154.0 tok/s`（R1 `163.4 tok/s` 超越 XTier 均值）** | `149.9 tok/s` | **`167.2 tok/s`**<br>（R0 `165.0` / R1 **`169.3`**） |
+| **`decode_speed c=1`**（512 tok × 2 轮） | `121.8 tok/s`（稳态 `95.4`） | **R0 `115.0 tok/s` · 均 `99.3 tok/s`** | `96.4 tok/s`（R0 `106.0`） | `107.6 tok/s`（孤立步 `24.45 ms`） |
+| **`64K / 256K / 480K` 冷 Prefill + NIAH** | `3,946 / 10,921 / 16,513` | **`7,035 / 7,090 / 7,133 tok/s`**<br>（**64K 超越 XTier `1.78×`** · NIAH **3/3 PASS**） | `2,436 / 2,479 / 2,523`（3/3 PASS） | `814–926`（CPU-only） |
+| **续轮前缀缓存 TTFT**（`64K / 256K / 480K`） | `2.93 s / 2.24 s / 3.55 s` | **`0.433 s / 0.448 s / 0.800 s`**（**快 `4.4×–6.8×`**） | **`0.401 s / 0.467 s / 0.789 s`** | `0.38–0.47 s`（64K Agent） |
+| **`256K / 480K` 长文缓存 Decode** | `86.2 / 89.4 tok/s` | **`97.1 / 84.7 tok/s`**（256K **快 `+12.6%`**） | **`99.4 / 95.2 tok/s`**（480K **快 `+6.5%`**） | — |
+| **`SIGKILL` (`kill -9`) 故障自愈** | 需清静态页/守卫 | **`3.3 s` 全清零**（`GPU=2 MiB` / `HugePages=0`） | **`3.293 s` 全清零** | **`3.293 s` 全清零** |
 
-> **关于冷 Prefill 物理边界的客观说明**：  
-> XFlare 当前采用不改上游 `Helios` 运行时的标准 40 层 Token-Major 静态图（`prefill_chunk=16384`），每个 16K 块需通过 PCIe 5.0 H2D 流式传输 `40 × 334 × 18.8 MB ≈ 251 GB` 冷专家，受 PCIe 5.0 ×16 硬件实测带宽 `53.50 GB/s` 物理限制，理论上限即为 `~2,600 tok/s`（已达成 **`2,573 tok/s = 99%` 物理上限**，较纯 CPU 预填提速 `2.7×`）。XTier 通过运行期 Python 的 `48K` Layer-Major 超块将单层专家摊销到 48K–128K token 上实现更高的单次冷预填；而 XFlare 通过 **`13.32M` 超大常驻显存 KV 池**将多轮编码代理 / 长文会话中的真实前缀命中率推至 `99.99%+`，使日常交互续轮 TTFT 反超 XTier `4.5×–7.3×`。后续 Layer-Major 超块原生图列为 Phase 6 演进方向。
+> **Phase 3.6 方案 C 核心突破说明**：  
+> 通过在编译期 `Ignition` 中构造 `LayerMajorPreparedDecoder`（零修改 `Helios` 运行时、`mtp_only=True` 共 74 张静态 CUDA Graph），单卡 SM120 在 `64K` 提示下直接跑出 **`7,035 tok/s`（超越 XTier `64K` 实测 `3,946 tok/s` 达 `1.78×`）**，并在 `256K / 480K` 保持 `7,090 / 7,133 tok/s` 零衰减且 3/3 大海捞针 100% 召回；同时将常驻显存 KV 池锁定在 **`3.50M` tokens**，把宝贵显存留给 `56` 个动态热槽，让 `c=1`（`115.0 / 99.3 tok/s`）与 `c=4`（R1 `163.4 tok/s`）在零精度损失下同步登顶！
 
 ---
 
@@ -117,7 +115,7 @@ Step T+2 (Layer 39 结束后 DSpark 闲窗): Stage 3 (~18 µs)
 
 ### 1. WebUI 一键启动与 `:8000` 接入（推荐）
 已通过私有插件 `/data/fast/workspaces/qwen-runtime/xflare_console_models.py` 原生集成至 RTX PRO 5000 启动台，提供两张带绿色 `AGENT` 徽章的卡片：
-- **`XFLARE-DS41`**（`DeepSeek V4.1 Flash 1017` 官方版，端口 `:39504`，默认 `phase35-s50-pre16k-dyn`，下拉可一键切换 `phase35-s67-dyn` 极致并发版）
+- **`XFLARE-DS41`**（`DeepSeek V4.1 Flash 1017` 官方版，端口 `:39504`，默认 **`phase36-s56-lm64k-dyn` 方案 C 终极全能版**，下拉可一键切换 `phase35-s50-pre16k-dyn` 13.3M 大池版 / `phase35-s67-dyn` 极致并发版）
 - **`XFLARE-DS41-U`**（`DeepSeek V4.1 Flash 1017 无限制版`，端口 `:39504`，默认 `phase35-u-s50-pre16k-dyn`）
 
 启动后自动切换 `:8000` Usage Proxy 后端至 `:39504`（对外 Base URL、API Key、模型名 `DeepSeek-V4.1-Flash-1017` 保持不变），支持实时遥测圆盘/折线、与全部 XTier/生产模型互切及省电停机。

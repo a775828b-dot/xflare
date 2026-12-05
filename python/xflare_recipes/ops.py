@@ -300,6 +300,66 @@ def ensure_custom_ops_registered() -> None:
         return None
 
     @torch.library.custom_op(
+        "xflare::hybrid_stage_dma_request",
+        mutates_args=("mailbox_u8", "dev_seq_state"),
+    )
+    def _hybrid_stage_dma_request(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        tile_expert_ids: torch.Tensor,
+        next_tile_expert_ids: torch.Tensor,
+        s0_w1: torch.Tensor,
+        s0_s1: torch.Tensor,
+        s0_w2: torch.Tensor,
+        s0_s2: torch.Tensor,
+        s1_w1: torch.Tensor,
+        s1_s1: torch.Tensor,
+        s1_w2: torch.Tensor,
+        s1_s2: torch.Tensor,
+        has_next: int,
+        layer_id: int,
+        buf_id: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_stage_dma_request(
+            mailbox_u8,
+            dev_seq_state,
+            tile_expert_ids,
+            next_tile_expert_ids,
+            s0_w1,
+            s0_s1,
+            s0_w2,
+            s0_s2,
+            s1_w1,
+            s1_s1,
+            s1_w2,
+            s1_s2,
+            int(has_next),
+            int(layer_id),
+            int(buf_id),
+        )
+
+    @_hybrid_stage_dma_request.register_fake
+    def _hybrid_stage_dma_request_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        tile_expert_ids: torch.Tensor,
+        next_tile_expert_ids: torch.Tensor,
+        s0_w1: torch.Tensor,
+        s0_s1: torch.Tensor,
+        s0_w2: torch.Tensor,
+        s0_s2: torch.Tensor,
+        s1_w1: torch.Tensor,
+        s1_s1: torch.Tensor,
+        s1_w2: torch.Tensor,
+        s1_s2: torch.Tensor,
+        has_next: int,
+        layer_id: int,
+        buf_id: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
         "xflare::hybrid_stage_wait",
         mutates_args=("mailbox_u8",),
     )

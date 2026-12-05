@@ -28,6 +28,7 @@ pub const MAILBOX_CMD_MOE_FORWARD: u32 = 1;
 pub const MAILBOX_CMD_PRESTASH_L3: u32 = 2;
 pub const MAILBOX_CMD_EMPTY_PING: u32 = 3;
 pub const MAILBOX_CMD_STAGE_B12X_TILE: u32 = 4;
+pub const MAILBOX_CMD_STAGE_DMA_TILE: u32 = 5;
 
 #[repr(C, align(64))]
 pub struct DoorbellLine {
@@ -86,6 +87,19 @@ pub struct LayerTileDesc {
     pub _pad: u32,
 }
 
+/// Phase 3.6 ABI v6: Double-buffered GPU VRAM staging weight pointers published once by
+/// `hybrid_stage_dma_request` so Rust's `StageDmaEngine` repacks into `MPOL_INTERLEAVE(Node 0..3)`
+/// pinned RAM (`232 GB/s`) and DMAs directly to GPU VRAM via Hardware Copy Engine (`cuMemcpyHtoDAsync`),
+/// achieving 100% overlap with `b12x stage_moe` Tensor Core compute and zero SM copy overhead!
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+pub struct StageBufDesc {
+    pub w1_fp4_ptr: [u64; 2],
+    pub w1_bs_ptr: [u64; 2],
+    pub w2_fp4_ptr: [u64; 2],
+    pub w2_bs_ptr: [u64; 2],
+}
+
 #[repr(C, align(64))]
 pub struct XFlareMailbox {
     pub door: DoorbellLine,
@@ -99,6 +113,8 @@ pub struct XFlareMailbox {
     pub layer_hot: [LayerHotDesc; MAX_HOT_LAYERS],
     // ABI v5 tail (appended safely after `layer_hot`; 0 on v3 and v4 Cores!)
     pub layer_tiles: [LayerTileDesc; MAX_HOT_LAYERS],
+    // ABI v6 tail (appended safely after `layer_tiles`; 0 on v3/v4/v5 Cores!)
+    pub stage_bufs: StageBufDesc,
 }
 
 impl XFlareMailbox {
@@ -119,6 +135,7 @@ impl XFlareMailbox {
             std::ptr::write_bytes((*p).hot_hits.as_mut_ptr(), 0, MAX_HOT_SLOTS_TRACKED);
             std::ptr::write_bytes((*p).layer_hot.as_mut_ptr(), 0, MAX_HOT_LAYERS);
             std::ptr::write_bytes((*p).layer_tiles.as_mut_ptr(), 0, MAX_HOT_LAYERS);
+            std::ptr::write_bytes(&mut (*p).stage_bufs as *mut StageBufDesc, 0, 1);
         }
         // Publish magic with Release so GPU kernels enable live CPU mailbox handshakes.
         self.abort.magic.store(MAILBOX_MAGIC, Ordering::Release);
@@ -131,5 +148,6 @@ const _: () = {
     assert!(std::mem::size_of::<AbortLine>() == 64);
     assert!(std::mem::size_of::<LayerHotDesc>() == 64);
     assert!(std::mem::size_of::<LayerTileDesc>() == 32);
+    assert!(std::mem::size_of::<StageBufDesc>() == 64);
     assert!(std::mem::size_of::<XFlareMailbox>() <= MAILBOX_ALLOC_BYTES);
 };
