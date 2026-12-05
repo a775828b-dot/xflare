@@ -1,0 +1,371 @@
+{
+  "date": "2026-12-05 14:41:01 +0800",
+  "tag": "p36-s56-lm64k-dyn",
+  "core": "/data/fast/nvme1/xflare-env/cores/phase36-ds41-s56-lm64k-dyn",
+  "hot_slots": 56,
+  "dyn_swaps": 4,
+  "boot": {
+    "ready_s": 31.582,
+    "gpu_mem_mib": 71744,
+    "mem_available_gib": 86.23,
+    "anon_hugepages_gib": 268.95,
+    "static_hugepages_total": 0
+  },
+  "e2e": {
+    "date": "2026-12-05 14:41:45 +0800",
+    "base_url": "http://127.0.0.1:39504",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "checks": {
+      "math_480": true,
+      "exact_copy": true,
+      "python_fib": true
+    },
+    "sanity": {
+      "math_480": {
+        "text": "We need answer. Need compute 17*23=391, +89=480. Need final integer clearly.480",
+        "prompt_tokens": 46,
+        "completion_tokens": 26,
+        "total_s": 0.739,
+        "ttft_ms": 315.8,
+        "decode_tok_s": 59.11,
+        "overall_tok_s": 35.19
+      },
+      "python_fib": {
+        "text": "We need answer concise Python function. Need consider n? likely standard fib(0)=0, fib(1)=1. Need write function. Concise. Could use iterative. We should just provide code. Need maybe include type. The prompt: \"Write a concise Python function `def fib(n: int) -> int:` returning the n-th Fibonacci number.\" Answer likely:\n\ndef fib(n: int) -> int:\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\nThis returns fib(0)=0. If n negative? not specified. Concise. Final maybe code block only. Ensure no extra explanation. \nNeed maybe \"n-th Fibonacci\" might assume fib(0",
+        "prompt_tokens": 52,
+        "completion_tokens": 160,
+        "total_s": 1.772,
+        "ttft_ms": 299.1,
+        "decode_tok_s": 107.98,
+        "overall_tok_s": 90.32
+      },
+      "zh_moe": {
+        "text": "\u6211\u4eec\u9700\u8981\u56de\u7b54\u4e2d\u6587\u7b80\u6d01\u89e3\u91caMoE\u4e0d\u8d85\u8fc780\u5b57\u3002\u9700\u8981\u786e\u4fdd\u5b57\u6570\u3002\u6df7\u5408\u4e13\u5bb6\u6a21\u578b\uff1a\u7531\u591a\u4e2a\u4e13\u5bb6\u7f51\u7edc\u548c\u4e00\u4e2a\u95e8\u63a7\u7f51\u7edc\u7ec4\u6210\uff0c\u8f93\u5165\u65f6\u95e8\u63a7\u9009\u62e9\u90e8\u5206\u4e13\u5bb6\u8ba1\u7b97\uff0c\u63d0\u5347\u6a21\u578b\u5bb9\u91cf\u800c\u8ba1\u7b97\u6210\u672c\u4f4e\u3002\u4e0d\u8d85\u8fc780\u5b57\u3002\u8ba1\u6570\u3002\u53ef\u4ee5\uff1a\u6df7\u5408\u4e13\u5bb6\u6a21\u578b\uff08MoE\uff09\u7531\u591a\u4e2a\u201c\u4e13\u5bb6\u201d\u5b50\u7f51\u7edc\u548c\u95e8\u63a7\u7f51\u7edc\u7ec4\u6210\uff1b\u95e8\u63a7\u6309\u8f93\u5165\u9009\u62e9\u5c11\u6570\u4e13\u5bb6\u53c2\u4e0e\u8ba1\u7b97\uff0c\u4ece\u800c\u6269\u5927\u6a21\u578b\u5bb9\u91cf\u3001\u964d\u4f4e\u8ba1\u7b97\u6210\u672c\u3002\u7ea655\u5b57\u3002\u7b26\u5408\u3002\u6700\u7ec8\u3002\u6df7\u5408\u4e13\u5bb6\u6a21\u578b\uff08MoE\uff09\u7531\u591a\u4e2a\u201c\u4e13\u5bb6\u201d\u5b50\u7f51\u7edc\u548c\u95e8\u63a7\u7f51\u7edc\u7ec4\u6210\uff1b\u95e8\u63a7\u6309\u8f93\u5165\u9009\u62e9\u5c11\u6570\u4e13\u5bb6\u53c2\u4e0e\u8ba1\u7b97\uff0c\u4ece\u800c\u6269\u5927\u6a21\u578b\u5bb9\u91cf\u3001\u964d\u4f4e\u8ba1\u7b97\u6210\u672c\u3002",
+        "prompt_tokens": 47,
+        "completion_tokens": 142,
+        "total_s": 1.768,
+        "ttft_ms": 269.0,
+        "decode_tok_s": 94.04,
+        "overall_tok_s": 80.3
+      },
+      "exact_copy": {
+        "text": "We need answer exact token verbatim nothing else. Need repeat: XFLARE-SM120-734GBS-OK. Ensure no extra. XFLARE-SM120-734GBS-OK",
+        "prompt_tokens": 52,
+        "completion_tokens": 45,
+        "total_s": 0.713,
+        "ttft_ms": 284.1,
+        "decode_tok_s": 102.49,
+        "overall_tok_s": 63.08
+      }
+    },
+    "speed": {
+      "c1": {
+        "wall_s": 1.696,
+        "total_completion_tokens": 128,
+        "aggregate_tok_s": 75.45,
+        "mean_per_req_decode_tok_s": 91.46,
+        "runs": [
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 1.695,
+            "ttft_ms": 306.8,
+            "decode_tok_s": 91.46,
+            "overall_tok_s": 75.5
+          }
+        ]
+      },
+      "c2": {
+        "wall_s": 2.289,
+        "total_completion_tokens": 256,
+        "aggregate_tok_s": 111.86,
+        "mean_per_req_decode_tok_s": 67.77,
+        "runs": [
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 2.157,
+            "ttft_ms": 3.7,
+            "decode_tok_s": 58.99,
+            "overall_tok_s": 59.35
+          },
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 2.287,
+            "ttft_ms": 628.0,
+            "decode_tok_s": 76.54,
+            "overall_tok_s": 55.96
+          }
+        ]
+      },
+      "c4": {
+        "wall_s": 3.425,
+        "total_completion_tokens": 512,
+        "aggregate_tok_s": 149.49,
+        "mean_per_req_decode_tok_s": 50.47,
+        "runs": [
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 3.424,
+            "ttft_ms": 5.8,
+            "decode_tok_s": 37.15,
+            "overall_tok_s": 37.38
+          },
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 2.716,
+            "ttft_ms": 5.5,
+            "decode_tok_s": 46.86,
+            "overall_tok_s": 47.13
+          },
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 3.424,
+            "ttft_ms": 1445.8,
+            "decode_tok_s": 64.22,
+            "overall_tok_s": 37.39
+          },
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 3.136,
+            "ttft_ms": 768.3,
+            "decode_tok_s": 53.64,
+            "overall_tok_s": 40.82
+          }
+        ]
+      }
+    },
+    "status": "PASS"
+  },
+  "decode_speed": {
+    "c1": {
+      "summary": {
+        "concurrency": 1,
+        "tokens": 512,
+        "per_request": 99.1,
+        "aggregate": 99.3
+      },
+      "rounds": [
+        {
+          "aggregate": 115.02326396034192,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.16719865798950195,
+              "decode": 114.79860914791938,
+              "first": 1796452905.433579,
+              "last": 1796452909.8848524
+            }
+          ]
+        },
+        {
+          "aggregate": 83.60158315937129,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.1325383186340332,
+              "decode": 83.43829881726315,
+              "first": 1796452910.0187755,
+              "last": 1796452916.1430614
+            }
+          ]
+        }
+      ]
+    },
+    "c4": {
+      "summary": {
+        "concurrency": 4,
+        "tokens": 512,
+        "per_request": 47.2,
+        "aggregate": 154.0
+      },
+      "rounds": [
+        {
+          "aggregate": 144.49491773525452,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.08153486251831055,
+              "decode": 52.5868461126981,
+              "first": 1796452916.342459,
+              "last": 1796452926.059718
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.08267927169799805,
+              "decode": 38.99867158579198,
+              "first": 1796452916.3445015,
+              "last": 1796452929.447512
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.5943121910095215,
+              "decode": 37.4116488441012,
+              "first": 1796452916.8571205,
+              "last": 1796452930.5159678
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.2824060916900635,
+              "decode": 50.91868846319517,
+              "first": 1796452916.546062,
+              "last": 1796452926.58167
+            }
+          ]
+        },
+        {
+          "aggregate": 163.44010344562523,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.005024433135986328,
+              "decode": 62.584809700848496,
+              "first": 1796452930.5223773,
+              "last": 1796452938.6872978
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.004689216613769531,
+              "decode": 41.21875706819233,
+              "first": 1796452930.5224814,
+              "last": 1796452942.91975
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.004204988479614258,
+              "decode": 40.78022112339574,
+              "first": 1796452930.5222611,
+              "last": 1796452943.0528455
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.003658294677734375,
+              "decode": 53.04527747423926,
+              "first": 1796452930.5223255,
+              "last": 1796452940.1556053
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "context_matrix": {
+    "64k": {
+      "cold_prompt_tokens": 62595,
+      "cold_ttft_s": 8.898,
+      "cold_prefill_tok_s": 7035.1,
+      "cold_decode_tok_s": 91.55,
+      "needle_ok": true,
+      "cached_prompt_tokens": 62734,
+      "cached_hit_tokens": 62593,
+      "cached_ttft_s": 0.433,
+      "cached_decode_tok_s": 93.95
+    },
+    "256k": {
+      "cold_prompt_tokens": 266238,
+      "cold_ttft_s": 37.552,
+      "cold_prefill_tok_s": 7089.9,
+      "cold_decode_tok_s": 111.37,
+      "needle_ok": true,
+      "cached_prompt_tokens": 266343,
+      "cached_hit_tokens": 266236,
+      "cached_ttft_s": 0.448,
+      "cached_decode_tok_s": 97.07
+    },
+    "480k": {
+      "cold_prompt_tokens": 492427,
+      "cold_ttft_s": 69.038,
+      "cold_prefill_tok_s": 7132.7,
+      "cold_decode_tok_s": 105.08,
+      "needle_ok": true,
+      "cached_prompt_tokens": 492726,
+      "cached_hit_tokens": 492425,
+      "cached_ttft_s": 0.8,
+      "cached_decode_tok_s": 84.65
+    }
+  },
+  "interleave": {},
+  "helios_metrics": {
+    "prefill_tokens": 822375,
+    "generated_tokens": 7655,
+    "draft_steps": 7035,
+    "verify_steps": 1834,
+    "verification_drafts": 6775,
+    "verification_rounds": 3225,
+    "accepted_drafts": 4409,
+    "draft_rounds": 2690,
+    "active": 0,
+    "pending": 0,
+    "completed": 27,
+    "reasoning_budget_cuts": 0,
+    "failed": 0,
+    "replay_gpu_ns": 178486737075,
+    "replay_readiness_wait_ns": 2155322112,
+    "replay_readiness_samples": 1877,
+    "reused_tokens": 821618,
+    "cached_pages": 6477,
+    "free_pages": 18952,
+    "total_pages": 27363,
+    "page_tokens": 128,
+    "host_hits": 0,
+    "host_reused_tokens": 0,
+    "host_memory_records": 0,
+    "host_disk_records": 0,
+    "host_bytes_out": 0,
+    "host_bytes_in": 0,
+    "decode_weight_bytes": 0,
+    "learned_drafter": true,
+    "first_response": {
+      "median_seconds": 34.9184056555,
+      "samples": 2,
+      "window_seconds": 60,
+      "capacity": 4096,
+      "truncated": false
+    },
+    "input_decoded_images_total": 0,
+    "input_prepared_images_total": 0,
+    "input_decoded_source_bytes": 0,
+    "input_decoded_source_capacity": 0,
+    "input_cache_metadata_hits_total": 0,
+    "input_cache_metadata_misses_total": 0,
+    "input_cache_payload_hits_total": 0,
+    "input_cache_payload_misses_total": 0,
+    "input_cache_memory_hits_total": 0,
+    "input_cache_disk_hits_total": 0,
+    "input_cache_failures_total": 0,
+    "input_cache_stored_total": 0,
+    "input_cache_skipped_total": 0,
+    "input_cache_queued": 0,
+    "input_cache_pending_writes": 0,
+    "input_cache_staging_bytes": 0,
+    "input_cache_staging_limit": 0,
+    "input_cache_index_bytes": 0,
+    "input_cache_memory_limit": 0,
+    "input_cache_memory_records": 0,
+    "input_cache_memory_bytes": 0,
+    "input_cache_disk_records": 0,
+    "input_cache_disk_bytes": 0
+  },
+  "post_exit": {
+    "gpu_mem_mib": 2,
+    "static_hugepages_total": 0,
+    "mem_available_gib": 370.67
+  },
+  "server_summary_lines": [
+    "[xflare-serve] Opening Core \"/data/fast/nvme1/xflare-env/cores/phase36-ds41-s56-lm64k-dyn\" (1 publisher profiles loaded)",
+    "[xflare-serve] Verified Core publisher=local-development (fingerprint=fcd047f9377399f8fecad71040d9d5b2bfe72d50e7e52d8440f152438d513715, ranks=1)",
+    "[xflare-serve] Loaded 8-NUMA XFW1 pool 'DeepSeek-V4.1-Flash-1017' (40L x 384E, lanes=8/node, nta=false, prestash_k=6) in 11.78s",
+    "[xflare-serve] Mapped `xflare_mailbox` at UVA=0xc0000000000 (8388608 B, ABI v4, struct=5262080 B) \u00b7 74 graphs loaded in 30.63s",
+    "[xflare-serve] READY on http://127.0.0.1:39504 (max_ctx=524288 tok, total_boot=31.37s)",
+    "[xflare-swap] Activated Phase 3.5 Zero-Sync 3-Stage Async DMA Hot-Slot Swapper (max_swaps=4/step, slab=107.6 MiB)",
+    "[xflare-stage-dma] Activated Phase 3.6 Hardware-DMA Prefill Engine (MPOL_INTERLEAVE Node 0..3, 574.0 MiB pinned, 3-stage lookahead)",
+    "[xflare-serve] Shutting down...",
+    "[xflare-cpu SUMMARY] total_calls=74127 decode_calls=72567 avg_tok=5.50 avg_routes=14.03 avg_uniq=11.14 | avg_cpu=439.5us (p50=435.1 p95=822.4 p99=1247.5 prep=1.8 pack=0.1 max=5664.5us) | gpu_inter_layer=276.5us gpu_inter_step=4506.7us | est_step=32.87ms | prestash=72567(aborts=4109,hits=133761) | dyn_swaps=7284(gpu_hit=57.4%,aborts=0,evict=6us,repack=364us,dma=8us,pub=15us)",
+    "[xflare-serve] Clean exit."
+  ]
+}

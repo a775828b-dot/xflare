@@ -58,6 +58,9 @@ def main() -> int:
     ap.add_argument("--native-dense", action="store_true", help="Enable SM120 native FP8/MXFP8 dense activations")
     ap.add_argument("--mla-compute-mode", choices=("bf16", "auto"), default="bf16")
     ap.add_argument("--stage-prefill", action="store_true", help="Enable Phase 3 double-buffered GPU PCIe 5.0 H2D cold-expert streaming for T>=1024 prefill")
+    ap.add_argument("--no-stage-dma", action="store_true", help="Disable ABI v6 direct Hardware Copy Engine DMA (fallback to legacy Mapped-Host slab)")
+    ap.add_argument("--layer-major-prefill", action="store_true", help="Enable Phase 3.6 Option C Layer-Major superblock prefill for T>16384 (24K..64K)")
+    ap.add_argument("--mtp-only", action="store_true", help="Skip duplicate -no-mtp graphs (saves ~1.5 GiB CUDA Graph driver VRAM + 2x faster capture)")
     ap.add_argument("--dynamic-hot-swap", action="store_true", help="Enable Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swapping")
     ap.add_argument("--skip-export", action="store_true", help="Only run prepare_rank_tp1 + memory_report")
     args = ap.parse_args()
@@ -84,6 +87,7 @@ def main() -> int:
             packed_verification=True,
             draft_prefix_selection="gpu",
             graph_budget=32,
+            mtp_only=bool(args.mtp_only or args.layer_major_prefill),
         )
         if use_dspark
         else None
@@ -119,6 +123,8 @@ def main() -> int:
         weighted_knapsack=args.weighted_knapsack,
         host_mode=args.host_mode,
         stage_prefill=args.stage_prefill,
+        stage_dma=not args.no_stage_dma,
+        layer_major_prefill=args.layer_major_prefill,
         dynamic_hot_swap=args.dynamic_hot_swap,
         headroom_bytes=args.headroom_mib << 20,
         include_vision=False,

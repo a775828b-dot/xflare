@@ -66,6 +66,7 @@ class HybridMoeConfig:
     host_mode: str = "stub"  # "stub" (T0.6a/T0.7) | "mailbox" (Phase 1+)
     mailbox_bytes: int = DEFAULT_MAILBOX_BYTES
     stage_prefill: bool = False  # Phase 3 double-buffered GPU PCIe 5.0 H2D cold-expert streaming
+    stage_dma: bool = True  # Phase 3.6 ABI v6 direct Hardware Copy Engine DMA (Socket-0 MPOL_INTERLEAVE)
     stage_tile_experts: int = STAGE_TILE_EXPERTS
     stage_min_tokens: int = STAGE_PREFILL_MIN_TOKENS
     dynamic_hot_swap: bool = False  # Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swap
@@ -90,9 +91,14 @@ class HybridMoeRuntime:
         self.stage_slab: Any = None
         self.stage_experts: Any = None
         self.stage_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self.stage_experts_pair: tuple[Any, Any] | None = None
+        self.stage_tensors_pair: tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None = None
+        self.suppress_stage: bool = False
         # Shared preparation-only example route buffers keyed by (tokens, top_k) to avoid 40x VRAM duplication!
         self._example_routes: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-        if config.stage_prefill and config.host_mode == "mailbox":
+        # ABI v6 Hardware-Copy-Engine DMA uses Socket-0 MPOL_INTERLEAVE(Node 0..3) pinned RAM in Rust,
+        # eliminating the 573.75 MiB Node-0 Mapped-Host slab and SM copy kernel completely!
+        if config.stage_prefill and config.host_mode == "mailbox" and not getattr(config, "stage_dma", True):
             slab_bytes = compute_stage_slab_bytes(
                 config.hidden_size, config.intermediate_size, config.stage_tile_experts
             )
@@ -116,16 +122,25 @@ class HybridMoeRuntime:
     def release_examples(self) -> None:
         self._example_routes.clear()
 
-    def register_stage_experts(self, stage_experts: Any) -> None:
-        """Bind the single model-wide shared `S_stage=16` GPU `b12x` staging weight container."""
+    def register_stage_experts(self, stage_experts: Any, stage_experts_1: Any = None) -> None:
+        """Bind shared `S_stage=16` GPU `b12x` staging weight container(s) (double-buffered for ABI v6 DMA)."""
         self.stage_experts = stage_experts
-        # Retain canonical GPU tensor views before b12x `release_weight_views()` runs in functional().
-        self.stage_tensors = (
+        t0 = (
             stage_experts.w1_fp4,
             stage_experts.w1_blockscale,
             stage_experts.w2_fp4,
             stage_experts.w2_blockscale,
         )
+        self.stage_tensors = t0
+        if stage_experts_1 is not None:
+            t1 = (
+                stage_experts_1.w1_fp4,
+                stage_experts_1.w1_blockscale,
+                stage_experts_1.w2_fp4,
+                stage_experts_1.w2_blockscale,
+            )
+            self.stage_experts_pair = (stage_experts, stage_experts_1)
+            self.stage_tensors_pair = (t0, t1)
 
     def register_layer_weights(self, layer: int, hot_weights: Any) -> None:
         """Retain canonical GPU tensor views for Phase 3.5 dynamic hot-slot DMA swapping."""
@@ -183,7 +198,7 @@ class HybridMoeRuntime:
         pass
 
 
-@weight_container(("hot_weights", "hot_slot_map", "stage_weights"))
+@weight_container(("hot_weights", "hot_slot_map", "stage_weights", "stage_weights_1"))
 @dataclass(frozen=True)
 class HybridLayerExperts:
     """Drop-in replacement for full `PackedExperts` carrying only `S` GPU-hot slots per layer."""
@@ -195,6 +210,7 @@ class HybridLayerExperts:
     hot_slots: int
     runtime: HybridMoeRuntime
     stage_weights: Any = None
+    stage_weights_1: Any = None
 
     _is_xflare_hybrid_experts: ClassVar[bool] = True
 
@@ -289,15 +305,34 @@ class PreparedHybridRoutedExperts:
         self.reduces_into_shared = False
         self.scale_plan = None
 
-        ex_ids, ex_weights = self.runtime.get_example_routes(self.tokens, self.top_k)
+        if (
+            self.host_mode == "mailbox"
+            and self.runtime.config.stage_prefill
+            and not self.runtime.suppress_stage
+            and self.tokens > 16384
+        ):
+            # Keep every b12x MoE workspace <= 0.72 GiB (<= 16384 tokens/sub-call) while still
+            # streaming each 16-expert PCIe DMA tile ONLY ONCE across all T tokens (24K..64K)!
+            split = 1
+            for cand in (2, 3, 4, 5, 6, 7, 8):
+                if self.tokens % cand == 0 and (self.tokens // cand) <= 16384:
+                    split = cand
+                    break
+            self.moe_split = split
+        else:
+            self.moe_split = 1
+        self.moe_chunk_tokens = self.tokens // self.moe_split
+        ex_src = source[: self.moe_chunk_tokens]
+        ex_out = output[: self.moe_chunk_tokens]
+        ex_ids, ex_weights = self.runtime.get_example_routes(self.moe_chunk_tokens, self.top_k)
 
         # Wrap ONE unmodified b12x PreparedRoutedExperts bound directly to this layer's S hot slots!
         self.hot = PreparedRoutedExperts(
-            source,
+            ex_src,
             layer_experts.hot_weights,
             ex_ids,
             ex_weights,
-            output,
+            ex_out,
             session=session,
             name=name,
             workspace=workspace,
@@ -309,14 +344,39 @@ class PreparedHybridRoutedExperts:
         )
         self.plan = self.hot.plan
 
-        # Phase 3: For large prefill (T >= stage_min_tokens), also bind ONE shared S_stage=16 b12x runner!
+        # Phase 3 / 3.6: For large prefill (T >= stage_min_tokens), bind shared S_stage=16 b12x runner(s)!
         self.stage_moe: PreparedRoutedExperts | None = None
+        self.stage_moe_pair: tuple[PreparedRoutedExperts, PreparedRoutedExperts] | None = None
         self.stage_slab_view: torch.Tensor | None = None
         self.stage_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self.stage_tensors_pair: tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None = None
         self.tile_eids: list[torch.Tensor] = []
         self.tile_maps: list[torch.Tensor] = []
         if (
-            self.host_mode == "mailbox"
+            not self.runtime.suppress_stage
+            and self.host_mode == "mailbox"
+            and self.runtime.config.stage_prefill
+            and self.runtime.stage_experts_pair is not None
+            and self.runtime.stage_tensors_pair is not None
+            and self.tokens >= self.runtime.config.stage_min_tokens
+        ):
+            m0 = PreparedRoutedExperts(
+                ex_src, self.runtime.stage_experts_pair[0], ex_ids, ex_weights, ex_out,
+                session=session, name=f"{name}.stage0", workspace=workspace, router_plan=None,
+                a4_prefill=a4_prefill, activation_mode=activation_mode, a_scales=a_scales, reserve_sms=reserve_sms,
+            )
+            m1 = PreparedRoutedExperts(
+                ex_src, self.runtime.stage_experts_pair[1], ex_ids, ex_weights, ex_out,
+                session=session, name=f"{name}.stage1", workspace=workspace, router_plan=None,
+                a4_prefill=a4_prefill, activation_mode=activation_mode, a_scales=a_scales, reserve_sms=reserve_sms,
+            )
+            self.stage_moe_pair = (m0, m1)
+            self.stage_tensors_pair = self.runtime.stage_tensors_pair
+            self.tile_eids = self.runtime.layer_tile_eids[self.layer]
+            self.tile_maps = self.runtime.layer_tile_maps[self.layer]
+        elif (
+            not self.runtime.suppress_stage
+            and self.host_mode == "mailbox"
             and self.runtime.config.stage_prefill
             and self.runtime.stage_experts is not None
             and self.runtime.stage_slab is not None
@@ -350,12 +410,18 @@ class PreparedHybridRoutedExperts:
     @property
     def accepts_prequant_mxfp8(self) -> bool:
         ok = bool(getattr(self.hot, "accepts_prequant_mxfp8", False))
+        if self.stage_moe_pair is not None:
+            ok = ok and bool(getattr(self.stage_moe_pair[0], "accepts_prequant_mxfp8", False))
+            ok = ok and bool(getattr(self.stage_moe_pair[1], "accepts_prequant_mxfp8", False))
         if self.stage_moe is not None:
             ok = ok and bool(getattr(self.stage_moe, "accepts_prequant_mxfp8", False))
         return ok
 
     def functional(self, *, session: PreparationSession):
         self.hot.functional(session=session)
+        if self.stage_moe_pair is not None:
+            self.stage_moe_pair[0].functional(session=session)
+            self.stage_moe_pair[1].functional(session=session)
         if self.stage_moe is not None:
             self.stage_moe.functional(session=session)
         self.runtime.release_examples()
@@ -451,7 +517,68 @@ class PreparedHybridRoutedExperts:
             )
             return out
 
-        # Phase 3: Double-buffered PCIe 5.0 GPU H2D cold-expert streaming (T >= 1024 prefill!)
+        # Phase 3.6 ABI v6: Direct Hardware Copy Engine double-buffered DMA overlapped 100% with b12x stage_moe!
+        if self.stage_moe_pair is not None and self.stage_tensors_pair is not None:
+            s0_w1, s0_s1, s0_w2, s0_s2 = self.stage_tensors_pair[0]
+            s1_w1, s1_s1, s1_w2, s1_s2 = self.stage_tensors_pair[1]
+            ids_i32 = ids.to(torch.int32)
+            w_f32 = weights.to(torch.float32)
+            num_tiles = len(self.tile_eids)
+            if num_tiles > 0:
+                nxt0 = self.tile_eids[1] if num_tiles > 1 else self.tile_eids[0]
+                torch.ops.xflare.hybrid_stage_dma_request(
+                    self.mailbox_view, self.dev_seq_state,
+                    self.tile_eids[0], nxt0,
+                    s0_w1, s0_s1, s0_w2, s0_s2, s1_w1, s1_s1, s1_w2, s1_s2,
+                    1 if num_tiles > 1 else 0, self.layer, 0,
+                )
+            local_ids = torch.empty_like(ids_i32)
+            local_weights = torch.empty_like(w_f32)
+            torch.ops.xflare.hybrid_stage_remap(ids_i32, w_f32, self.hot_slot_map, local_ids, local_weights)
+            if self.moe_split == 1:
+                out = self.hot(
+                    source, local_ids, local_weights,
+                    prequant_a_values=prequant_a_values, prequant_a_scales=prequant_a_scales, a_scales=a_scales,
+                )
+            else:
+                H = self.moe_chunk_tokens
+                out = torch.empty_like(source)
+                for p in range(self.moe_split):
+                    p0, p1 = p * H, (p + 1) * H
+                    ho = self.hot(source[p0:p1], local_ids[p0:p1], local_weights[p0:p1])
+                    out[p0:p1].copy_(ho)
+                    del ho
+            stage_ids = torch.empty_like(ids_i32)
+            stage_weights = torch.empty_like(w_f32)
+            for t in range(num_tiles):
+                buf_id = t & 1
+                torch.ops.xflare.hybrid_stage_wait(self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS)
+                if t + 1 < num_tiles:
+                    nxt = self.tile_eids[t + 2] if t + 2 < num_tiles else self.tile_eids[t + 1]
+                    torch.ops.xflare.hybrid_stage_dma_request(
+                        self.mailbox_view, self.dev_seq_state,
+                        self.tile_eids[t + 1], nxt,
+                        s0_w1, s0_s1, s0_w2, s0_s2, s1_w1, s1_s1, s1_w2, s1_s2,
+                        1 if t + 2 < num_tiles else 0, self.layer, (t + 1) & 1,
+                    )
+                torch.ops.xflare.hybrid_stage_remap(ids_i32, w_f32, self.tile_maps[t], stage_ids, stage_weights)
+                if self.moe_split == 1:
+                    stage_out = self.stage_moe_pair[buf_id](
+                        source, stage_ids, stage_weights,
+                        prequant_a_values=prequant_a_values, prequant_a_scales=prequant_a_scales, a_scales=a_scales,
+                    )
+                    out.add_(stage_out)
+                    del stage_out
+                else:
+                    H = self.moe_chunk_tokens
+                    for p in range(self.moe_split):
+                        p0, p1 = p * H, (p + 1) * H
+                        so = self.stage_moe_pair[buf_id](source[p0:p1], stage_ids[p0:p1], stage_weights[p0:p1])
+                        out[p0:p1].add_(so)
+                        del so
+            return out
+
+        # Phase 3 legacy fallback: SM copy kernel from Mapped-Host staging slab
         if self.stage_moe is not None and self.stage_tensors is not None and self.stage_slab_view is not None:
             ids_i32 = ids.to(torch.int32)
             w_f32 = weights.to(torch.float32)

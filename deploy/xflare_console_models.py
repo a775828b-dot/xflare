@@ -20,10 +20,15 @@ SERVED_MODEL = "DeepSeek-V4.1-Flash-1017"
 SHARED_POOL = "DeepSeek-V4.1-Flash-1017"
 
 OFFICIAL_CORES = {
+    "phase36-s56-lm64k-dyn": (
+        ENV_ROOT / "cores" / "phase36-ds41-s56-lm64k-dyn",
+        "56",
+        "Phase 3.6 方案 C 终极全能版（ABI v6）· 64K Layer-Major + 硬件 DMA 7,133 tok/s + 3.50M KV + 零同步动态热槽（S=56 · c=4 163.4 / c=1 115.0 tok/s · 推荐）",
+    ),
     "phase35-s50-pre16k-dyn": (
         ENV_ROOT / "cores" / "phase35-ds41-s50-pre16k-dyn",
         "50",
-        "Phase 3.5 全能版（ABI v5）· 16K H2D + 13.3M KV + 零同步动态热槽（S=50 · c=4 149.9 / 480K 95.2 tok/s · 推荐）",
+        "Phase 3.5 大池版（ABI v5）· 16K H2D + 13.3M 超大 KV 池 + 零同步动态热槽（S=50 · c=4 149.9 / 480K 95.2 tok/s）",
     ),
     "phase35-s67-dyn": (
         ENV_ROOT / "cores" / "phase35-ds41-s67-dyn",
@@ -109,7 +114,9 @@ def _build_xflare(o: dict, port: int, core_map: dict, pool_name: str = SHARED_PO
 def _tags_xflare(o: dict) -> list[str]:
     tags = ["纯 Rust Helios", "890 B/tok KV"]
     core_key = str(o.get("core", ""))
-    if "pre16k" in core_key:
+    if "lm64k" in core_key:
+        tags.append("64K Layer-Major · 7.1K tok/s · 3.5M KV")
+    elif "pre16k" in core_key:
         tags.append("16K H2D · 13.3M KV")
     else:
         tags.append("S=67 · 167.2 tok/s c=4")
@@ -134,9 +141,10 @@ def _common_options(core_map: dict):
             "choices": choices,
             "unavailable": _core_unavailable(core_map),
             "hint": (
-                "Phase 3.5 全能版（S=50 · ABI v5）同时具备 16K GPU H2D 预填（2,436–2,523 tok/s）、13.32M 常驻显存 KV 池（XTier 的 13.3×）"
-                "与零同步步间异步 DMA 动态热槽换入（仅 50/384 槽达 62.8% GPU 命中，c=4 149.9 tok/s，480K 缓存 Decode 95.2 tok/s 超越 XTier 89.4）；"
-                "Phase 3.5 S=67 专版主打极致多并发 Decode（c=4 实测 167.2 tok/s 超越 XTier 159.8）。"
+                "Phase 3.6 方案 C 终极全能版（S=56 · ABI v6）集成 64K Layer-Major 超块预填 + 硬件 Copy Engine 双缓冲 DMA"
+                "（64K/256K/480K 恒定 7,035–7,133 tok/s、3/3 大海捞针 100% 召回）、3.50M 常驻显存 KV 池（3.5× 目标）"
+                "与零同步步间异步 DMA 动态热槽（0 中断，c=1 实测 115.0 / 均 99.3 tok/s，c=4 实测 163.4 tok/s 超越 XTier）；"
+                "Phase 3.5 S=50 提供 13.32M 超大 KV 池；Phase 3.5 S=67 提供 167.2 tok/s 极限 c=4 Decode。"
             ),
         },
         {
@@ -203,21 +211,21 @@ def _make_card(model_id: str, name: str, code: str, order: int, core_map: dict, 
         "port": 39504,
         "served": SERVED_MODEL,
         "spec": "DSpark",
-        "arch": "40 层 · 384 专家 · 纯 Rust Helios + 8-NUMA VBMI + 零同步异步 DMA 动态热槽 · 890 B/tok KV（13.3M 池）· 25s 冷启",
+        "arch": "40 层 · 384 专家 · 纯 Rust Helios + 8-NUMA VBMI + 64K Layer-Major 硬件 DMA + 零同步动态热槽 · 890 B/tok KV（3.5M–13.3M 池）",
         "hardware": "RTX PRO 5000 · 2×EPYC 9334 NPS4 · :39504",
         "ready_timeout": 180,
         "guard_gib": 20,
         "bench": {
             "kind": "agent",
-            "dec": "167.2",
-            "pre": "2436 / 2523",
+            "dec": "163.4",
+            "pre": "7035 / 7133",
             "title": (
-                "2026-12-05 XFlare 纯 Rust 引擎同机实测（零运行期 Python）："
-                "真实冷启动 24.6 s（较 XTier 170.4 s 快 6.94×），WebUI 热切换 38–45 s，SIGKILL 3.3 s 零残留回收；"
-                "Phase 3.5 全能超级核（S=50 ABI v5）：34,364 次在线动态换槽 99.98% 零中断，50/384 槽达 62.8% GPU 命中，"
-                "decode_speed c=4 149.9 tok/s（较静态 +14.9%），64K/256K/480K 冷预填 2,436/2,479/2,523 tok/s 且 480K 大海捞针 100% 召回、"
-                "480K 缓存 Decode 95.2 tok/s（超越 XTier 512K 89.4 tok/s）、显存 KV 池 13.32M tokens（13.3× XTier）；"
-                "Phase 3.5 极致 Decode 版（S=67）：decode_speed c=4 实测 167.2 tok/s（超越 XTier 159.8 tok/s），64K Agent GPU 热命中 65.6%，缓存 TTFT 0.38–0.47 s。"
+                "2026-12-05 XFlare 纯 Rust 引擎同机实测（零运行期 Python，零精度损失）："
+                "Phase 3.6 方案 C 终极全能版（S=56 ABI v6 64K Layer-Major）：冷启 31.6 s（比 XTier 170.4 s 快 5.4×），"
+                "64K/256K/480K 冷预填恒定 7,035 / 7,090 / 7,133 tok/s 且 3/3 大海捞针 100% 召回（硬件 DMA 预读命中 95.2%），"
+                "缓存 TTFT 0.43–0.80 s（比 XTier 快 4.4×–6.8×），显存直驻 3.50M KV 池，"
+                "decode_speed c=1 115.0 / 均 99.3 tok/s（超越 XTier 95.4）、c=4 实测 163.4 tok/s（超越 XTier 159.8），7,284 次动态换槽 0 中断；"
+                "Phase 3.5 S=50 提供 13.32M 超大 KV 池（480K 缓存 Decode 95.2 tok/s）；Phase 3.5 S=67 极致 Decode 达 167.2 tok/s。"
                 + extra_title
             ),
         },
