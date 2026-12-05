@@ -106,7 +106,7 @@ Step T+2 (Layer 39 结束后 DSpark 闲窗): Stage 3 (~18 µs)
 | **GPU 显存（RTX PRO 5000 · 71.12 GiB）** | `70.06 GiB` (`71,744 MiB`) | `S=50` 全能版：模型与 50 槽原生 MXFP4 热专家 `58.67 GiB` + **KV 池 `11.06 GiB`（`104,049` 页 = `13.32M` tokens）** + 预留 `1.0 GiB`；`S=67` 专版：热槽 + 骨干 `66.1 GiB` + KV 池 `3.76 GiB`（`4.53M` tokens） |
 | **宿主 DDR5（377 GiB · 8-NUMA NPS4）** | `268.95 GiB` `AnonHugePages` | 40 层 × 384 路由专家单流交织分片均匀分布于 Node `0..7`（每节点 `33.62 GiB`，`100%` 2 MiB THP，`HugePages_Total=0`）+ `4 GiB` Engram 缓存 + `594 MiB` Node-0 Mapped-Host 信箱与中转板；**运行期整机 `MemAvailable ≈ 88.3–90.6 GiB`** |
 | **4× Samsung 9100 PRO（`/data/fast/cold1..4`）** | `268.95 GiB` 合计 | 4 盘条带化 `XFW1` 专家池（冷读 `7.685 s / 37.58 GB/s`），**官方版与无限制版共用同一份** |
-| **2× Optane P5800X（`/data/fast/p5800x1..2`）** | 原位只读复用 | 188.8 GiB Engram 大嵌入表原位直读（零额外占盘） |
+| **2× Optane P5800X（`/data/fast/p5800x1..2`）** | 待迁回评估（P6.1a） | 当前 Core 内置的 `188.8 GiB` Engram 实际随 `core-cache` 存放在 `/data/fast/nvme1`（990 PRO，各 Core 硬链接共享）；v2.2 P6.1a 将评估迁回双盘傲腾以永久腾出 `~189 GiB` 并获得傲腾低延迟随机读 |
 | **1× Samsung 990 PRO（`/data/fast/nvme1`）** | Core 硬链接去重 | 独立工具链（CUDA 13.2 + Rust 1.94）+ `core-cache` SHA-256 硬链接去重存放全部编译 Core |
 
 ---

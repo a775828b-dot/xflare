@@ -1,20 +1,18 @@
-# XFlare 深度性能剖析与 v2.1 提速计划（第三次审计闭环修订版 · 2026-12-05）
+# XFlare 深度性能剖析与 v2.2 提速计划（第四次审计终审闭环版 · 2026-12-05）
 
-> **修订说明**：本版（**v2.1**）完整吸纳第三次独立审计报告（`XFlare-v2计划第三次审计报告-20261205.md`）全部 **3 项 P0、6 项 Decode 实测校准、5 项 Prefill 修正及 6 项 P1 要求**，并补全了 `.23` 服务器上按 inode 核算的真实磁盘账本与 5 份证据 JSON。  
-> **状态**：**待用户审核确认后再启动 P6.0 测量补课与后续施工（当前未修改任何引擎代码、未删除任何 Core）。**
+> **修订说明**：本版（**v2.2**）完整吸纳第三次与第四次独立审计报告（`XFlare-v2计划第三次审计报告-20261205.md`、`XFlare-v2.1计划第四次审计报告-20261205.md`）全部 **P0 与 P1** 意见：① 将「退役 4 个旧 Core + `core-cache` GC + 同步改 WebUI/回退脚本」前置至 **P6.0 第 0 步**并补导出 **`prompt_logprobs` 参考 Core（`S=56`，复用已有 `47 GiB` 权重硬链接仅增 `~0.5–1 GiB`！）**；② 实事求是更正 Engram 当前位于 `/data/fast/nvme1`（990 PRO）而非傲腾，并将其迁回双盘傲腾（可永久释放 `~189 GiB` `nvme1` 空间 + 恢复傲腾低延迟随机读）纳入 P6.1a 重点评估；③ 按阶段拆分 Core-A `64K`（P6.1a `XFW1` vs P6.2 `XFW2`）并更正 Core-B 不含 CPU 分担时的 `256K/480K` 目标。  
+> **状态**：**全部 4 轮审计 P0 已清零，待用户最终确认「开始」后即刻启动 P6.0 第 0 步并恢复每半小时汇报。**
 
 ---
 
-## 零、第三次审计 P0 / P1 逐项闭环清零表
+## 零、第三、四次审计 P0 / P1 逐项闭环清零表
 
-| 审计项 | 原 v2.0 缺陷 | v2.1 修订与闭环方案 |
+| 审计项 | 原缺陷 | v2.2 闭环方案 |
 |---|---|---|
-| **P0-1 磁盘清理与 4×9100 PRO 均衡策略** | 原 v2.0 误估删 3 个旧 Core 能释 `40+ GiB`；且 v2.1 初稿单放 `/data/fast/cold4` 会打破 4×9100 PRO 均衡 | **已按 inode 精确核清 Venn 共享集合**：① **严守 4×9100 PRO 均衡原则（`cold1..4` 始终保持 `49%/49%/49%/49%`）**，绝不单独向 `cold4` 倾斜，未来 `XFW2` 等多盘数据严格 4 盘均分；② **复用 `/data/fast/nvme1` 已有 `core-cache` 中 `199.03 GiB` 的 Engram+misc 硬链接**（避免重复占盘 `199 GiB`），连带 `core-cache` GC + 同步更新 WebUI 卡片与回退脚本，安全退役已过时的 4 个旧 Core（`phase3-ds41-s50-pre16k` + `phase35-ds41-s50-pre16k-dyn` 整对释 `44.30 GiB`、`phase3-ds41-uncensored-s50-pre16k` 释 `4.39 GiB`、`phase2b-ds41-s67-fp4` 释 `0.18 GiB`），立释 **`48.87 GiB`**（`/data/fast/nvme1` 升至 **`75 GiB` 可用**，保留 `phase36-s56`、`phase35-s67`、`phase35-u-s50` 三个现役主力 Core 完整可用）；待 `Core-A` 验收替代 `phase35-s67` 后再释 **`+54.20 GiB`** 导出 `Core-B`。 |
-| **P0-2 XTier 64K 基线污染 & 缺 `agent_bench` 基线** | 用了含首次 48K 编译开销的 `3,946` 对比并宣称“反超 1.78× / 3.0×”；`T0.0` 中 `agent_bench_r1` 实为 `rc=2` 未跑通 | 全部对照统一改为 XTier 二轮稳态真冷基线：**`64K ≈ 7,708–8,024`**、**`256K ≈ 9,082–9,125`**、**`520K ≈ 9,409–9,476 tok/s`**；当前 XFlare `64K`（`7,035` 套件 / `8,665` 独测）为**基本持平（`0.90×–1.08×`）**，`256K/480K` 为 XTier 的 **`75%–78%`**；在 **P6.0** 补跑同口径二轮稳态 XTier 64K/256K 与 `agent_bench`。 |
-| **P0-3 缺失精度基线** | 仓内无 PPL/NLL 工具，仅靠 4 条贪婪 E2E + 3/3 NIAH，无法支撑 FP8 MLA 精度门禁 | 在 **P6.0** 率先建立固定三语料（与 XTier `ppl_eval.py` 同源：`md-corpus.txt`、`dsh-corpus-all.txt`、`qwen38-flash-next-opt-20260923.md`）NLL/PPL + 逐 token top-5 logprob KL 基线；**未建好基线绝不启用 FP8 MLA**。 |
-| **Decode 6 项实测纠偏** | ① 误称 `476.5 GB/s = 101% DDR5 上限`（忽略 `T0.3` 实测边际 `728.6–734.0 GB/s` 与每层 `44 µs` 固定开销）；② 高估 `S=65` 命中至 `68–71%`；③ 误判 `4.51 ms` 为草稿步数过多（实测截断已开、均跑 `2.6` 步）；④ 混用 `c=1/c=4` `est_step`；⑤ 误归因 R0/R1 波动；⑥ `c=1` 目标偏高 | ① 新增**降低每层 `44 µs` 固定开销（`~1.7–1.8 ms/步`）与审计 L3 预装低效（实测 `190 µs` 未达 v0.4 `≤95 µs` 门禁）**；② 下调 `S=65` 命中预期至 **`64%–67%`**（省 `2.4–3.0 ms/步`）；③ 草稿减深预期改回 `≤ 0.5 ms`，聚焦单步草稿前向提速；④ 按 `c=1`（`~24–25 ms`）与 `c=4` 严格分栏拆解；⑤ 改用 **`≥ 5 轮 × 1–2K tok` 固定提示（均值 ± CI + 接受长度）**；⑥ 下调无 Recall 目标至 **`c=1: 110–135 tok/s`、`c=4: 175–200 tok/s`**。 |
-| **Prefill 5 项修正** | ① 未区分 `bf16 MLA` 与 `FP8 MLA` 两套目标；② 混写 `S=65` Decode 目标与 `128K` Prefill 目标；③ 高估 CPU-Share 优先级；④ `XFW2` 门禁 `1e-3` 过松 | ① 拆分为 **稳态保守（`bf16 MLA`）** 与 **精度达标后（`FP8 MLA`）** 两列目标；② 明确区分两套独立 Core 配置（`Core-A: S=65 + 64K` 与 `Core-B: S=60–62 + 128K`），绝不混列；③ CPU-Share（~`0.3–0.4 s`，5%）移至最后可选阶段 `P6.4b`；④ `XFW2` 门禁收严至**逐位一致 / T0.3 同级误差（`≤ 1e-6`）**。 |
-| **P1-1 ~ P1-6 全部补齐** | 缺 `p36` `interleave_probe`；缩至 1M KV 无二级兜底；快照压至 256 MiB 缺多会话门禁；单位误写 `PPL 1.200`；5 份 JSON 未入库；未写 `drop_caches=3` 副作用 | ① P6.0 补测 `p36` `interleave_probe`（64K/228K）；② 缩 VRAM KV 前**先接入 Helios 原生 `PrefixCacheOffload`（Host RAM 16 GiB ≈ 18M tok + 9100 PRO Disk 二级 KV）**；③ 新增 `≥ 8` 会话交替前缀缓存命中门禁；④ 单位全量修正为 **`NLL 1.200（PPL ≈ 3.32）`**；⑤ 5 份 `.23` 遗漏 JSON 已全部拉取入库；⑥ 交接文档明确记录 `drop_caches=3` 整机页缓存影响。 |
+| **P0-A（第 4 轮新 P0）P6.0 精度基线缺 `prompt_logprobs` Core 且腾空间顺序倒置** | 现有全部 Core 导出时 `prompt_logprobs=None`，无法测 NLL/逐 token logprob；而 `nvme1` 仅剩 `26 GiB`，腾空间却排在 P6.1a | ① 将「退役 4 个过时旧 Core + `core-cache` GC + **同一步同步改 `xflare_console_models.py` 与 `run-xflare-ds41.sh`**」前置至 **P6.0 第 0 步**（立释 `48.87 GiB` → `75 GiB` 可用）；② 导出与 `p36` 同 `S=56`、仅多开 `prompt_logprobs=True`（`prefill_chunk=4096`）的 **`bf16` 精度参考 Core**（因同 `S=56` 通过 `core-cache` 硬链接共享全部 40 层权重，净占盘仅 **`~0.5–1.5 GiB`**！），并在 P6.0 验证混合 MoE `prompt_logprobs` 与小段非混合参考对拍一致后，与 XTier `ppl_eval.py` 同语料/分段/窗口对标 `NLL 1.200`。 |
+| **P1-1（第 4 轮最重要 P1）Engram 实际不在傲腾上运行** | `README / HANDOVER / PLAN` 误称傲腾原位只读 0 占盘，实测 Core 内置 `weights/engram-0/1-weights.safetensors`（共 `188.8 GiB` 在 `nvme1` 990 PRO 上） | ① **立即全仓修正** `README.md`、`HANDOVER.md`、`PLAN.md`、`PERF-ANALYSIS-AND-PLAN-v2.md` 全部错误表述，如实说明当前 Engram 位于 `nvme1` 共享底座；② **将「迁移/直引 Engram 至双盘傲腾 `p5800x1 / p5800x2`（各剩 ~`266 GiB`，每盘 1 份 `94.4 GiB`）」列为 P6.1a 高优评估项**——一旦打通即可永久腾出 `nvme1` 约 **`189 GiB`** 彻底根治满盘隐患，并让长文 Engram 随机读吃回傲腾超低延迟！ |
+| **P1-2 ~ P1-8（第 4 轮其余 P1）** | P6.5 自相矛盾称保留全部旧 Core；`nvme1` 导出 `Core-A` 后回落 ~97% 满盘；Core-A `64K` 目标未分 P6.1a/P6.2；Core-B `256K/480K` 残留 CPU 分担假设；Recall 未绑定 `agent_bench`；退役 `phase35-s50` 去掉 13.32M KV 选项未明示；二级 KV 与 256 MiB 快照交互缺门禁 | ① 统一措辞：保留 `phase36-s56` / `phase35-u-s50` 现役主力，P6.0 第 0 步退役 4 个旧 Core，待 `Core-A` 验收后再退役 `phase35-s67`；② 新增 `nvme1` 导出后剩余水位门禁（若 Engram 迁移傲腾未先落盘，先清 `uv-cache` 5.4G 并严控导出后剩余 `≥ 10%` 或优先完成 Engram 迁移）；③ 下表**严格分阶段标注** Core-A P6.1a（`9.5–9.9K`）vs P6.2+（`10.5–11.5K`），并按不含 CPU 分担的 `A_fixed = 2.10–2.20 s` 下调 Core-B 目标（`bf16`: **`256K 12.1–12.9K` / `480K 11.3–12.0K`**；`FP8`: **`256K 13.0–14.2K` / `480K 12.2–13.6K`**）；④ Recall 目标明确绑定 P6.0 修复后的 **`agent_bench`**；⑤ 在交接文档明示退役 `phase35-s50` 将移除 13.32M 超大池及 480K `95.2 tok/s` 旧选项（契合 ~1M KV 原则）；⑥ `≥ 8` 会话交替门禁覆盖 **总上下文 > 1M 触发 Host RAM 恢复（验证 `host_hits > 0` 与恢复 TTFT）**。 |
+| **第 3 轮 P0-1/2/3 & Decode/Prefill 纠偏** | 见第三轮审计报告全部条目 | 已于 v2.1 全部闭环并经第四轮审计核验通过 ✅。 |
 
 ---
 
@@ -37,7 +35,7 @@
 |---|---:|---:|---:|---|
 | `/data/fast/nvme1`（990 PRO） | `916 GiB` | `891 GiB`（98%） | `26 GiB` → **清理后 `75–80 GiB`** | 承接 `core-cache` 与新 Core（硬链接复用 `199 GiB` Engram 底座，单新 Core 仅增 `~45–52 GiB`） |
 | `/data/fast/cold1..4`（4× 9100 PRO） | 各 `916 GiB` | `444 / 444 / 447 / 444 GiB`（**全 49%**） | 各 **`470–473 GiB`** | **严格 4 盘均分，绝不单盘倾斜**：`XFW1 / XFW2` 严格 4 盘 25% 条带均分；如需超出 `nvme1` 存放多个备份 Core 或二级 Disk KV，按盘均分跨 `cold1..4` |
-| `/data/fast/p5800x1..2`（2× Optane） | 各 `366 GiB` | `95 / 98 GiB`（27%） | 各 `265–268 GiB` | 保持原状，不干扰现有布局 |
+| `/data/fast/p5800x1..2`（2× Optane） | 各 `366 GiB` | `95 / 98 GiB`（27%） | 各 `265–268 GiB` | **当前 XFlare 的 Engram 实际仍在 `nvme1` 上（未用傲腾）**；P6.1a 优先评估将两份 `94.4 GiB` Engram 通过原生机制迁回 `p5800x1 / p5800x2`（两盘均衡各放 1 份），若可行将永久腾出 `nvme1` 约 `189 GiB` 并用回傲腾低延迟随机读！ |
 
 ---
 
@@ -99,10 +97,11 @@ $$T_{\text{chunk}}(N) = A_{\text{fixed}} + B_{\text{per\_tok}} \cdot N \approx \
 | **VRAM KV / 二级 Host KV** | `1.05M` / `100G NVMe` | `3.50M` / `无` | **`1.05M` VRAM + `16 GiB (18M)` Host RAM KV** | **`1.05M` VRAM + `16 GiB (18M)` Host RAM KV** |
 | **`c=1` 单流 Decode（不含 Recall，≥5 轮均）** | `121.8`（含 Recall） | `99.3` / `107.6` | **`110–135 tok/s`**（`18–21 ms/步`） | `105–128 tok/s` |
 | **`c=4` 4 并发 Decode（不含 Recall，≥5 轮均）** | `159.8` | `154.0` / `167.2` | **`175–200 tok/s`**（超 XTier **`+10%–25%`**） | `165–190 tok/s` |
-| **`c=1 / c=4` Decode（P6.4 含无损 Recall）** | `agent 167–191` / `speed4 255` | — | **`145–175 / 210–245 tok/s`**（Coding/Agent） | `140–168 / 200–235 tok/s` |
-| **`64K` 真冷 Prefill（`bf16 MLA` / `FP8 MLA`）** | **`7,708–8,024`** | `7,035`（独测 `8,665`） | `10,500–11,500` / `11,500–12,500 tok/s`<br>（超 XTier **`1.35×–1.55×`**） | `10,200–11,200` / `11,200–12,200 tok/s` |
-| **`256K` 真冷 Prefill（`bf16 MLA` / `FP8 MLA`）** | **`9,082–9,125`** | `7,090 tok/s` | `10,000–11,000` / `11,000–12,000 tok/s` | **`12,500–13,400` / `13,500–14,800 tok/s`**<br>（超 XTier **`1.37×–1.62×`**） |
-| **`480K` 真冷 Prefill（`bf16 MLA` / `FP8 MLA`）** | **`9,409–9,476`** | `7,133 tok/s` | `9,500–10,500` / `10,500–11,500 tok/s` | **`11,500–12,500` / `12,800–14,200 tok/s`**<br>（超 XTier **`1.22×–1.50×`**） |
+| **`c=1 / c=4` Decode（P6.4a 含无损 Recall，以 `agent_bench` 实测为准）** | `agent 167–191` / `speed4 255` | — | **`145–175 / 210–245 tok/s`**（Coding/Agent，`agent_bench` 实测） | `140–168 / 200–235 tok/s` |
+| **`64K` 真冷 Prefill（P6.1a `XFW1` 阶段）** | `7,708–8,024` | `7,035`（独测 `8,665`） | **`9,500–9,900 tok/s`（`bf16`）** | — |
+| **`64K` 真冷 Prefill（P6.2 `XFW2` 之后 · `bf16` / `FP8 MLA`）** | **`7,708–8,024`** | `7,035`（独测 `8,665`） | **`10,500–11,500` / `11,500–12,500 tok/s`**<br>（超 XTier **`1.35×–1.55×`**） | `10,200–11,200` / `11,200–12,200 tok/s` |
+| **`256K` 真冷 Prefill（P6.3 不含 CPU 分担 · `bf16` / `FP8 MLA`）** | **`9,082–9,125`** | `7,090 tok/s` | `10,000–11,000` / `11,000–12,000 tok/s` | **`12,100–12,900` / `13,000–14,200 tok/s`**<br>（超 XTier **`1.33×–1.56×`**） |
+| **`480K` 真冷 Prefill（P6.3 不含 CPU 分担 · `bf16` / `FP8 MLA`）** | **`9,409–9,476`** | `7,133 tok/s` | `9,500–10,500` / `10,500–11,500 tok/s` | **`11,300–12,000` / `12,200–13,600 tok/s`**<br>（超 XTier **`1.20×–1.44×`**） |
 | **多会话续轮 TTFT（≤1M / >1M 走 Host KV）** | `2.24–3.55 s` | `0.43–0.80 s`（超 3.5M 掉冷预填） | **`0.4–0.8 s`（≤1M VRAM） / `~1.0–2.5 s`（>1M Host RAM 恢复，绝不退回 69 s 冷预填）** | 同左 |
 | **Prefill 期间 Decode 停顿（`interleave_probe`）** | `5.139 s`（228K） | 待 P6.0 补测 | **P6.0 实测基线并纳入 P6.5 门禁** | 同左 |
 
@@ -112,17 +111,23 @@ $$T_{\text{chunk}}(N) = A_{\text{fixed}} + B_{\text{per\_tok}} \cdot N \approx \
 
 > 每阶段独立验收通过才进入下一阶段；批准后恢复**每半小时定时进度汇报**。
 
-### 阶段 P6.0：测量补课与硬基线封板（约 `1.5 h` · **零代码侵入，必须最先做**）
-1. **精度基线封板（解决 P0-3）**：编写 `tools/p60_precision_eval.py`，在 XTier `ppl_eval.py` 相同三语料（`md-corpus.txt`、`dsh-corpus-all.txt`、`qwen38-flash-next-opt-20260923.md`）上建立 XFlare `bf16 MLA` 的 **NLL/PPL + 逐 token top-5 logprob** 基线，并与 XTier `NLL 1.200` 对标。
+### 阶段 P6.0：清理旧核腾盘 + 精度参考 Core + 测量补课与硬基线封板（约 `2.0 h` · **必须最先做**）
+0. **【第 0 步，解决 P0-A】安全退役 4 个旧 Core + `core-cache` GC + 同步改 WebUI/脚本**：
+   - 删除 `phase3-ds41-s50-pre16k`、`phase35-ds41-s50-pre16k-dyn`、`phase3-ds41-uncensored-s50-pre16k`、`phase2b-ds41-s67-fp4` 并对 `core-cache` 做孤立 inode GC（实测净释 **`48.87 GiB`**，`/data/fast/nvme1` 升至 **`75 GiB` 可用**；`phase36-s56` / `phase35-s67` / `phase35-u-s50` 保持可用）；
+   - **同一步同步更新** `deploy/xflare_console_models.py`（移除 4 个退役选项）、`/data/fast/workspaces/qwen-runtime/xflare_console_models.py` 与 `scripts/run-xflare-ds41.sh` 回退链，并重启 `qwen-webui.service` 验证零死选项。
+1. **精度参考 Core 与基线封板（解决 P0-3 & P0-A）**：
+   - 在 `t06a_sm120_tp1_spike.py` 暴露 `--prompt-logprobs` 选项，导出与 `p36` 同 `S=56`（`prefill_chunk=4096`、`bf16 MLA`）的轻量精度参考 Core（因同 `S=56` 硬链接共享 `47 GiB` 权重与 `199 GiB` 底座，净增仅 **`~0.5–1.5 GiB`**！）；
+   - 先用小段语料将混合 MoE `prompt_logprobs` 与非混合参考对拍校验输出正确性，再编写 `tools/p60_precision_eval.py`，在 XTier `ppl_eval.py` 相同三语料（`md-corpus.txt`、`dsh-corpus-all.txt`、`qwen38-flash-next-opt-20260923.md`，相同 `--segments 6 --tokens 4096` 窗口）上建立 XFlare `bf16 MLA` 的 **NLL/PPL + 逐 token top-5 logprob** 基线，与 XTier `NLL 1.200` 同口径对标。
 2. **补测当前默认 `p36` 的 `interleave_probe`（解决 P1-1）**：实测 `p36` 在 `64K` 和 `228K` 预填注入期间并发 Decode 的最大等待停顿与 chunk/s 衰减。
 3. **升级长时 Decode 稳定压测（解决 R0/R1 噪声）**：编写固定提示集 `≥ 5 轮 × 1–2K tok` 测速器，输出 `c=1` 与 `c=4` 的**均值 ± 95% 置信区间 + 接受长度 + 步时三段分栏**。
 4. **同口径补测 XTier 稳态基线（解决 P0-2）**：补跑 XTier 二轮稳态真冷 `64K / 256K` 及修复 `--tokenizer/--lsglang` 参数的 `agent_bench`（只读测试，不改 XTier）。
 
-### 阶段 P6.1a：低风险收益确定项（约 `2.5 h` · **可完全回退**）
-1. **先接入 Helios 原生二级 Host KV 缓存（解决 P1-2）**：在 `crates/xflare-runtime` 暴露 `--host-kv-gib 16`（DDR5 约 `18M` KV tokens，不占磁盘、不影响 4×9100 均衡），验证超 1M 多会话时从 Host RAM 极速回填（`host_hits > 0`，避免 69 s 冷重填）。
-2. **清理 4 个过时旧 Core + `core-cache` GC + 同步更新 WebUI 选项**：按第一节精确 inode 账本释放 `/data/fast/nvme1` **`+48.87 GiB`**（升至 `75 GiB` 可用，硬链接复用已有 `199 GiB` Engram 底座，4×9100 PRO 保持 49% 均衡）；开放 `--snapshot-budget-mib 256`、`--reserve-mib 512`，验证 `≥ 8` 会话交替前缀命中率无退化。
-3. **CPU 固定开销与 L3 预装整治（解决 T0.3/T0.4 缺口）**：剖析并压缩 `xflare-cpu` 每层 `44 µs` 固定开销至 `≤ 25 µs`、排查 `l3_exec_K6_R12 = 190 µs` 缓存驱逐根因；同时调优 `max_swaps=8` 与热槽换入阈值。
-4. **开启 SM120 真机 `--autotune-effort default`**：先导出 **`Core-A`（`S=65 + 64K + bf16 MLA`）** 并跑 P6.0 全套 5 轮 Decode + `interleave_probe` + 精度验收。
+### 阶段 P6.1a：低风险收益确定项 + Engram 迁回傲腾评估（约 `2.5 h` · **可完全回退**）
+1. **【高优评估，解决 P1-1 & 水位隐患】Engram 迁回双盘傲腾（`p5800x1 / p5800x2`）**：验证 Helios external extent / 非符号链接机制将 `engram-0/1-weights`（各 `94.4 GiB`）落到两块傲腾上；若可行，`/data/fast/nvme1` 将永久净释 **`~189 GiB`**（彻底消除 97% 水位风险）并吃回傲腾低延迟随机读！若上游限制不可外置，则清 `uv-cache`（`5.4 GiB`）并严守 `nvme1` 导出后剩余 `≥ 10%` 门禁。
+2. **先接入 Helios 原生二级 Host KV 缓存（解决 P1-2 & P1-8）**：在 `crates/xflare-runtime` 暴露 `--host-kv-gib 16`（DDR5 约 `18M` KV tokens，启动后 `MemAvailable ≈ 68 GiB >> 35 GiB` 红线，不占 9100 PRO）。
+3. **显存瘦身 + 联合多会话恢复门禁（解决 P1-3 & P1-8）**：开放 `--snapshot-budget-mib 256`、`--reserve-mib 512`，验证 **`≥ 8` 会话交替且总活跃上下文 `> 1M` 触发 Host KV 恢复** 场景下的命中率、`host_hits > 0` 与恢复 TTFT。
+4. **CPU 固定开销与 L3 预装整治（解决 T0.3/T0.4 缺口）**：剖析并压缩 `xflare-cpu` 每层 `44 µs` 固定开销至 `≤ 25 µs`、排查 `l3_exec_K6_R12 = 190 µs` 缓存驱逐根因；同时调优 `max_swaps=8` 与热槽换入阈值。
+5. **开启 SM120 真机 `--autotune-effort default`**：导出 **`Core-A`（`S=65 + 64K + bf16 MLA`）** 并跑 P6.0 全套 5 轮 Decode + `interleave_probe` + 精度验收（P6.1a 阶段 `64K` 预填预期 `9.5–9.9K tok/s`，`c=1/c=4` 即刻大涨）。
 
 ### 阶段 P6.1b：FP8 MLA 精度门控实验（约 `1.0 h` · **严格依赖 P6.0 精度基线**）
 1. 以 `--mla-compute-mode auto` 导出对比 Core，在 P6.0 固定三语料上运行 NLL/PPL + top-5 logprob KL + 480K NIAH 门禁；
@@ -137,8 +142,8 @@ $$T_{\text{chunk}}(N) = A_{\text{fixed}} + B_{\text{per\_tok}} \cdot N \approx \
 2. 导出 **`Core-B`（`S=60–62 + 128K Layer-Major`）**（在 `Core-A` 验收替换 `phase35-ds41-s67-dyn` 并连带 GC 再释 `+54.20 GiB` 后导出至 `/data/fast/nvme1`，仍复用 `199 GiB` Engram 底座且保持 4×9100 PRO 均衡），验证 `64K / 256K / 480K` 真冷预填、`3/3 NIAH`、`1.05M VRAM KV + 16G Host KV` 及 `interleave_probe`。
 
 ### 阶段 P6.4（可选增强）：纯 Rust 无损上下文 Recall + Prefill CPU-Share（约 `2.5 h`）
-1. **P6.4a（高收益）**：纯 Rust 无损 N-gram 上下文 Recall 草稿嫁接（严格由目标模型逐 token 精确验证，保证输出分布与官方 100% 一致）；
+1. **P6.4a（高收益）**：纯 Rust 无损 N-gram 上下文 Recall 草稿嫁接（严格由目标模型逐 token 精确验证，保证输出分布与官方 100% 一致），**严格以 P6.0 修复后的 `agent_bench` 作为验收指标**（`decode_speed` 无法反映 Recall 收益）；
 2. **P6.4b（低收益放最后）**：评估 64 核 Prefill CPU-Share（预计额外省 `0.3–0.4 s` / ~5%），仅在净收益 `> 4%` 且零精度偏差时合入。
 
 ### 阶段 P6.5：双版上线（官方 + 无限制版）、WebUI 集成与终极验收（约 `1.5 h`）
-1. 保留 `/data/fast/nvme1` 全部历史 Core 完整可用，在 WebUI 卡片新增 v2.0 选项并置顶为默认（同时保留旧版可选），通过 `p5_webui_verify.py`（`:8090` + `:8000` + `SIGKILL` 零残留）全绿验收，同步更新交接文档与 GitHub。
+1. 保持 `/data/fast/nvme1` 上精简后的现役 Core（`phase36-s56`、`phase35-u-s50` 及新导出的 v2.2 官方/无限制 `Core-A` / `Core-B`，旧的 4 个过时 Core 已在 P6.0 第 0 步干净退役、`phase35-s67` 在 `Core-A` 达标后退役），在 WebUI 卡片置顶 v2.2 默认项，通过 `p5_webui_verify.py`（`:8090` + `:8000` + `SIGKILL` 零残留）全绿验收，同步更新交接文档与 GitHub。

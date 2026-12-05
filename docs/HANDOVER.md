@@ -1,7 +1,7 @@
 # XFlare 工程开发交接（2026-12-05 v1.1 · 12 小时全记录 + v2.0 深度剖析与提速计划）
 
 > **当前状态**：**首个 12 小时开发（`2026-12-05 01:24 → 14:54 +08:00`）已全闭环交付上线（`origin/main @ 3a6e2f4`）**，涵盖 Phase 0 → Phase 5、Phase 3.5 零同步异步 DMA 动态热槽（ABI v5）、Phase 3.6 方案 C 真 Layer-Major `64K` 超块预填与硬件 Copy Engine DMA（ABI v6），以及 WebUI（`:8090`）+ `:8000` Usage Proxy 双卡上线。  
-> **v2.1 状态**：**已完整吸纳第三次独立审计全部 P0/P1 意见与用户 4×9100 PRO 均衡存储要求（见本文第四节及 `docs/PERF-ANALYSIS-AND-PLAN-v2.md`）：严守 4×9100 PRO 均衡不单盘倾斜，通过精确 inode 退役 4 个过时旧 Core + `core-cache` GC（并同步更新 WebUI 选项）在 `/data/fast/nvme1` 净释 `48.87 GiB` 且继续硬链接复用 `199 GiB` Engram 底座；等待用户最终确认后从 P6.0 测量补课正式开工。**  
+> **v2.2 状态**：**已完整闭环第三、四次独立审计全部 P0/P1 意见与 4×9100 PRO 均衡要求（见本文第四节及 `docs/PERF-ANALYSIS-AND-PLAN-v2.md`）：P6.0 第 0 步先安全退役 4 个过时旧 Core + `core-cache` GC + 同步改 WebUI（立释 `48.87 GiB`）并补导出轻量 `prompt_logprobs` 精度参考核；已更正 Engram 当前实驻 `/data/fast/nvme1`（非傲腾）并将迁回双盘傲腾（可永久腾出 `~189 GiB`）列为 P6.1a 重点评估；等待用户说「开始」即刻启动 P6.0。**  
 > **GitHub 公开仓库**：`https://github.com/a775828b-dot/xflare`（本地镜像 `D:\claude_a\xflare`、服务器工作区 `/data/fast/workspaces/xflare`）。  
 > **严格隔离声明**：`/data/fast/workspaces/xtier`（`git status` 100% clean）、`/data/fast/workspaces/xtier-dev/env` 及上游 `hyperflare-inference` / `hyperflare-recipes` **零修改**。
 
@@ -15,7 +15,7 @@
 | **独立工具链与 Core 根目录** | `/data/fast/nvme1/xflare-env`（CUDA 13.2.86 + Rust 1.94 + `uv` venv + `core-cache` 硬链接去重；当前剩余 `26 GiB`） |
 | **纯 Rust 生产二进制** | `/data/fast/nvme1/xflare-env/target/release/xflare-serve`（零运行期 Python、零 fork 上游 Helios） |
 | **四盘条带化专家池（`XFW1`）** | `/data/fast/cold{1..4}/xflare-pools/DeepSeek-V4.1-Flash-1017/`（`268.95 GiB`，**官方与无限制版 100% 共用**） |
-| **2× 傲腾 Engram 表** | `/data/fast/p5800x{1..2}`（`188.8 GiB` 原位只读挂载，0 额外占盘） |
+| **Engram 大嵌入表（现状如实说明）** | **当前实际随 Core 存放在 `/data/fast/nvme1/xflare-env/core-cache`（`engram-0/1-weights` 共 `188.8 GiB`，7 个 Core 硬链接共用，读盘走 990 PRO，未走傲腾 `p5800x1..2`）**；P6.1a 优先评估通过原生机制迁回双盘傲腾 `p5800x1..2`（可永久腾出 `nvme1` `~189 GiB` + 恢复傲腾低延迟随机读）。 |
 | **生产启动封装脚本** | `/data/fast/workspaces/xflare/scripts/run-xflare-ds41.sh`（默认指向 `phase36-ds41-s56-lm64k-dyn`，自动 `drop_caches=3`、`ulimit -c 0`、挂载校验；⚠️ 注意：`drop_caches=3` 会通过 `sudo -n` 清空整机 Linux 页缓存，影响同机其他服务的冷热文件缓存，详见第四节红线） |
 | **WebUI 启动台私有插件** | `/data/fast/workspaces/qwen-runtime/xflare_console_models.py`（两行 fail-safe 接入 `xtier_launcher.py`，原文件备份于 `xtier_launcher.py.bak-before-xflare-20261205`） |
 | **WebUI 卡片与端口** | `XFLARE-DS41`（`order=28`，默认方案 C `phase36-s56-lm64k-dyn`）与 `XFLARE-DS41-U`（`order=29`，默认 `phase35-u-s50-pre16k-dyn`），端口 `:39504`，对外模型名 `DeepSeek-V4.1-Flash-1017`，接入 `:8000` Usage Proxy、`xtier-dev.scope` |
@@ -91,24 +91,24 @@
    - 全 8 NUMA 交织（`0xFF`）PCIe 5.0 DMA 实测 **`57.33 GB/s`（`5.25 ms/瓦片`）**；通过逐位一致的 **`XFW2` 零重排布局** 将 `A_fixed` 压至 `~2.1 s`，通过单次预量化 MXFP8 + `8K` 子块 + Autotune（及过门禁后的 `FP8 MLA`）把 `B_per_tok` 压至 `55–60 µs`（`bf16`）/ `48–52 µs`（`FP8`）。
 5. **配置严格分离（拒绝显存冲突混写）**：明确分为 **`Core-A`（`S=65 + 64K`，主打极致 Decode）** 与 **`Core-B`（`S=60–62 + 128K`，主打极致长文 Prefill）** 两套配置分别报数。
 
-### 2. v2.1 审计校准后性能目标（严格区分 `bf16 MLA` 与 `FP8 MLA`）
+### 2. v2.2 审计校准后分阶段性能目标（严格区分阶段、`bf16 MLA` 与 `FP8 MLA`）
 
-| 指标 | 当前 `v1.1`（`p36 S=56` / `p35 S=67`） | XTier 真冷稳态 | **v2.1 `Core-A`（`S=65 + 64K`）** | **v2.1 `Core-B`（`S=60–62 + 128K`）** |
+| 指标 | 当前 `v1.1`（`p36 S=56` / `p35 S=67`） | XTier 真冷稳态 | **v2.2 `Core-A`（`S=65 + 64K`）** | **v2.2 `Core-B`（`S=60–62 + 128K`）** |
 |---|---:|---:|---:|---:|
 | **`c=1` 单流 Decode**（无 Recall，≥5 轮） | `99.3` / `107.6` | `121.8`（含 Recall） | **`110–135 tok/s`**（`18–21 ms`） | `105–128 tok/s` |
 | **`c=4` 4 并发 Decode**（无 Recall，≥5 轮） | `154.0` / `167.2` | `159.8` | **`175–200 tok/s`** | `165–190 tok/s` |
-| **`64K` 真冷 Prefill**（`bf16` / `FP8 MLA`） | `7,035`（独测 `8,665`） | `7,708–8,024` | **`10.5–11.5K` / `11.5–12.5K`** | `10.2–11.2K` / `11.2–12.2K` |
-| **`256K` 真冷 Prefill**（`bf16` / `FP8 MLA`） | `7,090 tok/s` | `9,082–9,125` | `10.0–11.0K` / `11.0–12.0K` | **`12.5–13.4K` / `13.5–14.8K`** |
-| **`480K` 真冷 Prefill**（`bf16` / `FP8 MLA`） | `7,133 tok/s` | `9,409–9,476` | `9.5–10.5K` / `10.5–11.5K` | **`11.5–12.5K` / `12.8–14.2K`** |
+| **`64K` 真冷 Prefill**（P6.1a `XFW1` → P6.2 `XFW2` `bf16` / `FP8`） | `7,035`（独测 `8,665`） | `7,708–8,024` | **P6.1a `9.5–9.9K` → P6.2 `10.5–11.5K` / `11.5–12.5K`** | `10.2–11.2K` / `11.2–12.2K` |
+| **`256K` 真冷 Prefill**（不含 CPU 分担 · `bf16` / `FP8`） | `7,090 tok/s` | `9,082–9,125` | `10.0–11.0K` / `11.0–12.0K` | **`12.1–12.9K` / `13.0–14.2K`** |
+| **`480K` 真冷 Prefill**（不含 CPU 分担 · `bf16` / `FP8`） | `7,133 tok/s` | `9,409–9,476` | `9.5–10.5K` / `10.5–11.5K` | **`11.3–12.0K` / `12.2–13.6K`** |
 
-### 3. 六阶段施工顺序（采纳审计第六节）
-- **P6.0（1.5 h · 新增必做前置）**：① 固定三语料 NLL/PPL + top-5 logprob 精度基线（对齐 XTier `NLL 1.200`）；② 补测 `p36` `interleave_probe`（64K/228K）；③ `≥ 5` 轮长时 Decode 压测（含置信区间与接受长度）；④ 同口径补测 XTier 二轮稳态 64K/256K 与 `agent_bench`。
-- **P6.1a（2.5 h · 低风险确定项）**：先启 Helios 原生 `PrefixCacheOffload`（16G Host RAM KV，不占 9100 盘）→ 清理 4 个过时旧 Core + `core-cache` GC + 同步更新 WebUI（`/data/fast/nvme1` 净释 `48.87 GiB` 至 `75 GiB` 可用，保持 4×9100 PRO 均衡）→ 收回显存（`snapshot=256 MiB` + ≥8 会话命中门禁）导出 `Core-A`（`S=65 + 64K + bf16 MLA`）+ CPU `44 µs` 固定开销/L3 整治 + `--autotune-effort default` + `max_swaps=8`。
+### 3. 六阶段施工顺序（闭环第四次审计 P0-A + P1）
+- **P6.0（2.0 h · 必做前置）**：**第 0 步**先退役 4 个过时旧 Core + `core-cache` GC + 同一步更新 WebUI 与回退脚本（立释 `48.87 GiB`；注：退役 `phase35-s50` 将移除 13.32M 超大 KV 选项与 480K `95.2 tok/s` 旧项，契合 ~1M KV 原则）→ 导出 `S=56` 轻量 `prompt_logprobs` 精度参考核（硬链接共享权重净增仅 `~1 GiB`）建三语料 NLL/logprob 基线（对齐 XTier `NLL 1.200`）→ 补测 `p36` `interleave_probe`、≥5 轮长时 Decode 与 XTier 二轮稳态 64K/256K & `agent_bench`。
+- **P6.1a（2.5 h · 低风险确定项）**：高优评估 Engram 迁回双盘傲腾（若可行永久释 `nvme1` `~189 GiB` + 恢复傲腾低延迟）→ 先启 Helios 原生 `PrefixCacheOffload`（16G Host RAM KV，不占 9100 PRO）→ 收回显存（`snapshot=256 MiB` + ≥8 会话含 `>1M` Host 恢复联合门禁）导出 `Core-A`（`S=65 + 64K + bf16 MLA`，64K 预填 `9.5–9.9K`）+ CPU `44 µs` 固定开销/L3 整治 + `--autotune-effort default` + `max_swaps=8`。
 - **P6.1b（1.0 h · 精度门控项）**：以 P6.0 精度基线做 `FP8 MLA`（`mla="auto"`）门禁验收（`ΔNLL ≤ 0.005` 才保留，否则锁定 `bf16`）。
-- **P6.2（3.0 h）**：`XFW2` 零重排布局（**逐位一致 / `≤ 1e-6` 门禁**）+ 全 8-NUMA `57.3 GB/s` 直连 DMA。
-- **P6.3（2.5 h）**：每层单次预量化 MXFP8 + `8K` 子块 + `128K` 超块 `Core-B`（`S=60–62`）。
-- **P6.4（2.5 h · 可选）**：P6.4a 纯 Rust 无损上下文 Recall（逐 token 目标验证）+ P6.4b Prefill CPU-Share（最后评估）。
-- **P6.5（1.5 h）**：双版导出、WebUI/`:8000` 全链路验收与三端同步。
+- **P6.2（3.0 h）**：`XFW2` 零重排布局（**逐位一致 / `≤ 1e-6` 门禁**，4 盘 9100 PRO 严格均分）+ 全 8-NUMA `57.3 GB/s` 直连 DMA（`Core-A` 64K 跃升至 `10.5–12.5K`）。
+- **P6.3（2.5 h）**：每层单次预量化 MXFP8 + `8K` 子块 + `128K` 超块 `Core-B`（`S=60–62`，256K `12.1–14.2K` / 480K `11.3–13.6K`）。
+- **P6.4（2.5 h · 可选）**：P6.4a 纯 Rust 无损上下文 Recall（逐 token 目标验证，以 `agent_bench` 验收）+ P6.4b Prefill CPU-Share（最后评估）。
+- **P6.5（1.5 h）**：精简现役 Core 双版上线（官方 + 无限制版）、WebUI/`:8000` 全链路验收与三端同步。
 
 > **运维副作用特别说明（P1-6）**：`scripts/run-xflare-ds41.sh` 启动时通过 `sudo -n sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'` 清理 Linux 页缓存，以确保 268.95 GiB `XFW1` 100% 命中 2 MiB THP（避免冷启退化至 ~117 s）。该操作会同步清空同机其他常驻服务的 Linux 页缓存，属于预期权衡（在单机单模型互斥部署下安全可控；若需与大文件 IO 服务并跑可关闭该行）。
 
