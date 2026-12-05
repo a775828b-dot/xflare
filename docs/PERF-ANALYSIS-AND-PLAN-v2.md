@@ -9,7 +9,7 @@
 
 | 审计项 | 原 v2.0 缺陷 | v2.1 修订与闭环方案 |
 |---|---|---|
-| **P0-1 磁盘授权前提错误** | 声称删 3 个旧 Core 可腾出 `~40+ GiB`，实际因 `core-cache` 硬链接仅能释 `0 GiB`（连带 GC 仅 `8.96 GiB`），且破坏 WebUI 卡片与回退分支 | **彻底撤回删旧 Core 申请！** 保留 `/data/fast/nvme1` 全部 7 个已有 Core 零改动；v2.0 新 Core 缓存/暂存/导出统一定向至 **`/data/fast/cold4/xflare-cores-v2/`**（Samsung 9100 PRO PCIe 5.0 NVMe，实测剩余 **`473 GiB`**，顺序读快于 990 PRO）。 |
+| **P0-1 磁盘清理与 4×9100 PRO 均衡策略** | 原 v2.0 误估删 3 个旧 Core 能释 `40+ GiB`；且 v2.1 初稿单放 `/data/fast/cold4` 会打破 4×9100 PRO 均衡 | **已按 inode 精确核清 Venn 共享集合**：① **严守 4×9100 PRO 均衡原则（`cold1..4` 始终保持 `49%/49%/49%/49%`）**，绝不单独向 `cold4` 倾斜，未来 `XFW2` 等多盘数据严格 4 盘均分；② **复用 `/data/fast/nvme1` 已有 `core-cache` 中 `199.03 GiB` 的 Engram+misc 硬链接**（避免重复占盘 `199 GiB`），连带 `core-cache` GC + 同步更新 WebUI 卡片与回退脚本，安全退役已过时的 4 个旧 Core（`phase3-ds41-s50-pre16k` + `phase35-ds41-s50-pre16k-dyn` 整对释 `44.30 GiB`、`phase3-ds41-uncensored-s50-pre16k` 释 `4.39 GiB`、`phase2b-ds41-s67-fp4` 释 `0.18 GiB`），立释 **`48.87 GiB`**（`/data/fast/nvme1` 升至 **`75 GiB` 可用**，保留 `phase36-s56`、`phase35-s67`、`phase35-u-s50` 三个现役主力 Core 完整可用）；待 `Core-A` 验收替代 `phase35-s67` 后再释 **`+54.20 GiB`** 导出 `Core-B`。 |
 | **P0-2 XTier 64K 基线污染 & 缺 `agent_bench` 基线** | 用了含首次 48K 编译开销的 `3,946` 对比并宣称“反超 1.78× / 3.0×”；`T0.0` 中 `agent_bench_r1` 实为 `rc=2` 未跑通 | 全部对照统一改为 XTier 二轮稳态真冷基线：**`64K ≈ 7,708–8,024`**、**`256K ≈ 9,082–9,125`**、**`520K ≈ 9,409–9,476 tok/s`**；当前 XFlare `64K`（`7,035` 套件 / `8,665` 独测）为**基本持平（`0.90×–1.08×`）**，`256K/480K` 为 XTier 的 **`75%–78%`**；在 **P6.0** 补跑同口径二轮稳态 XTier 64K/256K 与 `agent_bench`。 |
 | **P0-3 缺失精度基线** | 仓内无 PPL/NLL 工具，仅靠 4 条贪婪 E2E + 3/3 NIAH，无法支撑 FP8 MLA 精度门禁 | 在 **P6.0** 率先建立固定三语料（与 XTier `ppl_eval.py` 同源：`md-corpus.txt`、`dsh-corpus-all.txt`、`qwen38-flash-next-opt-20260923.md`）NLL/PPL + 逐 token top-5 logprob KL 基线；**未建好基线绝不启用 FP8 MLA**。 |
 | **Decode 6 项实测纠偏** | ① 误称 `476.5 GB/s = 101% DDR5 上限`（忽略 `T0.3` 实测边际 `728.6–734.0 GB/s` 与每层 `44 µs` 固定开销）；② 高估 `S=65` 命中至 `68–71%`；③ 误判 `4.51 ms` 为草稿步数过多（实测截断已开、均跑 `2.6` 步）；④ 混用 `c=1/c=4` `est_step`；⑤ 误归因 R0/R1 波动；⑥ `c=1` 目标偏高 | ① 新增**降低每层 `44 µs` 固定开销（`~1.7–1.8 ms/步`）与审计 L3 预装低效（实测 `190 µs` 未达 v0.4 `≤95 µs` 门禁）**；② 下调 `S=65` 命中预期至 **`64%–67%`**（省 `2.4–3.0 ms/步`）；③ 草稿减深预期改回 `≤ 0.5 ms`，聚焦单步草稿前向提速；④ 按 `c=1`（`~24–25 ms`）与 `c=4` 严格分栏拆解；⑤ 改用 **`≥ 5 轮 × 1–2K tok` 固定提示（均值 ± CI + 接受长度）**；⑥ 下调无 Recall 目标至 **`c=1: 110–135 tok/s`、`c=4: 175–200 tok/s`**。 |
@@ -18,16 +18,26 @@
 
 ---
 
-## 一、真实磁盘账本（按 inode 去重实测，解决 P0-1）
+## 一、真实磁盘账本（按 inode Venn 共享集合实测，严格保持 4×9100 PRO 均衡）
 
-在 `.23` 上逐 inode 核验 `/data/fast/nvme1/xflare-env` 与全部高速 NVMe 挂载点：
+在 `.23` 上逐 inode 核验 `/data/fast/nvme1/xflare-env/cores/*` 共享关系与全部 NVMe 挂载点：
 
-| 挂载点 / 硬件 | 总容量 | 已用 | **当前可用** | 用途与 v2.1 存储策略 |
+### 1. `/data/fast/nvme1`（990 PRO）现有 `391.46 GiB` Core 精确去重账本
+- **全 7 Core 共享底座**：`199.03 GiB`（`engram-0/1-weights` `2×91.6 GiB` + `engram-scales` `5.8 GiB` + `misc` `10.2 GiB`）——留在 `/data/fast/nvme1/xflare-env/core-cache` 可被所有 v2.1 新 Core 通过硬链接 **0 额外空间复用**（无需重复拷贝 `199 GiB`！）。
+- **可立即安全退役并真正释放空间的旧 Core 组（同步更新 WebUI 卡片与 `run-xflare-ds41.sh` 避免死选项）**：
+  - 官方 `S=50` 整对（`phase3-ds41-s50-pre16k` + `phase35-ds41-s50-pre16k-dyn`，已被 `phase36-ds41-s56-lm64k-dyn` 全面超越）：连带 `core-cache` GC 净释 **`44.30 GiB`**（`35.69 + 4.39 + 4.22`）；
+  - 无限制旧静态版（`phase3-ds41-uncensored-s50-pre16k`，保留 `phase35-ds41-uncensored-s50-pre16k-dyn`）：连带 GC 净释 **`4.39 GiB`**；
+  - 旧静态 `S=67`（`phase2b-ds41-s67-fp4`，保留 `phase35-ds41-s67-dyn` 直到被 `Core-A` 替代）：连带 GC 净释 **`0.18 GiB`**；
+  - **开工前立刻净释 `48.87 GiB`**（若同时清理 `uv-cache` 独占 `5.40 GiB` 共释 `54.27 GiB`）→ `/data/fast/nvme1` 可用空间由 **`26 GiB → 75–80 GiB`**，完全够导出 `Core-A`（净增 `~50 GiB`）；
+  - 待 `Core-A (S=65)` 验收超越并替代 `phase35-ds41-s67-dyn` 后，退役 `phase35-ds41-s67-dyn` 再净释 **`+54.20 GiB`**，从容导出 `Core-B (128K)`！
+
+### 2. 全盘容量与 4×9100 PRO 均衡原则
+
+| 挂载点 / 硬件 | 总容量 | 已用 | 当前可用 | v2.1 均衡放置策略 |
 |---|---:|---:|---:|---|
-| `/data/fast/nvme1`（990 PRO） | `916 GiB` | `891 GiB`（98%） | **`26 GiB`** | 保留现有工具链与全部 7 个已有 Core（`core-cache` 占 `391.78 GiB`，删 3 个旧静态 Core + GC 仅释 `8.96 GiB`，**零删除、零破坏 WebUI**） |
-| `/data/fast/cold1..3`（3× 9100 PRO） | 各 `916 GiB` | 各 `444–447 GiB` | 各 **`470–472 GiB`** | `XFW1` 四盘条带池 + 可选 Helios 二级 Disk KV 缓存目录（`/data/fast/cold3/xflare-kv`） |
-| **`/data/fast/cold4`（9100 PRO PCIe 5.0）** | `916 GiB` | `444 GiB`（49%） | **`473 GiB`** | **v2.0 专属 Core 根目录 `/data/fast/cold4/xflare-cores-v2/`（含独立 `core-cache` / `export-staging` / `cores`，单新 Core ~`50–55 GiB`，空间充裕 8× 且 PCIe 5.0 读盘更快！）** |
-| `/data/fast/p5800x1..2`（2× Optane） | 各 `366 GiB` | 各 `95–98 GiB` | 各 `265–268 GiB` | Engram 188.8 GiB 大嵌入表原位只读复用 |
+| `/data/fast/nvme1`（990 PRO） | `916 GiB` | `891 GiB`（98%） | `26 GiB` → **清理后 `75–80 GiB`** | 承接 `core-cache` 与新 Core（硬链接复用 `199 GiB` Engram 底座，单新 Core 仅增 `~45–52 GiB`） |
+| `/data/fast/cold1..4`（4× 9100 PRO） | 各 `916 GiB` | `444 / 444 / 447 / 444 GiB`（**全 49%**） | 各 **`470–473 GiB`** | **严格 4 盘均分，绝不单盘倾斜**：`XFW1 / XFW2` 严格 4 盘 25% 条带均分；如需超出 `nvme1` 存放多个备份 Core 或二级 Disk KV，按盘均分跨 `cold1..4` |
+| `/data/fast/p5800x1..2`（2× Optane） | 各 `366 GiB` | `95 / 98 GiB`（27%） | 各 `265–268 GiB` | 保持原状，不干扰现有布局 |
 
 ---
 
@@ -109,8 +119,8 @@ $$T_{\text{chunk}}(N) = A_{\text{fixed}} + B_{\text{per\_tok}} \cdot N \approx \
 4. **同口径补测 XTier 稳态基线（解决 P0-2）**：补跑 XTier 二轮稳态真冷 `64K / 256K` 及修复 `--tokenizer/--lsglang` 参数的 `agent_bench`（只读测试，不改 XTier）。
 
 ### 阶段 P6.1a：低风险收益确定项（约 `2.5 h` · **可完全回退**）
-1. **先接入 Helios 原生二级 Host/Disk KV 缓存（解决 P1-2）**：在 `crates/xflare-runtime` 暴露 `--host-kv-gib 16`（DDR5 约 `18M` KV tokens）与可选 `--disk-kv-dir /data/fast/cold3/xflare-kv --disk-kv-gib 100`，验证超 1M 多会话时从 Host RAM 极速回填（`host_hits > 0`，避免 69 s 冷重填）。
-2. **显存瘦身 + `≥ 8` 会话快照门禁（解决 P1-3）**：开放 `--snapshot-budget-mib 256`、`--reserve-mib 512`，将新 Core 导出定向至 **`/data/fast/cold4/xflare-cores-v2/`**（`473 GiB` 可用，不删任何旧 Core），验证 `≥ 8` 会话交替前缀命中率无退化。
+1. **先接入 Helios 原生二级 Host KV 缓存（解决 P1-2）**：在 `crates/xflare-runtime` 暴露 `--host-kv-gib 16`（DDR5 约 `18M` KV tokens，不占磁盘、不影响 4×9100 均衡），验证超 1M 多会话时从 Host RAM 极速回填（`host_hits > 0`，避免 69 s 冷重填）。
+2. **清理 4 个过时旧 Core + `core-cache` GC + 同步更新 WebUI 选项**：按第一节精确 inode 账本释放 `/data/fast/nvme1` **`+48.87 GiB`**（升至 `75 GiB` 可用，硬链接复用已有 `199 GiB` Engram 底座，4×9100 PRO 保持 49% 均衡）；开放 `--snapshot-budget-mib 256`、`--reserve-mib 512`，验证 `≥ 8` 会话交替前缀命中率无退化。
 3. **CPU 固定开销与 L3 预装整治（解决 T0.3/T0.4 缺口）**：剖析并压缩 `xflare-cpu` 每层 `44 µs` 固定开销至 `≤ 25 µs`、排查 `l3_exec_K6_R12 = 190 µs` 缓存驱逐根因；同时调优 `max_swaps=8` 与热槽换入阈值。
 4. **开启 SM120 真机 `--autotune-effort default`**：先导出 **`Core-A`（`S=65 + 64K + bf16 MLA`）** 并跑 P6.0 全套 5 轮 Decode + `interleave_probe` + 精度验收。
 
@@ -124,7 +134,7 @@ $$T_{\text{chunk}}(N) = A_{\text{fixed}} + B_{\text{per\_tok}} \cdot N \approx \
 
 ### 阶段 P6.3：每层单次预量化 MXFP8 + `128K` Layer-Major 超块（`Core-B`，约 `2.5 h`）
 1. 在 `layer_major.py` 中实现每层 `L0..L19` 激活一次性预量化 MXFP8 复用至全部瓦片 + `SUB_CHUNK_TOKENS = 8192`；
-2. 导出 **`Core-B`（`S=60–62 + 128K Layer-Major`）** 至 `/data/fast/cold4/xflare-cores-v2/`，验证 `64K / 256K / 480K` 真冷预填、`3/3 NIAH`、`1.05M VRAM KV + 16G Host KV` 及 `interleave_probe`。
+2. 导出 **`Core-B`（`S=60–62 + 128K Layer-Major`）**（在 `Core-A` 验收替换 `phase35-ds41-s67-dyn` 并连带 GC 再释 `+54.20 GiB` 后导出至 `/data/fast/nvme1`，仍复用 `199 GiB` Engram 底座且保持 4×9100 PRO 均衡），验证 `64K / 256K / 480K` 真冷预填、`3/3 NIAH`、`1.05M VRAM KV + 16G Host KV` 及 `interleave_probe`。
 
 ### 阶段 P6.4（可选增强）：纯 Rust 无损上下文 Recall + Prefill CPU-Share（约 `2.5 h`）
 1. **P6.4a（高收益）**：纯 Rust 无损 N-gram 上下文 Recall 草稿嫁接（严格由目标模型逐 token 精确验证，保证输出分布与官方 100% 一致）；
