@@ -1,7 +1,7 @@
 # XFlare 工程开发交接（2026-12-05 v1.1 · 12 小时全记录 + v2.0 深度剖析与提速计划）
 
 > **当前状态**：**首个 12 小时开发（`2026-12-05 01:24 → 14:54 +08:00`）已全闭环交付上线（`origin/main @ 3a6e2f4`）**，涵盖 Phase 0 → Phase 5、Phase 3.5 零同步异步 DMA 动态热槽（ABI v5）、Phase 3.6 方案 C 真 Layer-Major `64K` 超块预填与硬件 Copy Engine DMA（ABI v6），以及 WebUI（`:8090`）+ `:8000` Usage Proxy 双卡上线。  
-> **v2.1 状态**：**已完整吸纳第三次独立审计全部 P0/P1 意见并完成修订（见本文第四节及 `docs/PERF-ANALYSIS-AND-PLAN-v2.md`），不删 `/data/fast/nvme1` 任何旧 Core（v2.0 新核定向至 `/data/fast/cold4` 473 GiB 可用空间），等待用户审核批准后从 P6.0 测量补课正式开工。**  
+> **v2.1 状态**：**已完整吸纳第三次独立审计全部 P0/P1 意见与用户 4×9100 PRO 均衡存储要求（见本文第四节及 `docs/PERF-ANALYSIS-AND-PLAN-v2.md`）：严守 4×9100 PRO 均衡不单盘倾斜，通过精确 inode 退役 4 个过时旧 Core + `core-cache` GC（并同步更新 WebUI 选项）在 `/data/fast/nvme1` 净释 `48.87 GiB` 且继续硬链接复用 `199 GiB` Engram 底座；等待用户最终确认后从 P6.0 测量补课正式开工。**  
 > **GitHub 公开仓库**：`https://github.com/a775828b-dot/xflare`（本地镜像 `D:\claude_a\xflare`、服务器工作区 `/data/fast/workspaces/xflare`）。  
 > **严格隔离声明**：`/data/fast/workspaces/xtier`（`git status` 100% clean）、`/data/fast/workspaces/xtier-dev/env` 及上游 `hyperflare-inference` / `hyperflare-recipes` **零修改**。
 
@@ -82,7 +82,7 @@
 > 完整推导、逐项审计清零表与门禁详见仓库文档 [`docs/PERF-ANALYSIS-AND-PLAN-v2.md`](https://github.com/a775828b-dot/xflare/blob/main/docs/PERF-ANALYSIS-AND-PLAN-v2.md)。以下为核心摘要：
 
 ### 1. 审计修订后的 5 处核心瓶颈与存储方案
-1. **零删除存储方案（解决 P0-1）**：经逐 inode 核查，删除 3 个旧 Core 仅释 `0 GiB`（连带 `core-cache` GC 仅 `8.96 GiB`）且破坏 WebUI 卡片；**决定保留 `/data/fast/nvme1` 全部 7 个已有 Core 零改动**，v2.0 新核统一定向至 **`/data/fast/cold4/xflare-cores-v2/`**（Samsung 9100 PRO PCIe 5.0 NVMe，**`473 GiB` 可用**）。
+1. **4×9100 PRO 均衡 + `/data/fast/nvme1` 精确清理方案（解决 P0-1）**：经逐 inode Venn 集合核查，`/data/fast/nvme1/xflare-env/core-cache` 中 7 个 Core 共用 `199.03 GiB` Engram+misc 底座；留在 `nvme1` 可让所有新 Core 硬链接 0 空间复用该 `199 GiB` 且**保持 4×9100 PRO 严格均衡（`49%/49%/49%/49%`，绝不单塞 `cold4`）**。开工前连带 `core-cache` GC + 同步移除 WebUI 死选项，退役已过时的 4 个旧 Core（官方 `S=50` 整对 `44.30 GiB` + 无限制旧静态 `4.39 GiB` + `phase2b` `0.18 GiB`），净释 **`48.87 GiB`**（`nvme1` 升至 `75 GiB` 可用，保留 `phase36-s56` / `phase35-s67` / `phase35-u-s50` 三个现役主力）；待 `Core-A` 验收替代 `phase35-s67` 后再 GC 释 **`+54.20 GiB`** 供 `Core-B` 使用。未来 `XFW2` 继续严格 4 盘 9100 PRO 25% 条带均分。
 2. **`6.3 GiB` 显存收回 + 先启 Helios 二级 Host KV**：收回 `snapshot_budget_bytes`（`4.09 GiB → 256 MiB`，加 `≥ 8` 会话交替命中门禁）、`reserve`（`1.0 → 0.5 GiB`）与 VRAM KV（`3.50M → 1.05M`），但**缩 VRAM KV 前先接入 Helios 原生 `PrefixCacheOffload`（16 GiB Host RAM ≈ 18M KV + 9100 PRO Disk KV）**，杜绝多会话超 1M 退回 69 s 冷重填。
 3. **Decode 真实拆解（基于 `T0.3/T0.4` 实测纠偏）**：
    - `c=1` 步时约 `24–25 ms`（非混测 `32.87 ms`）：`T0.3` 实测 CPU 边际带宽实为 **`728.6–734.0 GB/s`**，真实瓶点包含**每层 `41.5–44.6 µs` 固定开销（`1.7–1.8 ms/步`）**与 L3 预装低效（`190 µs`）；
@@ -103,7 +103,7 @@
 
 ### 3. 六阶段施工顺序（采纳审计第六节）
 - **P6.0（1.5 h · 新增必做前置）**：① 固定三语料 NLL/PPL + top-5 logprob 精度基线（对齐 XTier `NLL 1.200`）；② 补测 `p36` `interleave_probe`（64K/228K）；③ `≥ 5` 轮长时 Decode 压测（含置信区间与接受长度）；④ 同口径补测 XTier 二轮稳态 64K/256K 与 `agent_bench`。
-- **P6.1a（2.5 h · 低风险确定项）**：先启 Helios 原生 `PrefixCacheOffload`（16G Host RAM + Disk KV）→ 收回显存（`snapshot=256 MiB` + ≥8 会话命中门禁）导出 `Core-A`（`S=65 + 64K + bf16 MLA`）至 `/data/fast/cold4/xflare-cores-v2/` + CPU `44 µs` 固定开销/L3 整治 + `--autotune-effort default` + `max_swaps=8`。
+- **P6.1a（2.5 h · 低风险确定项）**：先启 Helios 原生 `PrefixCacheOffload`（16G Host RAM KV，不占 9100 盘）→ 清理 4 个过时旧 Core + `core-cache` GC + 同步更新 WebUI（`/data/fast/nvme1` 净释 `48.87 GiB` 至 `75 GiB` 可用，保持 4×9100 PRO 均衡）→ 收回显存（`snapshot=256 MiB` + ≥8 会话命中门禁）导出 `Core-A`（`S=65 + 64K + bf16 MLA`）+ CPU `44 µs` 固定开销/L3 整治 + `--autotune-effort default` + `max_swaps=8`。
 - **P6.1b（1.0 h · 精度门控项）**：以 P6.0 精度基线做 `FP8 MLA`（`mla="auto"`）门禁验收（`ΔNLL ≤ 0.005` 才保留，否则锁定 `bf16`）。
 - **P6.2（3.0 h）**：`XFW2` 零重排布局（**逐位一致 / `≤ 1e-6` 门禁**）+ 全 8-NUMA `57.3 GB/s` 直连 DMA。
 - **P6.3（2.5 h）**：每层单次预量化 MXFP8 + `8K` 子块 + `128K` 超块 `Core-B`（`S=60–62`）。
