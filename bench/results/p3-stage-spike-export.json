@@ -1,0 +1,80 @@
+{
+  "mode": "spike",
+  "memory_report": {
+    "rank": 0,
+    "world_size": 1,
+    "device": 0,
+    "sm_capability": [
+      12,
+      0
+    ],
+    "hot_slots": 16,
+    "host_mode": "mailbox",
+    "catalog_operand_bytes": {
+      "prefill": 1050829312,
+      "terminal_prefill": 1093873664,
+      "decode": 94720,
+      "resume": 527360,
+      "init": 0,
+      "restore": 0,
+      "snapshot": 0
+    },
+    "weights_bytes": 22602303472,
+    "mapped_host_bytes": 8388608,
+    "expert_scale_compression": null,
+    "mla_compute_mode": "bf16",
+    "dspark": false,
+    "target_logits_dtype": "float32",
+    "draft_logits_dtype": null,
+    "offloaded_bytes": 202758032400,
+    "continuation_bytes": 4298566144,
+    "state_rows": 1512,
+    "pages": 18,
+    "page_bytes": 113920,
+    "page_tokens": 128,
+    "kv_bytes": 2050560,
+    "completion_output_bytes": 2856,
+    "operator_scratch_bytes": 0,
+    "graphs": 16,
+    "graph_names": [
+      "decode1",
+      "init1",
+      "prefill1024",
+      "prefill128",
+      "prefill1536",
+      "prefill2048",
+      "prefill256",
+      "prefill512",
+      "restore1",
+      "resume1",
+      "snapshot1",
+      "terminal_prefill1024",
+      "terminal_prefill1536",
+      "terminal_prefill2048",
+      "terminal_prefill256",
+      "terminal_prefill512"
+    ],
+    "prefill_capacities": [
+      128,
+      256,
+      512,
+      1024,
+      1536,
+      2048
+    ],
+    "free_device_bytes": 52140441600,
+    "total_device_bytes": 76368052224,
+    "headroom_bytes": 536870912,
+    "allocated_bytes": 153115648,
+    "reserved_bytes": 853540864,
+    "compiled_decoder": true,
+    "prepare_elapsed_s": 251.92
+  },
+  "export": {
+    "path": "/data/fast/nvme1/xflare-env/cores/p3-stage-spike",
+    "entry_path": "/data/fast/nvme1/xflare-env/core-cache/models/DeepSeek-V4.1-Flash-1017/gb202-tp1-202612042337",
+    "elapsed_s": 168.82,
+    "result": "namespace(format='payload-directory', destination='cache-and-directory', path='/data/fast/nvme1/xflare-env/cores/p3-stage-spike', entry_path='/data/fast/nvme1/xflare-env/core-cache/models/DeepSeek-V4.1-Flash-1017/gb202-tp1-202612042337', model='DeepSeek-V4.1-Flash-1017', entry='gb202-tp1-202612042337', payloads=44, payload_ids=['0e3859133fe69a3d5ae9f933cd61e385e302bc0116a1c339fde85e7158396293', '13a85165e8a790c98654e0fb18f89557945591da14edbbc9d73906766d421f0f', '14d4e3d9e72e365f52158339088e5a530cd652e8f29628fd972fb864a73e21d9', '1a33e561b3b53f254a6c64d59e4b85fd43445e99ca7a0d2056bcd1ac06a81b57', '25abf02d7c776ee52f5c20232f47bcccceb62a5d73648fa5eb26e788c4bc9f8f', '2d29bd4a7134d7f34cd25c7b3cd4bf4d0d423bcf0c29d43a0af976a1e7305e15', '2da4300cfe8d8d6c66451b07121aefabddda19e7e81bfb35634f06fff169324d', '31f4cb4421687fd5afe6beacf6ca0ccdb916df4161936306d30755f5b0e31524', '3a9e87f6527dbe09bf3354ff83883aaa8010086cb850022335a4a44521a8d37e', '3d0295f0a8b8f2ec208e97757e09f902c4d9350c699b78ec6c8f99ddded2ed16', '47b7f7a376721844483c768e420f06495c8ba804a6c5e3bbdc7608fc9aafe16c', '4907651dfbd8fefabcfea1bacfa64494e9b581f8020d400bad32552fecd1b70d', '50f60b7bad97413f5f28d97e4552e06324c7c38bea9107436fa607ad0b93efe6', '51e7e14a43e39c54e82056eaa8521114bfebfbdcf21bbeaa209f2a61d7490fcc', '5510b6763139c129eca9604e3034f2d63777709d28ae070d054cf71ffc92a725', '572788486b720df5c9465f52ad2d1fabcc695657105549a8d6394765afae1a08', '5870851f7983b2d13c9ca203edcbc05737c3b91a9ee62e10f89d7c2498fb5e94', '618fa5d6878f145699daa8d2009851b3395e8f1e6938fb71be9aed0b9ef9b83a', '657582219442e7948a4e518230ce0f9f1276137883bd0d75179dd57c1dee10c1', '6797de3b92f2ea5103fcf898f762cc3a780fa5da352ee8afedc672ca1f3d52a6', '6b6dc2fb16df2ae46c379f833806abf5a144a5977642ec949f4dcc269155dca3', '6e08d62f889af44d45f10ab13e4d9d59dd75f8f25612cab71520dcf97416136f', '746d49993dcea55c4a870d8459295934609eb5fa2aebd8f33cccb3ef23adfa52', '7678b86d41a79f80e7a89721e870afc6f0973186697e3d31e7cd013a02d90fb5', '77af09e1ae4198a38f9bcc24cf253e210562197c3a74743b46eb3afd337da1df', '79777d82af4d05258073855c326226ae10d444c4b52487e0036872f80ba5f45b', '81e44b2129a0ddce11649b42d9492f1ba259e2e063c4ebbecc2cda3bbdd9e5ef', 'a1ccf55241779d83a738ef3bd4e7bb20b7fd1a4d4a5248221f2d9a3822c14c80', 'a260fffc6b26d9d0a3b3e49257fe44eeab9e0cf877e059ab6da7a080fecf2772', 'a27e9eaf6ac464614001cbf945c0af9e3f81b846b59d44e793bb5c2a05445ee8', 'aa0592fd20037f66443ce9ccfa0e21824286ba2110a98e047fb4b299168851c6', 'b17e0f38ff6dca8afac49ec266b15c774f78498797bac4c2573d73325ddd4321', 'b83df226a6cb67c9b73f7e4323a15327c0a7edf4fd96df4273940ea2a96b2b86', 'b945194add7ac3dd1cb60be2c5a3a0dc2a347b435164fd922c089e35b9123bf0', 'bbc8e24701e8d47db701e72a80789c73f7c858f333ff6ccacf2edf0ad16e7bb0', 'bc8f9efbafb5f1fb3caccc1cf2fc5d26d301bba071fde20661d9292633f59424', 'c677380258c41627f2c3ae39cb2dc9918916eb188b921872b01452dcfc723301', 'c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b', 'd5ae60f016701ac0d035d7afb3b34c11a7ad9ae147e5de788a2d2fa208753241', 'd812e25a9ebae7f3104b8d23594f916f2ed8ed393bdc3254efb5b19990e5b118', 'df84791b66c1653bdebf59a20f14aaa82c93cf036789a6320b4dc769bdf2c679', 'e36c4ba27a3547c586be35f5511d19e5a4624c94b70d1201ca2eaa875d73d380', 'e4ac10eb5b6cb23dd333f7ec53b685b8e88b0f72001567804dc10e26c5175d50', 'e82986e15b66f530ebcb773ebae7f96b302f970ebc96f8dd75d0eadb6fa13eda', 'ee2613ed36b9ee55beee907e196d539f2ab40490492bd619632c7a8d84c788ca', 'f1d4f3cffc0b79e0b9331f8f778675d4ccb10e11fcb94a3c743be688f242286c', 'f3e6d8d861fe51faff38785b9da8b32da28a57f389689ba04e22cd0f97f58d61', 'f8056b3210706cca6a52f4bbd07ac120862bcb48bfca751aa61b8cb838e7916a', 'fd420e7464145767e5c44cf3933724580af82a455ba2c5ef80e43df602946048', 'fd45cecd3e58b6e09600a342345de406517f774aa0ecc36859c1486a931be83e'], placements=[{'id': 'c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b', 'tensor': 'frontend.tokenizer'}], form='directory')"
+  },
+  "status": "PASS"
+}

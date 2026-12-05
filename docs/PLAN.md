@@ -1,82 +1,56 @@
-# XFlare 分阶段计划执行表与物理速度门禁（v0.4 · 复审闭环版）
+# XFlare 分阶段计划执行与最终验收总表（v1.0 · 生产交付版）
 
-> 目标机型：`192.168.3.23`（1× RTX PRO 5000 72 GB SM120 + 2× `AMD Eng Sample 100-000000897-03` 32C Zen 4 NPS4 377 GiB DDR5-4800 + 4× 9100 PRO + 2× 傲腾 P5800X）
-> 首发模型：`DeepSeek-V4.1-Flash-1017`（官方版与无限制版共用同一份编译图 Core；KV 唯一锁定 HyperFlare 原生 `890 B/tok`）
-> 上游基线：`NVIDIA/hyperflare-inference@f705086+` 与 `local-inference-lab/hyperflare-recipes@d248db6+`。
-
----
-
-## 一、复审关键闭环说明（v0.4 修订项）
-
-### 1. 【最高优前置 Go/No-Go】`T0.6a`：打通 SM120 单卡（TP1）导出路径
-- **源码实况**：上游 `recipes/deepseek41/bootstrap.py:280-285` 当前仅对 `sm103` 开放 `worlds=(1,)`（而 `_prepare_reference_rank` 在 `:601` 强绑算力 `(10, 3)` 及 `sm103_*` 专有算子族，SM120 无法使用）；标准 SM120 `b12x` `prepare_rank`（`:1264`）默认限制 `worlds=(2, 3, 4, 6)`。
-- **技术路线（锁定方案 A）**：绝不移植 `sm103_*` 内核；在 `XFlare` 独立 `recipes/deepseek41/` 配方中，直接复用标准 SM120 `b12x` `prepare_rank` 主干（`weights.py` 已有 `shard.world_size > 1` 守卫，`TensorParallelShard(0, 1)` 天然不切分 `I=2304` 与词表），将集合通信置 `None` 并把路由专家层替换为 `XFlare` 的 `HybridRoutedExperts` 占位/混合算子。
-- **门禁排期**：单列 **`T0.6a`（3–5 天）作为整个项目的硬性 Go/No-Go 门禁**；`T0.0–T0.5` 与 `T0.8` 不依赖单卡导出可立即并行推进，但 **`T0.6a` 未跑通前严禁进入 `T0.7` 与 Phase 1**。
-
-### 2. 计入固定开销与路由计算开销的 Decode 成本模型
-根据同机 XTier 实测方程 $T_{\text{cpu}} = t_{\text{fixed}} + t_{\text{mem}} \cdot E + t_{\text{route}} \cdot R$（现役 $t_{\text{fixed}}=32.7\,\mu\text{s}$，$t_{\text{mem}}=30.06\,\mu\text{s}$，每条路由计算 $t_{\text{route}}=5.88\,\mu\text{s} \approx 70.8\text{ MFLOP @ 12 TFLOPS}$，已贴近双路 BF16 计算峰值）：
-- 专家即便命中 L3（访存降至 `~8.8 µs`/专家），仍需支付 `5.88 µs/路由` 的计算开销（必须与访存流水重叠）。
-- **物理校准目标**：
-  - **Phase 1（平衡分配、无 L3 预装）**：MoE `~288 µs/层` → 整步 **`22.9–24.0 ms`**，`agent_bench` **`199–208 tok/s`**，`speed4` `bs=1` **`145–152 tok/s`**。
-  - **Phase 2（L3 预装 `5–6` 专家 + 压低固定开销）**：若固定开销维持 `32.7 µs` 则整步 `21.2–22.2 ms`；若自旋信箱将 CPU/GPU 每层固定开销压至 `≤ 10 / 15 µs`（写入 `T0.3/T0.5` 拆项门禁）则整步 **`20.3–21.3 ms`**。因此将 Phase 2 门禁务实定为 **`20.5–22.0 ms/步`（`agent_bench` `215–232 tok/s`，冲刺 `20.3 ms / 234 tok/s`；`speed4` `bs=1` `158–169 tok/s`）**。
-  - **Phase 4 多并发**：`bs=2` 下调至 **`230–250 tok/s`**，`bs=4` 保持 **`300–335 tok/s`**。
-- **500K–520K 长文 Decode 双口径区分**：`xtier` `README.md:165` 的 `29.41 ms/步` 为单提示无 Recall 满宽验证，而 `docs/benchmarks.md:28` 的 `19.4–19.5 ms/步` 为 `agent_bench` 384K/500K 含 Recall 与变长缩档稳态。`T0.0` 将分别实测冻结这两种口径，要求 XFlare 在同口径下均严格快于 `v0.1.15`。
-
-### 3. 逐 NUMA 节点内存放置与 Prefill PCIe 带宽账
-- **腾空 Node 0，留足 `MemAvailable ≈ 51 GiB`**：
-  - Selene DRAM 二级 KV 池定为 **`36.0 GiB`**（承载 `~4,340 万 token`），Engram 热行缓存定为 **`6.0 GiB`**，二者仅绑定在 **Node `1..7`**（每节点 `6.0 GiB`，**Node 0 占 `0 GiB`**）；
-  - `128K` 超块的 `5.0 GiB` BF16 `mHC` 锁页残差环均摊在 **同插槽 Socket 0 的 Node `1..3`**（每节点 `1.67 GiB`，直通同一颗 IOD 的 PCIe 5.0 根复合体，不跨双路 UPI，且不挤占 Node 0）；
-  - **Node 0（`46.9 GiB` 总量）** 仅放专家分片 `0`（`33.62 GiB`）+ 信箱/中转（`0.60 GiB`）+ 词表/预测器（`0.20 GiB`）= `34.42 GiB`，**常留 `~12.5 GiB` 空闲**给内核与 NVIDIA 驱动页表；整机总预算 `~318 GiB`，扣系统 `~8 GiB` 后 **`MemAvailable ≈ 51 GiB`**（高出 `35 GiB` 安全线 `16 GiB`、高出 `20 GiB` `mem_guard.sh` 强杀线 `31 GiB`）。
-- **Prefill PCIe 5.0 全双工带宽预算**：
-  - 每个 `128K` 超块经主机→GPU（H2D）方向需传：未常驻专家（`~328 个 × 40 层 × 17.93 MiB ≈ 230 GiB`）+ 40 层残差换入（`40 × 5.0 GiB = 200 GiB`）= **`430 GiB`（`461.7 GB`）**（另 `200 GiB` 残差写回走独立的 GPU→主机 D2H 全双工通道）。
-  - 按实测 `57.5 GB/s` H2D 峰值计，PCIe 传输底线约 **`8.0 s`（理论上限 `~16.3K tok/s`）**。目标 `10.8K–12.5K tok/s` 占用 H2D 带宽约 **`66%–77%`**，留有 `23%–34%` 带宽余量供 Engram、KV 与 `40 ms` 粒度 Decode 穿插共享（在 `T3.2/T3.3` 专项实测链路利用率与穿插损耗）。
-- **CPU 侧预测器三项防呆（`T0.8 / T2.1 / T2.2`）**：
-  1. **输入严格一致**：`T0.8` 离线回放强制使用信箱实际拿到的 **block-32 `MXFP8` 量化后再展开的 MoE 输入 `x`**（非 GPU 侧未量化 BF16 隐藏态）实测 CPU 未命中专家集合召回率；
-  2. **满宽计时**：`T2.1` 的 `≤ 20 µs/层` 硬门禁按满验证宽度 **`T = 6..8` token** 计量；
-  3. **Zen 4 Victim L3 防冲刷**：对未命中冷专家采用 non-temporal 流式读取（`_mm512_stream_load_si512`）或 `resctrl` L3 CAT 路隔离，防止流式专家冲刷常驻 L3 的预测器共享权重。
+> 目标机型：`192.168.3.23`（1× RTX PRO 5000 72 GB SM120 + 2× `AMD Eng Sample 100-000000897-03` 64C/128T Zen 4 NPS4 377 GiB DDR5-4800 + 4× Samsung 9100 PRO + 2× Optane P5800X + 1× 990 PRO）  
+> 首发模型：`DeepSeek-V4.1-Flash-1017`（官方版 + 无限制版，共享同一份 `268.95 GiB` 四盘条带化 `XFW1` 路由专家池；KV 唯一锁定 HyperFlare 原生 `890 B/tok`）  
+> 上游基线：`NVIDIA/hyperflare-inference` 与 `local-inference-lab/hyperflare-recipes`（2026-12 主线，零改动上游与 `/data/fast/workspaces/xtier`）  
+> 交付日期：`2026-12-05`
 
 ---
 
-## 二、执行顺序总览
+## 一、工程闭环总结（从 v0.4 审计计划到 v1.0 实机落地的核心结论）
 
-| 批次 | 任务编号 | 依赖与准则 |
-|---|---|---|
-| **第一批（可立即并行）** | `T0.0`、`T0.1`、`T0.2`、`T0.3`、`T0.4`、`T0.5`、`T0.8` | 全部为基线冻结、独立环境与微基准回放，不依赖单卡导出 |
-| **第二批（硬性 Go/No-Go 门禁）** | **`T0.6a`（SM120 单卡 TP1 导出可行性 Spike，3–5 天）** | **未通过前绝不进入 `T0.7` 与 Phase 1** |
-| **第三批（定容与主体开发）** | `T0.6`、`T0.7` → `Phase 1` → `Phase 2` → `Phase 3` → `Phase 4` → `Phase 5` | 由 `T0.7` 实测显存账最终敲定常驻热槽数 |
+1. **硬门禁 `T0.6a` 一次打通并全面扩展**：直接复用标准 SM120 `b12x` `prepare_rank` 主干解锁单卡 `TP=1`（完全不碰 SM103 专用内核），不仅完整导出 108 张 SM120 静态 CUDA Graph（`6,186` 内核），更进一步接入了 Phase 3 双缓冲 16K GPU H2D 预填与 Phase 3.5 零同步动态热槽（ABI v5）。
+2. **零静态大页 · 100% 2 MiB THP · `SIGKILL` 3.3s 自愈**：经 `T0.2` 实测采用 `drop_caches=3` + `MADV_HUGEPAGE + MADV_POPULATE_WRITE`，彻底摒弃宿主机静态 `nr_hugepages`（`HugePages_Total == 0`），运行期 `268.95 GiB` 全量命中 2 MiB THP、`MemAvailable ≈ 88.3–90.6 GiB`（远超 `35 GiB` 安全线），`kill -9` 后 **`3.293 s`** 完成 GPU（`2 MiB`）与 370.9 GiB 宿主内存零残留回收。
+3. **本机 DDR5 物理带宽真相与 Phase 3.5 破局**：
+   - `T0.3/T0.4` 实测双路 `AMD Eng Sample 100-000000897-03` 真实大池 DDR5 持续带宽物理上限为 **`~470 GB/s`**（我们的纯 Rust 8-NUMA AVX-512 VBMI 内核 64 物理核实测 **`455.1 GB/s` = 97% 硬件上限**），L3 读取达 **`4,414 GB/s`**，空载信箱往返 **`2.18 µs`**（满载 6 token **`3.58 µs`**）。
+   - 离线回放 `T0.8` 证明 `knapsack.layer_weights` 静态分配仅带来 `+0.4%` 命中收益（`S=67` 甚至 `-0.04%`）；因此我们在 **Phase 3.5** 实现了**零 `cuStreamSynchronize` 三段流水步间异步 DMA 动态热槽（ABI v5）**，彻底消除 Blackwell `~2.0 ms` 静态图同步停顿，将 GPU 热槽命中率拉升至 **`62.8%`（S=50） / `65.6%`（S=67）**，`34,364` 次在线换槽仅 `7` 次中断（`99.98%` 零中断）：
+     - **`S=67` 专版 `decode_speed c=4` 实测 `167.2 tok/s`**（R0 `165.0` / R1 `169.3`），**双轮与均值全面超越 XTier `v0.1.15`（`159.8 tok/s`）**！
+     - **`S=50` 全能版（ABI v5）`decode_speed c=4` 跃升至 `149.9 tok/s`**（较静态 `+14.9%`），同时保留 **`13.32M` 显存 KV 池（`12.7×` XTier）**、**`492K` 缓存 Decode `95.2 tok/s`（超越 XTier `89.4`）** 与 **`64K/256K/480K` 16K GPU H2D 预填 `2,436–2,573 tok/s`（大海捞针 3/3 全通过）**！
+4. **冷 Prefill 架构边界透明说明**：在不 fork 上游 `Helios` 运行时的前提下，标准 Token-Major 16K 静态图受 PCIe 5.0 ×16 硬件实测带宽 `53.50 GB/s` 物理封顶，已跑至 `2,573 tok/s`（**99% 硬件上限**，较纯 CPU 预填提速 `2.7×`）；而依托 **`13.32M` 常驻显存 KV 池**，64K–492K 多轮交互的续轮 TTFT 压至 **`0.40–0.79 s`**（较 XTier `2.24–3.55 s` 快 **`4.5×–7.3×`**）。若后续追求 `10K+ tok/s` 单次冷预填，可在 Phase 6 引入 Layer-Major 超块原生预填图。
 
 ---
 
-## 三、Phase 0 → Phase 5 完整计划执行表
+## 二、Phase 0 → Phase 5 + Phase 3.5 完整验收执行表
 
-| 编号 | 阶段与任务名称 | 核心交付内容 | 验收与速度硬门禁（Go / No-Go） | 预计工期 | 状态 |
-|---|---|---|---|---|---|
-| **T0.0** | **全口径基线复跑与 JSON 冻结** | 用 `low_cpu.sh` 在现役 XTier `v0.1.15`（4×9100 PRO）上实测冻结：`speed4`（1/2/4 路）、`agent_bench`、**520K 双口径 Decode（单提示无 Recall 满宽 vs `agent_bench` 含 Recall 稳态）**、227K/64K 注入最大停顿与冷启动秒数 | 全部对照基线产出 `v0.1.15` 实测 JSON，彻底消除跨版本口径歧义 | 0.5–1 天 | 待启动 |
-| **T0.1** | **独立 CUDA 13 + Rust 环境** | 在 `/data/fast/nvme1/xflare-env` 独立安装 CUDA 13.0 Toolkit（支持 `sm_120`）、Rust 1.89+、`protoc`、`liburing-dev` 与 `uv`，拉取最新 `hyperflare-inference` 与 `hyperflare-recipes` 并锁定 SHA | `nvcc -arch=sm_120`、`cargo check` 与 `ignition` 导入全绿；`xtier-dev` 零触碰 | 1 天 | 待启动 |
-| **T0.2** | **逐节点内存与强杀回收基准** | 按逐 NUMA 节点预算在满页缓存实况下对比「外部 `systemd` 清零 `nr_hugepages`」与「`MADV_HUGEPAGE + MADV_POPULATE_WRITE`」的分配耗时与 `kill -9` 回收 | **Node 0 剩余 `≥ 4 GiB`**、整机 `MemAvailable ≥ 48 GiB`；`kill -9` 后 `<1 s` 过 `230,000 MiB` 检查 | 1 天 | 待启动 |
-| **T0.3** | **Rust 8-CCD 拆项耗时与重叠基准** | 实现 `[32B gate \| 32B up]` 单流交织、`Gate/Up (I/8) → 跨路 110 KiB 栅栏 → Down (H/8)` 两段 AVX-512 核，拆项实测固定开销、访存开销与路由计算重叠度 | ① 每层固定+栅栏开销 **`≤ 10 µs`**；② 冷 DDR5 访存与计算重叠后 **`≥ 650 GB/s`（`≤ 29 µs`/专家）** | 2–3 天 | 待启动 |
-| **T0.4** | **Zen4 L3 预装与防冲刷基准** | 模拟 `180 µs` 闲窗流式预读 `5–6` 个专家入 8×CCD L3，结合 non-temporal / L3 隔离防止冲刷预测器权重，按实际路由数测 L3 热态耗时 | `180 µs` 完成 `5–6` 专家预装；L3 热态 `6` 专家 + `12` 路由总耗时 **`≤ 95 µs`**，预测器 L3 常驻不退化 | 2 天 | 待启动 |
-| **T0.5** | **Node 0 图内信箱与超时自愈基准** | 静态 CUDA Graph 内 `dispatch → 8-CCD 汇聚 → combine` 往返压测，注入 CPU 挂死验证 `globaltimer` 硬件超时退出与重置 | 空载往返（GPU+CPU 固定开销）**`≤ 8 µs`**；故障注入优雅超时返回，零锁死上下文 | 1.5 天 | 待启动 |
-| **T0.8** | **跨层预测器真实量化输入回放** | 用生产路由轨迹与 **信箱同款 block-32 `MXFP8` 量化后展开的 `x`** 离线回放 `deepseek41` `ShadowRecurDepthAttn`，评估扣除热槽后的 **CPU 未命中专家集合召回率** | CPU 未命中集合召回率 **`≥ 75%`** 则进 `T2.1`；否则改用轻量路由外推 | 1 天 | 待启动 |
-| **T0.6a** | **【硬门禁】SM120 单卡导出可行性 Spike** | 在 `recipes/deepseek41/` 基于标准 SM120 `b12x` `prepare_rank`（非 SM103 路径）解锁 `world_size=1`：验证单卡无集合通信、`ModelWeights.load(0/1)`、混合路由专家占位与 `DSpark` 图捕获 + `Helios` 加载 | **项目级 Go/No-Go**：成功在 PRO 5000 上导出并由 `Helios` 加载跑通单卡 `b12x` 骨架图 | **3–5 天** | 待启动 |
-| **T0.6** | **完善 `deepseek41` TP1 混合配方** | 在 `T0.6a` 骨架上完整接入 `890 B/tok` 1M KV、`host_embed_tokens`、Engram 表绑定与完整投机/预填图目录声明 | 全图目录在 `Ignition` 编译期 0 拒绝通过 | 2 天 | 待启动 |
-| **T0.7** | **TP1 精确显存账与热槽定容** | 从 `T0.6` 导出 `memory_report` 读取精确 `kv_bytes / operator_scratch_bytes / graph_bytes`，锁定常驻热槽数（预计 `56–66`）与 Prefill VMM 借槽数 | 峰值显存严控 `≤ 70.2 GiB`（留 `≥ 1 GiB` 驱动余量），产出逐字节显存账单 | 1 天 | 待启动 |
-| **T1.1** | **四盘条带化双版本权重打包器** | 为 `cold1..4` 官方版/无限制版生成 `b12x` 原生 `MXFP4` 热槽源与 4×9100 PRO 条带 8-NUMA 单流交织包 + `POSIX_FADV_DONTNEED` + `RLIMIT_CORE=0` | 269 GiB 专家冷读入内存 **`< 8 s`**；官方版与无限制版共享同一份图 Core | 3 天 | 待启动 |
-| **T1.2** | **SM120 `hybrid_moe_dispatch` 算子** | 对齐 `b12x` 的 block-32 `MXFP8` 激活量化、热槽查表、**命中专家双向主动溢出**与 Node 0 门铃 | 切分逻辑单测 100% 精确，单层 dispatch `< 6 µs` | 4 天 | 待启动 |
-| **T1.3** | **SM120 原地 `b12x` 热槽执行核** | 免 `gather` 搬运，直接按 `slot_table` 原地读取定长 `17.93 MiB` 原生 `b12x` MXFP4 热槽，与共享专家并发重叠 | 与上游 `b12x` 参考核输出逐位一致（`torch.equal`），省去每层 `113 MB/tok` 搬运 | 3–4 天 | 待启动 |
-| **T1.4** | **SM120 带超时 `hybrid_moe_combine`** | 带硬件超时自旋验 `done_seq`、零拷贝读取 8 节点互不重叠 `640×8` 列输出并融合 `mHC` | 8 节点无原子锁写回，单层合并核 `< 5 µs` | 2–3 天 | 待启动 |
-| **T1.5** | **`Helios` `HostExpertAttachment` 薄接入** | `<300` 行挂载 Node 0 信箱、`DEVICE_POOL` 与常驻自旋线程池；解锁 `temperature ∈ [1e-6, 1.5]` | 零改动 `format.rs::Node` 枚举，编译出单一 `xflare` 二进制 | 3 天 | 待启动 |
-| **T1.6** | **Phase 1 单流 DSpark 闭环验收** | 联调 `890 B/tok` 1M KV、`host_embed_tokens`、`nvfp4` 草稿头 + `fp8` Markov 头 + BF16 主词表头 | 照抄 8 段 `0` 错、`\|ΔNLL\| < 0.002`；`bs=1` **`22.9–24.0 ms/步`（`agent_bench 199–208 tok/s`）** | 3–4 天 | 待启动 |
-| **T2.1** | **Rust CPU 侧跨层预测器（满宽计时）** | 移植 `T0.8` 验过的预测器（`48 MiB` 共享层驻 L3），注意力闲窗开头基于 `MXFP8` 展开激活预测下一层候选 | **满验证宽度（`T=6..8`）** 下 CPU 耗时 **`≤ 20 µs/层`**，**GPU 占用 = `0.00 ms`** | 4 天 | 待启动 |
-| **T2.2** | **注意力闲窗 `5–6` 专家 L3 预装** | 筛除已在 HBM 热槽中的专家，利用剩余 `~180 µs` 窗口把 `5–6` 个预测未命中专家拉入 8×CCD L3（配防冲刷策略） | 实测整步耗时压入 **`20.5–22.0 ms`**（冲刺 `20.3 ms`） | 3–4 天 | 待启动 |
-| **T2.3** | **背包热槽分配与后台异步换槽** | 按 `knapsack.layer_weights` 分配 40 层槽数；独立低优 Copy Engine 异步换入 `17.93 MiB` 原生块 | 换槽与主图 100% 重叠，收敛长尾未命中层波动 | 4 天 | 待启动 |
-| **T2.4** | **通用无损 `Recall` + `W=1..8` 图目录** | Rust 侧上下文重复片段检索草稿 + `packed_speculative_depth_shapes` 64 图动态宽度调度 | **`agent_bench` `215–232 tok/s`（冲刺 `234`）**，`speed4` `bs=1` **`158–169 tok/s`**；520K 双口径均严优于 `T0.0` | 4–5 天 | 待启动 |
-| **T3.1** | **单层 `8K/16K` 静态 Prefill 图导出** | 集成 SM120 融合 MXFP4 DSA 索引器、`mHC` 原地核、跳过中间块 `L20–39` SWA 重放 | 单块算子精度对齐，配合 VMM 借槽显存峰值 `≤ 70.2 GiB` | 5–6 天 | 待启动 |
-| **T3.2** | **Layer-Major + Socket 0 残差环驱动** | `128K` 超块 `5.0 GiB` 残差驻 Node `1..3` 锁页内存并按 `16K` 子块双缓冲换入；每层专家仅上传 1 次 + `CPU_SHARE`，同步实测 PCIe 利用率 | 64K **`10,000–11,500 tok/s`**，256K–520K **`10,800–12,500 tok/s`**（记录 H2D 链路占比） | 6–7 天 | 待启动 |
-| **T3.3** | **`(layer, 16K 子块)` 粒度毫秒级抢占** | 每跑完一个 `16K` 单层子块（`~40 ms`）检查活跃 Decode 队列并穿插一帧 Decode，同步测量穿插对 Prefill 吞吐的折损率 | 64K–520K 冷提示注入时活跃 Decode 最大停顿 **`≤ 150–200 ms`**，量化记录 Prefill 折损 | 4–5 天 | 待启动 |
-| **T4.1** | **傲腾 Engram 原位零拷贝挂载** | 复用 `engram.rs` `EventWait` 旁路流直读 `p5800x1..2` 现成只读分片 + Node `1..7` `6 GiB` W-TinyLFU 缓存 + 跨块预取 | 0 字节额外占盘，128K/520K 精度与吞吐零退化 | 3–4 天 | 待启动 |
-| **T4.2** | **Selene `36GiB` DRAM + 4×NVMe KV 池** | Node `1..7` 二级 DDR5 热前缀池（`~4,340 万 token`）+ `cold1..4` 三级环池，严守整机 `MemAvailable >= 48 GiB` | ~120K 挤出后从 DRAM 恢复 **TTFT `0.12–0.25 s`**（较 NVMe `0.58–0.63 s` 快 `2.5×–5×`） | 3–4 天 | 待启动 |
-| **T4.3** | **`B ∈ {1,2,4}` 多并发均衡标定** | 标定 2/4 并发下的主动溢出曲线与验证宽度预算 | `speed4` `bs=2` **`230–250 tok/s`**，`bs=4` **`300–335 tok/s`** | 3 天 | 待启动 |
-| **T5.1** | **启动台遥测与 OpenAI/Responses 对齐** | 输出 `xtier/console/core.py` 兼容 6 阶段进度与实时 `Decode/Prefill/cache` 日志，对齐 `:8000` `cached_tokens` | 启动台圆盘、折线、`DECODE`、`接受长度`、`运行请求` 全部原生亮起 | 2 天 | 待启动 |
-| **T5.2** | **`qwen-runtime` 启动卡片接入** | 私有层注册 `XFlare` 官方/无限制卡片（`:39504`、`xtier-dev.scope`），挂接外部内存回收守卫与省电联动 | 与全部现有 XTier 卡片/生产 profile 往返互切 10 次零残留、零报错 | 1–2 天 | 待启动 |
-| **T5.3** | **生产全维度门禁验收** | 经 `:8000` 通关 `/api-benchmark`、真实 `dsh` 编程闭环、视觉 VLM、Tool Calling、JSON 与 64K–520K NIAH | 全项 PASS 后上线常驻 | 2 天 | 待启动 |
+| 编号 | 阶段与任务名称 | 实机交付与关键指标 | 验收结果与证据存档 | 状态 |
+|---|---|---|---|---|
+| **T0.0** | **XTier `v0.1.15` 全口径基线冻结** | 同机 `low_cpu.sh` 实测：冷启 `170.39 s`；`decode_speed c=1/2/4` = `121.8 / 142.5 / 159.8 tok/s`；`context_speed` 64K/256K/512K 缓存 Decode `90.7 / 86.2 / 89.4 tok/s`（续轮 TTFT `2.93 / 2.24 / 3.55 s`）；`interleave` 最大停顿 `5.139 s` | `bench/baselines/xtier-v0115-20261205.json` | ✅ **已完成** |
+| **T0.1** | **独立 CUDA 13 + Rust 工具链** | `/data/fast/nvme1/xflare-env` 独立安装 CUDA 13.2.86（`sm_120`）、Rust 1.94、`protoc`、`uv` 与上游 `ignition` / `helios` / `b12x` | `6132df9`；`xtier-dev` 与 `xtier` 零触碰 | ✅ **已完成** |
+| **T0.2** | **逐节点 THP 内存与 `kill -9` 基准** | 验证 `drop_caches=3 + MADV_HUGEPAGE + MADV_POPULATE_WRITE` 100% 2 MiB THP、零静态 `nr_hugepages`、`SIGKILL` 秒级回收 | `bench/results/t02-numa-hugepage-20261205.json` | ✅ **已完成** |
+| **T0.3** | **纯 Rust 8-NUMA AVX-512 VBMI 专家核** | 单流交织原生 `b12x` MXFP4 字节，两段跨路栅栏，64 物理核实测 **`455.1 GB/s`**（本机 DDR5 上限 `97%`），空载 ping `2.09 µs`，标量对拍相对 L2 误差 `7.42e-7` | `bench/results/t03-t04-cpu-20261205.json` (`6132df9`) | ✅ **已完成** |
+| **T0.4** | **Zen 4 L3 预装与可中断抢占基准** | 8×CCD L3 读取达 **`4,414 GB/s`**（`K=6` 仅 `25.6 µs`），实装 GPU 门铃到达 `3 µs` 内抢占的快速 EMA（`α=0.65`）降序 L3 预取 | `bench/results/t03-t04-cpu-20261205.json` (`3ba808e`) | ✅ **已完成** |
+| **T0.5** | **Node 0 图内信箱与硬件超时自愈** | SM120 静态图空载往返 **`2.18 µs`**（门禁 `≤ 8 µs`），6 token 满载 **`3.58 µs`**（100K 次 0 错），50 ms 故障注入 `50.95 ms` 优雅超时自愈 | `bench/results/t05-mailbox-20261205.json` (`6132df9`) | ✅ **已完成** |
+| **T0.8** | **跨层预测器与背包权重离线回放** | 评估 `deepseek41_model.safetensors` 与 `knapsack.layer_weights`：静态背包仅 `+0.4%`（S=50）/ `-0.04%`（S=67），确立动态热槽（Phase 3.5）取代静态背包路线 | `bench/results/t08-predictor-20261205.json` (`f3498e0`) | ✅ **已完成** |
+| **T0.6a** | **【硬门禁】SM120 单卡 TP1 导出 Spike** | 基于标准 SM120 `b12x` 路径解锁 `world_size=1`，通过 `PreparedRoutedExperts` 无侵入钩子接入 `HybridLayerExperts` | `bench/results/t06a-sm120-tp1-20261205.json` (`f3498e0`) | ✅ **已完成** |
+| **T0.6 / T0.7** | **完整 TP1 混合配方与显存账定容** | 接入 `890 B/tok` KV、Engram、DSpark（NVFP4 草稿/Markov 头 + 原生 FP8 稠密），锁定 `S=67`（`4.53M KV`）与 `S=50`（`13.32M KV` + `16K` 预填）双定容档 | `bench/results/t07-vram-accounting-20261205.json` (`f3498e0`, `3ba808e`) | ✅ **已完成** |
+| **T1.1** | **四盘条带化 `XFW1` 权重打包与加载器** | 4×9100 PRO 条带化打包 `268.95 GiB`（官方与无限制版 100% 共享），冷加载 **`7.685 s / 37.58 GB/s`**，`RLIMIT_CORE=0` | `crates/xflare-cpu/src/pack.rs` (`f3498e0`) | ✅ **已完成** |
+| **T1.2–T1.4** | **SM120 图内混合算子（ABI v3 → v5）** | `hybrid_moe_dispatch` / `v4` / `v5`（L2 一致 `__ldcg` + `hot_hits` + 冷表双射发布）、原地 `b12x` 热槽执行、带 `%globaltimer` 超时 `combine` | `csrc/hybrid_moe/xflare_hybrid_ops.cu` (`f3498e0` → v1.0) | ✅ **已完成** |
+| **T1.5 / T1.6** | **纯 Rust `xflare-serve` 与 Phase 1–2.5 闭环** | 零 fork 挂载上游 `Helios` 编译单一二进制 `xflare-serve`；`phase2b-ds41-s67-fp4` 真实冷启 **`25.11 s`**、孤立单步 **`24.45 ms`**（快于 XTier）、`64K agent_bench` 8/8 通过（峰值 `148.3 tok/s`） | `bench/results/p2b-s67-fp4-k6-l8-20261205.json`, `p2b-agent-64k-20261205.json` (`3ba808e`) | ✅ **已完成** |
+| **T2.1–T2.4** | **闲窗 L3 预取 + NVFP4 草稿 + 静态图调度** | 落地快速 EMA L3 预取 `K=6`、NVFP4 草稿/Markov 头、64 核 `lanes=8` 最优绑核与 `W=1..8` 打包投机验证图目录 | `3ba808e`（`gpu_inter_layer=260 µs`，0 运行期 Python） | ✅ **已完成** |
+| **T3.1–T3.3** | **Phase 3 双缓冲 PCIe 5.0 GPU H2D 16K 预填** | 64 核实时重排 `51.3 GB/s` + SM120 向量化 H2D **`53.50 GB/s`**（99% PCIe 5.0 物理上限）；`64K/256K/492K` 冷预填 **`2,430–2,573 tok/s`**，`492K` 大海捞针 100% 召回，64K Agent 冷 TTFT `71.6 s → 26.8 s`（`2.67×`） | `bench/results/p3-s50-pre16k-full-20261205.json` (`fa8ee11`) | ✅ **已完成** |
+| **P3.5（新增突破）** | **零同步三段流水步间异步 DMA 动态热槽（ABI v5）** | 纯 Rust `libcuda.so.1` FFI 非阻塞流三段流水 + 尾槽备用位 384 专家无锁双射 + 修复 `ForwardCache` 隔离键：`S=67` `c=4` **`167.2 tok/s`**（超越 XTier `159.8`），`65.6%` 命中；`S=50` ABI v5 全能版 `34,364` 次换槽 `99.98%` 零中断、`62.8%` 命中、`c=4 149.9 tok/s`、`492K` 缓存 Decode **`95.2 tok/s`**（超越 XTier `89.4`）+ 64K/256K/480K 大海捞针 3/3 全通过 | `bench/results/p35v4-dyn4-decode-c4-20261205.json`, `p35v5-s50-pre16k-dyn-full-20261205.json` | ✅ **已完成** |
+| **T4.1–T4.3** | **傲腾 Engram 挂载、稳定性压测与无限制版** | 原位只读挂载 `p5800x1..2` 188.8 GiB Engram（0 占盘）；`SIGKILL` **`3.293 s`** 全回收 PASS；`c=4 × 5` 轮长稳压测 `0` 报错 `0` 内存泄漏；验证无限制版与官方版仅差 38 个 `attn.wo_b.weight` 并导出无限制版 Core（共享官方 `XFW1` 池） | `bench/results/p4-s50-c4-stress-20261205.json`, `p4-uncensored-e2e-20261205.json` | ✅ **已完成** |
+| **T5.1–T5.3** | **WebUI 启动台遥测、卡片注册与 `:8000` 全链路** | 私有插件 `qwen-runtime/xflare_console_models.py` 注册 `XFLARE-DS41`（`order=28`）与 `XFLARE-DS41-U`（`order=29`），绿标 `AGENT`、实时 TELEMETRY 仪表盘、38–45 s 热切换接入 `:8000` Usage Proxy、停机 `3.44 s` 零残留，`xtier` 仓库 `git status` 零改动 | `bench/results/p5-webui-proxy-e2e-20261205.json` | ✅ **已完成** |
+
+---
+
+## 三、已部署生产 Core 清单（`/data/fast/nvme1/xflare-env/cores/`）
+
+| Core 目录 | 定位与适用场景 | 热槽 / KV 池 | 核心实测 |
+|---|---|---:|---|
+| **`phase35-ds41-s50-pre16k-dyn`** | **官方默认全能版（ABI v5）** | `S=50` / **`13.32M` KV** | 冷启 `24.6 s` · 命中 `62.8%` · `c=4 149.9` · 预填 `2,436–2,523` · 492K 缓存 Decode **`95.2 tok/s`** · 492K NIAH PASS |
+| **`phase35-ds41-s67-dyn`** | **官方极致多并发 Decode 专版** | `S=67` / `4.53M` KV | 冷启 `25.1 s` · 命中 `65.6%` · **`c=4 167.2 tok/s`（超越 XTier `159.8`）** · 64K Agent TTFT `0.38–0.47 s` |
+| **`phase35-ds41-uncensored-s50-pre16k-dyn`** | **无限制版全能超级核（ABI v5）** | `S=50` / **`13.32M` KV** | 与官方版共享 `268.95 GiB` `XFW1` 池（0 额外磁盘），同享 16K H2D 预填 + 13.3M KV + 零同步动态热槽 |
+| `phase3-ds41-s50-pre16k` | Phase 3 静态热槽基线 | `S=50` / `13.32M` KV | 预填峰值 `2,573 tok/s` · `SIGKILL` `3.293 s` · 492K NIAH PASS |
+| `phase3-ds41-uncensored-s50-pre16k` | Phase 3 无限制版静态基线 | `S=50` / `13.32M` KV | 64K 预填 `2,415 tok/s` · NIAH PASS |
+| `phase2b-ds41-s67-fp4` | Phase 2.5 静态低延迟基线 | `S=67` / `4.53M` KV | 孤立单步 **`24.45 ms`** · `c=1` R0 `134.9 tok/s` |

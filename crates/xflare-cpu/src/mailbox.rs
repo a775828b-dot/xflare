@@ -16,10 +16,12 @@ use crate::CpuRoute;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const MAILBOX_MAGIC: u32 = 0x5846_4C52; // "XFLR"
-pub const MAILBOX_ABI_VERSION: u32 = 3;
+pub const MAILBOX_ABI_VERSION: u32 = 4;
 pub const MAX_MAILBOX_TOKENS: usize = 256;
 pub const MAX_MAILBOX_HIDDEN: usize = 5120;
 pub const MAX_MAILBOX_ROUTES: usize = 1536;
+pub const MAX_HOT_LAYERS: usize = 64;
+pub const MAX_HOT_SLOTS_TRACKED: usize = 128;
 pub const MAILBOX_ALLOC_BYTES: usize = 8 * 1024 * 1024; // 8 MiB (4 THP pages on Node 0; 4x faster prefill chunks!)
 
 pub const MAILBOX_CMD_MOE_FORWARD: u32 = 1;
@@ -55,6 +57,35 @@ pub struct AbortLine {
     pub _pad: [u32; 12],
 }
 
+/// Per-layer GPU hot-slot device descriptors published once on step 0 by `hybrid_moe_dispatch_v4`
+/// so the pure-Rust CPU engine can perform zero-cost inter-step async DMA dynamic hot-slot swaps.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+pub struct LayerHotDesc {
+    pub hot_slot_map_ptr: u64,
+    pub w1_fp4_ptr: u64,
+    pub w1_bs_ptr: u64,
+    pub w2_fp4_ptr: u64,
+    pub w2_bs_ptr: u64,
+    pub hot_slots: u32,
+    pub num_experts: u32,
+    pub initialized: u32,
+    pub _pad: [u32; 3],
+}
+
+/// Per-layer Phase 3.5 contiguous cold-tile descriptors (appended after `layer_hot` so existing
+/// v3 and v4 Cores remain 100% binary-compatible!).
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Debug)]
+pub struct LayerTileDesc {
+    pub tile_eids_ptr: u64, // int32[num_tiles, tile_size]
+    pub tile_maps_ptr: u64, // int32[num_tiles, num_experts]
+    pub num_tiles: u32,
+    pub tile_size: u32,
+    pub initialized: u32,
+    pub _pad: u32,
+}
+
 #[repr(C, align(64))]
 pub struct XFlareMailbox {
     pub door: DoorbellLine,
@@ -63,6 +94,11 @@ pub struct XFlareMailbox {
     pub x_bf16: [u16; MAX_MAILBOX_TOKENS * MAX_MAILBOX_HIDDEN],
     pub routes: [CpuRoute; MAX_MAILBOX_ROUTES],
     pub out_bf16: [u16; MAX_MAILBOX_TOKENS * MAX_MAILBOX_HIDDEN],
+    // ABI v4 tail (appended safely inside the existing 8 MiB allocation; 0 on legacy v3 Cores!)
+    pub hot_hits: [u32; MAX_HOT_SLOTS_TRACKED],
+    pub layer_hot: [LayerHotDesc; MAX_HOT_LAYERS],
+    // ABI v5 tail (appended safely after `layer_hot`; 0 on v3 and v4 Cores!)
+    pub layer_tiles: [LayerTileDesc; MAX_HOT_LAYERS],
 }
 
 impl XFlareMailbox {
@@ -78,6 +114,12 @@ impl XFlareMailbox {
         self.abort.abort_flag.store(0, Ordering::Relaxed);
         self.abort.timeout_count.store(0, Ordering::Relaxed);
         self.abort.abi_version.store(MAILBOX_ABI_VERSION, Ordering::Relaxed);
+        unsafe {
+            let p = self as *const Self as *mut Self;
+            std::ptr::write_bytes((*p).hot_hits.as_mut_ptr(), 0, MAX_HOT_SLOTS_TRACKED);
+            std::ptr::write_bytes((*p).layer_hot.as_mut_ptr(), 0, MAX_HOT_LAYERS);
+            std::ptr::write_bytes((*p).layer_tiles.as_mut_ptr(), 0, MAX_HOT_LAYERS);
+        }
         // Publish magic with Release so GPU kernels enable live CPU mailbox handshakes.
         self.abort.magic.store(MAILBOX_MAGIC, Ordering::Release);
     }
@@ -87,5 +129,7 @@ const _: () = {
     assert!(std::mem::size_of::<DoorbellLine>() == 64);
     assert!(std::mem::size_of::<DoneLine>() == 64);
     assert!(std::mem::size_of::<AbortLine>() == 64);
+    assert!(std::mem::size_of::<LayerHotDesc>() == 64);
+    assert!(std::mem::size_of::<LayerTileDesc>() == 32);
     assert!(std::mem::size_of::<XFlareMailbox>() <= MAILBOX_ALLOC_BYTES);
 };

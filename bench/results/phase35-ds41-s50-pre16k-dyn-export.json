@@ -1,0 +1,323 @@
+{
+  "mode": "full",
+  "memory_report": {
+    "rank": 0,
+    "world_size": 1,
+    "device": 0,
+    "sm_capability": [
+      12,
+      0
+    ],
+    "hot_slots": 50,
+    "host_mode": "mailbox",
+    "catalog_operand_bytes": {
+      "prefill": 1587810304,
+      "terminal_prefill": 1500384256,
+      "decode": 613376,
+      "speculative": 63842304,
+      "resume": 7411712,
+      "init": 0,
+      "restore": 0,
+      "snapshot": 0
+    },
+    "weights_bytes": 56471606000,
+    "mapped_host_bytes": 8388608,
+    "expert_scale_compression": null,
+    "mla_compute_mode": "auto",
+    "dspark": true,
+    "target_logits_dtype": "float32",
+    "draft_logits_dtype": "bfloat16",
+    "offloaded_bytes": 202758032400,
+    "continuation_bytes": 4395304960,
+    "state_rows": 1443,
+    "pages": 136,
+    "page_bytes": 113920,
+    "page_tokens": 128,
+    "kv_bytes": 15493120,
+    "completion_output_bytes": 69888,
+    "operator_scratch_bytes": 0,
+    "graphs": 108,
+    "graph_names": [
+      "decode1",
+      "decode2",
+      "decode4",
+      "init1",
+      "init1-no-mtp",
+      "init2",
+      "init2-no-mtp",
+      "init4",
+      "init4-no-mtp",
+      "packed-speculative1x8-drafts1-tokens2",
+      "packed-speculative1x8-drafts2-tokens3",
+      "packed-speculative1x8-drafts3-tokens4",
+      "packed-speculative1x8-drafts4-tokens5",
+      "packed-speculative1x8-drafts5-tokens6",
+      "packed-speculative1x8-drafts6-tokens7",
+      "packed-speculative1x8-drafts7-tokens8",
+      "packed-speculative2x8-drafts2-tokens3",
+      "packed-speculative2x8-drafts3-tokens4",
+      "packed-speculative2x8-drafts4-tokens5",
+      "packed-speculative2x8-drafts5-tokens6",
+      "packed-speculative2x8-drafts6-tokens7",
+      "packed-speculative2x8-drafts7-tokens11",
+      "packed-speculative2x8-drafts7-tokens13",
+      "packed-speculative2x8-drafts7-tokens16",
+      "packed-speculative2x8-drafts7-tokens8",
+      "packed-speculative2x8-drafts7-tokens9",
+      "packed-speculative4x8-drafts4-tokens5",
+      "packed-speculative4x8-drafts5-tokens6",
+      "packed-speculative4x8-drafts6-tokens7",
+      "packed-speculative4x8-drafts7-tokens10",
+      "packed-speculative4x8-drafts7-tokens11",
+      "packed-speculative4x8-drafts7-tokens13",
+      "packed-speculative4x8-drafts7-tokens16",
+      "packed-speculative4x8-drafts7-tokens18",
+      "packed-speculative4x8-drafts7-tokens20",
+      "packed-speculative4x8-drafts7-tokens22",
+      "packed-speculative4x8-drafts7-tokens25",
+      "packed-speculative4x8-drafts7-tokens28",
+      "packed-speculative4x8-drafts7-tokens32",
+      "packed-speculative4x8-drafts7-tokens8",
+      "packed-speculative4x8-drafts7-tokens9",
+      "prefill1024",
+      "prefill1024-no-mtp",
+      "prefill10240",
+      "prefill10240-no-mtp",
+      "prefill12288",
+      "prefill12288-no-mtp",
+      "prefill128",
+      "prefill128-no-mtp",
+      "prefill14336",
+      "prefill14336-no-mtp",
+      "prefill16384",
+      "prefill16384-no-mtp",
+      "prefill2048",
+      "prefill2048-no-mtp",
+      "prefill256",
+      "prefill256-no-mtp",
+      "prefill4096",
+      "prefill4096-no-mtp",
+      "prefill512",
+      "prefill512-no-mtp",
+      "prefill6144",
+      "prefill6144-no-mtp",
+      "prefill8192",
+      "prefill8192-no-mtp",
+      "restore1",
+      "restore1-no-mtp",
+      "restore2",
+      "restore2-no-mtp",
+      "restore4",
+      "restore4-no-mtp",
+      "resume1",
+      "resume1-no-mtp",
+      "resume2",
+      "resume2-no-mtp",
+      "resume4",
+      "resume4-no-mtp",
+      "snapshot1",
+      "snapshot1-no-mtp",
+      "snapshot2",
+      "snapshot2-no-mtp",
+      "snapshot4",
+      "snapshot4-no-mtp",
+      "speculative1x1",
+      "speculative2x1",
+      "speculative4x1",
+      "terminal_prefill1024",
+      "terminal_prefill1024-no-mtp",
+      "terminal_prefill10240",
+      "terminal_prefill10240-no-mtp",
+      "terminal_prefill12288",
+      "terminal_prefill12288-no-mtp",
+      "terminal_prefill14336",
+      "terminal_prefill14336-no-mtp",
+      "terminal_prefill16384",
+      "terminal_prefill16384-no-mtp",
+      "terminal_prefill2048",
+      "terminal_prefill2048-no-mtp",
+      "terminal_prefill256",
+      "terminal_prefill256-no-mtp",
+      "terminal_prefill4096",
+      "terminal_prefill4096-no-mtp",
+      "terminal_prefill512",
+      "terminal_prefill512-no-mtp",
+      "terminal_prefill6144",
+      "terminal_prefill6144-no-mtp",
+      "terminal_prefill8192",
+      "terminal_prefill8192-no-mtp"
+    ],
+    "prefill_capacities": [
+      128,
+      256,
+      512,
+      1024,
+      2048,
+      4096,
+      6144,
+      8192,
+      10240,
+      12288,
+      14336,
+      16384
+    ],
+    "free_device_bytes": 11566841856,
+    "total_device_bytes": 76368052224,
+    "headroom_bytes": 805306368,
+    "allocated_bytes": 741982720,
+    "reserved_bytes": 6767509504,
+    "compiled_decoder": true,
+    "speculative_shapes": [
+      [
+        1,
+        1
+      ],
+      [
+        2,
+        1
+      ],
+      [
+        4,
+        1
+      ]
+    ],
+    "packed_speculative_shapes": [
+      [
+        1,
+        2
+      ],
+      [
+        1,
+        3
+      ],
+      [
+        1,
+        4
+      ],
+      [
+        1,
+        5
+      ],
+      [
+        1,
+        6
+      ],
+      [
+        1,
+        7
+      ],
+      [
+        1,
+        8
+      ],
+      [
+        2,
+        3
+      ],
+      [
+        2,
+        4
+      ],
+      [
+        2,
+        5
+      ],
+      [
+        2,
+        6
+      ],
+      [
+        2,
+        7
+      ],
+      [
+        2,
+        8
+      ],
+      [
+        2,
+        9
+      ],
+      [
+        2,
+        11
+      ],
+      [
+        2,
+        13
+      ],
+      [
+        2,
+        16
+      ],
+      [
+        4,
+        5
+      ],
+      [
+        4,
+        6
+      ],
+      [
+        4,
+        7
+      ],
+      [
+        4,
+        8
+      ],
+      [
+        4,
+        9
+      ],
+      [
+        4,
+        10
+      ],
+      [
+        4,
+        11
+      ],
+      [
+        4,
+        13
+      ],
+      [
+        4,
+        16
+      ],
+      [
+        4,
+        18
+      ],
+      [
+        4,
+        20
+      ],
+      [
+        4,
+        22
+      ],
+      [
+        4,
+        25
+      ],
+      [
+        4,
+        28
+      ],
+      [
+        4,
+        32
+      ]
+    ],
+    "prepare_elapsed_s": 1076.48
+  },
+  "export": {
+    "path": "/data/fast/nvme1/xflare-env/cores/phase35-ds41-s50-pre16k-dyn",
+    "entry_path": "/data/fast/nvme1/xflare-env/core-cache/models/DeepSeek-V4.1-Flash-1017/gb202-tp1-202612050303",
+    "elapsed_s": 305.98,
+    "result": "namespace(format='payload-directory', destination='cache-and-directory', path='/data/fast/nvme1/xflare-env/cores/phase35-ds41-s50-pre16k-dyn', entry_path='/data/fast/nvme1/xflare-env/core-cache/models/DeepSeek-V4.1-Flash-1017/gb202-tp1-202612050303', model='DeepSeek-V4.1-Flash-1017', entry='gb202-tp1-202612050303', payloads=44, payload_ids=['01111c99373b3fed5a06860f8d39f36c62d2f807478c98c06c48f52e24f6e928', '04c6e43d2ba290cf9b4beb4e0984f8ff88761f6fe1b22cec154b7ba111b0fb4d', '0926262afae4035beabf8f3e621fadd81f7dbf2e0f6a011e43de1aaa93a68e90', '09b40c5a257f469a10076488d9edd4084c4a9129587e9dbc10ff595f1266549d', '14d4e3d9e72e365f52158339088e5a530cd652e8f29628fd972fb864a73e21d9', '27048a9e5fa3ad2ebeb1c56a1afbddee2e9481b3827da9ce626044bf1e9af44a', '2e0eeda437d595c5c2ca1c6bd4017d9a63f90c7b25cdf402ae74cf7b9563fc17', '3499985950d710b55008c43a2af1ed564db78784cba7432412678f898ae0b227', '3a9e87f6527dbe09bf3354ff83883aaa8010086cb850022335a4a44521a8d37e', '451951235757f4a5436f1ceea24e7fb56d7a9bf62138c6ad4197c5a0c9f60849', '534231fea8fe30e5ec113bc295b5d4f1b9aa10056da7e8cd2222719420448e0b', '53e18a868799bd836f39b99acb04060d54ae032f7b9620f851765f2b845076fb', '5a9e7ed88dc4b639e7b06992cd4afc3235a12f0c227f3821ac5e957b60d61dcc', '5c2afc93f93585fbaaac4be1269a7ed5f1bd24ff2fcf5fd3e94e4ecaeab3d130', '7102b7bdc527867c37a4821bf6aace9fdaea5b168a527ae5ab008a9b87f7f7f5', '7190a11f929df0138c8ca566fcff4fc4b80bf9622e1292d5ca394af8e71ea259', '73eb7c7a42e6945c931539d293d3e3a639a72f757498ddbd398ab6e63774fe17', '74df67585fbabb8cc2cc6bef382231e5a990b945ccafc8433e90d2458b11a751', '76202652c5c36034eae9ef3e6037461338f4b264e2641dd9eede909cb19146b3', '7c18a44391b66cc925dff66fb947e053d3faecbab214783b5655777dbea14e7b', '81e44b2129a0ddce11649b42d9492f1ba259e2e063c4ebbecc2cda3bbdd9e5ef', '83fb3a5a5dc4b0f34de8a963a9bfda92cd9d12dbedb643fda7a81a68eef71ef4', '8a9d40922ba297568c8e7b75713a476bea2e6f520851541c5ca56e4767180ea9', '8c28a022323bb5057d4d8a89e0879980d81b04086baf7bc0ed965dd413c398a3', '8f6a788c98e5412306af49371c70adb83232b62abf6b18906d6ddf4a271beb24', '9b4dd38aebcbce0adf69a97b237dc9a2cfc98cbc85ce549218770db9a57e684f', 'ab29eb5c7993b193e8015d781493300e8e17582bfce0a9c4b12d00ad3bd9059d', 'ab873b175170688eb6aa6f2e8219f20c7198674e3b418a74efbbe96f36d884a2', 'ac4e5fedc837e49eaef097deca16e8e1a2a29c0a14a44986b51eb1f0db59e245', 'afc42c4c276b86dd7658c620b4aba663959e3b2f7b821d31073ae4a96a186dcd', 'b1a3f905eb4a8d378e71d10ff0ec48c663912b3d5f800377f9f0be5584d9ce60', 'b1f8ec93f5114e2c680cc928b76e8b1c434e231238c356bfdebd8b5b7180acfa', 'b8375f9d15b3f57f3019fb3ff26e543002a3013508904160a27f158ad4323943', 'bcbbd5c8db1c3d5aa1966cd7239653e0c45b63abcd5aaaf01bced906b899eef1', 'bff1f6883ca922f1664415ec7dcfca64661b1bd43769423e23d841e19a1e3799', 'c07417f676d567e76959320705aba1a916703af5d332c0c281725565c3825423', 'c48d66ad54b52207a30dc868e6fe719c5f334db47bc00ca0e6895496c8d5aa25', 'c7188d81bd10bec8fecca152fc383501c1ea44d995a1fdbb2fdaaf99da65ecfa', 'c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b', 'd6e09a6e4f25d44e31b3ee5f21696b2b6fcd6eedab90669d027b6af3c6d121c0', 'dbf2542fc84e4c38d8be76b4754ace181c71baf021e393095dd4cba66d363207', 'df84791b66c1653bdebf59a20f14aaa82c93cf036789a6320b4dc769bdf2c679', 'e0e436fbc934efb6fd0b9f05ab47395bc3edc993efccefbc09c596514544b644', 'ec4931820aee087fa04ea28cbfdf7de6a03a6ed4bbe74e79e16203c6ccb01267', 'f0568128e221a1524609822827ef2fd894910ceb225348a416e5226bf892f433', 'f1cfad715a212e9c318f31fdab2d18ad9f545549160b06a7a49b86b27f053f8c', 'f3d32a696194980d345bfb5546132ef7f13758ecc7c4167d5a4dfea6094c0f7f', 'f7d530e56fe647eb320b2698c69faab98f94593b9ba142505e5aced567038083', 'fe7fb88cd39e102322f6c01508d1fa464cb5f24581d94ec18fadd5eefd88af94', 'ff030a0053faaa483e70f5f02063e853fec9fa00d1ff414d6b96b591d0ac78d5'], placements=[{'id': 'c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b', 'tensor': 'frontend.tokenizer'}], form='directory')"
+  },
+  "status": "PASS"
+}

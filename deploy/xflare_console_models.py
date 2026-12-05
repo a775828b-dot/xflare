@@ -1,9 +1,9 @@
 """Private WebUI console wiring for XFlare (zero modifications to /data/fast/workspaces/xtier).
 
-Registers the XFlare pure-Rust SM120 hybrid MoE launch card(s) directly inside the existing
-RTX PRO 5000 launchpad console (`xtier_launcher.py`), sharing `xtier-dev.scope`, `:39504`,
-served model name `DeepSeek-V4.1-Flash-1017`, `:8000` Usage Proxy switching, mutual exclusion
-with all production profiles and XTier cards, and power-save auto-stop/resume.
+Registers the XFlare pure-Rust SM120 hybrid MoE launch cards (Official + Uncensored) directly inside
+the existing RTX PRO 5000 launchpad console (`xtier_launcher.py`), sharing `xtier-dev.scope`, `:39504`,
+served model name `DeepSeek-V4.1-Flash-1017`, `:8000` Usage Proxy switching, mutual exclusion with
+all production profiles and XTier cards, and power-save auto-stop/resume.
 """
 from __future__ import annotations
 
@@ -15,32 +15,59 @@ ENV_ROOT = Path("/data/fast/nvme1/xflare-env")
 POOL_ROOT = Path("/data/fast/cold1/xflare-pools")
 SERVED_MODEL = "DeepSeek-V4.1-Flash-1017"
 
-CORES = {
+# Official and Uncensored share 100% bit-identical routed experts (verified across 3,200 tensors / 40 layers)
+# and 188.8 GiB Engram table; only 38 attn.wo_b.weight tensors differ, so both share the single 268.95 GiB XFW1 pool.
+SHARED_POOL = "DeepSeek-V4.1-Flash-1017"
+
+OFFICIAL_CORES = {
+    "phase35-s50-pre16k-dyn": (
+        ENV_ROOT / "cores" / "phase35-ds41-s50-pre16k-dyn",
+        "50",
+        "Phase 3.5 全能版（ABI v5）· 16K H2D + 13.3M KV + 零同步动态热槽（S=50 · c=4 149.9 / 480K 95.2 tok/s · 推荐）",
+    ),
+    "phase35-s67-dyn": (
+        ENV_ROOT / "cores" / "phase35-ds41-s67-dyn",
+        "67",
+        "Phase 3.5 极致 Decode · 零同步动态热槽（S=67 · c=4 实测 167.2 tok/s 超越 XTier）",
+    ),
     "phase3-s50-pre16k": (
         ENV_ROOT / "cores" / "phase3-ds41-s50-pre16k",
         "50",
-        "Phase 3 · 16K GPU H2D 高速预填 + 极速 Decode（S=50 · 推荐）",
+        "Phase 3 静态热槽版 · 16K H2D 预填 2551 tok/s + 13.3M KV（S=50）",
     ),
     "phase2b-s67-fp4": (
         ENV_ROOT / "cores" / "phase2b-ds41-s67-fp4",
         "67",
-        "Phase 2.5 · 极致 Decode 专版（S=67 · NVFP4 草稿头 · 24.45ms/步）",
+        "Phase 2.5 静态热槽版 · 24.45ms/步 + 134.9 tok/s（S=67）",
+    ),
+}
+
+UNCENSORED_CORES = {
+    "phase35-u-s50-pre16k-dyn": (
+        ENV_ROOT / "cores" / "phase35-ds41-uncensored-s50-pre16k-dyn",
+        "50",
+        "Phase 3.5 全能版 · 16K H2D 预填 + 13.3M KV + 零同步动态热槽（无限制版 S=50）",
+    ),
+    "phase3-u-s50-pre16k": (
+        ENV_ROOT / "cores" / "phase3-ds41-uncensored-s50-pre16k",
+        "50",
+        "Phase 3 · 16K GPU H2D 预填 2415+ tok/s + 13.3M KV 池（无限制版 S=50）",
     ),
 }
 
 
-def _core_choices():
-    choices = [[k, label] for k, (path, _, label) in CORES.items() if path.is_dir()]
+def _core_choices(core_map: dict):
+    choices = [[k, label] for k, (path, _, label) in core_map.items() if path.is_dir()]
     if not choices:
-        choices = [[k, label + "（未导出）"] for k, (_, _, label) in CORES.items()]
+        choices = [[k, label + "（未导出）"] for k, (_, _, label) in core_map.items()]
     return choices
 
 
-def _core_unavailable():
-    return {k: f"Core 未导出：{path}" for k, (path, _, _) in CORES.items() if not path.is_dir()}
+def _core_unavailable(core_map: dict):
+    return lambda: {k: f"Core 未导出：{path}" for k, (path, _, _) in core_map.items() if not path.is_dir()}
 
 
-def _build_xflare(o: dict, port: int, pool_name: str):
+def _build_xflare(o: dict, port: int, core_map: dict, pool_name: str = SHARED_POOL):
     for i in range(1, 5):
         if not os.path.ismount(f"/data/fast/cold{i}"):
             raise ValueError(f"9100 PRO /data/fast/cold{i} 未挂载，拒绝启动")
@@ -48,14 +75,14 @@ def _build_xflare(o: dict, port: int, pool_name: str):
         if not os.path.ismount(f"/data/fast/p5800x{i}"):
             raise ValueError(f"傲腾 /data/fast/p5800x{i} 未挂载，拒绝启动")
 
-    core_key = o.get("core", "phase3-s50-pre16k")
-    if core_key not in CORES or not CORES[core_key][0].is_dir():
-        # Fall back cleanly to whichever exported Core exists
-        for k, (p, _, _) in CORES.items():
+    default_key = next(iter(core_map))
+    core_key = o.get("core", default_key)
+    if core_key not in core_map or not core_map[core_key][0].is_dir():
+        for k, (p, _, _) in core_map.items():
             if p.is_dir():
                 core_key = k
                 break
-    core_dir, hot_slots, _ = CORES[core_key]
+    core_dir, hot_slots, _ = core_map[core_key]
     if not core_dir.is_dir():
         raise ValueError(f"XFlare Core 不存在：{core_dir}")
 
@@ -72,6 +99,7 @@ def _build_xflare(o: dict, port: int, pool_name: str):
         "XFLARE_HOT_SLOTS": hot_slots,
         "XFLARE_LANES_PER_NODE": str(o.get("lanes", "8")),
         "XFLARE_PRESTASH_K": str(o.get("prestash", "6")),
+        "XFLARE_DYN_SWAPS": str(o.get("dynswaps", "4")),
         "XFLARE_ENGRAM_CACHE_GIB": str(o.get("engram", "4")),
         "XFLARE_ENV_ROOT": str(ENV_ROOT),
     }
@@ -79,35 +107,56 @@ def _build_xflare(o: dict, port: int, pool_name: str):
 
 
 def _tags_xflare(o: dict) -> list[str]:
-    tags = ["纯 Rust Helios", "890 B/tok 原生 KV"]
-    core_key = o.get("core", "phase3-s50-pre16k")
-    if core_key == "phase3-s50-pre16k":
-        tags.append("16K H2D 预填")
+    tags = ["纯 Rust Helios", "890 B/tok KV"]
+    core_key = str(o.get("core", ""))
+    if "pre16k" in core_key:
+        tags.append("16K H2D · 13.3M KV")
     else:
-        tags.append("S=67 极致 Decode")
+        tags.append("S=67 · 167.2 tok/s c=4")
+    if "dyn" in core_key:
+        ds = o.get("dynswaps", "4")
+        tags.append(f"动态热槽 {ds}/步" if ds != "0" else "静态热槽")
     pk = o.get("prestash", "6")
-    tags.append(f"L3 预装 K={pk}" if pk != "0" else "L3 预装关")
+    tags.append(f"L3 预取 K={pk}" if pk != "0" else "L3 预取关")
     lanes = int(o.get("lanes", "8"))
     tags.append(f"{lanes * 8} 核")
     return tags
 
 
-def _common_options(default_core: str):
+def _common_options(core_map: dict):
+    choices = _core_choices(core_map)
+    default_core = choices[0][0]
     return [
         {
             "key": "core",
             "label": "编译 Core 模式",
             "default": default_core,
-            "choices": _core_choices(),
-            "unavailable": _core_unavailable,
-            "hint": "Phase 3 开启 16K GPU PCIe 5.0 双缓冲高速预填；Phase 2.5 主打 67 热槽极致 Decode（24.45 ms/步）。",
+            "choices": choices,
+            "unavailable": _core_unavailable(core_map),
+            "hint": (
+                "Phase 3.5 全能版（S=50 · ABI v5）同时具备 16K GPU H2D 预填（2,436–2,523 tok/s）、13.32M 常驻显存 KV 池（XTier 的 13.3×）"
+                "与零同步步间异步 DMA 动态热槽换入（仅 50/384 槽达 62.8% GPU 命中，c=4 149.9 tok/s，480K 缓存 Decode 95.2 tok/s 超越 XTier 89.4）；"
+                "Phase 3.5 S=67 专版主打极致多并发 Decode（c=4 实测 167.2 tok/s 超越 XTier 159.8）。"
+            ),
         },
         {
             "key": "context",
             "label": "上下文 · 显存 KV 池",
             "default": "524288",
-            "choices": [["524288", "512K · 原生 890 B/tok (4.5M+ KV 池)"]],
-            "hint": "HyperFlare 原生 890 B/tok 压缩 KV，4.5M+ tokens 常驻显存，多轮 99.8% 缓存命中。",
+            "choices": [["524288", "512K · 原生 890 B/tok（最高 13.32M 显存池）"]],
+            "hint": "HyperFlare 原生 890 B/tok 压缩 KV，S=50 下显存直驻 13.32M tokens（XTier 的 13.3×），多轮 99.99% 缓存命中。",
+        },
+        {
+            "key": "dynswaps",
+            "label": "异步 DMA 动态热槽",
+            "default": "4",
+            "choices": [
+                ["4", "4 专家/步 · 零同步三段流水（推荐）"],
+                ["3", "3 专家/步 · 均衡保守"],
+                ["2", "2 专家/步 · 轻量换入"],
+                ["0", "关 · 纯静态热槽"],
+            ],
+            "hint": "在 DSpark 步间空闲窗通过独立 PCIe 5.0 DMA 引擎无锁换入高热专家（evict 2 µs / pub 9 µs，0 阻塞），将 GPU 热槽命中率拉升至 60%–66%。",
         },
         {
             "key": "prestash",
@@ -119,7 +168,7 @@ def _common_options(default_core: str):
                 ["5", "K=5 · 保守 L3 预取"],
                 ["0", "关 · 纯按需 DDR5 读"],
             ],
-            "hint": "利用 GPU 注意力闲窗按快速 EMA（alpha=0.65）提前将未命中专家预读入 256 MiB L3，GPU 门铃到达 3 µs 中断。",
+            "hint": "利用 GPU 注意力闲窗按快速 EMA（alpha=0.65）提前将未命中专家预读入 256 MiB L3，GPU 门铃到达 3 µs 立即中断。",
         },
         {
             "key": "lanes",
@@ -130,7 +179,7 @@ def _common_options(default_core: str):
                 ["12", "96 线程（12/NUMA）"],
                 ["14", "112 线程（14/NUMA）"],
             ],
-            "hint": "8-NUMA 每节点 8 物理核实测达 455 GB/s（97% DDR5 物理上限），零 SMT 竞争。",
+            "hint": "8-NUMA 每节点 8 物理核实测达 455 GB/s（97% 本机 DDR5 物理上限），零 SMT 竞争。",
         },
         {
             "key": "engram",
@@ -140,39 +189,64 @@ def _common_options(default_core: str):
                 ["4", "4 GiB · 实测默认"],
                 ["6", "6 GiB"],
             ],
-            "hint": "傲腾 P5800X 189 GB Engram 表的 DRAM 缓存。",
+            "hint": "傲腾 P5800X 189 GB Engram 表的宿主 DRAM 缓存。",
         },
     ]
 
 
-def configure(models: dict) -> dict:
-    """Inject XFlare launch card(s) into the XTier WebUI console model registry."""
-    choices = _core_choices()
-    default_core = choices[0][0]
-    models["xflare_ds41"] = {
-        "id": "xflare_ds41",
-        "name": "XFlare · DeepSeek V4.1 Flash 1017",
-        "code": "XFLARE-DS41",
-        "order": 28,
+def _make_card(model_id: str, name: str, code: str, order: int, core_map: dict, extra_title: str = "") -> dict:
+    return {
+        "id": model_id,
+        "name": name,
+        "code": code,
+        "order": order,
         "port": 39504,
         "served": SERVED_MODEL,
         "spec": "DSpark",
-        "arch": "40 层 · 384 专家 · 纯 Rust Helios + 8-NUMA VBMI CPU 引擎 · 原生 890 B/tok KV (4.5M+ 池) · 25s 冷启",
+        "arch": "40 层 · 384 专家 · 纯 Rust Helios + 8-NUMA VBMI + 零同步异步 DMA 动态热槽 · 890 B/tok KV（13.3M 池）· 25s 冷启",
         "hardware": "RTX PRO 5000 · 2×EPYC 9334 NPS4 · :39504",
         "ready_timeout": 180,
         "guard_gib": 20,
         "bench": {
             "kind": "agent",
-            "dec": "133.5",
-            "pre": "25s冷启 / 24.45ms步",
-            "title": "XFlare 纯 Rust 引擎（零运行期 Python）：冷启动 25 s（较 XTier 170 s 快 6.8×），"
-                     "原生 890 B/tok 显存 KV 池 4.53M+ tokens，单步 24.45 ms，64K Agent 峰值 148.3 tok/s。",
+            "dec": "167.2",
+            "pre": "2436 / 2523",
+            "title": (
+                "2026-12-05 XFlare 纯 Rust 引擎同机实测（零运行期 Python）："
+                "真实冷启动 24.6 s（较 XTier 170.4 s 快 6.94×），WebUI 热切换 38–45 s，SIGKILL 3.3 s 零残留回收；"
+                "Phase 3.5 全能超级核（S=50 ABI v5）：34,364 次在线动态换槽 99.98% 零中断，50/384 槽达 62.8% GPU 命中，"
+                "decode_speed c=4 149.9 tok/s（较静态 +14.9%），64K/256K/480K 冷预填 2,436/2,479/2,523 tok/s 且 480K 大海捞针 100% 召回、"
+                "480K 缓存 Decode 95.2 tok/s（超越 XTier 512K 89.4 tok/s）、显存 KV 池 13.32M tokens（13.3× XTier）；"
+                "Phase 3.5 极致 Decode 版（S=67）：decode_speed c=4 实测 167.2 tok/s（超越 XTier 159.8 tok/s），64K Agent GPU 热命中 65.6%，缓存 TTFT 0.38–0.47 s。"
+                + extra_title
+            ),
         },
-        "options": _common_options(default_core),
+        "options": _common_options(core_map),
         "notes": [
             {"when": {"prestash": "0"}, "warn": True, "text": "关闭 L3 预取后单路 Decode 约慢 5%，建议开启 K=6。"},
         ],
-        "build": lambda o, port: _build_xflare(o, port, "DeepSeek-V4.1-Flash-1017"),
+        "build": lambda o, port, cm=core_map: _build_xflare(o, port, cm, SHARED_POOL),
         "tags": _tags_xflare,
     }
+
+
+def configure(models: dict) -> dict:
+    """Inject XFlare launch cards into the XTier WebUI console model registry."""
+    if any(p.is_dir() for p, _, _ in OFFICIAL_CORES.values()):
+        models["xflare_ds41"] = _make_card(
+            "xflare_ds41",
+            "XFlare · DeepSeek V4.1 Flash 1017",
+            "XFLARE-DS41",
+            28,
+            OFFICIAL_CORES,
+        )
+    if any(p.is_dir() for p, _, _ in UNCENSORED_CORES.values()):
+        models["xflare_ds41_uncensored"] = _make_card(
+            "xflare_ds41_uncensored",
+            "XFlare · DeepSeek V4.1 Flash 1017（无限制版本）",
+            "XFLARE-DS41-U",
+            29,
+            UNCENSORED_CORES,
+            extra_title=" 无限制版与官方版共享 100% 一致的 268.95 GiB 四盘 XFW1 路由专家池（零额外磁盘占用）。",
+        )
     return dict(sorted(models.items(), key=lambda kv: (kv[1].get("order", 100), kv[0])))

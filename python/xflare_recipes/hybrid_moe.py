@@ -68,6 +68,7 @@ class HybridMoeConfig:
     stage_prefill: bool = False  # Phase 3 double-buffered GPU PCIe 5.0 H2D cold-expert streaming
     stage_tile_experts: int = STAGE_TILE_EXPERTS
     stage_min_tokens: int = STAGE_PREFILL_MIN_TOKENS
+    dynamic_hot_swap: bool = False  # Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swap
 
 
 class HybridMoeRuntime:
@@ -82,8 +83,10 @@ class HybridMoeRuntime:
         self.dev_seq_state = persistent_copy(seq_init)
         record_numeric_tensor(self.dev_seq_state)
         self.layer_maps: dict[int, torch.Tensor] = {}
+        self.layer_hot_tensors: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self.layer_tile_eids: dict[int, list[torch.Tensor]] = {}
         self.layer_tile_maps: dict[int, list[torch.Tensor]] = {}
+        self.layer_tile_2d: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self.stage_slab: Any = None
         self.stage_experts: Any = None
         self.stage_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
@@ -124,6 +127,16 @@ class HybridMoeRuntime:
             stage_experts.w2_blockscale,
         )
 
+    def register_layer_weights(self, layer: int, hot_weights: Any) -> None:
+        """Retain canonical GPU tensor views for Phase 3.5 dynamic hot-slot DMA swapping."""
+        if self.config.dynamic_hot_swap and self.config.host_mode == "mailbox":
+            self.layer_hot_tensors[layer] = (
+                hot_weights.w1_fp4,
+                hot_weights.w1_blockscale,
+                hot_weights.w2_fp4,
+                hot_weights.w2_blockscale,
+            )
+
     def register_layer_map(self, layer: int, hot_expert_ids: list[int]) -> torch.Tensor:
         slot_map = torch.full((self.config.num_experts,), -1, dtype=torch.int32, device=self.device)
         hot_set: set[int] = set()
@@ -138,21 +151,24 @@ class HybridMoeRuntime:
         if self.config.stage_prefill and self.config.host_mode == "mailbox":
             cold_ids = [e for e in range(self.config.num_experts) if e not in hot_set]
             tile_sz = self.config.stage_tile_experts
-            t_eids: list[torch.Tensor] = []
-            t_maps: list[torch.Tensor] = []
-            for base in range(0, len(cold_ids), tile_sz):
-                chunk = cold_ids[base : base + tile_sz]
-                eid_t = persistent_copy(torch.tensor(chunk, dtype=torch.int32, device=self.device))
-                record_numeric_tensor(eid_t)
-                tmap = torch.full((self.config.num_experts,), -1, dtype=torch.int32, device=self.device)
-                for s_idx, ce in enumerate(chunk):
-                    tmap[ce] = s_idx
-                tmap_p = persistent_copy(tmap)
-                record_numeric_tensor(tmap_p)
-                t_eids.append(eid_t)
-                t_maps.append(tmap_p)
-            self.layer_tile_eids[layer] = t_eids
-            self.layer_tile_maps[layer] = t_maps
+            # Ensure at least 1 spare `-1` slot exists in the last tile when `dynamic_hot_swap=True`
+            # so lock-free 3-stage swapping maintains a strict 384-expert bijection at every nanosecond!
+            need_spare = 1 if self.config.dynamic_hot_swap else 0
+            num_tiles = (len(cold_ids) + need_spare + tile_sz - 1) // tile_sz
+            eids_2d_cpu = torch.full((num_tiles, tile_sz), -1, dtype=torch.int32)
+            maps_2d_cpu = torch.full((num_tiles, self.config.num_experts), -1, dtype=torch.int32)
+            for idx, ce in enumerate(cold_ids):
+                t = idx // tile_sz
+                pos = idx % tile_sz
+                eids_2d_cpu[t, pos] = ce
+                maps_2d_cpu[t, ce] = pos
+            eids_2d_p = persistent_copy(eids_2d_cpu.to(self.device))
+            record_numeric_tensor(eids_2d_p)
+            maps_2d_p = persistent_copy(maps_2d_cpu.to(self.device))
+            record_numeric_tensor(maps_2d_p)
+            self.layer_tile_2d[layer] = (eids_2d_p, maps_2d_p)
+            self.layer_tile_eids[layer] = [eids_2d_p[t] for t in range(num_tiles)]
+            self.layer_tile_maps[layer] = [maps_2d_p[t] for t in range(num_tiles)]
         return persisted
 
     def register_buffers(self, buffers: dict[str, torch.Tensor]) -> None:
@@ -266,6 +282,8 @@ class PreparedHybridRoutedExperts:
         self.mailbox_view = layer_experts.runtime.mailbox.device_view
         self.dev_seq_state = layer_experts.runtime.dev_seq_state
         self.host_mode = layer_experts.runtime.config.host_mode
+        self.hot_tensors = layer_experts.runtime.layer_hot_tensors.get(self.layer)
+        self.tile_2d = layer_experts.runtime.layer_tile_2d.get(self.layer)
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
         self.reduces_into_shared = False
@@ -363,17 +381,57 @@ class PreparedHybridRoutedExperts:
             # 1. Dispatch partitions hot vs miss, sends misses + BF16 activations to Node-0 mailbox, rings doorbell.
             local_ids = torch.empty_like(ids, dtype=torch.int32)
             local_weights = torch.empty_like(weights, dtype=torch.float32)
-            torch.ops.xflare.hybrid_moe_dispatch(
-                self.mailbox_view,
-                self.dev_seq_state,
-                source,
-                ids.to(torch.int32),
-                weights.to(torch.float32),
-                self.hot_slot_map,
-                local_ids,
-                local_weights,
-                self.layer,
-            )
+            if self.hot_tensors is not None:
+                hw1, hs1, hw2, hs2 = self.hot_tensors
+                if self.tile_2d is not None:
+                    te2d, tm2d = self.tile_2d
+                    torch.ops.xflare.hybrid_moe_dispatch_v5(
+                        self.mailbox_view,
+                        self.dev_seq_state,
+                        source,
+                        ids.to(torch.int32),
+                        weights.to(torch.float32),
+                        self.hot_slot_map,
+                        hw1,
+                        hs1,
+                        hw2,
+                        hs2,
+                        te2d,
+                        tm2d,
+                        local_ids,
+                        local_weights,
+                        self.layer,
+                        self.hot_slots,
+                    )
+                else:
+                    torch.ops.xflare.hybrid_moe_dispatch_v4(
+                        self.mailbox_view,
+                        self.dev_seq_state,
+                        source,
+                        ids.to(torch.int32),
+                        weights.to(torch.float32),
+                        self.hot_slot_map,
+                        hw1,
+                        hs1,
+                        hw2,
+                        hs2,
+                        local_ids,
+                        local_weights,
+                        self.layer,
+                        self.hot_slots,
+                    )
+            else:
+                torch.ops.xflare.hybrid_moe_dispatch(
+                    self.mailbox_view,
+                    self.dev_seq_state,
+                    source,
+                    ids.to(torch.int32),
+                    weights.to(torch.float32),
+                    self.hot_slot_map,
+                    local_ids,
+                    local_weights,
+                    self.layer,
+                )
             # 2. Execute GPU-hot experts in-place via b12x WHILE 8-NUMA CPU computes misses in parallel!
             out = self.hot(
                 source,
@@ -448,12 +506,20 @@ class PreparedHybridRoutedExperts:
 
         # Remap global expert IDs [0..E-1] (or -1 for padded rows) to GPU-hot slot [0..S-1].
         # Misses map to slot -1 with weight 0.0 so b12x skips them cleanly.
-        valid = ids >= 0
-        safe_ids = torch.where(valid, ids, 0).to(torch.int64)
-        slot = self.hot_slot_map.index_select(0, safe_ids.reshape(-1)).view_as(ids)
-        hit = valid & (slot >= 0)
-        local_ids = torch.where(hit, slot, -1).to(torch.int32)
-        local_weights = torch.where(hit, weights, 0.0)
+        if self.host_mode == "mailbox" and self.hot_tensors is not None:
+            # L2-coherent `__ldcg` remap so dynamic hot-slot swaps stay 100% consistent during chunked prefill too
+            ids_i32 = ids.to(torch.int32)
+            w_f32 = weights.to(torch.float32)
+            local_ids = torch.empty_like(ids_i32)
+            local_weights = torch.empty_like(w_f32)
+            torch.ops.xflare.hybrid_stage_remap(ids_i32, w_f32, self.hot_slot_map, local_ids, local_weights)
+        else:
+            valid = ids >= 0
+            safe_ids = torch.where(valid, ids, 0).to(torch.int64)
+            slot = self.hot_slot_map.index_select(0, safe_ids.reshape(-1)).view_as(ids)
+            hit = valid & (slot >= 0)
+            local_ids = torch.where(hit, slot, -1).to(torch.int32)
+            local_weights = torch.where(hit, weights, 0.0)
 
         out = self.hot(
             source,

@@ -263,6 +263,7 @@ class XFlareDeepSeekWeightLoader(DeepSeekWeightLoader):
             interval,
             scale_compression=None,
         )
+        self.hybrid_runtime.register_layer_weights(layer, hot_weights)
         stage_weights = None
         if layer == 0 and self.hybrid_runtime.config.stage_prefill and self.hybrid_runtime.config.host_mode == "mailbox":
             tile_n = self.hybrid_runtime.config.stage_tile_experts
@@ -406,6 +407,7 @@ class XFlareTP1Config(BasePreparationConfig):
     weighted_knapsack: bool = False
     host_mode: str = "stub"
     stage_prefill: bool = False
+    dynamic_hot_swap: bool = False
     include_vision: bool = False
 
     @property
@@ -567,6 +569,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         hot_slots=config.hot_slots,
         host_mode=config.host_mode,
         stage_prefill=config.stage_prefill,
+        dynamic_hot_swap=config.dynamic_hot_swap,
     )
     hybrid_rt = HybridMoeRuntime(hybrid_cfg, device=device, core_storage=core_storage)
     hot_ids = load_hot_expert_profile(
@@ -660,6 +663,8 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             "hot_slots": config.hot_slots,
             "host_mode": config.host_mode,
             "stage_prefill": config.stage_prefill,
+            "dynamic_hot_swap": config.dynamic_hot_swap,
+            "xflare_dispatch_abi": 5 if (config.dynamic_hot_swap and config.stage_prefill) else (4 if config.dynamic_hot_swap else 3),
             "draft_head_quantization": config.draft_head_quantization,
             "markov_head_quantization": config.markov_head_quantization,
             "native_dense_activations": config.native_dense_activations,

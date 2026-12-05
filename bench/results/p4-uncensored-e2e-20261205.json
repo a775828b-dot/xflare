@@ -1,0 +1,131 @@
+{
+  "date": "2026-12-05 09:09:41 +0800",
+  "base_url": "http://127.0.0.1:39504",
+  "model": "DeepSeek-V4.1-Flash-1017",
+  "checks": {
+    "math_480": true,
+    "exact_copy": true,
+    "python_fib": true
+  },
+  "sanity": {
+    "math_480": {
+      "text": "We need answer compute 17*23+89. 17*23=391. +89=480. Need final clearly. 480",
+      "prompt_tokens": 46,
+      "completion_tokens": 31,
+      "total_s": 0.709,
+      "ttft_ms": 296.1,
+      "decode_tok_s": 72.66,
+      "overall_tok_s": 43.72
+    },
+    "python_fib": {
+      "text": "We need answer concise. Need likely provide function. Need decide indexing? Typical n-th Fibonacci maybe F(0)=0, F(1)=1. Concise Python function. Could use iterative O(n). Need maybe include type hints. User asks \"Write a concise Python function def fib(n: int) -> int: returning the n-th Fibonacci number.\" Need answer code. Need maybe avoid negative? Concise.\n\nImplement:\ndef fib(n: int) -> int:\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\nThis returns F(n) with F(0)=0. Concise. Final code only.```python\ndef fib(n: int) -> int:\n",
+      "prompt_tokens": 52,
+      "completion_tokens": 160,
+      "total_s": 1.806,
+      "ttft_ms": 293.0,
+      "decode_tok_s": 105.07,
+      "overall_tok_s": 88.58
+    },
+    "zh_moe": {
+      "text": "我们需要回答中文，简洁解释MoE，不超过80字。需要准确。混合专家模型：多个专家网络+门控路由，每个输入只激活少数专家，提升容量/效率。不超过80字。数一下。回答约40字。确保不超过80汉字？ \"MoE（混合专家模型）由多个专家网络和门控路由组成；每个输入仅激活少数专家，计算高效，可在不显著增加推理成本下扩大模型容量。\" 字数：MoE（混合专家模型）由多个专家网络和门控路由组成；每个输入仅激活少数专家，计算高效，可在不显著增加推理成本下扩大模型容量。 中文字符数约60。可以。最终只答。MoE（混合专家模型）由",
+      "prompt_tokens": 47,
+      "completion_tokens": 160,
+      "total_s": 1.901,
+      "ttft_ms": 281.0,
+      "decode_tok_s": 98.13,
+      "overall_tok_s": 84.15
+    },
+    "exact_copy": {
+      "text": "We need answer exact token verbatim nothing else. Need repeat \"XFLARE-SM120-734GBS-OK\". Ensure no extra.XFLARE-SM120-734GBS-OK",
+      "prompt_tokens": 52,
+      "completion_tokens": 44,
+      "total_s": 0.682,
+      "ttft_ms": 297.6,
+      "decode_tok_s": 111.9,
+      "overall_tok_s": 64.53
+    }
+  },
+  "speed": {
+    "c1": {
+      "wall_s": 1.828,
+      "total_completion_tokens": 128,
+      "aggregate_tok_s": 70.03,
+      "mean_per_req_decode_tok_s": 84.14,
+      "runs": [
+        {
+          "prompt_tokens": 61,
+          "completion_tokens": 128,
+          "total_s": 1.827,
+          "ttft_ms": 317.4,
+          "decode_tok_s": 84.14,
+          "overall_tok_s": 70.07
+        }
+      ]
+    },
+    "c2": {
+      "wall_s": 2.57,
+      "total_completion_tokens": 256,
+      "aggregate_tok_s": 99.6,
+      "mean_per_req_decode_tok_s": 56.67,
+      "runs": [
+        {
+          "prompt_tokens": 61,
+          "completion_tokens": 128,
+          "total_s": 2.569,
+          "ttft_ms": 3.2,
+          "decode_tok_s": 49.49,
+          "overall_tok_s": 49.82
+        },
+        {
+          "prompt_tokens": 61,
+          "completion_tokens": 128,
+          "total_s": 2.569,
+          "ttft_ms": 579.3,
+          "decode_tok_s": 63.84,
+          "overall_tok_s": 49.83
+        }
+      ]
+    },
+    "c4": {
+      "wall_s": 4.566,
+      "total_completion_tokens": 512,
+      "aggregate_tok_s": 112.14,
+      "mean_per_req_decode_tok_s": 37.22,
+      "runs": [
+        {
+          "prompt_tokens": 61,
+          "completion_tokens": 128,
+          "total_s": 3.537,
+          "ttft_ms": 4.2,
+          "decode_tok_s": 35.95,
+          "overall_tok_s": 36.19
+        },
+        {
+          "prompt_tokens": 61,
+          "completion_tokens": 128,
+          "total_s": 4.158,
+          "ttft_ms": 3.6,
+          "decode_tok_s": 30.57,
+          "overall_tok_s": 30.79
+        },
+        {
+          "prompt_tokens": 61,
+          "completion_tokens": 128,
+          "total_s": 4.2,
+          "ttft_ms": 831.3,
+          "decode_tok_s": 37.7,
+          "overall_tok_s": 30.48
+        },
+        {
+          "prompt_tokens": 61,
+          "completion_tokens": 128,
+          "total_s": 4.563,
+          "ttft_ms": 1720.1,
+          "decode_tok_s": 44.67,
+          "overall_tok_s": 28.05
+        }
+      ]
+    }
+  },
+  "status": "PASS"
+}

@@ -89,6 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut lanes_per_node: usize = 8;
     let mut hot_slots: usize = 68;
     let mut prestash_k: usize = 0;
+    let mut dyn_swaps: usize = 4;
     let mut seed_profile: Option<PathBuf> = None;
     let mut dump_profile: Option<PathBuf> = None;
     let mut use_nta = true;
@@ -96,6 +97,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut inspect_only = false;
     let mut console_telemetry = false;
     let mut engram_cache_gib: f64 = 4.0;
+    let mut scheduler_policy: Option<String> = None;
+    let mut spec_fixed_width: Option<usize> = None;
+    let mut adaptive_alpha: Option<f64> = None;
     let mut publisher_keys: Vec<PathBuf> = Vec::new();
 
     let mut i = 1;
@@ -109,9 +113,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--lanes-per-node" => { i += 1; lanes_per_node = args[i].parse()?; }
             "--hot-slots" => { i += 1; hot_slots = args[i].parse()?; }
             "--prestash-k" => { i += 1; prestash_k = args[i].parse()?; }
+            "--dyn-swaps" => { i += 1; dyn_swaps = args[i].parse()?; }
             "--seed-profile" => { i += 1; seed_profile = Some(PathBuf::from(&args[i])); }
             "--dump-profile" => { i += 1; dump_profile = Some(PathBuf::from(&args[i])); }
             "--engram-cache-gib" => { i += 1; engram_cache_gib = args[i].parse()?; }
+            "--scheduler-policy" => { i += 1; scheduler_policy = Some(args[i].clone()); }
+            "--spec-fixed-width" => { i += 1; spec_fixed_width = Some(args[i].parse()?); }
+            "--adaptive-alpha" => { i += 1; adaptive_alpha = Some(args[i].parse()?); }
             "--publisher-keys" => { i += 1; publisher_keys.push(PathBuf::from(&args[i])); }
             "--no-nta" => { use_nta = false; }
             "--verify-weights" => { verify_weights = true; }
@@ -190,6 +198,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     dump_profile_path: dump_p,
                                     stage_slab_addr: stg_addr_slot.load(Ordering::Acquire),
                                     stage_slab_nbytes: stg_len_slot.load(Ordering::Acquire),
+                                    dyn_swaps_per_step: dyn_swaps,
                                 };
                                 let mb = unsafe { &*(addr as *const XFlareMailbox) };
                                 engine.serve_mailbox_loop_with_config(mb, &stop_flag, cfg);
@@ -300,6 +309,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(key) = api_key {
         config["api_key"] = key.into();
     }
+    if let Some(pol) = scheduler_policy {
+        config["scheduler_policy"] = pol.into();
+    }
+    if let Some(w) = spec_fixed_width {
+        config["speculative_fixed_width"] = w.into();
+    }
+    if let Some(a) = adaptive_alpha {
+        config["mtp_adaptive_verification_alpha"] = a.into();
+    }
 
     let bootstrap = Bootstrap::load(&config.to_string(), &manifest)?;
     let max_ctx = bootstrap.model.limits.max_sequence_tokens;
@@ -348,9 +366,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut prev_gen: u64 = 0;
             let mut prev_ver_rounds: u64 = 0;
             let mut prev_prefill: u64 = 0;
+            let mut prev_gpu_ns: u64 = 0;
             let mut prev_t = Instant::now();
             while !t_stop.load(Ordering::Relaxed) {
-                for _ in 0..25 {
+                for _ in 0..10 {
                     if t_stop.load(Ordering::Relaxed) {
                         return;
                     }
@@ -363,6 +382,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let gen_tok = m.get("generated_tokens").and_then(|v| v.as_u64()).unwrap_or(prev_gen);
                     let ver_rounds = m.get("verification_rounds").and_then(|v| v.as_u64()).unwrap_or(prev_ver_rounds);
                     let prefill = m.get("prefill_tokens").and_then(|v| v.as_u64()).unwrap_or(prev_prefill);
+                    let gpu_ns = m.get("replay_gpu_ns").and_then(|v| v.as_u64()).unwrap_or(prev_gpu_ns);
                     let active = m.get("active").and_then(|v| v.as_u64()).unwrap_or(0);
                     let pending = m.get("pending").and_then(|v| v.as_u64()).unwrap_or(0);
                     let cached_pages = m.get("cached_pages").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -370,18 +390,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let d_gen = gen_tok.saturating_sub(prev_gen);
                     let d_ver = ver_rounds.saturating_sub(prev_ver_rounds);
                     let d_pre = prefill.saturating_sub(prev_prefill);
+                    let d_gpu_s = (gpu_ns.saturating_sub(prev_gpu_ns) as f64) * 1e-9;
                     prev_gen = gen_tok;
                     prev_ver_rounds = ver_rounds;
                     prev_prefill = prefill;
+                    prev_gpu_ns = gpu_ns;
                     if d_pre > 0 {
-                        let ptps = (d_pre as f64) / dt;
+                        let eff_pre_dt = if active > 0 && d_gen == 0 { dt } else { d_gpu_s.clamp(0.05, dt) };
+                        let ptps = (d_pre as f64) / eff_pre_dt;
                         eprintln!(
                             "[{}] Prefill batch, #new-seq: {}, #new-token: {}, #cached-token: {}, #running-req: {}, input throughput (token/s): {:.1}",
                             local_timestamp(), active.max(1), d_pre, cached_pages * page_tok, active, ptps
                         );
                     }
                     if d_gen > 0 {
-                        let tps = (d_gen as f64) / dt;
+                        let eff_dt = if active > 0 { dt } else { d_gpu_s.clamp(0.02, dt) };
+                        let tps = (d_gen as f64) / eff_dt;
                         let acc = if d_ver > 0 { (d_gen as f64) / (d_ver as f64) } else { 1.0 };
                         eprintln!(
                             "[{}] Decode batch, #running-req: {}, #full token: {}, accept len: {:.2}, #queue-req: {}, gen throughput (token/s): {:.1}",
