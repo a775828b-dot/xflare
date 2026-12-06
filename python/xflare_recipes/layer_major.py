@@ -21,6 +21,8 @@ from typing import Any
 
 import torch
 
+from b12x.norm import mhc as b12x_mhc
+from b12x.preparation.types import require_prepared
 from hyperflare_recipes.components.collectives import readiness_barrier
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
@@ -40,6 +42,48 @@ from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.tuning import register_finalizer
 
 SUB_CHUNK_TOKENS = 4096
+
+
+def _run_mhc_into(
+    prepared_mhc: Any,
+    inputs: tuple[torch.Tensor, ...],
+    *,
+    pre_mix: torch.Tensor | None,
+    pre_out: torch.Tensor | None,
+    out_res: torch.Tensor,
+    out_post: torch.Tensor,
+    out_comb: torch.Tensor,
+    out_norm: torch.Tensor,
+) -> None:
+    """Zero-copy invocation of `PreparedMHC` writing directly into disjoint slice buffers."""
+    if prepared_mhc.composed is not None or prepared_mhc.row_calls is not None:
+        r, p, c, n = prepared_mhc(*inputs, pre_mix=pre_mix, pre_out=pre_out)
+        out_res.copy_(r)
+        out_post.copy_(p)
+        out_comb.copy_(c)
+        out_norm.copy_(n)
+        return
+    residual = inputs[0 if prepared_mhc.operation == "pre" else 1]
+    tokens = residual.shape[0]
+    state = require_prepared(prepared_mhc.plan, "norm.mhc")
+    partials = torch.empty((tokens, *state.partial_shape), dtype=torch.float32, device=residual.device)
+    buffers = [partials, out_norm, out_post, out_comb, out_res]
+    if pre_out is not None:
+        buffers.append(pre_out)
+    b12x_mhc.bound_op(
+        [*inputs, prepared_mhc.weights.fn, prepared_mhc.weights.scale, prepared_mhc.weights.base],
+        buffers,
+        prepared_mhc.weights.norm,
+        pre_mix,
+        None,
+        prepared_mhc.operation,
+        prepared_mhc.plan.handle,
+        None,
+        prepared_mhc.options["rms_eps"],
+        prepared_mhc.options["hc_eps"],
+        prepared_mhc.options["sinkhorn_iters"],
+        prepared_mhc.options["norm_eps"],
+    )
 
 
 class LayerMajorPreparedDecoder:
@@ -145,8 +189,14 @@ class LayerMajorPreparedDecoder:
         shared_in = declaration_tensor(examples, f"lm.shared_in.{max_cap}", (max_cap * 6144,), torch.bfloat16, device)
         engram_full = shared_in.view(max_cap, 6144)
         moe_norm_full = shared_in[: max_cap * 5120].view(max_cap, 5120)
-        # `PreparedHybridRoutedExperts` always slices `output[:moe_chunk_tokens]` with `moe_chunk_tokens <= 16384`!
-        moe_out_full = declaration_tensor(examples, "lm.moe_out.16k", (16384, 5120), torch.bfloat16, device)
+        # Round 4: `PreparedHybridRoutedExperts` only benchmarks `ex_src = source[:<=16384]` (elements [0..83.9M)),
+        # so alias `moe_out_full` onto the 100% disjoint slice [83.9M..167.8M) inside `shared_in` -> saves 160 MiB
+        # during `session.tune()` (unlocks S=61 with ~1.98M VRAM KV cleanly!).
+        moe_chunk_elems = 16384 * 5120
+        if shared_in.numel() >= 2 * moe_chunk_elems:
+            moe_out_full = shared_in[moe_chunk_elems : 2 * moe_chunk_elems].view(16384, 5120)
+        else:
+            moe_out_full = declaration_tensor(examples, "lm.moe_out.16k", (16384, 5120), torch.bfloat16, device)
         if examples is not None:
             disp = examples.setdefault("_lm_disposable_storages", [])
             for _buf in (shared_in, moe_out_full):
@@ -224,6 +274,7 @@ class LayerMajorPreparedDecoder:
                 layer = weights.layers[index]
                 hyb_experts = layer.experts.experts
                 hyb_experts.runtime.suppress_stage = True
+                hyb_experts.runtime.skip_prepare = True
                 try:
                     sub_layer = PreparedLayer(
                         index,
@@ -251,6 +302,7 @@ class LayerMajorPreparedDecoder:
                     )
                 finally:
                     hyb_experts.runtime.suppress_stage = False
+                    hyb_experts.runtime.skip_prepare = False
                 sub_layers.append(sub_layer)
             sub_boundary = PreparedDecoderBoundary(
                 self.decoder_start,
@@ -446,33 +498,17 @@ class LayerMajorPreparedDecoder:
             if self.vision is not None
             else metadata.token_ids
         )
-        embedding = self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
-        if self.vision is not None:
-            self.vision.inject(metadata, embedding)
 
         T = self.total_tokens
         B = self.sub_chunk
         M = self.num_sub_chunks
-        device = embedding.device
+        device = tokens.device
 
-        res_all = embedding[:, None, :].expand(-1, 4, -1).contiguous()
-        # Reuse `embedding` [T, 5120] directly as `norm_all`, share `moe_shared_scratch` with Engram
-        # (`Step A` vs `Step C` never overlap), and allocate `routed_all`/`moe_stage_tmp` strictly
-        # inside `Step C/D` so `Step B` (`sub_layer.attention`) never overlaps with `800 MiB` of MoE buffers!
-        norm_all = embedding
-        del embedding
-        ids_all = torch.empty((T, 6), dtype=torch.int32, device=device)
-        weights_all = torch.empty((T, 6), dtype=torch.float32, device=device)
-        ffn_post_all = torch.empty((T, 4), dtype=torch.float32, device=device)
-        ffn_comb_all = torch.empty((T, 4, 4), dtype=torch.float32, device=device)
-        pre_mix_all = torch.zeros((T, 4), dtype=torch.float32, device=device)
-        pre_mix_all[:, 0].fill_(1.0)
-        next_mix_all = torch.empty((T, 4), dtype=torch.float32, device=device)
-
-        sub_norm_buf = torch.empty((B, 5120), dtype=torch.bfloat16, device=device)
-        sub_routed_buf = torch.empty((B, 5120), dtype=torch.bfloat16, device=device)
-        sub_engram_buf = torch.empty((B, 6144), dtype=torch.bfloat16, device=device)
-
+        prequant_stage_ok = all(
+            bool(getattr(fe, "use_prequant_stage", False))
+            and bool(getattr(getattr(fe, "hot", None), "prequantized_input", False))
+            for fe in self.full_experts
+        )
         max_moe_ws = 0
         moe_chunk_t = min(T, 16384)
         for fe in self.full_experts:
@@ -485,18 +521,49 @@ class LayerMajorPreparedDecoder:
                     int(getattr(smp[0], "workspace_nbytes", 0)),
                     int(getattr(smp[1], "workspace_nbytes", 0)),
                 )
-        engram_bytes = T * 6144 * 2 if self.full_engram_lookups else 0
-        shared_scratch_bytes = max(max_moe_ws, engram_bytes)
-        moe_shared_scratch = (
-            torch.empty(shared_scratch_bytes, dtype=torch.uint8, device=device)
-            if shared_scratch_bytes > 0
-            else None
-        )
-        engram_shared_buf = (
-            moe_shared_scratch[:engram_bytes].view(torch.bfloat16).view(T, 6144)
-            if (engram_bytes > 0 and moe_shared_scratch is not None)
-            else None
-        )
+        n_moe_chunks = T // moe_chunk_t
+
+        # Round 5 Zero-Churn `embedding -> routed_flat` Aliasing (-640 MiB graph_pool!):
+        # Write `embedding` directly into `routed_flat` ([T, 5120] BF16), broadcast into `res_all`,
+        # and then reuse `routed_flat` as `routed_chunks[0..n_moe_chunks-1]` across Layers 0..19
+        # (100% disjoint lifetimes -> zero separate 640 MiB embedding buffer and zero allocator hole!).
+        routed_flat = torch.empty((T, 5120), dtype=torch.bfloat16, device=device)
+        self.embedding.output = routed_flat
+        try:
+            embedding = self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
+        finally:
+            self.embedding.output = None
+        if self.vision is not None:
+            self.vision.inject(metadata, embedding)
+
+        res_all = embedding[:, None, :].expand(-1, 4, -1).contiguous()
+        if prequant_stage_ok:
+            norm_all = None
+            routed_chunks = [
+                routed_flat[p * moe_chunk_t : (p + 1) * moe_chunk_t]
+                for p in range(n_moe_chunks)
+            ]
+        else:
+            norm_all = embedding
+            routed_chunks = [
+                torch.empty((moe_chunk_t, 5120), dtype=torch.bfloat16, device=device)
+                for _ in range(n_moe_chunks)
+            ]
+        del embedding
+
+        ids_all = torch.empty((T, 6), dtype=torch.int32, device=device)
+        weights_all = torch.empty((T, 6), dtype=torch.float32, device=device)
+        ffn_post_all = torch.empty((T, 4), dtype=torch.float32, device=device)
+        ffn_comb_all = torch.empty((T, 4, 4), dtype=torch.float32, device=device)
+        pre_mix_all = torch.zeros((T, 4), dtype=torch.float32, device=device)
+        pre_mix_all[:, 0].fill_(1.0)
+        next_mix_all = torch.empty((T, 4), dtype=torch.float32, device=device)
+        if prequant_stage_ok:
+            a_fp8_all = torch.empty((T, 5120), dtype=torch.float8_e4m3fn, device=device)
+            a_sc_all = torch.empty((T, 160), dtype=torch.uint8, device=device)
+            ffn_norm_tmp = torch.empty((B, 5120), dtype=torch.bfloat16, device=device)
+        else:
+            a_fp8_all = a_sc_all = ffn_norm_tmp = None
 
         sub_metas = [self._slice_metadata(metadata, m) for m in range(M)]
         sub_indices = [self.sub_window_metadata(sm) for sm in sub_metas]
@@ -509,118 +576,203 @@ class LayerMajorPreparedDecoder:
             [sm.token_ids >= 129280 for sm in sub_metas] if has_image_mask else [None] * M
         )
 
+        # Pre-allocate `shared_work_buf` (max(768 MiB engram, 792 MiB moe_ws)) and `moe_stage_tmp`
+        # (160 MiB) ONCE before the 20-layer loop so CUDA Graph `graph_pool` has ZERO block-splitting
+        # fragmentation between `prefill65536` and `terminal_prefill65536`!
+        # Combined with `embedding -> routed_flat` aliasing above, this saves a clean -640 MiB with
+        # +0 MiB cross-graph growth (unlocking S=61 with ~750 MiB export margin & ~2.5M+ VRAM KV!).
+        engram_bytes = (T * 6144 * 2) if self.full_engram_lookups else 0
+        work_bytes = max(engram_bytes, max_moe_ws)
+        shared_work_buf = (
+            torch.empty(work_bytes, dtype=torch.uint8, device=device) if work_bytes > 0 else None
+        )
+        engram_step_view = (
+            shared_work_buf[:engram_bytes].view(torch.bfloat16).view(T, 6144)
+            if engram_bytes > 0 and shared_work_buf is not None
+            else None
+        )
+        moe_shared_scratch = (
+            shared_work_buf[:max_moe_ws]
+            if max_moe_ws > 0 and shared_work_buf is not None
+            else None
+        )
+        moe_stage_tmp = (
+            torch.empty((moe_chunk_t, 5120), dtype=torch.bfloat16, device=device)
+            if max_moe_ws > 0
+            else None
+        )
+
         # ---- Encoder Layers 0..19: Layer-Major Superblock Execution ----
         for index in range(self.decoder_start):
             sub_layer = self.sub_layers[index]
 
-            # Step A: Engram lookup (full T, aliased inside idle `moe_shared_scratch` -> 0 extra GiB!)
+            # Step A: Engram lookup reusing `engram_step_view` inside `shared_work_buf` (zero extra VRAM!)
             if index in self.full_engram_lookups:
                 lookup = self.full_engram_lookups[index]
-                if engram_shared_buf is not None:
-                    lookup.output = engram_shared_buf
+                lookup.output = engram_step_view
                 try:
                     engram_full = lookup(res_all, metadata.live_counts[:1])
                 finally:
                     lookup.output = None
                 for m in range(M):
                     s0, s1 = m * B, (m + 1) * B
-                    sub_engram_buf.copy_(engram_full[s0:s1])
-                    proj_m = sub_layer.engram.projection(sub_engram_buf)
+                    proj_m = sub_layer.engram.projection(engram_full[s0:s1])
                     res_all[s0:s1].copy_(sub_layer.engram.mix(res_all[s0:s1], proj_m, sub_metas[m]))
                     del proj_m
                 del engram_full
 
-            # Step B: 4K sub-chunked Attention + mHC + Router across m = 0..M-1
-            for m in range(M):
-                s0, s1 = m * B, (m + 1) * B
-                sm = sub_metas[m]
-                attn_mix_m = torch.empty((B, 4), dtype=torch.float32, device=device)
-                res_m, post_m, comb_m, norm_attn_m = sub_layer.attention_hc(
-                    res_all[s0:s1], pre_mix=pre_mix_all[s0:s1], pre_out=attn_mix_m
-                )
-                attended_m, _, selections[m] = sub_layer.attention(
-                    norm_attn_m, sm, selections[m], indices=sub_indices[m]
-                )
-                attn_out_m = sub_layer.attention_reduce(attended_m)
-                next_mix_m = torch.empty((B, 4), dtype=torch.float32, device=device)
-                ffn_res_m, ffn_post_m, ffn_comb_m, ffn_norm_m = sub_layer.ffn_hc(
-                    attn_out_m, res_m, post_m, comb_m, pre_mix=attn_mix_m, pre_out=next_mix_m
-                )
-                router_logits_m = sub_layer.router_projection(ffn_norm_m)
-                router_kwargs = (
-                    {"num_valid_tokens": sm.live_counts[:1]}
-                    if getattr(sub_layer, "has_valid_tokens", False)
-                    else {}
-                )
-                route_m = sub_layer.router(router_logits_m, image_mask=sub_image_masks[m], **router_kwargs)
+            if prequant_stage_ok:
+                # Step B (Zero-Copy + Eliminated `norm_all`): Attention + direct-write `ffn_hc` +
+                # L2-hot MXFP8 quant -> `a_fp8_all` + L2-hot `shared` -> `routed_chunks`!
+                for m in range(M):
+                    s0, s1 = m * B, (m + 1) * B
+                    sm = sub_metas[m]
+                    attn_mix_m = torch.empty((B, 4), dtype=torch.float32, device=device)
+                    res_m, post_m, comb_m, norm_attn_m = sub_layer.attention_hc(
+                        res_all[s0:s1], pre_mix=pre_mix_all[s0:s1], pre_out=attn_mix_m
+                    )
+                    attended_m, _, selections[m] = sub_layer.attention(
+                        norm_attn_m, sm, selections[m], indices=sub_indices[m]
+                    )
+                    attn_out_m = sub_layer.attention_reduce(attended_m)
+                    _run_mhc_into(
+                        sub_layer.ffn_hc,
+                        (attn_out_m, res_m, post_m, comb_m),
+                        pre_mix=attn_mix_m,
+                        pre_out=next_mix_all[s0:s1],
+                        out_res=res_all[s0:s1],
+                        out_post=ffn_post_all[s0:s1],
+                        out_comb=ffn_comb_all[s0:s1],
+                        out_norm=ffn_norm_tmp,
+                    )
+                    router_logits_m = sub_layer.router_projection(ffn_norm_tmp)
+                    router_kwargs = (
+                        {"num_valid_tokens": sm.live_counts[:1]}
+                        if getattr(sub_layer, "has_valid_tokens", False)
+                        else {}
+                    )
+                    route_m = sub_layer.router(router_logits_m, image_mask=sub_image_masks[m], **router_kwargs)
+                    ids_all[s0:s1].copy_(route_m.ids)
+                    weights_all[s0:s1].copy_(route_m.weights)
+                    # Quantize while `ffn_norm_tmp` is hot in L2 cache!
+                    torch.ops.xflare.hybrid_quantize_bf16_to_mxfp8(
+                        ffn_norm_tmp, a_fp8_all[s0:s1], a_sc_all[s0:s1]
+                    )
+                    # Compute shared expert while `ffn_norm_tmp` is hot in L2 cache & seed `routed_chunks`!
+                    shared_m = sub_layer.shared(ffn_norm_tmp)
+                    c_idx = s0 // moe_chunk_t
+                    c_off = s0 - c_idx * moe_chunk_t
+                    if c_off + B <= moe_chunk_t:
+                        routed_chunks[c_idx][c_off : c_off + B].copy_(shared_m)
+                    else:
+                        rem = moe_chunk_t - c_off
+                        routed_chunks[c_idx][c_off:].copy_(shared_m[:rem])
+                        routed_chunks[c_idx + 1][: B - rem].copy_(shared_m[rem:])
+                    del attn_mix_m, res_m, post_m, comb_m, norm_attn_m, attended_m, attn_out_m
+                    del router_logits_m, route_m, shared_m
 
-                res_all[s0:s1].copy_(ffn_res_m)
-                norm_all[s0:s1].copy_(ffn_norm_m)
-                ids_all[s0:s1].copy_(route_m.ids)
-                weights_all[s0:s1].copy_(route_m.weights)
-                ffn_post_all[s0:s1].copy_(ffn_post_m)
-                ffn_comb_all[s0:s1].copy_(ffn_comb_m)
-                next_mix_all[s0:s1].copy_(next_mix_m)
-                del attn_mix_m, res_m, post_m, comb_m, norm_attn_m, attended_m, attn_out_m
-                del next_mix_m, ffn_res_m, ffn_post_m, ffn_comb_m, ffn_norm_m, router_logits_m, route_m
-
-            # Step C: LAYER-MAJOR Routed MoE ONCE across ALL T tokens (24K..64K)!
-            # Allocate `routed_chunks` as `split x (moe_chunk_t, 5120)` (<=160 MiB each!) so they
-            # pack directly into Step B's freed `graph_pool` blocks with ZERO fragmentation overhead!
-            n_moe_chunks = T // moe_chunk_t
-            routed_chunks = [
-                torch.empty((moe_chunk_t, 5120), dtype=torch.bfloat16, device=device)
-                for _ in range(n_moe_chunks)
-            ]
-            moe_stage_tmp = (
-                torch.empty((moe_chunk_t, 5120), dtype=torch.bfloat16, device=device)
-                if max_moe_ws > 0
-                else None
-            )
-            self.full_experts[index](
-                norm_all,
-                ids_all,
-                weights_all,
-                out_chunks=routed_chunks,
-                shared_scratch_buf=moe_shared_scratch,
-                stage_tmp_buf=moe_stage_tmp,
-            )
-            del moe_stage_tmp
-
-            # Step D: 4K sub-chunked Shared Expert + mHC Post across m = 0..M-1
-            for m in range(M):
-                s0, s1 = m * B, (m + 1) * B
-                sub_norm_buf.copy_(norm_all[s0:s1])
-                c_idx = s0 // moe_chunk_t
-                c_off = s0 - c_idx * moe_chunk_t
-                if c_off + B <= moe_chunk_t:
-                    sub_routed_buf.copy_(routed_chunks[c_idx][c_off : c_off + B])
-                else:
-                    rem = moe_chunk_t - c_off
-                    sub_routed_buf[:rem].copy_(routed_chunks[c_idx][c_off:])
-                    sub_routed_buf[rem:].copy_(routed_chunks[c_idx + 1][: B - rem])
-                if getattr(sub_layer.shared, "supports_residual", False):
-                    mlp_out_m = sub_layer.mlp_reduce(sub_layer.shared(sub_norm_buf, residual=sub_routed_buf))
-                else:
-                    shared_m = sub_layer.shared(sub_norm_buf)
-                    mlp_out_m = sub_layer.mlp_reduce(sub_routed_buf + shared_m)
-                    del shared_m
-                post_res_m = sub_layer.post(
-                    mlp_out_m, res_all[s0:s1], ffn_post_all[s0:s1], ffn_comb_all[s0:s1]
+                # Step C: LAYER-MAJOR Routed MoE directly on pre-quantized `a_fp8_all`, accumulating onto `shared`!
+                self.full_experts[index](
+                    a_fp8_all,
+                    ids_all,
+                    weights_all,
+                    prequant_a_values=a_fp8_all,
+                    prequant_a_scales=a_sc_all,
+                    out_chunks=routed_chunks,
+                    accumulate_into_chunks=True,
+                    shared_scratch_buf=moe_shared_scratch,
+                    stage_tmp_buf=moe_stage_tmp,
                 )
-                res_all[s0:s1].copy_(post_res_m)
-                del mlp_out_m, post_res_m
 
-            del routed_chunks
+                # Step D: Pure zero-copy IN-PLACE mHC Post (`bit_diffs=0` verified -> 0 D2D memcpy!)
+                for m in range(M):
+                    s0, s1 = m * B, (m + 1) * B
+                    c_idx = s0 // moe_chunk_t
+                    c_off = s0 - c_idx * moe_chunk_t
+                    if c_off + B <= moe_chunk_t:
+                        mlp_in_m = routed_chunks[c_idx][c_off : c_off + B]
+                    else:
+                        rem = moe_chunk_t - c_off
+                        mlp_in_m = torch.cat(
+                            (routed_chunks[c_idx][c_off:], routed_chunks[c_idx + 1][: B - rem]), dim=0
+                        )
+                    mlp_out_m = sub_layer.mlp_reduce(mlp_in_m)
+                    sub_layer.post(
+                        mlp_out_m, res_all[s0:s1], ffn_post_all[s0:s1], ffn_comb_all[s0:s1], out=res_all[s0:s1]
+                    )
+                    del mlp_out_m
+            else:
+                # Fallback path when `use_prequant_stage` is False (zero-copy Step B/D still active!)
+                for m in range(M):
+                    s0, s1 = m * B, (m + 1) * B
+                    sm = sub_metas[m]
+                    attn_mix_m = torch.empty((B, 4), dtype=torch.float32, device=device)
+                    res_m, post_m, comb_m, norm_attn_m = sub_layer.attention_hc(
+                        res_all[s0:s1], pre_mix=pre_mix_all[s0:s1], pre_out=attn_mix_m
+                    )
+                    attended_m, _, selections[m] = sub_layer.attention(
+                        norm_attn_m, sm, selections[m], indices=sub_indices[m]
+                    )
+                    attn_out_m = sub_layer.attention_reduce(attended_m)
+                    _run_mhc_into(
+                        sub_layer.ffn_hc,
+                        (attn_out_m, res_m, post_m, comb_m),
+                        pre_mix=attn_mix_m,
+                        pre_out=next_mix_all[s0:s1],
+                        out_res=res_all[s0:s1],
+                        out_post=ffn_post_all[s0:s1],
+                        out_comb=ffn_comb_all[s0:s1],
+                        out_norm=norm_all[s0:s1],
+                    )
+                    router_logits_m = sub_layer.router_projection(norm_all[s0:s1])
+                    router_kwargs = (
+                        {"num_valid_tokens": sm.live_counts[:1]}
+                        if getattr(sub_layer, "has_valid_tokens", False)
+                        else {}
+                    )
+                    route_m = sub_layer.router(router_logits_m, image_mask=sub_image_masks[m], **router_kwargs)
+                    ids_all[s0:s1].copy_(route_m.ids)
+                    weights_all[s0:s1].copy_(route_m.weights)
+                    del attn_mix_m, res_m, post_m, comb_m, norm_attn_m, attended_m, attn_out_m
+                    del router_logits_m, route_m
+
+                self.full_experts[index](
+                    norm_all,
+                    ids_all,
+                    weights_all,
+                    out_chunks=routed_chunks,
+                    shared_scratch_buf=moe_shared_scratch,
+                    stage_tmp_buf=moe_stage_tmp,
+                )
+
+                for m in range(M):
+                    s0, s1 = m * B, (m + 1) * B
+                    c_idx = s0 // moe_chunk_t
+                    c_off = s0 - c_idx * moe_chunk_t
+                    if c_off + B <= moe_chunk_t:
+                        routed_m = routed_chunks[c_idx][c_off : c_off + B]
+                    else:
+                        rem = moe_chunk_t - c_off
+                        routed_m = torch.cat(
+                            (routed_chunks[c_idx][c_off:], routed_chunks[c_idx + 1][: B - rem]), dim=0
+                        )
+                    if getattr(sub_layer.shared, "supports_residual", False):
+                        mlp_out_m = sub_layer.mlp_reduce(sub_layer.shared(norm_all[s0:s1], residual=routed_m))
+                    else:
+                        shared_m = sub_layer.shared(norm_all[s0:s1])
+                        mlp_out_m = sub_layer.mlp_reduce(routed_m + shared_m)
+                        del shared_m
+                    sub_layer.post(
+                        mlp_out_m, res_all[s0:s1], ffn_post_all[s0:s1], ffn_comb_all[s0:s1], out=res_all[s0:s1]
+                    )
+                    del mlp_out_m
+
             pre_mix_all, next_mix_all = next_mix_all, pre_mix_all
 
-        if not torch.cuda.is_current_stream_capturing():
-            # During eager warmup (`Warm serving graphs`), immediately release backing storage of
-            # `moe_shared_scratch` (`794 MiB`) even if `b12x` Engram cached `dict['out']`!
-            if moe_shared_scratch is not None and moe_shared_scratch.untyped_storage().nbytes() > 0:
-                moe_shared_scratch.untyped_storage().resize_(0)
+        del shared_work_buf, engram_step_view, moe_shared_scratch, moe_stage_tmp
+        del routed_chunks, routed_flat
+        del a_fp8_all, a_sc_all, ffn_norm_tmp
         del norm_all, ids_all, weights_all, ffn_post_all, ffn_comb_all, next_mix_all
-        del sub_norm_buf, sub_routed_buf, sub_engram_buf, engram_shared_buf, moe_shared_scratch
         del selections
 
         # ---- Boundary Layer (L20): Global KV + Index Keys for ALL T tokens ----

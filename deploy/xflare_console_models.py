@@ -1,9 +1,9 @@
-"""Private WebUI console wiring for XFlare (zero modifications to /data/fast/workspaces/xtier).
+"""Private WebUI console wiring for XFlare v2.4 Ultimate (zero modifications to /data/fast/workspaces/xtier).
 
-Registers the XFlare v2.2 pure-Rust SM120 hybrid MoE launch cards (Official + Uncensored) directly inside
-the existing RTX PRO 5000 launchpad console (`xtier_launcher.py`), sharing `xtier-dev.scope`, `:39504`,
-served model name `DeepSeek-V4.1-Flash-1017`, `:8000` Usage Proxy switching, mutual exclusion with
-all production profiles and XTier cards, and power-save auto-stop/resume.
+Registers ONLY the single ultimate Uncensored pure-Rust SM120 hybrid MoE launch card (`XFLARE-DS41-U`)
+inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`). The official checkpoint stays on XTier.
+Shares `xtier-dev.scope`, `:39504`, served model name `DeepSeek-V4.1-Flash-1017`, `:8000` Usage Proxy,
+mutual exclusion with all production profiles and XTier cards, and power-save auto-stop/resume.
 """
 from __future__ import annotations
 
@@ -16,33 +16,15 @@ POOL_ROOT = Path("/data/fast/cold1/xflare-pools")
 SERVED_MODEL = "DeepSeek-V4.1-Flash-1017"
 
 # Official and Uncensored share 100% bit-identical routed experts (verified across 3,200 tensors / 40 layers)
-# and 188.8 GiB dual-Optane Engram tables; only 38 attn.wo_b.weight tensors differ, so both share the single
-# 268.95 GiB 4x9100 PRO XFW1 pool.
+# and 188.8 GiB dual-Optane Engram tables; only 38 attn.wo_b.weight tensors differ, so XFlare Uncensored
+# directly reuses the single 268.95 GiB 4x9100 PRO XFW1 pool with zero extra disk footprint.
 SHARED_POOL = "DeepSeek-V4.1-Flash-1017"
 
-OFFICIAL_CORES = {
-    "v2-core-a-s60-lm64k-auto-p63": (
-        ENV_ROOT / "cores" / "v2-core-a-s60-lm64k-auto-p63",
-        "60",
-        "v2.2 Core-A 旗舰全能（推荐默认）· S=60 · 64K LM + 单次 MXFP8 + FP8 MLA(ΔNLL 0.00038) + 3.16M 显存/8G DDR5 KV + 双傲腾 Engram",
-    ),
-    "v2-core-b-s52-lm128k-auto-p63": (
-        ENV_ROOT / "cores" / "v2-core-b-s52-lm128k-auto-p63",
-        "52",
-        "v2.2 Core-B 超长预填专版 · S=52 · 128K LM（480K 预填 8,278 tok/s / 62.6s，4/4 NIAH）+ 2.65M 显存/8G DDR5 KV",
-    ),
-    "phase36-s56-lm64k-dyn": (
-        ENV_ROOT / "cores" / "phase36-ds41-s56-lm64k-dyn",
-        "56",
-        "Phase 3.6 bf16 MLA 回退版 · S=56 · 64K LM + 3.50M 显存 KV + 动态热槽",
-    ),
-}
-
 UNCENSORED_CORES = {
-    "v2-core-a-uncensored-s60-lm64k-auto-p63": (
-        ENV_ROOT / "cores" / "v2-core-a-uncensored-s60-lm64k-auto-p63",
+    "v24-r5-s60-lm64k": (
+        ENV_ROOT / "cores" / "v24-r5-s60-lm64k",
         "60",
-        "v2.2 Core-A 无限制旗舰（推荐默认）· S=60 · 64K LM + 单次 MXFP8 + FP8 MLA + 3.16M 显存/8G DDR5 KV + 双傲腾 Engram",
+        "v2.4 终极无限制旗舰（唯一锁定版）· S=60 · 64K LM（64K/256K >10K tok/s，480K 9,332 tok/s/51.4s）· 2.75M 显存/8G DDR5 KV · B=4 无损 Context Recall · 双傲腾 Engram",
     ),
 }
 
@@ -90,7 +72,7 @@ def _build_xflare(o: dict, port: int, core_map: dict, pool_name: str = SHARED_PO
         "XFLARE_HOT_SLOTS": hot_slots,
         "XFLARE_LANES_PER_NODE": str(o.get("lanes", "8")),
         "XFLARE_PRESTASH_K": str(o.get("prestash", "6")),
-        "XFLARE_DYN_SWAPS": str(o.get("dynswaps", "6")),
+        "XFLARE_DYN_SWAPS": str(o.get("dynswaps", "8")),
         "XFLARE_HOST_KV_GIB": str(o.get("hostkv", "8")),
         "XFLARE_ENGRAM_CACHE_GIB": str(o.get("engram", "4")),
         "XFLARE_ENGRAM_WORKERS": "0",
@@ -100,19 +82,18 @@ def _build_xflare(o: dict, port: int, core_map: dict, pool_name: str = SHARED_PO
 
 
 def _tags_xflare(o: dict) -> list[str]:
-    tags = ["纯 Rust Helios", "双傲腾 Engram", "890 B/tok KV"]
-    core_key = str(o.get("core", ""))
-    if "lm128k" in core_key:
-        tags.append("128K LM · 480K 8.28K tok/s · 2.65M KV")
-    elif "v2-core-a" in core_key:
-        tags.append("64K LM · c=4 183.9 (峰191.8) · 3.16M KV")
-    else:
-        tags.append("64K LM bf16 · 3.50M KV")
+    tags = [
+        "纯 Rust Helios v2.4",
+        "64K/256K 预填 >10K tok/s",
+        "2.75M 显存 KV",
+        "B=4 Context Recall",
+        "双傲腾 Engram",
+    ]
     hkv = o.get("hostkv", "8")
     if hkv != "0":
-        tags.append(f"+{hkv}G DDR5 KV (~12M)")
-    ds = o.get("dynswaps", "6")
-    tags.append(f"动态热槽 {ds}/步" if ds != "0" else "静态热槽")
+        tags.append(f"+{hkv}G DDR5 KV (~11.8M)")
+    ds = o.get("dynswaps", "8")
+    tags.append(f"动态热槽 v2 {ds}/步" if ds != "0" else "静态热槽")
     pk = o.get("prestash", "6")
     tags.append(f"L3 预取 K={pk}" if pk != "0" else "L3 预取关")
     lanes = int(o.get("lanes", "8"))
@@ -126,16 +107,17 @@ def _common_options(core_map: dict):
     return [
         {
             "key": "core",
-            "label": "编译 Core 模式",
+            "label": "编译 Core 档位",
             "default": default_core,
             "choices": choices,
             "unavailable": _core_unavailable(core_map),
             "hint": (
-                "v2.2 Core-A 旗舰全能（S=60 · 默认推荐）集成了单次预量化 MXFP8（22×→1×）、跨层 99.9% 预读、"
-                "三语料门禁验证的 FP8 MLA（ΔNLL=+0.000381）与 P6.4 4 行展开/权重均衡纯 Rust CPU 核："
-                "5×1024 Decode CI 实测 c=4 均值 183.9 / 峰值 191.8 tok/s（超越 XTier 159.8 +15.1%）、"
-                "GPU 命中率 70.6%（0 中断）、agent_bench 256K 达 8,172 tok/s、显存 3.16M + DDR5 8G 二级 KV 池。"
-                "Core-B 128K 专版将 480K 冷预填提速至 8,278 tok/s（62.6s，4/4 NIAH）。"
+                "v2.4 终极无限制旗舰（S=60 · 64K LM · 512K 上下文 · 4 并发）集成六轮剖析调优全套成果："
+                "Helios 原生单 CUcontext 消除 1.036 ms 黑井上下文切分、452× 提速向量化 Engram 信箱核（0.26 ms）、"
+                "57.54 GB/s Socket-0 无竞争 Layer-Ahead Stage-DMA（99.8% 命中）、Phase B L1 栈累加纯 Rust CPU 核（p50 183 µs）、"
+                "B=4 独立子环无损 Context Recall 与 DynamicHotSwapper v2（48,656 次换槽 0 中断 0 超时）："
+                "实测 64K/256K 冷预填 9,825–10,171 / 9,912–10,128 tok/s，480K 仅 51.4s（9,332 tok/s），256K 续轮缓存 TTFT 0.262s，3/3 NIAH 100% 召回；"
+                "4 并发 Decode 多域 CI 179.2（峰 185.0）/ 同域编码 197.2（峰 207.8）/ Context Recall 244.7–257.9 tok/s；显存 2.75M + 8 GiB DDR5 二级 KV。"
             ),
         },
         {
@@ -143,33 +125,32 @@ def _common_options(core_map: dict):
             "label": "DDR5 二级 KV 池",
             "default": "8",
             "choices": [
-                ["8", "8 GiB · ~9M 宿主 KV + 3.16M 显存 = ~12M 总池（Node-0 安全 · 推荐）"],
-                ["0", "关 · 仅使用显存 2.65M–3.50M KV 池"],
+                ["8", "8 GiB · ~9M 宿主 KV + 2.75M 显存 = ~11.8M 总池（Node-0 安全 · 推荐）"],
+                ["0", "关 · 仅使用显存 2.75M KV 池"],
             ],
-            "hint": "Helios 原生 PrefixCacheOffload 二级 KV 池；8 GiB 为本机 Node-0 48 GiB 物理容量精确标定值（留 4.6 GiB 余量，零 kswapd0 抖动，11 会话 4.65M token 100% 命中、续轮 TTFT 0.457 s）。",
+            "hint": "Helios 原生 PrefixCacheOffload 二级 KV 池；8 GiB 为本机 Node-0 48 GiB 精确标定值（保留 4.6 GiB 余量，零 kswapd0 抖动）。",
         },
         {
             "key": "dynswaps",
-            "label": "异步 DMA 动态热槽",
-            "default": "6",
+            "label": "动态热槽 v2（多槽同层）",
+            "default": "8",
             "choices": [
-                ["6", "6 专家/步 · P6.4 实测最优（70.6% 命中 · 0 中断 · 推荐）"],
-                ["4", "4 专家/步 · 保守均衡"],
-                ["2", "2 专家/步 · 轻量换入"],
+                ["8", "8 专家/步 · 滞回稳态最优（多域/同域双优 · 0 中断 · 推荐）"],
+                ["20", "20 专家/步 · 激进收敛（单域高复用峰值 207.8 tok/s）"],
+                ["6", "6 专家/步 · 极致低抖动"],
                 ["0", "关 · 纯静态热槽"],
             ],
-            "hint": "在 DSpark 步间空闲窗通过独立 PCIe 5.0 DMA 引擎无锁换入高热专家（evict 6 µs / pub 16 µs，0 阻塞），6 专家/步将 GPU 命中率拉升至 70.6%。",
+            "hint": "DynamicHotSwapper v2 复用 Tile-10 全部 28 个备用槽实现同层多专家并发无锁换入（PCIe 5.0 硬件 Copy Engine 0 阻塞），8/步兼顾快速收敛与 0 层间溢流。",
         },
         {
             "key": "prestash",
             "label": "闲窗 L3 预取 (K)",
             "default": "6",
             "choices": [
-                ["6", "K=6 · 快速 EMA 降序预取（c=1 实测 +6.0% · 推荐）"],
-                ["8", "K=8 · 激进 L3 预取"],
+                ["6", "K=6 · 快速 EMA 降序预取（推荐）"],
                 ["0", "关 · 纯按需 DDR5 读"],
             ],
-            "hint": "利用 GPU 注意力闲窗按快速 EMA（alpha=0.65）提前将未命中专家预读入 256 MiB L3，P6.4 正交 A/B 实测 K=6 为 c=1 提速 +6.0%（-2.71 ms/步）。",
+            "hint": "利用 GPU 注意力闲窗按快速 EMA（alpha=0.65）提前将未命中专家预读入 256 MiB L3。",
         },
         {
             "key": "lanes",
@@ -179,7 +160,7 @@ def _common_options(core_map: dict):
                 ["8", "64 物理核（8/NUMA · 零 SMT 竞争 · 实测最优）"],
                 ["12", "96 线程（12/NUMA）"],
             ],
-            "hint": "P6.4 优化版 8-NUMA 每节点 8 物理核（M=1 R=4 展开 + 权重均衡 32 行静态切分），p50 层延迟压至 248 µs。",
+            "hint": "8-NUMA 每节点 8 物理核 + Phase B L1 栈累加纯 Rust AVX-512 VBMI 内核（单测 0/61,440 比特差异，p50 层延迟 183 µs）。",
         },
         {
             "key": "engram",
@@ -194,7 +175,7 @@ def _common_options(core_map: dict):
     ]
 
 
-def _make_card(model_id: str, name: str, code: str, order: int, core_map: dict, extra_title: str = "") -> dict:
+def _make_card(model_id: str, name: str, code: str, order: int, core_map: dict) -> dict:
     return {
         "id": model_id,
         "name": name,
@@ -203,27 +184,28 @@ def _make_card(model_id: str, name: str, code: str, order: int, core_map: dict, 
         "port": 39504,
         "served": SERVED_MODEL,
         "spec": "DSpark",
-        "arch": "40 层 · 384 专家 · 纯 Rust Helios + P6.4 8-NUMA VBMI + 64K/128K LM 单次 MXFP8 硬件 DMA + 双傲腾 Engram + 12M 分级 KV",
+        "arch": "40 层 · 384 专家 · 纯 Rust Helios v2.4 + Phase B L1 VBMI + 64K LM 57.5 GB/s 单上下文 DMA + B=4 无损 Recall + 双傲腾 Engram + 11.8M 分级 KV",
         "hardware": "RTX PRO 5000 · 2×EPYC 9334 NPS4 · :39504",
         "ready_timeout": 180,
         "guard_gib": 20,
         "bench": {
             "kind": "agent",
-            "dec": "183.9",
-            "pre": "8172 / 8278",
+            "dec": "179.2 / 197.2",
+            "pre": "10171 / 10128",
             "title": (
-                "2026-12-05 XFlare v2.2 纯 Rust 引擎同机实测（零运行期 Python，三语料 53K token 实测 ΔNLL=+0.000381 vs bf16，优于官方门禁 13×）："
-                "Core-A v2（S=60 · 64K LM + 单次 MXFP8 + 跨层 99.9% 预读 + P6.4 CPU 核）："
-                "5×1024 Decode CI c=4 均值 183.9 tok/s（峰值 191.8 tok/s，超越 XTier 159.8 +15.1%）、"
-                "c=1 均 96.9 / 峰 106.6 tok/s（agent_bench 代码实测 97–135.7 tok/s）、GPU 热槽命中 70.6%（23,676 次换槽 0 中断）；"
-                "agent_bench 256K 冷预填 8,172 tok/s（Core-B 128K 480K 达 8,278 tok/s / 62.6s），3/3 与 4/4 大海捞针 100% 召回；"
-                "显存 3.16M + 8 GiB DDR5 二级 KV 池（11 会话 4.65M tok 100% 命中，续轮 TTFT 0.43–0.63 s）；双傲腾 P5800X 直挂 Engram。"
-                + extra_title
+                "2026-12-06 XFlare v2.4 终极无限制版同机实测（零运行期 Python，官方模型继续由 XTier 承载；"
+                "三语料 53,235 token 全量精度门禁 NLL=1.20398 / PPL=3.3334，含无限制版 38 层 wo_b 权重在内 ΔNLL=+0.00455 ≤ 0.005 PASS）："
+                "单卡终极 Core `v24-r5-s60-lm64k`（S=60 · 64K LM · 512K 上下文 · 4 并发 · 2.75M 显存 KV + 8 GiB DDR5 二级 KV）："
+                "冷预填 64K 9,825–10,171 tok/s（6.03–6.51s）、256K 9,912–10,128 tok/s（25.29–25.83s）、480K 9,332 tok/s（51.43s），"
+                "256K 多轮前缀缓存命中 99.99%（TTFT 0.262s），3/3 NIAH 100% 召回；"
+                "Decode c=4 四域 5×1024 CI 179.2（峰 185.0）/ 同域编码 197.2（激进档 207.8）/ Context Recall 244.7–257.9 tok/s，"
+                "c=1 均 91.9（峰 97.5，Recall 138.0–157.0 tok/s），GPU 热槽命中 72.6%（48,656 次换槽 0 中断 0 超时）；"
+                "与官方版共享 100% 一致的 268.95 GiB 四盘 XFW1 路由专家池及双傲腾 P5800X Engram 表。"
             ),
         },
         "options": _common_options(core_map),
         "notes": [
-            {"when": {"prestash": "0"}, "warn": True, "text": "关闭 L3 预取后单路 Decode 实测慢约 6%，建议开启 K=6。"},
+            {"when": {"prestash": "0"}, "warn": True, "text": "关闭 L3 预取后单路 Decode 实测偏慢，建议开启 K=6。"},
         ],
         "build": lambda o, port, cm=core_map: _build_xflare(o, port, cm, SHARED_POOL),
         "tags": _tags_xflare,
@@ -231,22 +213,15 @@ def _make_card(model_id: str, name: str, code: str, order: int, core_map: dict, 
 
 
 def configure(models: dict) -> dict:
-    """Inject XFlare launch cards into the XTier WebUI console model registry."""
-    if any(p.is_dir() for p, _, _ in OFFICIAL_CORES.values()):
-        models["xflare_ds41"] = _make_card(
-            "xflare_ds41",
-            "XFlare · DeepSeek V4.1 Flash 1017",
-            "XFLARE-DS41",
-            28,
-            OFFICIAL_CORES,
-        )
+    """Inject ONLY the single ultimate XFlare Uncensored card (`XFLARE-DS41-U`) into WebUI console."""
+    # Ensure official XFlare card is never registered (official checkpoint runs on XTier)
+    models.pop("xflare_ds41", None)
     if any(p.is_dir() for p, _, _ in UNCENSORED_CORES.values()):
         models["xflare_ds41_uncensored"] = _make_card(
             "xflare_ds41_uncensored",
-            "XFlare · DeepSeek V4.1 Flash 1017（无限制版本）",
+            "XFlare v2.4 · DeepSeek V4.1 Flash 1017（无限制终极版）",
             "XFLARE-DS41-U",
             29,
             UNCENSORED_CORES,
-            extra_title=" 无限制版与官方版共享 100% 一致的 268.95 GiB 四盘 XFW1 路由专家池及双傲腾 Engram 表（零额外磁盘占用）。",
         )
-    return dict(sorted(models.items(), key=lambda kv: (kv[1].get("order", 100), kv[0])))
+    return models

@@ -106,6 +106,13 @@ from .hybrid_moe import (
     install_prepared_routed_experts_hook,
 )
 from .layer_major import LayerMajorPreparedDecoder, SUB_CHUNK_TOKENS
+from .ops import install_fast_ngram_copy_hook
+from .recall import (
+    RecallPackedSpeculativeRound,
+    RecallPrefillGeneration,
+    RecallSingleStepRound,
+    RecallState,
+)
 
 
 def load_hot_expert_profile(
@@ -186,12 +193,14 @@ class XFlareDeepSeekWeightLoader(DeepSeekWeightLoader):
         *,
         shard,
         hot_ids_per_layer: list[list[int]],
+        cold_order_per_layer: list[list[int]] | None = None,
         hybrid_runtime: HybridMoeRuntime,
         progress=None,
         dspark: bool = False,
         include_vision: bool = True,
     ) -> None:
         self.hot_ids_per_layer = hot_ids_per_layer
+        self.cold_order_per_layer = cold_order_per_layer
         self.hybrid_runtime = hybrid_runtime
         self.include_vision = include_vision
         self._hot_prefix_set: set[str] = set()
@@ -281,7 +290,12 @@ class XFlareDeepSeekWeightLoader(DeepSeekWeightLoader):
                     scale_compression=None,
                 )
             self.hybrid_runtime.register_stage_experts(stage_weights, stage_weights_1)
-        hot_slot_map = self.hybrid_runtime.register_layer_map(layer, hot_eids)
+        cold_order = (
+            self.cold_order_per_layer[layer]
+            if (self.cold_order_per_layer is not None and layer < len(self.cold_order_per_layer))
+            else None
+        )
+        hot_slot_map = self.hybrid_runtime.register_layer_map(layer, hot_eids, cold_rank_order=cold_order)
         experts = HybridLayerExperts(
             layer=layer,
             hot_weights=hot_weights,
@@ -341,6 +355,7 @@ def load_tp1_model_weights(
     *,
     shard: TensorParallelShard,
     hot_ids_per_layer: list[list[int]],
+    cold_order_per_layer: list[list[int]] | None = None,
     hybrid_runtime: HybridMoeRuntime,
     progress=None,
     dspark: bool = False,
@@ -356,6 +371,7 @@ def load_tp1_model_weights(
         device,
         shard=shard,
         hot_ids_per_layer=hot_ids_per_layer,
+        cold_order_per_layer=cold_order_per_layer,
         hybrid_runtime=hybrid_runtime,
         progress=progress,
         dspark=dspark,
@@ -419,6 +435,8 @@ class XFlareTP1Config(BasePreparationConfig):
     stage_dma: bool = True
     layer_major_prefill: bool = False
     dynamic_hot_swap: bool = False
+    cpushare_prefill: bool = False
+    context_recall: bool = False
     include_vision: bool = False
 
     @property
@@ -489,14 +507,19 @@ class XFlareTP1Config(BasePreparationConfig):
 
     @property
     def prefill_capacities(self) -> tuple[int, ...]:
-        if self.layer_major_prefill and self.prefill_chunk_size > 65536:
-            # Keep 64K graph ladder compact + add 96K & 128K superblocks (only +4 graphs -> ~800 MiB saved!)
-            base = prefill_capacities(65536)
-            extra = tuple(c for c in (98304, 131072) if c <= self.prefill_chunk_size)
-            if self.prefill_chunk_size not in extra:
-                extra = (*extra, self.prefill_chunk_size)
-            return (*base, *extra)
-        return prefill_capacities(self.prefill_chunk_size)
+        if self.layer_major_prefill and self.prefill_chunk_size >= 65536:
+            # Round 3 compact power-of-2 graph ladder (drops redundant 49152 -> frees ~100 MiB capture pool
+            # so S=61/S=62 exports cleanly while maintaining 100% seamless Helios prefill chunk coverage!).
+            ladder = (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 98304, 131072)
+            caps = [c for c in ladder if c <= self.prefill_chunk_size]
+            if self.prefill_chunk_size not in caps:
+                caps.append(self.prefill_chunk_size)
+            return tuple(caps)
+        caps = prefill_capacities(self.prefill_chunk_size)
+        if self.layer_major_prefill:
+            # LayerMajorPreparedDecoder requires T % SUB_CHUNK_TOKENS == 0 for T > SUB_CHUNK_TOKENS
+            caps = tuple(c for c in caps if c <= SUB_CHUNK_TOKENS or c % SUB_CHUNK_TOKENS == 0)
+        return caps
 
     @property
     def batch_capacities(self) -> tuple[int, ...]:
@@ -558,6 +581,7 @@ class XFlareTP1Config(BasePreparationConfig):
 def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_storage=None) -> PreparedModel:
     """Prepare a single-GPU SM120 TP1 DeepSeek-V4.1-Flash Core using standard b12x + HybridMoE."""
     install_prepared_routed_experts_hook()
+    install_fast_ngram_copy_hook()
     if core_storage is None:
         raise ValueError("XFlare TP1 preparation requires core_storage")
     if len(config.devices) != 1:
@@ -589,14 +613,27 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         stage_prefill=config.stage_prefill,
         stage_dma=config.stage_dma,
         dynamic_hot_swap=config.dynamic_hot_swap,
+        cpushare_prefill=config.cpushare_prefill,
     )
     hybrid_rt = HybridMoeRuntime(hybrid_cfg, device=device, core_storage=core_storage)
+    recall_state = (
+        RecallState(device)
+        if (config.context_recall and config.dspark and config.host_mode == "mailbox")
+        else None
+    )
     hot_ids = load_hot_expert_profile(
         config.hot_profile_path,
         num_layers=40,
         num_experts=384,
         hot_slots=config.hot_slots,
         weighted_knapsack=config.weighted_knapsack,
+    )
+    cold_order = load_hot_expert_profile(
+        config.hot_profile_path,
+        num_layers=40,
+        num_experts=384,
+        hot_slots=384,
+        weighted_knapsack=False,
     )
 
     with core_storage.transient():
@@ -605,6 +642,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             device,
             shard=shard,
             hot_ids_per_layer=hot_ids,
+            cold_order_per_layer=cold_order,
             hybrid_runtime=hybrid_rt,
             progress=progress,
             dspark=config.dspark,
@@ -683,11 +721,15 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             "host_mode": config.host_mode,
             "stage_prefill": config.stage_prefill,
             "stage_dma": config.stage_dma,
+            "stage_tile_experts": 32,
             "layer_major_prefill": config.layer_major_prefill,
+            "xflare_r4_opt": 5,
             "dynamic_hot_swap": config.dynamic_hot_swap,
+            "cpushare_prefill": config.cpushare_prefill,
+            "context_recall": config.context_recall,
             "xflare_dispatch_abi": (
-                6
-                if (config.stage_prefill and config.stage_dma)
+                7
+                if (config.stage_prefill and config.stage_dma) or config.cpushare_prefill or config.context_recall
                 else (5 if (config.dynamic_hot_swap and config.stage_prefill) else (4 if config.dynamic_hot_swap else 3))
             ),
             "draft_head_quantization": config.draft_head_quantization,
@@ -890,6 +932,10 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                         rows = 1 if mode == "prefill" else capacity
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
                         metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
+                        # Round 4: Keep Engram lookahead enabled on ALL prefill graphs (Round 3 CUPTI proved
+                        # disabling lookahead saves 502 ms _copy_requests but incurs +4,258 ms synchronous
+                        # Optane Engram stalls between 64K chunks -> 8.5x net win keeping lookahead on!).
+                        use_lookahead = graph_kind == "prefill" and lookahead_inputs is not None
                         if (
                             mode == "prefill"
                             and config.layer_major_prefill
@@ -909,7 +955,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                                 mla_compute_mode=config.mla_compute_mode,
                                 examples=examples,
                                 encoder_only=encoder_only,
-                                lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
+                                lookahead_inputs=lookahead_inputs if use_lookahead else None,
                                 vision=vision_state,
                                 sub_chunk=SUB_CHUNK_TOKENS,
                                 max_capacity=max(config.prefill_capacities),
@@ -935,7 +981,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                                 name=name,
                                 workspace=arena,
                                 encoder_only=encoder_only,
-                                lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
+                                lookahead_inputs=lookahead_inputs if use_lookahead else None,
                             )
                         batch = PreparedBatch(
                             inputs,
@@ -965,19 +1011,32 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                             context_factory=PreparedContext if graph_kind == "scored_prefill" else _CONTEXT,
                             sample=sample,
                         )
+                        if recall_state is not None and graph_kind in ("prefill", "terminal_prefill"):
+                            forward = RecallPrefillGeneration(forward, recall_state)
                         fields = (
                             (*forward_inputs, "vision_token_indices", "vision_feature_slot")
                             if mode == "prefill" and vision_state is not None
                             else forward_inputs
                         )
-                        if graph_kind == "prefill" and lookahead_inputs is not None:
+                        if use_lookahead:
                             fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
                         add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
+
+        def add_spec(name, forward, kind, rows, tokens, fields, **kw):
+            if recall_state is not None and kind == "speculative":
+                from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
+                from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+
+                if isinstance(forward, PreparedPackedSpeculativeRound):
+                    forward = RecallPackedSpeculativeRound(forward, recall_state)
+                elif isinstance(forward, PreparedParallelDraftRound) and forward.width == 1:
+                    forward = RecallSingleStepRound(forward, recall_state)
+            add(name, forward, kind, rows, tokens, fields, **kw)
 
         confidence = _prepare_speculation_catalog(
             config,
             speculation,
-            add=add,
+            add=add_spec,
             buffers=buffers,
             forward_inputs=forward_inputs,
             host_allocate=core_storage.host_allocate,
@@ -1093,6 +1152,8 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
 
     session.freeze()
     pool.clear_for_preparation()
+    if recall_state is not None:
+        recall_state.reset_for_export()
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     release_unused()
@@ -1139,6 +1200,9 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         "mapped_host_bytes": hybrid_cfg.mailbox_bytes,
         "expert_scale_compression": None,
         "mla_compute_mode": config.mla_compute_mode,
+        "context_recall": recall_state is not None,
+        "cpushare_prefill": config.cpushare_prefill,
+        "recall_bytes": 0 if recall_state is None else recall_state.nbytes,
         "dspark": config.dspark,
         "target_logits_dtype": "float32",
         "draft_logits_dtype": "bfloat16" if config.dspark else None,
@@ -1202,7 +1266,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         resources=(
             scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session, coordinator, speculation, confidence,
-            vision_state, vision_inputs, vision_prefill, feature_pool, hybrid_rt,
+            vision_state, vision_inputs, vision_prefill, feature_pool, hybrid_rt, recall_state,
         ),
         close_resources=tuple(c for c in (scoring, hybrid_rt) if c is not None),
     )

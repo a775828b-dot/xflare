@@ -1,0 +1,95 @@
+{
+  "date": "2026-12-06 14:24:19 +0800",
+  "tests": {
+    "webui_html_cards": {
+      "status": 200,
+      "official_xflare_hidden": true,
+      "has_uncensored_v24": true
+    },
+    "launch_xflare_ds41_u_v24": {
+      "switch_s": 42.65,
+      "switch_state": "done",
+      "message": "XTier · XFlare v2.4 · DeepSeek V4.1 Flash 1017（无限制终极版） / 加速包 / DSpark / 纯 Rust Helios v2.4 / 64K/256K 预填 >10K tok/s / 2.75M 显存 KV / B=4 Context Recall / 双傲腾 Engram / +8G DDR5 KV (~11.8M) / 动态热槽 v2 8/步 / L3 预取 K=6 / 64 核 已切换到 8000；外部 Base URL / API Key 不变，模型名 DeepSeek-V4.1-Flash-1017。",
+      "proxy_8000_math": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 217.7,
+        "decode_tok_s": 82.2,
+        "completion_tokens": 26,
+        "snippet": "We need answer only integer. Compute 17*23=391, +89=480. Need only integer.480"
+      },
+      "proxy_8000_echo": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 219.5,
+        "decode_tok_s": 84.3,
+        "completion_tokens": 25,
+        "snippet": "We need answer exactly token and nothing else. Need comply.XFLARE-V24-U-8000-OK"
+      },
+      "xtier_status": {
+        "state": "online",
+        "model": "xflare_ds41_uncensored",
+        "label": "XTier · XFlare v2.4 · DeepSeek V4.1 Flash 1017（无限制终极版） / 加速包 / DSpark / 纯 Rust Helios v2.4 / 64K/256K 预填 >10K tok/s / 2.75M 显存 KV / B=4 Context Recall / 双傲腾 Engram / +8G DDR5 KV (~11.8M) / 动态热槽 v2 8/步 / L3 预取 K=6 / 64 核",
+        "gpu": {
+          "name": "RTX PRO 5000 72GB Blackwell",
+          "count": 1,
+          "mem_used": 70.6,
+          "mem_total": 71.7,
+          "util": 98,
+          "power": 153
+        },
+        "port": 39504,
+        "served": "DeepSeek-V4.1-Flash-1017",
+        "started_at": 1796538261.5062094,
+        "options": {
+          "core": "v24-r5-s60-lm64k",
+          "hostkv": "8",
+          "dynswaps": "8",
+          "prestash": "6",
+          "lanes": "8",
+          "engram": "4"
+        },
+        "elapsed": 41,
+        "version": "xflare-0.2.0",
+        "layers": 0,
+        "progress": 100,
+        "phase": "online",
+        "phase_label": "在线",
+        "running": 1,
+        "tokens": 9096,
+        "accept": 2.67,
+        "tps": 8.0,
+        "spark": [
+          8.0,
+          8.0,
+          8.0
+        ],
+        "last_prefill": 6439,
+        "tail": [
+          "14:24:59 decode 1 请求 · 2.7K token · 接受 2.67 · 8.0 tok/s",
+          "[xflare-stage-dma chunk] tiles=220 bytes=125.48GB dma=2366.9ms (53.01 GB/s) layer_ahead_repack=335.9ms aborts=20 total=440",
+          "[xtier-console] 2026-12-06 14:25:02 warm-up done in 6.7 s",
+          "14:25:02 prefill 1 请求 · 新 6,439 · 命中 9,088 · 6,430 tok/s",
+          "14:25:02 decode 1 请求 · 9.1K token · 接受 2.67 · 8.0 tok/s"
+        ]
+      }
+    },
+    "stop_and_teardown": {
+      "stop_resp": {
+        "ok": true,
+        "message": "已停止 XTier · XFlare v2.4 · DeepSeek V4.1 Flash 1017（无限制终极版） / 加速包 / DSpark / 纯 Rust Helios v2.4 / 64K/256K 预填 >10K tok/s / 2.75M 显存 KV / B=4 Context Recall / 双傲腾 Engram / +8G DDR5 KV (~11.8M) / 动态热槽 v2 8/步 / L3 预取 K=6 / 64 核"
+      },
+      "stop_s": 5.67,
+      "gpu_mem_mib": 2,
+      "static_hugepages_total": 0,
+      "mem_available_gib": 368.87,
+      "scope_state": "inactive",
+      "xtier_git_clean": true
+    }
+  },
+  "status": "PASS"
+}

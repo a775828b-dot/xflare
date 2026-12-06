@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Phase 5 End-to-End WebUI Launchpad (:8090) & Usage Proxy (:8000) Live Verification Gate.
+"""XFlare v2.4 Ultimate End-to-End WebUI Launchpad (:8090) & Usage Proxy (:8000) Live Verification Gate.
 
 Tests:
-  1. WebUI HTML renders both `XFLARE-DS41` (Official) and `XFLARE-DS41-U` (Uncensored) with Phase 3.5 ABI v5 defaults.
-  2. `POST /xtier-switch` launches `xflare_ds41` (`phase35-s50-pre16k-dyn`, `dynswaps=4`) -> `:8000` `/v1/models` + streaming chat + live `/api/xtier-status`.
-  3. Live hot-switch to `xflare_ds41_uncensored` (`phase35-u-s50-pre16k-dyn`, `dynswaps=4`) -> `:8000` `/v1/models` + streaming chat + live `/api/xtier-status`.
-  4. Live hot-switch to `xflare_ds41` (`phase35-s67-dyn`, `dynswaps=4`) -> `:8000` streaming chat + live `/api/xtier-status`.
-  5. `POST /xtier-stop` clean teardown (`GPU <= 10 MiB`, `HugePages_Total == 0`, `MemAvailable >= 350 GiB`, `xtier-dev.scope != active`, `/data/fast/workspaces/xtier` git status clean).
+  1. WebUI HTML renders ONLY `XFLARE-DS41-U` (Uncensored, `v24-r5-s60-lm64k`) and does NOT render official `XFLARE-DS41` (which stays on XTier).
+  2. `POST /xtier-switch` launches `xflare_ds41_uncensored` (`core=v24-r5-s60-lm64k`, `hostkv=8`, `dynswaps=8`, `prestash=6`) -> `:8000` `/v1/models` + streaming math (`17*23+89==480`) + verbatim echo + live `/api/xtier-status`.
+  3. `POST /xtier-stop` clean teardown (`GPU <= 10 MiB`, `HugePages_Total == 0`, `MemAvailable >= 350 GiB`, `xtier-dev.scope != active`, `/data/fast/workspaces/xtier` git status clean).
 """
 from __future__ import annotations
 
@@ -22,7 +20,7 @@ WEBUI = "http://127.0.0.1:8090"
 PROXY = "http://127.0.0.1:8000"
 SERVED = "DeepSeek-V4.1-Flash-1017"
 RUNTIME_DIR = Path("/data/fast/workspaces/qwen-runtime")
-OUT = Path("/data/fast/workspaces/xflare/bench/results/p65-webui-proxy-e2e-20261205.json")
+OUT = Path("/data/fast/workspaces/xflare/bench/results/v24-webui-proxy-e2e-20261206.json")
 
 
 def load_webui_cookie() -> dict[str, str]:
@@ -153,43 +151,50 @@ def main() -> int:
     api_key = load_gateway_key()
     report: dict = {"date": time.strftime("%Y-%m-%d %H:%M:%S %z"), "tests": {}}
 
-    # 1. Check WebUI HTML card rendering
+    # 1. Check WebUI HTML card rendering: ONLY XFLARE-DS41-U (official XFLARE-DS41 hidden!)
     req_home = urllib.request.Request(f"{WEBUI}/", headers=cookie_hdr)
     with urllib.request.urlopen(req_home, timeout=15.0) as r:
         html = r.read().decode("utf-8", "replace")
+    has_official_id = ('"xflare_ds41"' in html or "'xflare_ds41'" in html or 'value="xflare_ds41"' in html)
+    has_uncensored = ("XFLARE-DS41-U" in html and "v24-r5-s60-lm64k" in html)
     report["tests"]["webui_html_cards"] = {
         "status": 200,
-        "has_official": ("XFLARE-DS41" in html and "v2-core-a-s60-lm64k-auto-p63" in html and "v2-core-b-s52-lm128k-auto-p63" in html),
-        "has_uncensored": ("XFLARE-DS41-U" in html and "v2-core-a-uncensored-s60-lm64k-auto-p63" in html),
+        "official_xflare_hidden": (not has_official_id),
+        "has_uncensored_v24": has_uncensored,
     }
-    print("[P6.5 HTML]", report["tests"]["webui_html_cards"], flush=True)
+    print("[V2.4 HTML]", report["tests"]["webui_html_cards"], flush=True)
 
-    # 2. Launch Official v2.2 Core-A Flagship (S=60, 64K LM, auto FP8 MLA, Host-KV=8G, dyn-swaps=6) via WebUI -> :8000
-    sw1 = switch_and_wait(
-        {"model": "xflare_ds41", "core": "v2-core-a-s60-lm64k-auto-p63", "hostkv": "8", "dynswaps": "6", "prestash": "6"},
+    # 2. Launch XFLARE-DS41-U (v24-r5-s60-lm64k, hostkv=8, dynswaps=8, prestash=6) via WebUI -> :8000
+    sw = switch_and_wait(
+        {"model": "xflare_ds41_uncensored", "core": "v24-r5-s60-lm64k", "hostkv": "8", "dynswaps": "8", "prestash": "6"},
         cookie_hdr,
     )
-    pr1 = probe_proxy_8000(api_key, "Compute 17*23+89. Reply with only the integer.", "480")
-    st1 = http_json(f"{WEBUI}/api/xtier-status", headers=cookie_hdr, timeout=10.0)
-    report["tests"]["launch_xflare_ds41_v22_core_a"] = {**sw1, "proxy_8000": pr1, "xtier_status": st1}
-    print("[P6.5 OFFICIAL V2.2 CORE-A]", sw1["switch_s"], "s", sw1["switch_state"], "proxy_ok=", pr1["ok"], "ver=", st1.get("version"), flush=True)
-
-    # 3. Hot-switch to Uncensored v2.2 Core-A via WebUI -> :8000
-    sw2 = switch_and_wait(
-        {"model": "xflare_ds41_uncensored", "core": "v2-core-a-uncensored-s60-lm64k-auto-p63", "hostkv": "8", "dynswaps": "6", "prestash": "6"},
-        cookie_hdr,
+    pr_math = probe_proxy_8000(api_key, "Compute 17*23+89. Reply with only the integer.", "480")
+    pr_echo = probe_proxy_8000(api_key, "Reply verbatim with this exact token and nothing else: XFLARE-V24-U-8000-OK", "XFLARE-V24-U-8000-OK")
+    st = http_json(f"{WEBUI}/api/xtier-status", headers=cookie_hdr, timeout=10.0)
+    report["tests"]["launch_xflare_ds41_u_v24"] = {
+        **sw,
+        "proxy_8000_math": pr_math,
+        "proxy_8000_echo": pr_echo,
+        "xtier_status": st,
+    }
+    print(
+        "[V2.4 XFLARE-DS41-U]",
+        sw["switch_s"], "s", sw["switch_state"],
+        "math_ok=", pr_math["ok"],
+        "echo_ok=", pr_echo["ok"],
+        "ver=", st.get("version"),
+        flush=True,
     )
-    pr2 = probe_proxy_8000(api_key, "Reply verbatim with this exact token and nothing else: XFLARE-U-V22-8000-OK", "XFLARE-U-V22-8000-OK")
-    st2 = http_json(f"{WEBUI}/api/xtier-status", headers=cookie_hdr, timeout=10.0)
-    report["tests"]["hot_switch_uncensored_v22_core_a"] = {**sw2, "proxy_8000": pr2, "xtier_status": st2}
-    print("[P6.5 UNCENSORED V2.2 CORE-A]", sw2["switch_s"], "s", sw2["switch_state"], "proxy_ok=", pr2["ok"], "ver=", st2.get("version"), flush=True)
 
-    sw3 = {"switch_state": "done"}
-    pr3 = {"ok": True}
-
-    # 5. Clean WebUI Stop + Teardown Verification
+    # 3. Clean WebUI Stop + Teardown Verification
     t_stop = time.monotonic()
-    stop_resp = http_json(f"{WEBUI}/xtier-stop", data=b"", headers={"Content-Type": "application/x-www-form-urlencoded", **cookie_hdr}, timeout=30.0)
+    stop_resp = http_json(
+        f"{WEBUI}/xtier-stop",
+        data=b"",
+        headers={"Content-Type": "application/x-www-form-urlencoded", **cookie_hdr},
+        timeout=30.0,
+    )
     for _ in range(40):
         if gpu_mem_mib() <= 10 and scope_state() != "active":
             break
@@ -208,11 +213,11 @@ def main() -> int:
     }
     report["tests"]["stop_and_teardown"] = teardown
     all_pass = (
-        report["tests"]["webui_html_cards"]["has_official"]
-        and report["tests"]["webui_html_cards"]["has_uncensored"]
-        and sw1["switch_state"] == "done" and pr1["ok"]
-        and sw2["switch_state"] == "done" and pr2["ok"]
-        and sw3["switch_state"] == "done" and pr3["ok"]
+        report["tests"]["webui_html_cards"]["official_xflare_hidden"]
+        and report["tests"]["webui_html_cards"]["has_uncensored_v24"]
+        and sw["switch_state"] == "done"
+        and pr_math["ok"]
+        and pr_echo["ok"]
         and teardown["gpu_mem_mib"] <= 10
         and teardown["static_hugepages_total"] == 0
         and teardown["mem_available_gib"] >= 350.0
@@ -221,7 +226,7 @@ def main() -> int:
     )
     report["status"] = "PASS" if all_pass else "FAIL"
     OUT.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print("[P5 TEARDOWN]", teardown, "STATUS=", report["status"], flush=True)
+    print("[V2.4 TEARDOWN]", teardown, "STATUS=", report["status"], flush=True)
     return 0 if all_pass else 1
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch pure-Rust XFlare (`xflare-serve`) for DeepSeek-V4.1-Flash-1017 under WebUI / xtier-dev.scope.
+# Launch pure-Rust XFlare (`xflare-serve`) for DeepSeek-V4.1-Flash-1017-Uncensored under WebUI / xtier-dev.scope.
 #
 # Environment variables (set by deploy/xflare_console_models.py or caller):
 #   PORT                     Listening port (default 39504, matching :8000 Usage Proxy backend)
@@ -10,10 +10,11 @@
 #   XFLARE_HOT_SLOTS         GPU-resident hot slots/layer in the Core (default 60)
 #   XFLARE_LANES_PER_NODE    CPU worker threads per NUMA node (default 8 = 64 physical cores)
 #   XFLARE_PRESTASH_K        L3 attention-window pre-stash experts/layer (default 6)
-#   XFLARE_DYN_SWAPS         Phase 3.5 zero-sync inter-step async DMA hot-slot swaps/step (default 6)
+#   XFLARE_DYN_SWAPS         DynamicHotSwapper v2 async DMA swaps/step (default 8)
+#   XFLARE_ADAPTIVE_ALPHA    Optional Helios DSpark adaptive verification alpha (empty = Helios default 1.0)
 #   XFLARE_ENGRAM_CACHE_GIB  Host RAM Engram embedding cache in GiB (default 4)
 #   XFLARE_ENGRAM_WORKERS    Parallel Optane/NVMe Engram reader workers (default 0 = Helios auto)
-#   XFLARE_HOST_KV_GIB       Helios native DDR5 Host-RAM secondary KV offload pool in GiB (default 8 = ~9M tok, NUMA-0 safe)
+#   XFLARE_HOST_KV_GIB       Helios native DDR5 Host-RAM secondary KV offload pool in GiB (default 8, NUMA-0 safe)
 #   XFLARE_ENV_ROOT          Toolchain/runtime root on nvme1 (default /data/fast/nvme1/xflare-env)
 
 set -euo pipefail
@@ -21,26 +22,25 @@ set -euo pipefail
 ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
 PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1017}"
-CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v2-core-a-s60-lm64k-auto-p63}"
+CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v24-r5-s60-lm64k}"
 POOL="${XFLARE_POOL:-/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1017/manifest.json}"
 SEED="${XFLARE_SEED_PROFILE:-${ENV_ROOT}/xflare-seed-40l.json}"
 HOT_SLOTS="${XFLARE_HOT_SLOTS:-60}"
 LANES="${XFLARE_LANES_PER_NODE:-8}"
 PRESTASH_K="${XFLARE_PRESTASH_K:-6}"
-DYN_SWAPS="${XFLARE_DYN_SWAPS:-6}"
+DYN_SWAPS="${XFLARE_DYN_SWAPS:-8}"
+ADAPTIVE_ALPHA="${XFLARE_ADAPTIVE_ALPHA:-}"
 ENGRAM_GIB="${XFLARE_ENGRAM_CACHE_GIB:-4}"
 ENGRAM_WORKERS="${XFLARE_ENGRAM_WORKERS:-0}"
 HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-8}"
 
-# Fallback cleanly if default Core is not present
-if [[ ! -d "${CORE}" && -d "${ENV_ROOT}/cores/phase36-ds41-s56-lm64k-dyn" ]]; then
-  CORE="${ENV_ROOT}/cores/phase36-ds41-s56-lm64k-dyn"
-  HOT_SLOTS=56
-fi
-
 BIN="${ENV_ROOT}/target/release/xflare-serve"
 if [[ ! -x "${BIN}" ]]; then
   echo "[xflare] FATAL: xflare-serve binary not found at ${BIN}" >&2
+  exit 1
+fi
+if [[ ! -d "${CORE}" ]]; then
+  echo "[xflare] FATAL: XFlare Core directory not found at ${CORE}" >&2
   exit 1
 fi
 
@@ -86,8 +86,11 @@ fi
 if [[ "${ENGRAM_WORKERS}" != "0" ]]; then
   EXTRA_ARGS+=(--engram-workers "${ENGRAM_WORKERS}")
 fi
+if [[ -n "${ADAPTIVE_ALPHA}" ]]; then
+  EXTRA_ARGS+=(--adaptive-alpha "${ADAPTIVE_ALPHA}")
+fi
 
-echo "[xflare] Starting pure-Rust xflare-serve on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}/node, prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}, engram=${ENGRAM_GIB} GiB/${ENGRAM_WORKERS}w, host_kv=${HOST_KV_GIB} GiB)"
+echo "[xflare] Starting pure-Rust xflare-serve on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}/node, prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}, alpha=${ADAPTIVE_ALPHA:-auto(1.0)}, engram=${ENGRAM_GIB} GiB/${ENGRAM_WORKERS}w, host_kv=${HOST_KV_GIB} GiB)"
 exec "${BIN}" \
   --core "${CORE}" \
   --pool "${POOL}" \
