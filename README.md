@@ -4,7 +4,7 @@
 
 **XFlare** 是面向单卡大显存 Blackwell GPU + 多路 NUMA DDR5 CPU + 高速 NVMe 的通用混合 MoE 推理引擎。它基于 [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) 与 [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes)，采用「**编译期 Python `Ignition` 静态 CUDA Graph 导出 + 运行期 100% 纯 Rust `Helios` + `xflare-cpu`**」双阶段形态：热专家常驻显存并随负载步间无锁异步换槽，其余专家按 8-NUMA 分片驻留宿主 DDR5（2 MiB THP，零静态大页），大嵌入表（如 DeepSeek Engram）原位只读直挂高速 NVMe/Optane。
 
-**状态：v2.4.2 生产交付**（[计划与验收总表](docs/PLAN.md)）。现役首发与全量验收聚焦 **`DeepSeek-V4.1-Flash-1017`**（含官方版与无限制版 `Uncensored`，原生多模态视觉 Vision + 无损 GPU Context Recall v3 + 512K 上下文 / 4 并发）。
+**状态：`v0.1.0` 首个公开发布版（内部交付里程碑 v2.4.2，[计划与验收总表](docs/PLAN.md)）**。现役首发与全量验收聚焦 **`DeepSeek-V4.1-Flash-1017`**（含官方版与无限制版 `Uncensored`，原生多模态视觉 Vision + 无损 GPU Context Recall v3 + 512K 上下文 / 4 并发）。
 
 - **运行期零 Python**：服务进程是单一纯 Rust 二进制 `xflare-serve`，冷启 `~30 s` 就绪（含 `0.20 s` 静默自热身），冷启首条短请求 TTFT 仅 **`0.21 s`**，停机 **`4.7 s`** 全清零。
 - **零侵入上游**：不修改上游 `hyperflare-inference`、`hyperflare-recipes` 或同机 `xtier` 源码，通过编译期配方钩子与运行期原生 `CUcontext` 挂载混合执行后端。
@@ -175,7 +175,7 @@ python tools/t06a_sm120_tp1_spike.py \
 
 ## 更新记录
 
-- **2026-12-06（v2.4.2）**：落地**无损 GPU Context Recall v3**（零额外显存 `16.01 MiB`：真 8 路组相联上下文哈希、16-tok LCS、`4×64K` 子环、链式后缀嫁接、`T>0` 共识分布保留，`5/5` GPU 单测全过）并完成 Helios 变长验证五点实机 A/B 调参（科学锁定默认 `adaptive_alpha=1.00`）；导出并上线唯一旗舰 Core `v242-r5-s59-lm64k-vl`：`c=1` 5×1024 升至 **`99.2`（峰 `115.8`，`+4.5%`）**、`c=4` **`179.2 ± 1.70`（std 缩 `3×`）**、同域 `c=4` 破纪录 **`211.9 tok/s`**、148 KB SVG 改写 `106.2`（`T=0.6 103.5`）、原样复述 `147.4 tok/s`，安全退役旧版 Core 并同步 WebUI 启动台与交接页。
+- **2026-12-06（`v0.1.0` 首个公开发布版 · 内部里程碑 v2.4.2）**：落地**无损 GPU Context Recall v3**（零额外显存 `16.01 MiB`：真 8 路组相联上下文哈希、16-tok LCS、`4×64K` 子环、链式后缀嫁接、`T>0` 共识分布保留，`5/5` GPU 单测全过）并完成 Helios 变长验证五点实机 A/B 调参（科学锁定默认 `adaptive_alpha=1.00`）；导出并上线唯一旗舰 Core `v242-r5-s59-lm64k-vl`：`c=1` 5×1024 升至 **`99.2`（峰 `115.8`，`+4.5%`）**、`c=4` **`179.2 ± 1.70`（std 缩 `3×`）**、同域 `c=4` 破纪录 **`211.9 tok/s`**、148 KB SVG 改写 `106.2`（`T=0.6 103.5`）、原样复述 `147.4 tok/s`，安全退役旧版 Core 并同步 WebUI 启动台与交接页。
 - **2026-12-06（v2.4.1）**：接入原生 DeepSeek-V4.1 多模态 Vision（`--vision --image-concurrency 2`，短图与 `15.5K` 长上下文图文 100% PASS）与启动静默自热身（冷启首条 TTFT `3.93 s → 0.21 s`）；CUPTI 根治未开 `--autotune-effort default` 导致的 `UnifiedPrefillMGKernel` `3.13×` FP8 慢核陷阱，`256K` 冷预填飙至 `10,250 tok/s`。
 - **2026-12-06（v2.4）**：完成 Rounds 1–6 十小时交替调优与 CUPTI 深度剖析——统一 Helios Native `CUcontext`（`Stage-DMA 28.95 → 57.54 GB/s`）、`452×` 向量化 Engram 信箱核、Phase B L1 栈累加 CPU 核、`DynamicHotSwapper v2` 同层多换槽、`64K / 256K` 冷预填双双破万，并通过三语料 `53,235` token 零精度损失门禁（`ΔNLL=+0.00455` PASS）与十小时硬件热稳压测（峰值详情见 [v24-thermals-peak-20261206.json](bench/results/v24-thermals-peak-20261206.json)）。
 - **2026-12-05（v2.2 / Phase 6）**：双傲腾 Engram 原位只读直挂、Helios `8 GiB` Host-RAM 二级 KV（根治 Node-0 `kswapd0` 抖动）、单次预量化 MXFP8 + 跨层 `99.9%` 预读、官方与无限制双版三语料 53K 精度闭环与 WebUI `:8090 → :8000` 全链路验收。
