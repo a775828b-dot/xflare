@@ -21,10 +21,10 @@ SERVED_MODEL = "DeepSeek-V4.1-Flash-1017"
 SHARED_POOL = "DeepSeek-V4.1-Flash-1017"
 
 UNCENSORED_CORES = {
-    "v24-r5-s60-lm64k": (
-        ENV_ROOT / "cores" / "v24-r5-s60-lm64k",
-        "60",
-        "v2.4 终极无限制旗舰（唯一锁定版）· S=60 · 64K LM（64K/256K >10K tok/s，480K 9,332 tok/s/51.4s）· 2.75M 显存/8G DDR5 KV · B=4 无损 Context Recall · 双傲腾 Engram",
+    "v24-r5-s59-lm64k-vl": (
+        ENV_ROOT / "cores" / "v24-r5-s59-lm64k-vl",
+        "59",
+        "v2.4.1 终极无限制多模态旗舰（唯一锁定版）· S=59 · 原生视觉 Vision + 启动静默热身（首条 0.21s）· 64K LM（64K 10,155 / 256K 10,250 tok/s）· 2.18M 显存/8G DDR5 KV · 双傲腾 Engram",
     ),
 }
 
@@ -83,15 +83,17 @@ def _build_xflare(o: dict, port: int, core_map: dict, pool_name: str = SHARED_PO
 
 def _tags_xflare(o: dict) -> list[str]:
     tags = [
-        "纯 Rust Helios v2.4",
-        "64K/256K 预填 >10K tok/s",
-        "2.75M 显存 KV",
+        "纯 Rust Helios v2.4.1",
+        "原生多模态视觉 Vision",
+        "启动静默热身 0.21s",
+        "64K/256K 预填 >10.1K tok/s",
+        "2.18M 显存 KV",
         "B=4 Context Recall",
         "双傲腾 Engram",
     ]
     hkv = o.get("hostkv", "8")
     if hkv != "0":
-        tags.append(f"+{hkv}G DDR5 KV (~11.8M)")
+        tags.append(f"+{hkv}G DDR5 KV (~9.3M)")
     ds = o.get("dynswaps", "8")
     tags.append(f"动态热槽 v2 {ds}/步" if ds != "0" else "静态热槽")
     pk = o.get("prestash", "6")
@@ -112,12 +114,11 @@ def _common_options(core_map: dict):
             "choices": choices,
             "unavailable": _core_unavailable(core_map),
             "hint": (
-                "v2.4 终极无限制旗舰（S=60 · 64K LM · 512K 上下文 · 4 并发）集成六轮剖析调优全套成果："
-                "Helios 原生单 CUcontext 消除 1.036 ms 黑井上下文切分、452× 提速向量化 Engram 信箱核（0.26 ms）、"
-                "57.54 GB/s Socket-0 无竞争 Layer-Ahead Stage-DMA（99.8% 命中）、Phase B L1 栈累加纯 Rust CPU 核（p50 183 µs）、"
-                "B=4 独立子环无损 Context Recall 与 DynamicHotSwapper v2（48,656 次换槽 0 中断 0 超时）："
-                "实测 64K/256K 冷预填 9,825–10,171 / 9,912–10,128 tok/s，480K 仅 51.4s（9,332 tok/s），256K 续轮缓存 TTFT 0.262s，3/3 NIAH 100% 召回；"
-                "4 并发 Decode 多域 CI 179.2（峰 185.0）/ 同域编码 197.2（峰 207.8）/ Context Recall 244.7–257.9 tok/s；显存 2.75M + 8 GiB DDR5 二级 KV。"
+                "v2.4.1 终极无限制多模态旗舰（S=59 · 原生 DeepSeek-V4.1 Vision + 启动静默热身 · 64K LM · 512K 上下文 · 4 并发）："
+                "集成六轮剖析调优全套成果 + 原生视觉编码器（5 档 vision576..9216 静态图，2 路并发图文自动排队）+ 0.19s 静默自热身（冷启首条 TTFT 从 3.93s 降至 0.214s）："
+                "实测 64K/256K 冷预填 10,155 / 10,250 tok/s（5.96s / 24.99s，256K 创历史新高），480K 仅 52.8s（9,032 tok/s），256K 续轮缓存 TTFT 0.256s，3/3 NIAH 100% 召回；"
+                "短图与 15.5K 长上下文图文均 100% 准确识别；Decode c=1 5×1024 均 94.9（峰 107.4）/ c=4 多域 177.1（峰 183.7）/ 同域编码 206.1 tok/s / Context Recall 142.2–246.9 tok/s；"
+                "显存 2.18M（517 共享快照槽）+ 8 GiB DDR5 二级 KV（~9.3M 总池），47,432 次热槽切换 0 中断 0 超时。"
             ),
         },
         {
@@ -125,8 +126,8 @@ def _common_options(core_map: dict):
             "label": "DDR5 二级 KV 池",
             "default": "8",
             "choices": [
-                ["8", "8 GiB · ~9M 宿主 KV + 2.75M 显存 = ~11.8M 总池（Node-0 安全 · 推荐）"],
-                ["0", "关 · 仅使用显存 2.75M KV 池"],
+                ["8", "8 GiB · ~7.1M 宿主 KV + 2.18M 显存 = ~9.3M 总池（Node-0 安全 · 推荐）"],
+                ["0", "关 · 仅使用显存 2.18M KV 池"],
             ],
             "hint": "Helios 原生 PrefixCacheOffload 二级 KV 池；8 GiB 为本机 Node-0 48 GiB 精确标定值（保留 4.6 GiB 余量，零 kswapd0 抖动）。",
         },
@@ -184,22 +185,21 @@ def _make_card(model_id: str, name: str, code: str, order: int, core_map: dict) 
         "port": 39504,
         "served": SERVED_MODEL,
         "spec": "DSpark",
-        "arch": "40 层 · 384 专家 · 纯 Rust Helios v2.4 + Phase B L1 VBMI + 64K LM 57.5 GB/s 单上下文 DMA + B=4 无损 Recall + 双傲腾 Engram + 11.8M 分级 KV",
+        "arch": "40 层 · 384 专家 · 纯 Rust Helios v2.4.1 + 原生 Vision + 静默热身 + 64K LM 57.5 GB/s 单上下文 DMA + B=4 无损 Recall + 双傲腾 Engram + 9.3M 分级 KV",
         "hardware": "RTX PRO 5000 · 2×EPYC 9334 NPS4 · :39504",
         "ready_timeout": 180,
         "guard_gib": 20,
         "bench": {
             "kind": "agent",
-            "dec": "179.2 / 197.2",
-            "pre": "10171 / 10128",
+            "dec": "177.1 / 206.1",
+            "pre": "10155 / 10250",
             "title": (
-                "2026-12-06 XFlare v2.4 终极无限制版同机实测（零运行期 Python，官方模型继续由 XTier 承载；"
-                "三语料 53,235 token 全量精度门禁 NLL=1.20398 / PPL=3.3334，含无限制版 38 层 wo_b 权重在内 ΔNLL=+0.00455 ≤ 0.005 PASS）："
-                "单卡终极 Core `v24-r5-s60-lm64k`（S=60 · 64K LM · 512K 上下文 · 4 并发 · 2.75M 显存 KV + 8 GiB DDR5 二级 KV）："
-                "冷预填 64K 9,825–10,171 tok/s（6.03–6.51s）、256K 9,912–10,128 tok/s（25.29–25.83s）、480K 9,332 tok/s（51.43s），"
-                "256K 多轮前缀缓存命中 99.99%（TTFT 0.262s），3/3 NIAH 100% 召回；"
-                "Decode c=4 四域 5×1024 CI 179.2（峰 185.0）/ 同域编码 197.2（激进档 207.8）/ Context Recall 244.7–257.9 tok/s，"
-                "c=1 均 91.9（峰 97.5，Recall 138.0–157.0 tok/s），GPU 热槽命中 72.6%（48,656 次换槽 0 中断 0 超时）；"
+                "2026-12-06 XFlare v2.4.1 终极无限制多模态版同机实测（零运行期 Python，官方模型继续由 XTier 承载；"
+                "三语料 53,235 token 全量精度门禁 NLL=1.20398 / PPL=3.3334，ΔNLL=+0.00455 ≤ 0.005 PASS）："
+                "单卡终极 Core `v24-r5-s59-lm64k-vl`（S=59 · 原生 DeepSeek-V4.1 Vision · 启动静默热身 · 64K LM · 512K 上下文 · 4 并发 · 2.18M 显存 + 8 GiB DDR5 二级 KV）："
+                "冷启 29.3s（含 0.19s 静默热身），首条冷启短请求 TTFT 仅 0.214s（18.4× 提速）；短图（0.53s / 101.5 tok/s）与 15.5K 长上下文图文均 100% 准确识别；"
+                "冷预填 64K 10,155 tok/s（5.96s）、256K 10,250 tok/s（24.99s 创新高）、480K 9,032 tok/s（52.76s），256K 续轮缓存 TTFT 0.256s，3/3 NIAH 100% 召回；"
+                "Decode c=1 5×1024 均 94.9（峰 107.4）/ c=4 多域 177.1（峰 183.7）/ 同域编码 206.1 tok/s / Context Recall 142.2–246.9 tok/s，GPU 热槽命中 71.8%（47,432 次换槽 0 中断 0 超时）；"
                 "与官方版共享 100% 一致的 268.95 GiB 四盘 XFW1 路由专家池及双傲腾 P5800X Engram 表。"
             ),
         },
@@ -219,7 +219,7 @@ def configure(models: dict) -> dict:
     if any(p.is_dir() for p, _, _ in UNCENSORED_CORES.values()):
         models["xflare_ds41_uncensored"] = _make_card(
             "xflare_ds41_uncensored",
-            "XFlare v2.4 · DeepSeek V4.1 Flash 1017（无限制终极版）",
+            "XFlare v2.4.1 · DeepSeek V4.1 Flash 1017（无限制多模态终极版）",
             "XFLARE-DS41-U",
             29,
             UNCENSORED_CORES,

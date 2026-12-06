@@ -59,6 +59,39 @@ fn fetch_metrics_json(addr: &str) -> Option<serde_json::Value> {
     serde_json::from_str(body).ok()
 }
 
+/// Issue one silent 2-token self-warmup request directly to the local Helios listener (bypassing
+/// `:8000` usage proxy) so CUDA Graphs, Engram pages, and CPU worker caches are hot before READY.
+fn run_boot_warmup(addr: &str, model: &str, api_key: Option<&str>) -> Option<f64> {
+    let t0 = Instant::now();
+    let mut stream = TcpStream::connect(addr).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let payload = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 2,
+        "temperature": 0.0,
+        "stream": false
+    })
+    .to_string();
+    let auth = match api_key {
+        Some(k) if !k.is_empty() => format!("Authorization: Bearer {k}\r\n"),
+        _ => String::new(),
+    };
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    if resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200") {
+        Some(t0.elapsed().as_secs_f64())
+    } else {
+        None
+    }
+}
+
 fn load_publishers(paths: &[PathBuf]) -> Result<Vec<Publisher>, Box<dyn std::error::Error>> {
     let mut out = flare_helios::runtime_core::embedded_publishers().unwrap_or_default();
     let mut candidates: Vec<PathBuf> = paths.to_vec();
@@ -96,6 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut verify_weights = false;
     let mut inspect_only = false;
     let mut console_telemetry = false;
+    let mut boot_warmup = true;
     let mut engram_cache_gib: f64 = 4.0;
     let mut engram_workers: Option<usize> = None;
     let mut host_kv_gib: f64 = 0.0;
@@ -131,6 +165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--verify-weights" => { verify_weights = true; }
             "--inspect-only" => { inspect_only = true; }
             "--console-telemetry" => { console_telemetry = true; }
+            "--no-warmup" => { boot_warmup = false; }
             other => {
                 eprintln!("Unknown argument: {other}");
                 std::process::exit(2);
@@ -380,11 +415,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut config = owner.server_config().clone();
     config["bind"] = bind.clone().into();
-    if let Some(name) = served_name {
+    if let Some(ref name) = served_name {
         config["served_names"] = serde_json::json!([name]);
     }
-    if let Some(key) = api_key {
-        config["api_key"] = key.into();
+    if let Some(ref key) = api_key {
+        config["api_key"] = key.clone().into();
     }
     if let Some(pol) = scheduler_policy {
         config["scheduler_policy"] = pol.into();
@@ -396,6 +431,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config["mtp_adaptive_verification_alpha"] = a.into();
     }
 
+    let warmup_model = served_name.clone().unwrap_or_else(|| {
+        config
+            .get("served_names")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .or_else(|| config.get("model_id").and_then(|v| v.as_str()))
+            .unwrap_or("DeepSeek-V4.1-Flash-1017")
+            .to_string()
+    });
+    let warmup_key = api_key.clone();
     let bootstrap = Bootstrap::load(&config.to_string(), &manifest)?;
     let max_ctx = bootstrap.model.limits.max_sequence_tokens;
     let server = match unsafe {
@@ -423,6 +469,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(err.message.into());
         }
     };
+
+    if boot_warmup && pool_manifest.is_some() {
+        let addr_s = server.address().to_string();
+        match run_boot_warmup(&addr_s, &warmup_model, warmup_key.as_deref()) {
+            Some(dt) => eprintln!("[xflare-serve] Boot self-warmup complete in {:.2}s (first-request TTFT primed)", dt),
+            None => eprintln!("[xflare-serve] WARNING: boot self-warmup skipped/failed (continuing)"),
+        }
+    }
 
     eprintln!(
         "[xflare-serve] READY on http://{} (max_ctx={} tok, total_boot={:.2}s)",
