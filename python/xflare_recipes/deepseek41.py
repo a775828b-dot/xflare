@@ -736,6 +736,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             "markov_head_quantization": config.markov_head_quantization,
             "native_dense_activations": config.native_dense_activations,
             "mla_compute_mode": config.mla_compute_mode,
+            "include_vision": config.include_vision,
         }
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
@@ -1202,6 +1203,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         "mla_compute_mode": config.mla_compute_mode,
         "context_recall": recall_state is not None,
         "cpushare_prefill": config.cpushare_prefill,
+        "vision": vision_state is not None,
         "recall_bytes": 0 if recall_state is None else recall_state.nbytes,
         "dspark": config.dspark,
         "target_logits_dtype": "float32",

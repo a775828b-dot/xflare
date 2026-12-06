@@ -7,7 +7,7 @@
 #   XFLARE_CORE              Path to exported SM120 TP1 Ignition Core directory
 #   XFLARE_POOL              Path to 4x9100 PRO striped XFW1 pool manifest.json
 #   XFLARE_SEED_PROFILE      Path to 40-layer hot/cold-tail profile JSON
-#   XFLARE_HOT_SLOTS         GPU-resident hot slots/layer in the Core (default 60)
+#   XFLARE_HOT_SLOTS         GPU-resident hot slots/layer in the Core (default 59)
 #   XFLARE_LANES_PER_NODE    CPU worker threads per NUMA node (default 8 = 64 physical cores)
 #   XFLARE_PRESTASH_K        L3 attention-window pre-stash experts/layer (default 6)
 #   XFLARE_DYN_SWAPS         DynamicHotSwapper v2 async DMA swaps/step (default 8)
@@ -22,10 +22,10 @@ set -euo pipefail
 ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
 PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1017}"
-CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v24-r5-s60-lm64k}"
+CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v24-r5-s59-lm64k-vl}"
 POOL="${XFLARE_POOL:-/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1017/manifest.json}"
 SEED="${XFLARE_SEED_PROFILE:-${ENV_ROOT}/xflare-seed-40l.json}"
-HOT_SLOTS="${XFLARE_HOT_SLOTS:-60}"
+HOT_SLOTS="${XFLARE_HOT_SLOTS:-59}"
 LANES="${XFLARE_LANES_PER_NODE:-8}"
 PRESTASH_K="${XFLARE_PRESTASH_K:-6}"
 DYN_SWAPS="${XFLARE_DYN_SWAPS:-8}"
