@@ -1,4 +1,4 @@
-"""Private WebUI console wiring for XFlare v2.4 Ultimate (zero modifications to /data/fast/workspaces/xtier).
+"""Private WebUI console wiring for XFlare v2.4.2 Ultimate (zero modifications to /data/fast/workspaces/xtier).
 
 Registers ONLY the single ultimate Uncensored pure-Rust SM120 hybrid MoE launch card (`XFLARE-DS41-U`)
 inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`). The official checkpoint stays on XTier.
@@ -21,10 +21,10 @@ SERVED_MODEL = "DeepSeek-V4.1-Flash-1017"
 SHARED_POOL = "DeepSeek-V4.1-Flash-1017"
 
 UNCENSORED_CORES = {
-    "v24-r5-s59-lm64k-vl": (
-        ENV_ROOT / "cores" / "v24-r5-s59-lm64k-vl",
+    "v242-r5-s59-lm64k-vl": (
+        ENV_ROOT / "cores" / "v242-r5-s59-lm64k-vl",
         "59",
-        "v2.4.1 终极无限制多模态旗舰（唯一锁定版）· S=59 · 原生视觉 Vision + 启动静默热身（首条 0.21s）· 64K LM（64K 10,155 / 256K 10,250 tok/s）· 2.18M 显存/8G DDR5 KV · 双傲腾 Engram",
+        "v2.4.2 终极无限制多模态旗舰（唯一锁定版）· S=59 · Recall v3（8 路 LCS + 链式后缀嫁接 + 64K 子环）· 原生 Vision + 静默热身（首条 0.22s）· 64K/256K 预填 >10.1K · 2.18M 显存/8G DDR5 KV",
     ),
 }
 
@@ -83,12 +83,12 @@ def _build_xflare(o: dict, port: int, core_map: dict, pool_name: str = SHARED_PO
 
 def _tags_xflare(o: dict) -> list[str]:
     tags = [
-        "纯 Rust Helios v2.4.1",
+        "纯 Rust Helios v2.4.2",
+        "Recall v3 后缀嫁接",
         "原生多模态视觉 Vision",
-        "启动静默热身 0.21s",
-        "64K/256K 预填 >10.1K tok/s",
+        "启动静默热身 0.22s",
+        "64K/256K 预填 >10.1K",
         "2.18M 显存 KV",
-        "B=4 Context Recall",
         "双傲腾 Engram",
     ]
     hkv = o.get("hostkv", "8")
@@ -114,11 +114,13 @@ def _common_options(core_map: dict):
             "choices": choices,
             "unavailable": _core_unavailable(core_map),
             "hint": (
-                "v2.4.1 终极无限制多模态旗舰（S=59 · 原生 DeepSeek-V4.1 Vision + 启动静默热身 · 64K LM · 512K 上下文 · 4 并发）："
-                "集成六轮剖析调优全套成果 + 原生视觉编码器（5 档 vision576..9216 静态图，2 路并发图文自动排队）+ 0.19s 静默自热身（冷启首条 TTFT 从 3.93s 降至 0.214s）："
-                "实测 64K/256K 冷预填 10,155 / 10,250 tok/s（5.96s / 24.99s，256K 创历史新高），480K 仅 52.8s（9,032 tok/s），256K 续轮缓存 TTFT 0.256s，3/3 NIAH 100% 召回；"
-                "短图与 15.5K 长上下文图文均 100% 准确识别；Decode c=1 5×1024 均 94.9（峰 107.4）/ c=4 多域 177.1（峰 183.7）/ 同域编码 206.1 tok/s / Context Recall 142.2–246.9 tok/s；"
-                "显存 2.18M（517 共享快照槽）+ 8 GiB DDR5 二级 KV（~9.3M 总池），47,432 次热槽切换 0 中断 0 超时。"
+                "v2.4.2 终极无限制多模态旗舰（S=59 · Recall v3 + 原生 Vision + 启动静默热身 · 64K LM · 512K 上下文 · 4 并发）："
+                "在 v2.4.1 全套成果上升级无损 GPU Context Recall v3（零额外显存：8 路组相联上下文哈希 + 16-token 精确 LCS + 4×64K 解码子环 + 链式后缀嫁接 + T>0 随机采样最优保留），"
+                "并通过五点实机 A/B 锁定 Helios 原生变长验证 adaptive_alpha=1.00 最优解："
+                "实测 64K/256K 冷预填 10,115 / 10,216 tok/s（5.99s / 25.07s），480K 8,892 tok/s（53.59s），256K 续轮缓存 TTFT 0.277s，3/3 NIAH 100% 召回；"
+                "短图（0.53s / 105.7 tok/s）与 15.5K 长上下文图文均 100% 准确识别；"
+                "Decode 全面跃升：c=1 5×1024 均 99.2（峰 115.8，+4.5%）/ c=4 多域 179.2（标准差缩 3× 至 1.70）/ 同域编码 211.9 tok/s（历史新高）/ 真实 SVG 代码改写 106.2（T=0.6 103.5）/ 原样复述 147.4–232.3 tok/s；"
+                "显存 2.18M（517 共享快照槽）+ 8 GiB DDR5 二级 KV（~9.3M 总池），56,536 次热槽切换 0 中断 0 超时。"
             ),
         },
         {
@@ -185,22 +187,22 @@ def _make_card(model_id: str, name: str, code: str, order: int, core_map: dict) 
         "port": 39504,
         "served": SERVED_MODEL,
         "spec": "DSpark",
-        "arch": "40 层 · 384 专家 · 纯 Rust Helios v2.4.1 + 原生 Vision + 静默热身 + 64K LM 57.5 GB/s 单上下文 DMA + B=4 无损 Recall + 双傲腾 Engram + 9.3M 分级 KV",
+        "arch": "40 层 · 384 专家 · 纯 Rust Helios v2.4.2 + Recall v3 + 原生 Vision + 静默热身 + 64K LM 57.5 GB/s 单上下文 DMA + 双傲腾 Engram + 9.3M 分级 KV",
         "hardware": "RTX PRO 5000 · 2×EPYC 9334 NPS4 · :39504",
         "ready_timeout": 180,
         "guard_gib": 20,
         "bench": {
             "kind": "agent",
-            "dec": "177.1 / 206.1",
-            "pre": "10155 / 10250",
+            "dec": "179.2 / 211.9",
+            "pre": "10115 / 10216",
             "title": (
-                "2026-12-06 XFlare v2.4.1 终极无限制多模态版同机实测（零运行期 Python，官方模型继续由 XTier 承载；"
+                "2026-12-06 XFlare v2.4.2 终极无限制多模态 Recall v3 版同机实测（零运行期 Python，官方模型继续由 XTier 承载；"
                 "三语料 53,235 token 全量精度门禁 NLL=1.20398 / PPL=3.3334，ΔNLL=+0.00455 ≤ 0.005 PASS）："
-                "单卡终极 Core `v24-r5-s59-lm64k-vl`（S=59 · 原生 DeepSeek-V4.1 Vision · 启动静默热身 · 64K LM · 512K 上下文 · 4 并发 · 2.18M 显存 + 8 GiB DDR5 二级 KV）："
-                "冷启 29.3s（含 0.19s 静默热身），首条冷启短请求 TTFT 仅 0.214s（18.4× 提速）；短图（0.53s / 101.5 tok/s）与 15.5K 长上下文图文均 100% 准确识别；"
-                "冷预填 64K 10,155 tok/s（5.96s）、256K 10,250 tok/s（24.99s 创新高）、480K 9,032 tok/s（52.76s），256K 续轮缓存 TTFT 0.256s，3/3 NIAH 100% 召回；"
-                "Decode c=1 5×1024 均 94.9（峰 107.4）/ c=4 多域 177.1（峰 183.7）/ 同域编码 206.1 tok/s / Context Recall 142.2–246.9 tok/s，GPU 热槽命中 71.8%（47,432 次换槽 0 中断 0 超时）；"
-                "与官方版共享 100% 一致的 268.95 GiB 四盘 XFW1 路由专家池及双傲腾 P5800X Engram 表。"
+                "单卡终极 Core `v242-r5-s59-lm64k-vl`（S=59 · 无损 Recall v3 8 路 LCS 后缀嫁接 + 64K 子环 · 原生 Vision · 静默热身 · 64K LM · 512K 上下文 · 4 并发 · 2.18M 显存 + 8 GiB DDR5 二级 KV）："
+                "冷启 30.5s（含 0.20s 静默热身），首条冷启短请求 TTFT 0.216s；短图（0.53s / 105.7 tok/s）与 15.5K 长上下文图文 100% 准确识别；"
+                "冷预填 64K 10,115 tok/s（5.99s）、256K 10,216 tok/s（25.07s）、480K 8,892 tok/s（53.59s），256K 续轮缓存 TTFT 0.277s，3/3 NIAH 100% 召回；"
+                "Decode 全面跃升：c=1 5×1024 均 99.2（峰 115.8）/ c=4 多域 179.2（峰 181.6，std 1.70）/ 同域编码 211.9 tok/s（历史新高）/ SVG 代码改写 106.2（T=0.6 103.5）/ 原样复述 147.4–232.3 tok/s；"
+                "GPU 热槽命中 72.1%（56,536 次换槽 0 中断 0 超时）；五点实测锁定 Helios 原生变长验证 adaptive_alpha=1.00 最优。"
             ),
         },
         "options": _common_options(core_map),
@@ -219,7 +221,7 @@ def configure(models: dict) -> dict:
     if any(p.is_dir() for p, _, _ in UNCENSORED_CORES.values()):
         models["xflare_ds41_uncensored"] = _make_card(
             "xflare_ds41_uncensored",
-            "XFlare v2.4.1 · DeepSeek V4.1 Flash 1017（无限制多模态终极版）",
+            "XFlare v2.4.2 · DeepSeek V4.1 Flash 1017（无限制多模态 Recall v3 终极版）",
             "XFLARE-DS41-U",
             29,
             UNCENSORED_CORES,

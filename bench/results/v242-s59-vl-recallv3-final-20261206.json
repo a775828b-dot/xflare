@@ -1,0 +1,188 @@
+{
+  "date": "2026-12-06 20:57:23 +0800",
+  "core": "/data/fast/nvme1/xflare-env/cores/v242-r5-s59-lm64k-vl",
+  "hot_slots": 59,
+  "vision": true,
+  "image_concurrency": 2,
+  "recall_version": "v3_suffix_graft_8way_lcs_64k_subring",
+  "export_elapsed_s": 1160.6,
+  "boot_s": 30.54,
+  "warmup_s": 0.2,
+  "vram_kv_gib": 1.8,
+  "vram_kv_tokens": 2184448,
+  "first_short_req": {
+    "status": 200,
+    "ttft_s": 0.2157,
+    "content": "pong"
+  },
+  "vision_short": {
+    "pass": true,
+    "ttft_s": 0.5293,
+    "decode_tok_s": 105.69,
+    "content": "Top half: red. Bottom half: blue."
+  },
+  "vision_long_16k": {
+    "pass": true,
+    "pt": 15501,
+    "ttft_s": 3.7592,
+    "content": "Top half: green. Bottom half: yellow."
+  },
+  "prefill": {
+    "64K": {
+      "pt": 60554,
+      "ttft_s": 5.9866,
+      "prefill_tok_s": 10114.9,
+      "niah_pass": true
+    },
+    "256K": {
+      "pt": 256159,
+      "ttft_s": 25.0735,
+      "prefill_tok_s": 10216.3,
+      "niah_pass": true
+    },
+    "256K_cached": {
+      "pt": 256191,
+      "cached": 256157,
+      "ttft_s": 0.2767,
+      "niah_pass": true
+    },
+    "480K": {
+      "pt": 476498,
+      "ttft_s": 53.587,
+      "prefill_tok_s": 8892.0,
+      "niah_pass": true
+    },
+    "niah_score": "3/3"
+  },
+  "decode_ci_5x1024": {
+    "c1_summary": {
+      "agg_tok_s_steady": {
+        "n": 5,
+        "mean": 99.23,
+        "std": 11.2,
+        "ci95": 13.9,
+        "ci95_low": 85.32,
+        "ci95_high": 113.13,
+        "min": 89.4,
+        "max": 115.79
+      },
+      "agg_tok_s_wall": {
+        "n": 5,
+        "mean": 96.45,
+        "std": 10.78,
+        "ci95": 13.38,
+        "ci95_low": 83.07,
+        "ci95_high": 109.83,
+        "min": 86.94,
+        "max": 112.4
+      },
+      "mean_accept": {
+        "n": 5,
+        "mean": 2.64,
+        "std": 0.38,
+        "ci95": 0.47,
+        "ci95_low": 2.17,
+        "ci95_high": 3.11,
+        "min": 2.18,
+        "max": 3.03
+      },
+      "est_step_ms": {
+        "n": 5,
+        "mean": 26.5,
+        "std": 1.56,
+        "ci95": 1.94,
+        "ci95_low": 24.56,
+        "ci95_high": 28.44,
+        "min": 24.35,
+        "max": 28.62
+      }
+    },
+    "c4_summary": {
+      "agg_tok_s_steady": {
+        "n": 5,
+        "mean": 179.23,
+        "std": 1.7,
+        "ci95": 2.11,
+        "ci95_low": 177.11,
+        "ci95_high": 181.34,
+        "min": 177.47,
+        "max": 181.64
+      },
+      "agg_tok_s_wall": {
+        "n": 5,
+        "mean": 170.9,
+        "std": 1.81,
+        "ci95": 2.25,
+        "ci95_low": 168.66,
+        "ci95_high": 173.15,
+        "min": 168.9,
+        "max": 173.82
+      },
+      "mean_accept": {
+        "n": 5,
+        "mean": 2.02,
+        "std": 0.13,
+        "ci95": 0.16,
+        "ci95_low": 1.86,
+        "ci95_high": 2.18,
+        "min": 1.89,
+        "max": 2.19
+      },
+      "est_step_ms": {
+        "n": 5,
+        "mean": 11.26,
+        "std": 0.67,
+        "ci95": 0.83,
+        "ci95_low": 10.44,
+        "ci95_high": 12.09,
+        "min": 10.62,
+        "max": 12.07
+      }
+    },
+    "ci_file": "/data/fast/workspaces/xflare/bench/results/v242-s59-vl-recallv3-decode-ci-20261206.json"
+  },
+  "decode_c4_same_domain": [
+    {
+      "pass": 1,
+      "agg_tok_s_steady": 211.88,
+      "agg_tok_s_wall": 191.61
+    },
+    {
+      "pass": 2,
+      "agg_tok_s_steady": 208.31,
+      "agg_tok_s_wall": 208.18
+    }
+  ],
+  "context_recall_v3": {
+    "svg_code_edit_c1_greedy_mean": 106.17,
+    "svg_code_edit_c1_runs": [
+      105.78,
+      106.56
+    ],
+    "svg_code_edit_c1_stochastic_t06": 103.46,
+    "verbatim_c1": {
+      "ct": 1024,
+      "tok_s": 147.41
+    },
+    "verbatim_c4": {
+      "total_tokens": 3072,
+      "agg_tok_s_steady": 198.32,
+      "sum_per_req_tok_s": 232.26,
+      "per_req_tok_s": [
+        68.71,
+        49.42,
+        52.4,
+        61.73
+      ]
+    }
+  },
+  "telemetry_summary": [
+    "[ PENDING  ] Allocate cache.  0.0s",
+    "[    OK    ] Allocate cache.  1.8 GiB \u00b7 2184448 KV tokens \u00b7 517 shared snapshot slots \u00b7 limited by memory  0.1s",
+    "[xflare-serve] Boot self-warmup complete in 0.20s (first-request TTFT primed)",
+    "[xflare-stage-dma SUMMARY] total_tiles=5060 lookahead_hits=5052 (99.8%) early_signals=0 trimmed_slots=8211",
+    "[xflare-cpu SUMMARY] total_calls=285528 decode_calls=282552 avg_tok=7.53 avg_routes=12.62 avg_uniq=10.48 | avg_cpu=441.3us (p50=358.3 p95=709.1 p99=900.9 prep=0.5 pack=0.1 max=3485.8us) | gpu_inter_layer=276.1us gpu_inter_step=5628.5us | est_step=34.05ms | prestash=282552(aborts=10873,hits=428563) | dyn_swaps=56536(gpu_hit=72.1%,aborts=0,evict=7us,repack=219us,dma=10us,pub=20us) | timeouts=0"
+  ],
+  "unexpected_timeouts": 0,
+  "status": "PASS"
+}

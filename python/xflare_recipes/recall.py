@@ -25,9 +25,10 @@ from .ops import ensure_custom_ops_registered
 
 ensure_custom_ops_registered()
 
-RECALL_RING_SIZE = 1 << 20        # 1,048,576 tokens (4 MiB)
-RECALL_HT5_ENTRIES = (1 << 19) * 4  # 524,288 x 4 ways (8 MiB)
-RECALL_HT3_ENTRIES = (1 << 18) * 4  # 262,144 x 4 ways (4 MiB)
+RECALL_RING_SIZE = 1 << 20           # 1,048,576 tokens (4 MiB: 768K prefill + 4x64K decode)
+RECALL_HT5_ENTRIES = (1 << 18) * 8   # 262,144 x 8 ways (8 MiB, context-diversified)
+RECALL_HT3_ENTRIES = (1 << 17) * 8   # 131,072 x 8 ways (4 MiB, context-diversified)
+RECALL_TAIL_LEN = 16                 # 16-token tail for deep LCS disambiguation
 RECALL_MAX_SLOTS = 64
 
 
@@ -41,7 +42,7 @@ class RecallState:
         self.ring_meta = persistent_copy(torch.zeros((16,), dtype=torch.int32, device=device))
         self.ht_5gram = persistent_copy(torch.zeros((RECALL_HT5_ENTRIES,), dtype=torch.int32, device=device))
         self.ht_3gram = persistent_copy(torch.zeros((RECALL_HT3_ENTRIES,), dtype=torch.int32, device=device))
-        self.slot_tail = persistent_copy(torch.full((RECALL_MAX_SLOTS, 8), -1, dtype=torch.int32, device=device))
+        self.slot_tail = persistent_copy(torch.full((RECALL_MAX_SLOTS, RECALL_TAIL_LEN), -1, dtype=torch.int32, device=device))
         self.slot_meta = persistent_copy(torch.full((RECALL_MAX_SLOTS, 2), -1, dtype=torch.int64, device=device))
         for t in (
             self.ring_tokens,

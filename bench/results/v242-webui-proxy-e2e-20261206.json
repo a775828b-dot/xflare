@@ -1,0 +1,110 @@
+{
+  "date": "2026-12-06 21:05:41 +0800",
+  "tests": {
+    "webui_html_cards": {
+      "status": 200,
+      "official_xflare_hidden": true,
+      "has_uncensored_v242": true
+    },
+    "launch_xflare_ds41_u_v242": {
+      "switch_s": 42.15,
+      "switch_state": "done",
+      "message": "XTier · XFlare v2.4.2 · DeepSeek V4.1 Flash 1017（无限制多模态 Recall v3 终极版） / 加速包 / DSpark / 纯 Rust Helios v2.4.2 / Recall v3 后缀嫁接 / 原生多模态视觉 Vision / 启动静默热身 0.22s / 64K/256K 预填 >10.1K / 2.18M 显存 KV / 双傲腾 Engram / +8G DDR5 KV (~9.3M) / 动态热槽 v2 8/步 / L3 预取 K=6 / 64 核 已切换到 8000；外部 Base URL / API Key 不变，模型名 DeepSeek-V4.1-Flash-1017。",
+      "proxy_8000_math": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 208.8,
+        "decode_tok_s": 74.9,
+        "completion_tokens": 22,
+        "snippet": "We need answer only integer. Compute 17*23=391, +89=480.480"
+      },
+      "proxy_8000_echo": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 226.8,
+        "decode_tok_s": 91.3,
+        "completion_tokens": 45,
+        "snippet": "We need answer verbatim exact token nothing else. Need comply. \"XFLARE-V242-VL-8000-OK\". Ensure nothing else.XFLARE-V242-VL-8000-OK"
+      },
+      "proxy_8000_vision": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 520.9,
+        "decode_tok_s": 105.6,
+        "completion_tokens": 244,
+        "snippet": "1.  **Analyze the Request:** The user provides an image and asks for the colors of the top half and bottom half. The user specifically requests a *concise* reply.\n2.  **Analyze the"
+      },
+      "xtier_status": {
+        "state": "online",
+        "model": "xflare_ds41_uncensored",
+        "label": "XTier · XFlare v2.4.2 · DeepSeek V4.1 Flash 1017（无限制多模态 Recall v3 终极版） / 加速包 / DSpark / 纯 Rust Helios v2.4.2 / Recall v3 后缀嫁接 / 原生多模态视觉 Vision / 启动静默热身 0.22s / 64K/256K 预填 >10.1K / 2.18M 显存 KV / 双傲腾 Engram / +8G DDR5 KV (~9.3M) / 动态热槽 v2 8/步 / L3 预取 K=6 / 64 核",
+        "gpu": {
+          "name": "RTX PRO 5000 72GB Blackwell",
+          "count": 1,
+          "mem_used": 70.6,
+          "mem_total": 71.7,
+          "util": 100,
+          "power": 207
+        },
+        "port": 39504,
+        "served": "DeepSeek-V4.1-Flash-1017",
+        "started_at": 1796562342.6866407,
+        "options": {
+          "core": "v242-r5-s59-lm64k-vl",
+          "hostkv": "8",
+          "dynswaps": "8",
+          "prestash": "6",
+          "lanes": "8",
+          "engram": "4"
+        },
+        "elapsed": 45,
+        "version": "xflare-0.2.0",
+        "layers": 0,
+        "progress": 100,
+        "phase": "online",
+        "phase_label": "在线",
+        "running": 1,
+        "tokens": 9330,
+        "accept": 3.17,
+        "tps": 113.8,
+        "spark": [
+          10.4,
+          8.0,
+          8.0,
+          30.0,
+          44.9,
+          92.8,
+          113.8
+        ],
+        "last_prefill": 237,
+        "load_s": 41,
+        "tail": [
+          "21:06:25 decode 1 请求 · 9.1K token · 接受 3.00 · 44.9 tok/s",
+          "21:06:26 prefill 1 请求 · 新 237 · 命中 9,216 · 236 tok/s",
+          "21:06:26 decode 1 请求 · 9.3K token · 接受 3.21 · 92.8 tok/s",
+          "21:06:27 decode 1 请求 · 9.3K token · 接受 3.17 · 113.8 tok/s",
+          "[xflare-cpu] decode_calls=4000 avg_cpu=410.0us max=1599.2us avg_routes=12.55 avg_uniq=9.84 prestash=4000(aborts=377,hits=7567) dyn_swaps=776(hit=48.4%,aborts=0)"
+        ]
+      }
+    },
+    "stop_and_teardown": {
+      "stop_resp": {
+        "ok": true,
+        "message": "已停止 XTier · XFlare v2.4.2 · DeepSeek V4.1 Flash 1017（无限制多模态 Recall v3 终极版） / 加速包 / DSpark / 纯 Rust Helios v2.4.2 / Recall v3 后缀嫁接 / 原生多模态视觉 Vision / 启动静默热身 0.22s / 64K/256K 预填 >10.1K / 2.18M 显存 KV / 双傲腾 Engram / +8G DDR5 KV (~9.3M) / 动态热槽 v2 8/步 / L3 预取 K=6 / 64 核"
+      },
+      "stop_s": 4.69,
+      "gpu_mem_mib": 2,
+      "static_hugepages_total": 0,
+      "mem_available_gib": 369.87,
+      "scope_state": "inactive",
+      "xtier_git_clean": true
+    }
+  },
+  "status": "PASS"
+}

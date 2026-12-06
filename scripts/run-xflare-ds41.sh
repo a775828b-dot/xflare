@@ -22,7 +22,7 @@ set -euo pipefail
 ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
 PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1017}"
-CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v24-r5-s59-lm64k-vl}"
+CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v242-r5-s59-lm64k-vl}"
 POOL="${XFLARE_POOL:-/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1017/manifest.json}"
 SEED="${XFLARE_SEED_PROFILE:-${ENV_ROOT}/xflare-seed-40l.json}"
 HOT_SLOTS="${XFLARE_HOT_SLOTS:-59}"
