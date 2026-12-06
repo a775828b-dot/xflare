@@ -29,6 +29,10 @@ pub const MAILBOX_CMD_PRESTASH_L3: u32 = 2;
 pub const MAILBOX_CMD_EMPTY_PING: u32 = 3;
 pub const MAILBOX_CMD_STAGE_B12X_TILE: u32 = 4;
 pub const MAILBOX_CMD_STAGE_DMA_TILE: u32 = 5;
+pub const MAILBOX_CMD_CPUSHARE_START: u32 = 6;
+pub const MAILBOX_CMD_CPUSHARE_COLLECT: u32 = 7;
+pub const MAX_CPUSHARE_EXPERTS: usize = 64;
+pub const MAX_CPUSHARE_BATCH_ROWS: usize = 16384;
 
 #[repr(C, align(64))]
 pub struct DoorbellLine {
@@ -39,7 +43,8 @@ pub struct DoorbellLine {
     pub num_routes: u32,
     pub hidden_size: u32,
     pub flags: u32,
-    pub _pad: [u64; 4],
+    /// Round 3 ABI: 256-bit mask of tokens with >=1 CPU route (`flags & 2 != 0` -> valid).
+    pub active_tok_mask: [u64; 4],
 }
 
 #[repr(C, align(64))]
@@ -100,6 +105,28 @@ pub struct StageBufDesc {
     pub w2_bs_ptr: [u64; 2],
 }
 
+/// v2.4 ABI v8: Zero-VRAM Compact Zipf MXFP8 Cooperative Prefill CPU-Share descriptor (256 B).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+pub struct CpuShareDesc {
+    pub x_gpu_ptr: u64,
+    pub ids_gpu_ptr: u64,
+    pub weights_gpu_ptr: u64,
+    pub tmp_gpu_ptr: u64,
+    pub sc_gpu_ptr: u64,
+    pub num_tokens: u32,
+    pub top_k: u32,
+    pub chunk_cap: u32,
+    pub num_cpu_experts: u32,
+    pub batch_rows: u32,
+    pub more_batches: u32,
+    pub mxfp8_mode: u32,
+    pub compact_rows: u32,
+    pub compact_overflow: u32,
+    pub _pad: [u32; 13],
+    pub cpu_eids: [u16; MAX_CPUSHARE_EXPERTS],
+}
+
 #[repr(C, align(64))]
 pub struct XFlareMailbox {
     pub door: DoorbellLine,
@@ -115,6 +142,9 @@ pub struct XFlareMailbox {
     pub layer_tiles: [LayerTileDesc; MAX_HOT_LAYERS],
     // ABI v6 tail (appended safely after `layer_tiles`; 0 on v3/v4/v5 Cores!)
     pub stage_bufs: StageBufDesc,
+    // ABI v7 tail (v2.3 Cooperative Prefill CPU-Share; 0 on v3..v6 Cores!)
+    pub cpushare: CpuShareDesc,
+    pub cpushare_row_ids: [u32; MAX_CPUSHARE_BATCH_ROWS],
 }
 
 impl XFlareMailbox {
@@ -136,6 +166,7 @@ impl XFlareMailbox {
             std::ptr::write_bytes((*p).layer_hot.as_mut_ptr(), 0, MAX_HOT_LAYERS);
             std::ptr::write_bytes((*p).layer_tiles.as_mut_ptr(), 0, MAX_HOT_LAYERS);
             std::ptr::write_bytes(&mut (*p).stage_bufs as *mut StageBufDesc, 0, 1);
+            std::ptr::write_bytes(&mut (*p).cpushare as *mut CpuShareDesc, 0, 1);
         }
         // Publish magic with Release so GPU kernels enable live CPU mailbox handshakes.
         self.abort.magic.store(MAILBOX_MAGIC, Ordering::Release);
@@ -149,5 +180,6 @@ const _: () = {
     assert!(std::mem::size_of::<LayerHotDesc>() == 64);
     assert!(std::mem::size_of::<LayerTileDesc>() == 32);
     assert!(std::mem::size_of::<StageBufDesc>() == 64);
+    assert!(std::mem::size_of::<CpuShareDesc>() == 256);
     assert!(std::mem::size_of::<XFlareMailbox>() <= MAILBOX_ALLOC_BYTES);
 };

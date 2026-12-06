@@ -1,0 +1,347 @@
+{
+  "date": "2026-12-06 13:57:16 +0800",
+  "core": "/data/fast/nvme1/xflare-env/cores/v24-r5-s60-lm64k",
+  "config": {
+    "hot_slots": 60,
+    "lanes_per_node": 8,
+    "prestash_k": 6,
+    "dyn_swaps": 8,
+    "engram_cache_gib": 4,
+    "engram_workers": "auto",
+    "host_kv_gib": 8,
+    "adaptive_alpha": 1.0,
+    "swap_hysteresis": {
+      "per_layer": 2,
+      "ratio": 1.35,
+      "bias": 1.0,
+      "cooldown": 4,
+      "budget_us": 2400
+    }
+  },
+  "cold_boot_s": 30.98,
+  "e2e_quality": {
+    "greedy_math_ok": true,
+    "greedy_math_out": "480",
+    "greedy_echo_ok": true,
+    "stochastic_ok": true,
+    "stochastic_tokens": 160,
+    "stochastic_tok_s": 87.32
+  },
+  "decode_ci_5x1024": {
+    "c1_summary": {
+      "agg_tok_s_steady": {
+        "n": 5,
+        "mean": 91.91,
+        "std": 3.97,
+        "ci95": 4.93,
+        "ci95_low": 86.98,
+        "ci95_high": 96.84,
+        "min": 87.89,
+        "max": 97.51
+      },
+      "agg_tok_s_wall": {
+        "n": 5,
+        "mean": 89.55,
+        "std": 3.94,
+        "ci95": 4.9,
+        "ci95_low": 84.66,
+        "ci95_high": 94.45,
+        "min": 85.59,
+        "max": 95.03
+      },
+      "mean_accept": {
+        "n": 5,
+        "mean": 2.28,
+        "std": 0.13,
+        "ci95": 0.16,
+        "ci95_low": 2.12,
+        "ci95_high": 2.43,
+        "min": 2.11,
+        "max": 2.43
+      },
+      "est_step_ms": {
+        "n": 5,
+        "mean": 24.76,
+        "std": 1.21,
+        "ci95": 1.5,
+        "ci95_low": 23.26,
+        "ci95_high": 26.26,
+        "min": 23.82,
+        "max": 26.22
+      }
+    },
+    "c4_summary": {
+      "agg_tok_s_steady": {
+        "n": 5,
+        "mean": 179.18,
+        "std": 3.8,
+        "ci95": 4.71,
+        "ci95_low": 174.47,
+        "ci95_high": 183.89,
+        "min": 175.51,
+        "max": 185.0
+      },
+      "agg_tok_s_wall": {
+        "n": 5,
+        "mean": 170.89,
+        "std": 2.25,
+        "ci95": 2.79,
+        "ci95_low": 168.1,
+        "ci95_high": 173.68,
+        "min": 167.77,
+        "max": 172.91
+      },
+      "mean_accept": {
+        "n": 5,
+        "mean": 2.06,
+        "std": 0.15,
+        "ci95": 0.18,
+        "ci95_low": 1.88,
+        "ci95_high": 2.24,
+        "min": 1.81,
+        "max": 2.19
+      },
+      "est_step_ms": {
+        "n": 5,
+        "mean": 11.51,
+        "std": 1.04,
+        "ci95": 1.29,
+        "ci95_low": 10.22,
+        "ci95_high": 12.8,
+        "min": 9.77,
+        "max": 12.42
+      }
+    },
+    "c1_rounds_steady": [
+      92.14,
+      88.38,
+      97.51,
+      87.89,
+      93.64
+    ],
+    "c4_rounds_steady": [
+      185.0,
+      179.73,
+      179.62,
+      176.05,
+      175.51
+    ],
+    "ci_file": "/data/fast/workspaces/xflare/bench/results/v24-ultimate-s60-decode-ci.json"
+  },
+  "decode_c4_same_domain": [
+    {
+      "pass": 1,
+      "total_tokens": 2048,
+      "wall_s": 11.757,
+      "agg_tok_s_wall": 174.2,
+      "agg_tok_s_steady": 191.83,
+      "per_req_tok_s": [
+        52.05,
+        47.23,
+        49.29,
+        55.36
+      ]
+    },
+    {
+      "pass": 2,
+      "total_tokens": 2048,
+      "wall_s": 10.39,
+      "agg_tok_s_wall": 197.12,
+      "agg_tok_s_steady": 197.24,
+      "per_req_tok_s": [
+        49.22,
+        53.08,
+        51.6,
+        53.77
+      ]
+    }
+  ],
+  "context_recall": {
+    "c1": {
+      "completion_tokens": 1024,
+      "tok_s": 137.98,
+      "exact_match": false
+    },
+    "c4_concurrent": {
+      "total_completion_tokens": 3072,
+      "wall_s": 24.066,
+      "max_ttft_s": 11.5114,
+      "agg_tok_s_steady": 244.69,
+      "agg_tok_s_wall": 127.65,
+      "sum_per_req_tok_s": 257.88,
+      "per_req_tok_s": [
+        65.63,
+        60.8,
+        61.1,
+        70.35
+      ],
+      "all_exact_match": false
+    }
+  },
+  "prefill_64k_first_touch": {
+    "prompt_tokens": 63999,
+    "ttft_s": 7.5847,
+    "prefill_tok_s": 8437.9
+  },
+  "prefill_and_niah": [
+    {
+      "label": "64K",
+      "prompt_tokens": 63998,
+      "cached_tokens": 1,
+      "cold_ttft_s": 6.5139,
+      "cold_prefill_tok_s": 9824.8,
+      "niah_pass": true,
+      "answer_snippet": "XFLARE-NIAH64-6907-OMEGA"
+    },
+    {
+      "label": "256K",
+      "prompt_tokens": 255998,
+      "cached_tokens": 1,
+      "cold_ttft_s": 25.8262,
+      "cold_prefill_tok_s": 9912.3,
+      "niah_pass": true,
+      "answer_snippet": "XFLARE-NIAH256-6907-SIGMA",
+      "cached_256k_prompt_tokens": 256031,
+      "cached_256k_hit_tokens": 255996,
+      "cached_256k_ttft_s": 0.2621,
+      "cached_256k_effective_tok_s": 976691.5,
+      "cached_256k_niah_pass": true
+    },
+    {
+      "label": "480K",
+      "prompt_tokens": 479999,
+      "cached_tokens": 1,
+      "cold_ttft_s": 51.434,
+      "cold_prefill_tok_s": 9332.3,
+      "niah_pass": true,
+      "answer_snippet": "XFLARE-NIAH480-6907-DELTA"
+    }
+  ],
+  "niah_score": "3/3",
+  "server_telemetry": {
+    "vram_kv_gib": 2.3,
+    "vram_kv_tokens": 2752512,
+    "cuda_contexts": [
+      "524288",
+      "helios-native"
+    ],
+    "stage_dma_summary": "[xflare-stage-dma SUMMARY] total_tiles=4180 lookahead_hits=4173 (99.8%) early_signals=0 trimmed_slots=7120",
+    "cpu_summary": "[xflare-cpu SUMMARY] total_calls=246471 decode_calls=243532 avg_tok=7.96 avg_routes=13.08 avg_uniq=10.80 | avg_cpu=452.0us (p50=183.0 p95=482.1 p99=761.4 prep=0.6 pack=0.1 max=3679.3us) | gpu_inter_layer=282.4us gpu_inter_step=6456.9us | est_step=35.55ms | prestash=243532(aborts=9937,hits=381214) | dyn_swaps=48656(gpu_hit=72.6%,aborts=0,evict=8us,repack=221us,dma=12us,pub=21us) | timeouts=0",
+    "stage_dma_chunks_tail": [
+      "[xflare-stage-dma chunk] tiles=220 bytes=125.33GB dma=2200.1ms (56.96 GB/s) layer_ahead_repack=935.6ms aborts=0 total=2200",
+      "[xflare-stage-dma chunk] tiles=220 bytes=125.33GB dma=2199.9ms (56.97 GB/s) layer_ahead_repack=937.4ms aborts=0 total=2420",
+      "[xflare-stage-dma chunk] tiles=220 bytes=124.91GB dma=2182.0ms (57.25 GB/s) layer_ahead_repack=919.6ms aborts=1 total=2640",
+      "[xflare-stage-dma chunk] tiles=220 bytes=124.91GB dma=2194.1ms (56.93 GB/s) layer_ahead_repack=933.2ms aborts=0 total=2860",
+      "[xflare-stage-dma chunk] tiles=220 bytes=124.91GB dma=2192.4ms (56.98 GB/s) layer_ahead_repack=1002.0ms aborts=0 total=3080",
+      "[xflare-stage-dma chunk] tiles=220 bytes=124.91GB dma=2171.7ms (57.52 GB/s) layer_ahead_repack=1123.8ms aborts=0 total=3300",
+      "[xflare-stage-dma chunk] tiles=220 bytes=124.91GB dma=2194.5ms (56.92 GB/s) layer_ahead_repack=1056.8ms aborts=0 total=3520",
+      "[xflare-stage-dma chunk] tiles=220 bytes=124.91GB dma=2194.3ms (56.93 GB/s) layer_ahead_repack=1067.2ms aborts=0 total=3740",
+      "[xflare-stage-dma chunk] tiles=220 bytes=124.91GB dma=2194.4ms (56.92 GB/s) layer_ahead_repack=1021.7ms aborts=0 total=3960",
+      "[xflare-stage-dma chunk] tiles=220 bytes=124.91GB dma=2180.7ms (57.28 GB/s) layer_ahead_repack=1039.9ms aborts=0 total=4180"
+    ],
+    "max_gpu_timeouts_seen": 0
+  },
+  "thermals_snapshot": {
+    "updated": "2026-12-06 14:03:30 +0800",
+    "current": {
+      "ts": "2026-12-06 14:03:30 +0800",
+      "gpu_temp_c": 78.0,
+      "gpu_fan_pct": 72.0,
+      "gpu_power_w": 89.66,
+      "cpu0_tctl_c": 74.4,
+      "cpu1_tctl_c": 56.1,
+      "nvme_max_c": 61.9,
+      "cpu0_temp": 74.0,
+      "cpu1_temp": 56.0,
+      "dimmg0_temp": 60.0,
+      "dimmg1_temp": 62.0,
+      "dimmg2_temp": 34.0,
+      "dimmg3_temp": 38.0,
+      "vr_p0_temp": 67.0,
+      "vr_p1_temp": 65.0,
+      "vr_dimmg0_temp": 63.0,
+      "vr_dimmg1_temp": 60.0,
+      "vr_dimmg2_temp": 46.0,
+      "vr_dimmg3_temp": 67.0,
+      "dimm_max_c": 62.0
+    },
+    "peaks": {
+      "gpu_temp_c": {
+        "val": 89.0,
+        "ts": "2026-12-06 13:35:42 +0800"
+      },
+      "gpu_fan_pct": {
+        "val": 73.0,
+        "ts": "2026-12-06 13:36:52 +0800"
+      },
+      "gpu_power_w": {
+        "val": 310.15,
+        "ts": "2026-12-06 13:35:33 +0800"
+      },
+      "cpu0_tctl_c": {
+        "val": 78.6,
+        "ts": "2026-12-06 14:01:19 +0800"
+      },
+      "cpu1_tctl_c": {
+        "val": 60.4,
+        "ts": "2026-12-06 14:00:46 +0800"
+      },
+      "nvme_max_c": {
+        "val": 65.8,
+        "ts": "2026-12-06 13:52:56 +0800"
+      },
+      "cpu0_temp": {
+        "val": 78.0,
+        "ts": "2026-12-06 13:54:20 +0800"
+      },
+      "cpu1_temp": {
+        "val": 60.0,
+        "ts": "2026-12-06 14:00:48 +0800"
+      },
+      "dimmg0_temp": {
+        "val": 64.0,
+        "ts": "2026-12-06 13:54:20 +0800"
+      },
+      "dimmg1_temp": {
+        "val": 65.0,
+        "ts": "2026-12-06 13:54:09 +0800"
+      },
+      "dimmg2_temp": {
+        "val": 37.0,
+        "ts": "2026-12-06 13:33:50 +0800"
+      },
+      "dimmg3_temp": {
+        "val": 41.0,
+        "ts": "2026-12-06 13:52:18 +0800"
+      },
+      "vr_p0_temp": {
+        "val": 70.0,
+        "ts": "2026-12-06 13:53:58 +0800"
+      },
+      "vr_p1_temp": {
+        "val": 68.0,
+        "ts": "2026-12-06 13:53:58 +0800"
+      },
+      "vr_dimmg0_temp": {
+        "val": 65.0,
+        "ts": "2026-12-06 13:53:47 +0800"
+      },
+      "vr_dimmg1_temp": {
+        "val": 60.0,
+        "ts": "2026-12-06 14:02:18 +0800"
+      },
+      "vr_dimmg2_temp": {
+        "val": 49.0,
+        "ts": "2026-12-06 14:00:37 +0800"
+      },
+      "vr_dimmg3_temp": {
+        "val": 68.0,
+        "ts": "2026-12-06 14:02:18 +0800"
+      },
+      "dimm_max_c": {
+        "val": 65.0,
+        "ts": "2026-12-06 13:54:09 +0800"
+      }
+    }
+  }
+}

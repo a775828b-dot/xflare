@@ -17,7 +17,7 @@ use crate::{MoeGeometry, NodeWeightShard};
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-pub const STAGE_TILE_EXPERTS: usize = 16;
+pub const STAGE_TILE_EXPERTS: usize = 32;
 pub const STAGE_NUM_SLABS: usize = 2;
 
 /// Byte offsets of the 4 `b12x` tensors inside a single staging slab for `STAGE_TILE_EXPERTS` experts.

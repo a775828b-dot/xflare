@@ -87,9 +87,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut served_name: Option<String> = None;
     let mut api_key: Option<String> = None;
     let mut lanes_per_node: usize = 8;
-    let mut hot_slots: usize = 68;
-    let mut prestash_k: usize = 0;
-    let mut dyn_swaps: usize = 4;
+    let mut hot_slots: usize = 60;
+    let mut prestash_k: usize = 6;
+    let mut dyn_swaps: usize = 8;
     let mut seed_profile: Option<PathBuf> = None;
     let mut dump_profile: Option<PathBuf> = None;
     let mut use_nta = true;
@@ -163,6 +163,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mb_addr_slot = Arc::new(AtomicUsize::new(0));
     let stage_addr_slot = Arc::new(AtomicUsize::new(0));
     let stage_nbytes_slot = Arc::new(AtomicUsize::new(0));
+    let cuda_ctx_slot = Arc::new(AtomicUsize::new(0));
+    let cuda_ready_flag = Arc::new(AtomicBool::new(false));
     let pool_ready = Arc::new(AtomicBool::new(false));
     let pool_failed = Arc::new(AtomicBool::new(false));
     let mut cpu_thread: Option<thread::JoinHandle<()>> = None;
@@ -173,6 +175,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mb_slot = Arc::clone(&mb_addr_slot);
             let stg_addr_slot = Arc::clone(&stage_addr_slot);
             let stg_len_slot = Arc::clone(&stage_nbytes_slot);
+            let ctx_slot = Arc::clone(&cuda_ctx_slot);
+            let ctx_ready = Arc::clone(&cuda_ready_flag);
             let ready_flag = Arc::clone(&pool_ready);
             let fail_flag = Arc::clone(&pool_failed);
             let dump_p = dump_profile.clone();
@@ -205,6 +209,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     stage_slab_addr: stg_addr_slot.load(Ordering::Acquire),
                                     stage_slab_nbytes: stg_len_slot.load(Ordering::Acquire),
                                     dyn_swaps_per_step: dyn_swaps,
+                                    cuda_context: ctx_slot.load(Ordering::Acquire),
+                                    cuda_ready: Some(ctx_ready),
                                 };
                                 let mb = unsafe { &*(addr as *const XFlareMailbox) };
                                 engine.serve_mailbox_loop_with_config(mb, &stop_flag, cfg);
@@ -262,7 +268,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     const MPOL_INTERLEAVE: libc::c_int = 3;
     const SYS_SET_MEMPOLICY: libc::c_long = 238;
     if numa_nodes >= 2 {
-        let mask: u64 = ((1u64 << numa_nodes.min(64)) - 1) & !1u64; // Nodes 1..N-1 (protect Node 0!)
+        let default_mask: u64 = ((1u64 << numa_nodes.min(64)) - 1) & !1u64; // Nodes 1..N-1 (protect Node 0!)
+        let mask: u64 = std::env::var("XFLARE_HOST_NUMA_MASK")
+            .ok()
+            .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+            .filter(|&m| m != 0)
+            .unwrap_or(default_mask);
         let rc = unsafe {
             libc::syscall(
                 SYS_SET_MEMPOLICY,
@@ -273,9 +284,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         if rc == 0 {
             eprintln!(
-                "[xflare-serve] Set Helios host-alloc NUMA policy: MPOL_INTERLEAVE mask=0x{:x} ({} nodes, protecting Node 0)",
+                "[xflare-serve] Set Helios host-alloc NUMA policy: MPOL_INTERLEAVE mask=0x{:x} ({} nodes)",
                 mask,
-                numa_nodes - 1
+                mask.count_ones()
             );
         }
     }
@@ -352,12 +363,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             stage_addr_slot.store(stg_desc.address, Ordering::Release);
             stage_nbytes_slot.store(stg_desc.nbytes, Ordering::Release);
         }
-        // Initialize header (publishes MAILBOX_MAGIC) and hand mailbox UVA to pinned CPU dispatcher!
+        // Initialize header (publishes MAILBOX_MAGIC) and hand Helios CUcontext + mailbox UVA to pinned CPU dispatcher!
+        cuda_ctx_slot.store(manifest.context, Ordering::Release);
         unsafe {
             let mb = &*(mb_desc.address as *const XFlareMailbox);
             mb.init_header();
         }
         mb_addr_slot.store(mb_desc.address, Ordering::Release);
+        // Wait for eager CUDA stream + Socket-0 DMA slab registration while GPU is 100% idle!
+        while !cuda_ready_flag.load(Ordering::Acquire) && !cpu_stop.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(5));
+        }
     } else {
         eprintln!("[xflare-serve] WARNING: no --pool specified; running GPU-hot-only (dry-run mode)");
     }

@@ -1,9 +1,9 @@
-# XFlare 分阶段计划执行与最终验收总表（v2.2 · 生产交付版）
+# XFlare 分阶段计划执行与最终验收总表（v2.4 · 终极无限制单卡旗舰交付版）
 
-> 目标机型：单卡 Blackwell 推理主机（1× RTX PRO 5000 72 GB SM120 + 2× `AMD Eng Sample 100-000000897-03` 64C/128T Zen 4 NPS4 377 GiB DDR5-4800 + 4× Samsung 9100 PRO + 2× Optane P5800X + 1× 990 PRO）  
-> 首发模型：`DeepSeek-V4.1-Flash-1017`（官方版 + 无限制版，共享同一份 `268.95 GiB` 四盘条带化 `XFW1` 路由专家池；KV 唯一锁定 HyperFlare 原生 `890 B/tok`）  
+> 目标机型：单卡 Blackwell 推理主机（1× RTX PRO 5000 72 GB SM120 + 2× `AMD EPYC 9334` 64C/128T Zen 4 NPS4 377 GiB DDR5-4800 + 4× Samsung 9100 PRO + 2× Optane P5800X + 1× 990 PRO）  
+> 交付模型：`DeepSeek-V4.1-Flash-1017-Uncensored`（唯一现役终极 Core `v24-r5-s60-lm64k`，WebUI 仅保留 `XFLARE-DS41-U`；官方版由 XTier 承载，二者共享同一份 `268.95 GiB` 四盘条带化 `XFW1` 路由专家池与双傲腾 P5800X `188.8 GiB` Engram 表）  
 > 上游基线：`NVIDIA/hyperflare-inference` 与 `local-inference-lab/hyperflare-recipes`（2026-12 主线，零改动上游与 `/data/fast/workspaces/xtier`）  
-> 交付日期：`2026-12-05`
+> 交付日期：`2026-12-06`
 
 ---
 
@@ -81,3 +81,32 @@
 | **`v2-core-b-s52-lm128k-auto-p63`** | `v2-core-b-s52-lm128k-auto-p63`（官方超长预填） | `S=52` · **128K LM** · 单次 MXFP8 · FP8 MLA · **`2.65M` 显存 + `8G` Host KV** | **`480K` 冷预填 `8,278 tok/s`（`62.6s`）** · **4/4 NIAH PASS** · `71,396` 次换槽 `0` 中断 |
 | **`phase36-ds41-s56-lm64k-dyn`** | `phase36-s56-lm64k-dyn`（`bf16` MLA 回退） | `S=56` · 64K LM · 纯 `bf16` MLA (`NLL 1.19944`) · `3.50M` 显存 KV | `c=4 178.70` · `c=1 97.46` · 3/3 NIAH PASS |
 | **`v2-core-a-uncensored-s60-lm64k-auto-p63`** | `v2-core-a-uncensored-s60-lm64k-auto-p63`（**无限制默认**） | 与官方 `Core-A v2` 完全同构（共享 `268.95 GiB` 四盘 `XFW1` 与双傲腾 Engram） | `3.17M` 显存 + `8G` Host KV · **`c=4 183.48`（峰 `186.05`）** · GPU 命中 `70.1%` · `p50` CPU `224.9 µs` · 64K NIAH PASS（缓存 TTFT `0.435s`） |
+
+---
+
+## 六、Phase 7（v2.4 十小时交替调优与 CUPTI 深度剖析马拉松：Rounds 1–6 及单卡终极交付）
+
+> 本阶段目标：在不损失精度的前提下，以「1 轮调优修 Bug ↔ 1 轮 CUPTI 深度剖析」交替推进，保持 `max_active=4` 与 `≥ 1.0M` 显存 KV，交付唯一一个**冷预填破万（`> 10,000 tok/s`）且 Decode 极速**的无限制版终极旗舰档（官方版保留在 XTier）。
+
+| 轮次 | 核心工程交付与根因突破 | 实测指标与科学裁决 | 证据存档 | 状态 |
+|---|---|---|---|---|
+| **Round 1** | 导出 `v24-r1-s60-lm64k-t32`（`S=60` / 64K LM / `tile=32` / 40L 种子），`layer_major` 零拷贝去 `norm_all` | 实测精确核算每热槽 `717 MiB`（40 层 `43.0 GiB`），确立 `S=60` 为 72 GB 显存下兼顾 `2.75M` 显存 KV 的最优容量点 | 阶段日志 | ✅ **已完成** |
+| **Round 2** | **Helios Native `CUcontext` 统一绑定**（`ExecutionManifest.context` + 启动期急切初始化） | 彻底消除 Blackwell SM120 双上下文 **`1.036 ms` TSG 切分停顿**与 CUPTI 死锁；`Stage-DMA` 带宽由 `28.95 → 57.54 GB/s` 满速拉直；基线跃至 `64K 9,923–10,014`、`256K 9,795.3`、`c=4 169.7–176.8 tok/s` | `crates/xflare-cpu/src/swap.rs` | ✅ **已完成** |
+| **Round 3** | `dispatch_v5` + `uint4` 合并写 + `active_tok_mask (flags=3)`；`DynamicHotSwapper` `MPOL_INTERLEAVE(0x0F)` 重排（`407→214 µs`, `-47%`）；`B=4` 独立解码子环 Context Recall；精简 `49152` 冗余图（`68→66`）；蛇形均衡 `10×32` GPU 冷槽 | CUPTI 剖析证实禁用 Engram 预读会引入 `+4.26 s` 傲腾停顿（立即恢复）、单调 Zipf 排布导致 `+290 ms` Jensen 偏斜（改用蛇形均衡）；`Recall c=4` 并发达 `204–235.5 tok/s` | `csrc/hybrid_moe/xflare_hybrid_ops.cu`, `python/xflare_recipes/recall.py` | ✅ **已完成** |
+| **Round 4** | **Phase B L1 局部栈累加 CPU 专家内核**（`0 / 61,440` 比特差异）+ `--cpushare-prefill` Go/No-Go | 同域 `c=4` 升至 `189.88 tok/s`、`c=1` 峰值 `116.83`；实测证伪 CPU-Share Prefill（单层 `220.6 ms` vs GPU Stage-DMA `11.5 ms`），改为惰性初始化省 `1.28 GiB` 锁页内存 | `crates/xflare-cpu/src/lib.rs` | ✅ **已完成** |
+| **Round 5** | **`452×` 提速向量化 Engram 信箱核 `hybrid_fast_copy_requests`**（标准 `cudaGraphNodeTypeKernel` `uint4` 核，`0.261 ms @ 48.15 GB/s` vs Triton `111.66 ms`）+ `hybrid_sparse_add`（`__ldg`, `blk=128`, `25.0 µs`）+ `embedding→routed_flat` 零显存别名；**锁定导出终极 Core `v24-r5-s60-lm64k`** | CUPTI 剖析确认：`hybrid_fast_copy_requests` 20 次总耗时从 `502 ms → 3.55 ms`（`-498.5 ms`，占比 `0.01%`），`Stage-DMA` 达 PCIe 5.0 物理线速 **`93.4%`**，`BUSY_RATIO = 98.3%–98.8%`；**`64K`（`10,041–10,171 tok/s`）与 `256K`（`10,128.0 tok/s`）双双实测破万**，`480K` 仅 **`51.43 s`（`9,332.3 tok/s`）** | `csrc/hybrid_moe/xflare_hybrid_ops.cu`, `python/xflare_recipes/ops.py` | ✅ **已完成（锁定）** |
+| **Round 6 + 终验收** | `DynamicHotSwapper v2`（Tile-10 全部 28 备用槽同层多换槽 + `gpu_timeouts` 计数）；证伪 Zen 4 `_mm_prefetch`；多轮 A/B 锁定四域/同域最优滞回（`ds=8`, `ratio=1.35`, `bias=1.0`, `cooldown=4`, `budget=2400`, `engram-workers=auto`, `alpha=1.0`）；完成 `53,235` tok NLL 门禁、旧 Core 安全退役、单卡 WebUI `:8090`/`:8000` 全链路验收与硬件温度峰值建档 | **终验收全过**：`5×1024` 四域 CI `c=4 179.18`（峰 `185.00`）/ `c=1 91.91`（峰 `97.51`，`p50` CPU `183 µs`）、同域 `c=4 197.24`（`ds=20` 峰 **`207.81 tok/s`**）、Context Recall `c=1 138.0–157.0` / `c=4 244.7–276.0`、`256K` 多轮缓存 `99.99%` 命中（`TTFT 0.262 s`）、**`3/3` NIAH PASS**、**`48,656` 次换槽 `0` 中断 `0` 超时**；`53,235` tok NLL **`1.20398`（`ΔNLL=+0.00455 ≤ 0.005` PASS）**；WebUI 单卡 `XFLARE-DS41-U` `PASS`（停机 `5.67 s` 全清零，`nvme1` 剩 `343 GiB`） | `v24-ultimate-s60-final.json`, `v24-ultimate-s60-decode-ci.json`, `v24-r5-precision-nll-53k.json`, `v24-webui-proxy-e2e-20261206.json`, `v24-thermals-peak-20261206.json` | ✅ **已完成交付** |
+
+### v2.4 唯一现役生产 Core 清单（`/data/fast/nvme1/xflare-env/cores/`，`nvme1` 剩余 `343 GiB`）
+
+| Core 目录 | WebUI 卡片与选项键 | 规格 | 核心实测 |
+|---|---|---|---|
+| **`v24-r5-s60-lm64k`** | **`XFLARE-DS41-U`** / `v24-r5-s60-lm64k`（**唯一锁定终极版**；官方版由 XTier 承载） | `S=60` · 64K LM · `66` 图 · `max_active=4` · `512K` 上下文 · **`2.75M` 显存 + `8 GiB` Host KV** · `B=4` Recall · 双傲腾 Engram | **`64K/256K` 预填 `9,825–10,171 / 9,912–10,128 tok/s`** · **`480K 9,332 tok/s (51.4s)`** · **`256K` 缓存 `0.262s`** · `3/3` NIAH · `53K NLL 1.20398` (`ΔNLL=+0.00455` PASS) · `c=4` 多域 `179.2`（峰 `185.0`）/ 同域 `197.2`（`ds=20` 峰 `207.8`）/ Recall `244.7–276.0 tok/s` · `0` 中断 `0` 超时 |
+
+### v2.4 全程硬件温度峰值记录（`v24-thermals-peak-20261206.json`）
+
+- **GPU（RTX PRO 5000）**：峰值 **`89.0°C`**（`13:35:42`），风扇 **`73%`**（`13:36:52`），功耗 **`310.15 W`**（`13:35:33`）
+- **CPU（2× EPYC 9334）**：`CPU0 Tctl` **`78.6°C`**（`14:01:19`），`CPU1 Tctl` **`60.4°C`**（`14:00:46`）
+- **DDR5 内存**：全局峰值 **`65.0°C`**（`G0=64 / G1=65 / G2=37 / G3=41°C`）
+- **主板供电 VRM**：`VR_P0=70°C / VR_P1=68°C / VR_DIMMG0..3 = 65/60/49/68°C`
+- **NVMe SSD**：峰值 **`73.8°C`**（`14:05:32`，`--preseed-cache` 183 GiB 连写期间）

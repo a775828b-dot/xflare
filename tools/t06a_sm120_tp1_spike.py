@@ -62,6 +62,8 @@ def main() -> int:
     ap.add_argument("--layer-major-prefill", action="store_true", help="Enable Phase 3.6 Option C Layer-Major superblock prefill for T>16384 (24K..64K)")
     ap.add_argument("--mtp-only", action="store_true", help="Skip duplicate -no-mtp graphs (saves ~1.5 GiB CUDA Graph driver VRAM + 2x faster capture)")
     ap.add_argument("--dynamic-hot-swap", action="store_true", help="Enable Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swapping")
+    ap.add_argument("--cpushare-prefill", action="store_true", help="Enable v2.3 zero-VRAM cooperative Prefill CPU-Share (offload last 2 cold tiles to 64 EPYC cores)")
+    ap.add_argument("--context-recall", action="store_true", help="Enable v2.3 100% lossless GPU Context Recall (1M ring + 5/3-gram exact proposal override)")
     ap.add_argument("--prompt-logprobs", action="store_true", help="Capture scored_prefill graphs for exact prompt token NLL/PPL & top-k logprobs evaluation")
     ap.add_argument("--snapshot-budget-mib", type=int, default=4096, help="Continuation snapshot pool budget in MiB (default 4096; v2.2 Core-A uses 256)")
     ap.add_argument("--reserve-mib", type=int, default=1024, help="Exported server reserve_bytes in MiB (default 1024; v2.2 Core-A uses 512)")
@@ -130,6 +132,8 @@ def main() -> int:
         stage_dma=not args.no_stage_dma,
         layer_major_prefill=args.layer_major_prefill,
         dynamic_hot_swap=args.dynamic_hot_swap,
+        cpushare_prefill=args.cpushare_prefill,
+        context_recall=args.context_recall,
         snapshot_budget_bytes=args.snapshot_budget_mib << 20,
         headroom_bytes=args.headroom_mib << 20,
         include_vision=False,
