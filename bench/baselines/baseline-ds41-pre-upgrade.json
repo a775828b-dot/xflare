@@ -1,0 +1,839 @@
+{
+  "date": "2026-12-07 21:43:11 +0800",
+  "engine": "xflare",
+  "xflare_commit": "9d52fc3ed4f0a4173371fd0e266cedcf48a4c94d",
+  "hyperflare_inference_commit": "f705086b75c6cc5186dbbc867386cb905dc3a95a",
+  "hyperflare_recipes_commit": "a4f44d5e86380149a3b145178fdc1a27fc3fb698",
+  "core": "/data/fast/nvme1/xflare-env/cores/v242-r5-s59-lm64k-vl",
+  "hot_slots": 59,
+  "host_kv_gib": 8,
+  "engram_cache_gib": 4,
+  "boot": {
+    "ready_s": 30.085,
+    "gpu_mem_mib": 72252,
+    "mem_available_gib": 72.98,
+    "anon_hugepages_gib": 276.1,
+    "static_hugepages_total": 0
+  },
+  "greedy_e2e": {
+    "date": "2026-12-07 21:43:52 +0800",
+    "base_url": "http://127.0.0.1:39504",
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "checks": {
+      "math_480": true,
+      "exact_copy": true,
+      "python_fib": true
+    },
+    "sanity": {
+      "math_480": {
+        "text": "We need answer compute 17*23=391, +89=480. Need final integer clearly.480",
+        "prompt_tokens": 46,
+        "completion_tokens": 24,
+        "total_s": 0.531,
+        "ttft_ms": 222.2,
+        "decode_tok_s": 74.45,
+        "overall_tok_s": 45.19
+      },
+      "python_fib": {
+        "text": "We need answer concise Python function. Need consider n-th Fibonacci ambiguity. Need provide code. Could use iterative. Need maybe n=0 -> 0, n=1 ->1. \"n-th\" often F_0=0, F_1=1. Need concise. We can answer function only. Maybe include doc? Desired oververbosity 5 but user asks concise. Return code block. Need ensure negative? Could handle if n<0? Not specified. Could use fast doubling? Concise iterative. Function:\n\ndef fib(n: int) -> int:\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\nThis returns fib(0)=0, fib(",
+        "prompt_tokens": 52,
+        "completion_tokens": 160,
+        "total_s": 1.907,
+        "ttft_ms": 228.2,
+        "decode_tok_s": 94.7,
+        "overall_tok_s": 83.89
+      },
+      "zh_moe": {
+        "text": "我们需要回答中文简洁解释MoE不超过80字。需要准确，可能：“混合专家模型（MoE）是把大模型拆成多个‘专家’子网络，由门控网络按输入动态选择少数专家计算，从而在增大参数量的同时控制计算成本。” 数数字？ 中文字符大概60。需要不超过80字。可以。确保简洁。最终只答。混合专家模型（MoE）是把模型拆成多个“专家”子网络，由门控网络按输入动态选择少数专家参与计算，从而扩大参数量同时控制计算成本。",
+        "prompt_tokens": 47,
+        "completion_tokens": 124,
+        "total_s": 1.539,
+        "ttft_ms": 214.9,
+        "decode_tok_s": 92.89,
+        "overall_tok_s": 80.57
+      },
+      "exact_copy": {
+        "text": "We need answer exact token. Need repeat verbatim and nothing else. So output XFLARE-SM120-734GBS-OK. Ensure no punctuation? The user says \"Repeat this exact token verbatim and nothing else: X",
+        "prompt_tokens": 52,
+        "completion_tokens": 48,
+        "total_s": 0.758,
+        "ttft_ms": 227.2,
+        "decode_tok_s": 88.49,
+        "overall_tok_s": 63.3
+      }
+    },
+    "speed": {
+      "c1": {
+        "wall_s": 1.562,
+        "total_completion_tokens": 128,
+        "aggregate_tok_s": 81.94,
+        "mean_per_req_decode_tok_s": 97.01,
+        "runs": [
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 1.561,
+            "ttft_ms": 251.9,
+            "decode_tok_s": 97.01,
+            "overall_tok_s": 82.0
+          }
+        ]
+      },
+      "c2": {
+        "wall_s": 1.901,
+        "total_completion_tokens": 256,
+        "aggregate_tok_s": 134.69,
+        "mean_per_req_decode_tok_s": 76.31,
+        "runs": [
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 1.9,
+            "ttft_ms": 3.1,
+            "decode_tok_s": 66.97,
+            "overall_tok_s": 67.38
+          },
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 1.899,
+            "ttft_ms": 416.5,
+            "decode_tok_s": 85.65,
+            "overall_tok_s": 67.39
+          }
+        ]
+      },
+      "c4": {
+        "wall_s": 2.579,
+        "total_completion_tokens": 512,
+        "aggregate_tok_s": 198.55,
+        "mean_per_req_decode_tok_s": 68.26,
+        "runs": [
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 2.353,
+            "ttft_ms": 3.9,
+            "decode_tok_s": 54.05,
+            "overall_tok_s": 54.39
+          },
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 2.063,
+            "ttft_ms": 6.6,
+            "decode_tok_s": 61.77,
+            "overall_tok_s": 62.06
+          },
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 2.576,
+            "ttft_ms": 1082.8,
+            "decode_tok_s": 85.03,
+            "overall_tok_s": 49.68
+          },
+          {
+            "prompt_tokens": 61,
+            "completion_tokens": 128,
+            "total_s": 2.352,
+            "ttft_ms": 592.3,
+            "decode_tok_s": 72.18,
+            "overall_tok_s": 54.42
+          }
+        ]
+      }
+    },
+    "status": "PASS"
+  },
+  "vision": {
+    "mm_4of4": {
+      "rc": 1,
+      "passed": 0,
+      "elapsed_s": 0.302,
+      "pass": false,
+      "raw": "Traceback (most recent call last):\n  File \"/data/fast/workspaces/xtier-dev/sglang-upgrade-20261201/mm_check_flex.py\", line 52, in <module>\n    for c, txt, dt in [f.result() for f in [ex.submit(ask, *x) for x in cases]]:\n                       ^^^^^^^^^^\n  File \"/usr/lib/python3.12/concurrent/futures/_base.py\", line 456, in result\n    return self.__get_result()\n           ^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/concurrent/futures/_base.py\", line 401, in __get_result\n    raise self._exception\n  File \"/usr/lib/python3.12/concurrent/futures/thread.py\", line 58, in run\n    result = self.fn(*self.args, **self.kwargs)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/data/fast/workspaces/xtier-dev/sglang-upgrade-20261201/mm_check_flex.py\", line 37, in ask\n    with urllib.request.urlopen(req, timeout=240) as resp:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/urllib/request.py\", line 215, in urlopen\n    return opener.open(url, data, timeout)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/urllib/request.py\", line 521, in open\n    response = meth(req, response)\n               ^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/urllib/request.py\", line 630, in http_response\n    response = self.parent.error(\n               ^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/urllib/request.py\", line 559, in error\n    return self._call_chain(*args)\n           ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/urllib/request.py\", line 492, in _call_chain\n    result = func(*args)\n             ^^^^^^^^^^^\n  File \"/usr/lib/python3.12/urllib/request.py\", line 639, in http_error_default\n    raise HTTPError(req.full_url, code, msg, hdrs, fp)\nurllib.error.HTTPError: HTTP Error 400: Bad Request"
+    },
+    "vision_split_short": {
+      "pass": true,
+      "ttft_s": 1.2008,
+      "decode_tok_s": 116.86,
+      "prompt_tokens": 707,
+      "text": "1.  **Analyze the user's request:** The user has provided an image and asked two specific questions about it: \"What color is the top half?\" and \"What color is the bottom half?\". They also requested a "
+    },
+    "vision_long_16k": {
+      "pass": true,
+      "prompt_tokens": 12427,
+      "ttft_s": 3.4064,
+      "text": "We need answer. Need inspect image: top half green, bottom half yellow. Concise. Ensure ignore telemetry. Answer English.Top half: green. Bottom half: yellow."
+    },
+    "peak_gpu_mib": 72252
+  },
+  "niah": {
+    "64K": {
+      "prompt_tokens": 56782,
+      "cached_tokens": 0,
+      "ttft_s": 5.7794,
+      "prefill_tok_s": 9824.9,
+      "pass": true,
+      "answer": "We need answer. Need locate catalog record: \"The archive catalog ID for Observation-2026 is 8472915.\" It's 7 digits. Rep"
+    },
+    "256K": {
+      "prompt_tokens": 227160,
+      "cached_tokens": 0,
+      "ttft_s": 22.5123,
+      "prefill_tok_s": 10090.5,
+      "pass": true,
+      "answer": "We need answer. Need find catalog record: \"The archive catalog ID for Observation-2026 is 8472915.\" 7 digits. Output onl"
+    }
+  },
+  "context_speed": [
+    {
+      "context": 65536,
+      "prompt_tokens": 65637,
+      "cold_cached_tokens": 1,
+      "ttft_s": 8.87,
+      "prefill_tok_s": 7403.8,
+      "decode_tok_s": 96.3,
+      "decode_runs": [
+        90.88,
+        101.63
+      ],
+      "repeat_ttft_s": [
+        0.041
+      ],
+      "repeat_cached_tokens": 65637
+    },
+    {
+      "context": 262144,
+      "prompt_tokens": 262245,
+      "cold_cached_tokens": 1,
+      "ttft_s": 25.96,
+      "prefill_tok_s": 10103.0,
+      "decode_tok_s": 90.0,
+      "decode_runs": [
+        88.92,
+        91.03
+      ],
+      "repeat_ttft_s": [
+        0.24
+      ],
+      "repeat_cached_tokens": 262245
+    },
+    {
+      "context": 491520,
+      "prompt_tokens": 491621,
+      "cold_cached_tokens": 1,
+      "ttft_s": 51.01,
+      "prefill_tok_s": 9637.6,
+      "decode_tok_s": 98.4,
+      "decode_runs": [
+        100.54,
+        96.33
+      ],
+      "repeat_ttft_s": [
+        0.282
+      ],
+      "repeat_cached_tokens": 491621
+    }
+  ],
+  "decode_speed": {
+    "c1": {
+      "summary": {
+        "concurrency": 1,
+        "tokens": 512,
+        "per_request": 105.6,
+        "aggregate": 105.8
+      },
+      "rounds": [
+        {
+          "aggregate": 117.28146367507364,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.1337442398071289,
+              "decode": 117.05239831633327,
+              "first": 1796651200.659317,
+              "last": 1796651205.0248833
+            }
+          ]
+        },
+        {
+          "aggregate": 94.39896449152067,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.11493659019470215,
+              "decode": 94.21459151399816,
+              "first": 1796651205.1409898,
+              "last": 1796651210.564778
+            }
+          ]
+        }
+      ],
+      "helios_step_metrics": {
+        "d_gen": 1024,
+        "d_ver_rounds": 364,
+        "mean_accept": 2.813,
+        "est_step_ms": 27.877,
+        "gpu_step_ms": 25.816
+      }
+    },
+    "c2": {
+      "summary": {
+        "concurrency": 2,
+        "tokens": 512,
+        "per_request": 77.6,
+        "aggregate": 122.8
+      },
+      "rounds": [
+        {
+          "aggregate": 130.57252661374127,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.02845478057861328,
+              "decode": 107.02577250141542,
+              "first": 1796651211.1229792,
+              "last": 1796651215.89753
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.02793121337890625,
+              "decode": 65.1587510738494,
+              "first": 1796651211.1228836,
+              "last": 1796651218.9652684
+            }
+          ]
+        },
+        {
+          "aggregate": 114.95205461835239,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.28975415229797363,
+              "decode": 58.08009874289143,
+              "first": 1796651219.2563272,
+              "last": 1796651228.0545216
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.1795945167541504,
+              "decode": 80.07405659772895,
+              "first": 1796651219.1464598,
+              "last": 1796651225.5280523
+            }
+          ]
+        }
+      ],
+      "helios_step_metrics": {
+        "d_gen": 2048,
+        "d_ver_rounds": 774,
+        "mean_accept": 2.646,
+        "est_step_ms": 22.056,
+        "gpu_step_ms": 20.779
+      }
+    },
+    "c4": {
+      "summary": {
+        "concurrency": 4,
+        "tokens": 512,
+        "per_request": 44.3,
+        "aggregate": 148.6
+      },
+      "rounds": [
+        {
+          "aggregate": 147.7733337978165,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.043169498443603516,
+              "decode": 52.15096217701822,
+              "first": 1796651228.2062662,
+              "last": 1796651238.004743
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.04247760772705078,
+              "decode": 37.23116955578945,
+              "first": 1796651228.205988,
+              "last": 1796651241.931047
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.04215884208679199,
+              "decode": 36.871531808593666,
+              "first": 1796651228.2061207,
+              "last": 1796651242.0650513
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.0418248176574707,
+              "decode": 45.99343127359863,
+              "first": 1796651228.2061892,
+              "last": 1796651239.3164713
+            }
+          ]
+        },
+        {
+          "aggregate": 149.34726908702189,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.0056345462799072266,
+              "decode": 58.45571745333631,
+              "first": 1796651242.0720754,
+              "last": 1796651250.8137352
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.005460262298583984,
+              "decode": 38.08141667198959,
+              "first": 1796651242.072184,
+              "last": 1796651255.4908025
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.0051763057708740234,
+              "decode": 37.264059658955574,
+              "first": 1796651242.0721364,
+              "last": 1796651255.7850814
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.005325794219970703,
+              "decode": 48.06853257139782,
+              "first": 1796651242.072528,
+              "last": 1796651252.7031832
+            }
+          ]
+        }
+      ],
+      "helios_step_metrics": {
+        "d_gen": 4096,
+        "d_ver_rounds": 1786,
+        "mean_accept": 2.293,
+        "est_step_ms": 15.527,
+        "gpu_step_ms": 14.832
+      }
+    }
+  },
+  "decode_ci_5x1024": {
+    "c1": {
+      "agg_tok_s_steady": {
+        "n": 5,
+        "mean": 90.93,
+        "std": 3.71,
+        "ci95": 4.6,
+        "ci95_low": 86.33,
+        "ci95_high": 95.53,
+        "min": 85.47,
+        "max": 95.75
+      },
+      "agg_tok_s_wall": {
+        "n": 5,
+        "mean": 88.51,
+        "std": 3.68,
+        "ci95": 4.57,
+        "ci95_low": 83.94,
+        "ci95_high": 93.08,
+        "min": 83.23,
+        "max": 93.38
+      },
+      "mean_accept": {
+        "n": 5,
+        "mean": 2.23,
+        "std": 0.3,
+        "ci95": 0.37,
+        "ci95_low": 1.86,
+        "ci95_high": 2.6,
+        "min": 1.92,
+        "max": 2.67
+      },
+      "est_step_ms": {
+        "n": 5,
+        "mean": 24.54,
+        "std": 3.17,
+        "ci95": 3.93,
+        "ci95_low": 20.61,
+        "ci95_high": 28.48,
+        "min": 21.12,
+        "max": 27.82
+      }
+    },
+    "c4": {
+      "agg_tok_s_steady": {
+        "n": 5,
+        "mean": 180.68,
+        "std": 1.56,
+        "ci95": 1.94,
+        "ci95_low": 178.73,
+        "ci95_high": 182.62,
+        "min": 177.98,
+        "max": 181.84
+      },
+      "agg_tok_s_wall": {
+        "n": 5,
+        "mean": 172.89,
+        "std": 1.64,
+        "ci95": 2.04,
+        "ci95_low": 170.84,
+        "ci95_high": 174.93,
+        "min": 170.02,
+        "max": 174.22
+      },
+      "mean_accept": {
+        "n": 5,
+        "mean": 2.18,
+        "std": 0.04,
+        "ci95": 0.05,
+        "ci95_low": 2.13,
+        "ci95_high": 2.23,
+        "min": 2.13,
+        "max": 2.23
+      },
+      "est_step_ms": {
+        "n": 5,
+        "mean": 12.05,
+        "std": 0.15,
+        "ci95": 0.19,
+        "ci95_low": 11.86,
+        "ci95_high": 12.24,
+        "min": 11.92,
+        "max": 12.25
+      }
+    }
+  },
+  "speed4_16k": {
+    "one": {
+      "wall_s": 27.3,
+      "steps": {
+        "requests": [
+          {
+            "name": "one",
+            "prompt": 16052,
+            "tokens": 3000,
+            "chunks": 2996,
+            "ms_step": 8.92,
+            "tok_step": 1.0,
+            "tok_s": 112.3,
+            "error": null
+          }
+        ]
+      },
+      "metrics_delta": {
+        "d_gen": 3000,
+        "d_ver_rounds": 863,
+        "mean_accept": 3.476,
+        "est_step_ms": 31.634,
+        "gpu_step_ms": 29.311
+      }
+    },
+    "pair": {
+      "wall_s": 39.505,
+      "steps": {
+        "requests": [
+          {
+            "name": "t0",
+            "prompt": 15330,
+            "tokens": 3000,
+            "chunks": 2992,
+            "ms_step": 12.65,
+            "tok_step": 1.0,
+            "tok_s": 79.3,
+            "error": null
+          },
+          {
+            "name": "t1",
+            "prompt": 17068,
+            "tokens": 3000,
+            "chunks": 2991,
+            "ms_step": 11.75,
+            "tok_step": 1.0,
+            "tok_s": 85.4,
+            "error": null
+          }
+        ],
+        "window_s": 34.01,
+        "window_ms_step": [
+          13.33,
+          11.84
+        ],
+        "window_tok_s": 159.5
+      },
+      "metrics_delta": {
+        "d_gen": 6000,
+        "d_ver_rounds": 2200,
+        "mean_accept": 2.727,
+        "est_step_ms": 17.957,
+        "gpu_step_ms": 16.724
+      }
+    }
+  },
+  "helios_metrics_final": {
+    "prefill_tokens": 1184051,
+    "generated_tokens": 46653,
+    "draft_steps": 49155,
+    "verify_steps": 10046,
+    "verification_drafts": 52903,
+    "verification_rounds": 19475,
+    "accepted_drafts": 27113,
+    "draft_rounds": 17272,
+    "active": 0,
+    "pending": 0,
+    "completed": 69,
+    "reasoning_budget_cuts": 0,
+    "failed": 0,
+    "replay_gpu_ns": 461009281082,
+    "replay_readiness_wait_ns": 4284152512,
+    "replay_readiness_samples": 10149,
+    "reused_tokens": 868954,
+    "cached_pages": 9588,
+    "free_pages": 2301,
+    "total_pages": 17066,
+    "page_tokens": 128,
+    "host_hits": 0,
+    "host_reused_tokens": 0,
+    "host_memory_records": 87,
+    "host_disk_records": 0,
+    "host_bytes_out": 1190814720,
+    "host_bytes_in": 0,
+    "decode_weight_bytes": 0,
+    "learned_drafter": true,
+    "first_response": {
+      "median_seconds": 1.923639558,
+      "samples": 4,
+      "window_seconds": 60,
+      "capacity": 4096,
+      "truncated": false
+    },
+    "input_decoded_images_total": 2,
+    "input_prepared_images_total": 2,
+    "input_decoded_source_bytes": 0,
+    "input_decoded_source_capacity": 37748736,
+    "input_cache_metadata_hits_total": 0,
+    "input_cache_metadata_misses_total": 2,
+    "input_cache_payload_hits_total": 0,
+    "input_cache_payload_misses_total": 2,
+    "input_cache_memory_hits_total": 0,
+    "input_cache_disk_hits_total": 0,
+    "input_cache_failures_total": 0,
+    "input_cache_stored_total": 0,
+    "input_cache_skipped_total": 0,
+    "input_cache_queued": 0,
+    "input_cache_pending_writes": 0,
+    "input_cache_staging_bytes": 0,
+    "input_cache_staging_limit": 21864468,
+    "input_cache_index_bytes": 0,
+    "input_cache_memory_limit": 1073741824,
+    "input_cache_memory_records": 4,
+    "input_cache_memory_bytes": 26641797,
+    "input_cache_disk_records": 0,
+    "input_cache_disk_bytes": 0
+  },
+  "post_exit": {
+    "gpu_mem_mib": 2,
+    "mem_available_gib": 369.1,
+    "anon_hugepages_gib": 0.0,
+    "static_hugepages_total": 0
+  },
+  "server_summary_lines": [
+    "[xflare-serve] Opening Core \"/data/fast/nvme1/xflare-env/cores/v242-r5-s59-lm64k-vl\" (1 publisher profiles loaded)",
+    "[xflare-serve] Verified Core publisher=local-development (fingerprint=fcd047f9377399f8fecad71040d9d5b2bfe72d50e7e52d8440f152438d513715, ranks=1)",
+    "[xflare-serve] Enabled Helios native Host-RAM KV Offload: 8.00 GiB (8589934592 B)",
+    "[xflare-serve] Set Helios host-alloc NUMA policy: MPOL_INTERLEAVE mask=0xfe (7 nodes)",
+    "[xflare-serve] Loaded 8-NUMA XFW1 pool 'DeepSeek-V4.1-Flash-1017' (40L x 384E, lanes=8/node, nta=false, prestash_k=6) in 10.97s",
+    "[ PENDING  ] Allocate cache.  0.0s",
+    "[    OK    ] Allocate cache.  1.8 GiB · 2184448 KV tokens · 517 shared snapshot slots · limited by memory  0.1s",
+    "[xflare-serve] Mapped `xflare_mailbox` at UVA=0xc0000000000 (8388608 B, ABI v4, struct=5327872 B) · 71 graphs loaded in 28.67s",
+    "[xflare-serve] Boot self-warmup complete in 0.20s (first-request TTFT primed)",
+    "[xflare-serve] READY on http://127.0.0.1:39504 (max_ctx=524288 tok, total_boot=30.08s)",
+    "[xflare-serve] Shutting down...",
+    "[xflare-stage-dma SUMMARY] total_tiles=5060 lookahead_hits=5054 (99.9%) early_signals=0 trimmed_slots=7825",
+    "[xflare-cpu SUMMARY] total_calls=396996 decode_calls=393558 avg_tok=7.31 avg_routes=13.24 avg_uniq=10.75 | avg_cpu=455.1us (p50=308.0 p95=870.3 p99=1195.2 prep=0.4 pack=0.1 max=9139.7us) | gpu_inter_layer=259.1us gpu_inter_step=5391.2us | est_step=33.70ms | prestash=393558(aborts=37498,hits=637578) | dyn_swaps=78728(gpu_hit=69.8%,aborts=1,evict=7us,repack=217us,dma=10us,pub=18us) | timeouts=0",
+    "[xflare-serve] Clean exit."
+  ],
+  "cpu_telemetry": {
+    "raw": "[xflare-cpu SUMMARY] total_calls=396996 decode_calls=393558 avg_tok=7.31 avg_routes=13.24 avg_uniq=10.75 | avg_cpu=455.1us (p50=308.0 p95=870.3 p99=1195.2 prep=0.4 pack=0.1 max=9139.7us) | gpu_inter_layer=259.1us gpu_inter_step=5391.2us | est_step=33.70ms | prestash=393558(aborts=37498,hits=637578) | dyn_swaps=78728(gpu_hit=69.8%,aborts=1,evict=7us,repack=217us,dma=10us,pub=18us) | timeouts=0",
+    "avg_cpu_us": 455.1,
+    "p50_cpu_us": 308.0,
+    "p95_cpu_us": 870.3,
+    "gpu_inter_layer_us": 259.1,
+    "gpu_inter_step_us": 5391.2,
+    "est_step_ms": 33.7,
+    "gpu_hit_pct": 69.8,
+    "timeouts": 0
+  },
+  "ppl_53k": {
+    "docs": {
+      "segments": 6,
+      "tokens": 24570,
+      "nll": 1.18072,
+      "ppl": 3.2567
+    },
+    "agent": {
+      "segments": 6,
+      "tokens": 24570,
+      "nll": 1.09725,
+      "ppl": 2.9959
+    },
+    "zh": {
+      "segments": 1,
+      "tokens": 4095,
+      "nll": 1.98391,
+      "ppl": 7.2711
+    },
+    "all": {
+      "segments": 13,
+      "tokens": 53235,
+      "nll": 1.20398,
+      "ppl": 3.3334
+    },
+    "elapsed_s": 97.79
+  },
+  "ppl_top_file": "/data/fast/workspaces/xflare/bench/baselines/ppl/ds41-pre-upgrade.top.json",
+  "r10_ds41_same_checkpoint_vs_xtier": {
+    "short_prompt_decode_speed": {
+      "c1": {
+        "xflare_tok_s": 105.8,
+        "xtier_tok_s": 118.6,
+        "ratio_xflare_over_xtier": 0.8921,
+        "xflare_step_metrics": {
+          "d_gen": 1024,
+          "d_ver_rounds": 364,
+          "mean_accept": 2.813,
+          "est_step_ms": 27.877,
+          "gpu_step_ms": 25.816
+        },
+        "xtier_spec_metrics": {
+          "d_generation_tokens": 1024.0,
+          "d_spec_accept_tokens": 0,
+          "d_spec_verify_ct": 0
+        }
+      },
+      "c2": {
+        "xflare_tok_s": 122.8,
+        "xtier_tok_s": 130.1,
+        "ratio_xflare_over_xtier": 0.9439,
+        "xflare_step_metrics": {
+          "d_gen": 2048,
+          "d_ver_rounds": 774,
+          "mean_accept": 2.646,
+          "est_step_ms": 22.056,
+          "gpu_step_ms": 20.779
+        },
+        "xtier_spec_metrics": {
+          "d_generation_tokens": 2048.0,
+          "d_spec_accept_tokens": 0,
+          "d_spec_verify_ct": 0
+        }
+      },
+      "c4": {
+        "xflare_tok_s": 148.6,
+        "xtier_tok_s": 169.8,
+        "ratio_xflare_over_xtier": 0.8751,
+        "xflare_step_metrics": {
+          "d_gen": 4096,
+          "d_ver_rounds": 1786,
+          "mean_accept": 2.293,
+          "est_step_ms": 15.527,
+          "gpu_step_ms": 14.832
+        },
+        "xtier_spec_metrics": {
+          "d_generation_tokens": 4096.0,
+          "d_spec_accept_tokens": 0,
+          "d_spec_verify_ct": 0
+        }
+      }
+    },
+    "speed4_16k_code_recall": {
+      "bs1_one": {
+        "xflare_tok_s": 112.3,
+        "xtier_tok_s": 130.3,
+        "ratio_xflare_over_xtier": 0.8619,
+        "xflare_metrics": {
+          "d_gen": 3000,
+          "d_ver_rounds": 863,
+          "mean_accept": 3.476,
+          "est_step_ms": 31.634,
+          "gpu_step_ms": 29.311
+        },
+        "xtier_steps_row": {
+          "name": "one",
+          "prompt": 16026,
+          "tokens": 3000,
+          "chunks": 814,
+          "ms_step": 28.33,
+          "tok_step": 3.69,
+          "tok_s": 130.3,
+          "error": null
+        }
+      },
+      "bs2_pair": {
+        "xflare_tok_s": 159.5,
+        "xtier_tok_s": 186.9,
+        "ratio_xflare_over_xtier": 0.8534,
+        "xflare_metrics": {
+          "d_gen": 6000,
+          "d_ver_rounds": 2200,
+          "mean_accept": 2.727,
+          "est_step_ms": 17.957,
+          "gpu_step_ms": 16.724
+        },
+        "xtier_steps": {
+          "requests": [
+            {
+              "name": "t0",
+              "prompt": 15304,
+              "tokens": 3000,
+              "chunks": 769,
+              "ms_step": 40.12,
+              "tok_step": 3.9,
+              "tok_s": 97.4,
+              "error": null
+            },
+            {
+              "name": "t1",
+              "prompt": 17042,
+              "tokens": 3000,
+              "chunks": 819,
+              "ms_step": 40.09,
+              "tok_step": 3.66,
+              "tok_s": 91.5,
+              "error": null
+            }
+          ],
+          "window_s": 30.17,
+          "window_ms_step": [
+            40.49,
+            40.49
+          ],
+          "window_tok_s": 186.9
+        }
+      }
+    },
+    "xflare_cpu_telemetry": {
+      "raw": "[xflare-cpu SUMMARY] total_calls=396996 decode_calls=393558 avg_tok=7.31 avg_routes=13.24 avg_uniq=10.75 | avg_cpu=455.1us (p50=308.0 p95=870.3 p99=1195.2 prep=0.4 pack=0.1 max=9139.7us) | gpu_inter_layer=259.1us gpu_inter_step=5391.2us | est_step=33.70ms | prestash=393558(aborts=37498,hits=637578) | dyn_swaps=78728(gpu_hit=69.8%,aborts=1,evict=7us,repack=217us,dma=10us,pub=18us) | timeouts=0",
+      "avg_cpu_us": 455.1,
+      "p50_cpu_us": 308.0,
+      "p95_cpu_us": 870.3,
+      "gpu_inter_layer_us": 259.1,
+      "gpu_inter_step_us": 5391.2,
+      "est_step_ms": 33.7,
+      "gpu_hit_pct": 69.8,
+      "timeouts": 0
+    },
+    "xtier_cache_tail": [
+      "[xtier] XTier cache: 500 windows, hit 0.560, 29.8 distinct experts and 531 us CPU per layer call; 30795 swaps in 489 rounds so far, 0 prompts, +23 of +32 slots",
+      "[2026-12-07 21:59:25 PID515928] xtier elastic cache: released 23 extra slots per layer (16.1 GiB) for a forward of 16026 tokens at a 16026-token context, no need seen bounds it in 398 ms; +0 of +32 left (3 releases, 36 growth steps so far)",
+      "[2026-12-07 21:59:59 PID515928] xtier elastic cache: +23 of +32 extra slots per layer usable (16.1 GiB) (3 releases, 48 growth steps so far)",
+      "[xtier] XTier cache: 500 windows, hit 0.539, 32.8 distinct experts and 608 us CPU per layer call; 46780 swaps in 739 rounds so far, 0 prompts, +23 of +32 slots",
+      "[2026-12-07 22:00:11 PID515928] xtier elastic cache: released 14 extra slots per layer (9.8 GiB) for a forward of 154 tokens at a 16026-token context (needs 9.6 GiB) in 258 ms; +9 of +32 left (4 releases, 48 growth steps so far)",
+      "[xtier] XTier cache: 500 windows, hit 0.665, 22.0 distinct experts and 305 us CPU per layer call; 62774 swaps in 989 rounds so far, 0 prompts, +23 of +32 slots",
+      "[xtier] XTier cache: 500 windows, hit 0.659, 22.3 distinct experts and 303 us CPU per layer call; 78766 swaps in 1239 rounds so far, 0 prompts, +23 of +32 slots",
+      "[2026-12-07 22:00:36 PID515928] xtier elastic cache: released 13 extra slots per layer (9.1 GiB) for a forward of 15304 tokens at a 15304-token context (needs 9.4 GiB) in 213 ms; +10 of +32 left (5 releases, 55 growth steps so far)",
+      "[2026-12-07 22:00:41 PID515928] xtier elastic cache: released 18 extra slots per layer (12.6 GiB) for a forward of 17042 tokens at a 17042-token context (needs 13.2 GiB) in 347 ms; +4 of +32 left (6 releases, 61 growth steps so far)",
+      "[xtier] XTier cache: 500 windows, hit 0.594, 29.5 distinct experts and 475 us CPU per layer call; 94724 swaps in 1489 rounds so far, 0 prompts, +23 of +32 slots"
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "ref": "xflare-v24-r5-uncensored-auto",
+  "test": "ds41-post-upgrade",
+  "positions": 53235,
+  "kl_mean": 0.009451,
+  "kl_p99": 0.101,
+  "top1_changed": 0.04715,
+  "nll_diff": -0.002926,
+  "kl_by_corpus": {
+    "docs": 0.010084,
+    "agent": 0.008256,
+    "zh": 0.012827
+  }
+}

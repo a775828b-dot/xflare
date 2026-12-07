@@ -1,0 +1,571 @@
+{
+  "date": "2026-12-07 22:03:56 +0800",
+  "engine": "xtier",
+  "xtier_commit": "13fced9bbbb962221dfd13585853aad69312764c",
+  "card_id": "inkling2",
+  "defaults": {
+    "packs": "on",
+    "spec": "on",
+    "context": "524288",
+    "threads": "112",
+    "multimodal": "on",
+    "cold": "02",
+    "elastic": "on",
+    "chunk": "65664",
+    "truncate": "0.20",
+    "missgpu": "off",
+    "recall": "on",
+    "cpushare": "off",
+    "interleave": "64",
+    "kvoffload": "off"
+  },
+  "cmd": [
+    "/data/fast/workspaces/xtier/configs/inkling2-small-pro5000-nps4/run-inkling2-xtier.sh",
+    "--prefill-decode-interval",
+    "64"
+  ],
+  "env_subset": {
+    "BATCH": "65664",
+    "CONTEXT": "524288",
+    "DSPARK": "1",
+    "KV_POOL": "524288",
+    "XTIER_CACHE_ELASTIC": "1",
+    "XTIER_CACHE_ELASTIC_BASE": "0.03125",
+    "XTIER_CACHE_ELASTIC_CRITICAL_GIB": "0.5",
+    "XTIER_CACHE_ELASTIC_IDLE_CHUNK": "1024",
+    "XTIER_CACHE_ELASTIC_MAX_SLOTS": "96",
+    "XTIER_CACHE_ELASTIC_RESERVE_GIB": "0.8",
+    "XTIER_CACHE_PROFILE": "/data/fast/workspaces/xtier/configs/inkling2-small-pro5000-nps4/inkling2-seed-profile.json",
+    "XTIER_CACHE_SLOTS": "32",
+    "XTIER_COLD": "1",
+    "XTIER_COLD_FRACTION": "0.02",
+    "XTIER_COLD_PATHS": "/data/fast/cold1/xtier-cold:/data/fast/cold2/xtier-cold:/data/fast/cold3/xtier-cold:/data/fast/cold4/xtier-cold",
+    "XTIER_DSPARK_TRUNCATE": "0.20",
+    "XTIER_FAST_LOAD": "1",
+    "XTIER_RECALL": "1",
+    "XTIER_THREADS": "112"
+  },
+  "boot": {
+    "ready_s": 127.529,
+    "gpu_mem_mib": 33204,
+    "mem_available_gib": 16.65,
+    "anon_hugepages_gib": 0.0,
+    "static_hugepages_total": 0
+  },
+  "copy_test": {
+    "c1": {
+      "rc": 0,
+      "summary_line": "COPY 0/8 copies differ (concurrency 1)"
+    },
+    "c2": {
+      "rc": 0,
+      "summary_line": "COPY 0/8 copies differ (concurrency 2)"
+    }
+  },
+  "ppl_6x4096": {
+    "rc": 0,
+    "summary": {
+      "docs": {
+        "segments": 6,
+        "nll": 0.99625,
+        "ppl": 2.7081
+      },
+      "agent": {
+        "segments": 6,
+        "nll": 0.90076,
+        "ppl": 2.4615
+      },
+      "zh": {
+        "segments": 1,
+        "nll": 1.61094,
+        "ppl": 5.0075
+      },
+      "all": {
+        "segments": 13,
+        "nll": 0.99946,
+        "ppl": 2.7168
+      }
+    },
+    "rows": [
+      {
+        "corpus": "docs",
+        "seg": 0,
+        "n": 4095,
+        "nll": 1.0745559693668958
+      },
+      {
+        "corpus": "docs",
+        "seg": 1,
+        "n": 4095,
+        "nll": 1.4374920188149323
+      },
+      {
+        "corpus": "docs",
+        "seg": 2,
+        "n": 4095,
+        "nll": 0.7857972941818562
+      },
+      {
+        "corpus": "docs",
+        "seg": 3,
+        "n": 4095,
+        "nll": 0.4899038646467977
+      },
+      {
+        "corpus": "docs",
+        "seg": 4,
+        "n": 4095,
+        "nll": 1.0557440015327337
+      },
+      {
+        "corpus": "docs",
+        "seg": 5,
+        "n": 4095,
+        "nll": 1.1339902078361133
+      },
+      {
+        "corpus": "agent",
+        "seg": 0,
+        "n": 4095,
+        "nll": 1.1944939475301404
+      },
+      {
+        "corpus": "agent",
+        "seg": 1,
+        "n": 4095,
+        "nll": 0.4776584961745912
+      },
+      {
+        "corpus": "agent",
+        "seg": 2,
+        "n": 4095,
+        "nll": 0.7533055304341374
+      },
+      {
+        "corpus": "agent",
+        "seg": 3,
+        "n": 4095,
+        "nll": 1.147774181142115
+      },
+      {
+        "corpus": "agent",
+        "seg": 4,
+        "n": 4095,
+        "nll": 1.2832375961142248
+      },
+      {
+        "corpus": "agent",
+        "seg": 5,
+        "n": 4095,
+        "nll": 0.5481095121652978
+      },
+      {
+        "corpus": "zh",
+        "seg": 0,
+        "n": 4095,
+        "nll": 1.610944852647037
+      }
+    ],
+    "top_file": "/data/fast/workspaces/xflare/bench/baselines/ppl/xtier-inkling2-pre.top.json"
+  },
+  "vision": {
+    "mm_4of4": {
+      "rc": 0,
+      "passed": 4,
+      "elapsed_s": 32.23,
+      "pass": true,
+      "raw": "MM red: 17.13s -> 'Red' ok=True\nMM blue: 9.35s -> 'Blue' ok=True\nMM green: 15.38s -> 'Green' ok=True\nMM yellow: 15.06s -> 'Yellow' ok=True\nMM-SUMMARY 4/4 in 32.23s"
+    },
+    "vision_split_short": {
+      "pass": true,
+      "ttft_s": 6.7045,
+      "decode_tok_s": 77.17,
+      "prompt_tokens": 718,
+      "text": "The user is asking about the colors in the image. The image shows a horizontal split: top half is red, bottom half is blue. Need answer concisely in English. We can answer directly. Ensure concise. Fi"
+    },
+    "vision_long_16k": {
+      "pass": true,
+      "prompt_tokens": 12444,
+      "ttft_s": 10.6804,
+      "text": "The user is asking about the image. Need answer concise. Need identify colors: top half green, bottom half yellow. Need ignore telemetry. Final concise English. Ensure no extra. The image shows top ha"
+    },
+    "peak_gpu_mib": 71714
+  },
+  "niah": {
+    "64K": {
+      "prompt_tokens": 65495,
+      "cached_tokens": 0,
+      "ttft_s": 19.2369,
+      "prefill_tok_s": 3404.7,
+      "pass": true,
+      "answer": "The user is asking for the 7-digit archive catalog ID for Observation-2026. In the prompt, the catalog record says says:"
+    },
+    "256K": {
+      "prompt_tokens": 262083,
+      "cached_tokens": 0,
+      "ttft_s": 104.4276,
+      "prefill_tok_s": 2509.7,
+      "pass": true,
+      "answer": "The user is asking for the 7-digit archive catalog ID for Observation-2026 from the catalog record.. The text contains: "
+    }
+  },
+  "context_speed": [
+    {
+      "context": 65536,
+      "prompt_tokens": 65606,
+      "output_tokens": 256,
+      "ttft_s": 16.47,
+      "prefill_tok_s": 3983.3,
+      "decode_tok_s": 38.9,
+      "decode_runs": [
+        36.1,
+        41.7
+      ],
+      "output_runs": [
+        256,
+        256
+      ],
+      "repeat_ttft_s": [
+        1.15
+      ],
+      "step_ms": 62.54,
+      "accept_len": 2.4,
+      "step_ms_runs": [
+        67.96,
+        57.11
+      ],
+      "accept_runs": [
+        2.44,
+        2.37
+      ]
+    },
+    {
+      "context": 262144,
+      "prompt_tokens": 262146,
+      "output_tokens": 256,
+      "ttft_s": 106.61,
+      "prefill_tok_s": 2459.0,
+      "decode_tok_s": 41.7,
+      "decode_runs": [
+        37.1,
+        46.4
+      ],
+      "output_runs": [
+        256,
+        256
+      ],
+      "repeat_ttft_s": [
+        0.75
+      ],
+      "step_ms": 65.32,
+      "accept_len": 2.68,
+      "step_ms_runs": [
+        70.94,
+        59.71
+      ],
+      "accept_runs": [
+        2.61,
+        2.75
+      ]
+    },
+    {
+      "context": 500000,
+      "prompt_tokens": 499958,
+      "output_tokens": 256,
+      "ttft_s": 310.94,
+      "prefill_tok_s": 1607.9,
+      "decode_tok_s": 38.2,
+      "decode_runs": [
+        38.1,
+        38.4
+      ],
+      "output_runs": [
+        256,
+        256
+      ],
+      "repeat_ttft_s": [
+        2.04
+      ],
+      "step_ms": 65.47,
+      "accept_len": 2.49,
+      "step_ms_runs": [
+        68.27,
+        62.67
+      ],
+      "accept_runs": [
+        2.59,
+        2.39
+      ]
+    }
+  ],
+  "decode_speed": {
+    "c1": {
+      "summary": {
+        "concurrency": 1,
+        "tokens": 512,
+        "per_request": 69.8,
+        "aggregate": 70.0
+      },
+      "rounds": [
+        {
+          "aggregate": 77.97089991303137,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.9492719173431396,
+              "decode": 77.81861299913874,
+              "first": 1796653569.507023,
+              "last": 1796653576.0735755
+            }
+          ]
+        },
+        {
+          "aggregate": 61.992372007871,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.7172589302062988,
+              "decode": 61.87129315629313,
+              "first": 1796653576.7927036,
+              "last": 1796653585.0517843
+            }
+          ]
+        }
+      ],
+      "round2_steady_aggregate": 61.99,
+      "sglang_spec_metrics": {
+        "d_generation_tokens": 1024.0,
+        "d_spec_accept_tokens": 0,
+        "d_spec_verify_ct": 0
+      }
+    },
+    "c2": {
+      "summary": {
+        "concurrency": 2,
+        "tokens": 512,
+        "per_request": 45.9,
+        "aggregate": 75.0
+      },
+      "rounds": [
+        {
+          "aggregate": 79.12912303869054,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.8967888355255127,
+              "decode": 45.144136510413986,
+              "first": 1796653586.1071415,
+              "last": 1796653597.426441
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.8960175514221191,
+              "decode": 39.487286985127795,
+              "first": 1796653586.1070175,
+              "last": 1796653599.0478914
+            }
+          ]
+        },
+        {
+          "aggregate": 70.92064710109359,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 1.1734812259674072,
+              "decode": 35.39150107012225,
+              "first": 1796653600.2228181,
+              "last": 1796653614.6613128
+            },
+            {
+              "tokens": 512,
+              "ttft": 1.1724340915679932,
+              "decode": 63.4959386304984,
+              "first": 1796653600.2226403,
+              "last": 1796653608.270399
+            }
+          ]
+        }
+      ],
+      "round2_steady_aggregate": 70.92,
+      "sglang_spec_metrics": {
+        "d_generation_tokens": 2048.0,
+        "d_spec_accept_tokens": 0,
+        "d_spec_verify_ct": 0
+      }
+    }
+  },
+  "decode_speed_reasoning_low": {
+    "c1": {
+      "summary": {
+        "concurrency": 1,
+        "tokens": 512,
+        "per_request": 68.0,
+        "aggregate": 68.13,
+        "round2_steady_aggregate": 61.83
+      },
+      "rounds": [
+        {
+          "aggregate": 74.44,
+          "per_request": [
+            74.3
+          ],
+          "tokens": [
+            512
+          ],
+          "ttft_s": [
+            0.6077
+          ]
+        },
+        {
+          "aggregate": 61.83,
+          "per_request": [
+            61.71
+          ],
+          "tokens": [
+            512
+          ],
+          "ttft_s": [
+            0.5502
+          ]
+        }
+      ]
+    },
+    "c2": {
+      "summary": {
+        "concurrency": 2,
+        "tokens": 512,
+        "per_request": 46.66,
+        "aggregate": 76.5,
+        "round2_steady_aggregate": 68.18
+      },
+      "rounds": [
+        {
+          "aggregate": 84.82,
+          "per_request": [
+            52.29,
+            42.33
+          ],
+          "tokens": [
+            512,
+            512
+          ],
+          "ttft_s": [
+            0.7933,
+            0.7925
+          ]
+        },
+        {
+          "aggregate": 68.18,
+          "per_request": [
+            34.02,
+            58.0
+          ],
+          "tokens": [
+            512,
+            512
+          ],
+          "ttft_s": [
+            0.9166,
+            0.9159
+          ]
+        }
+      ]
+    }
+  },
+  "speed4_16k": {
+    "one": {
+      "wall_s": 39.529,
+      "steps": {
+        "requests": [
+          {
+            "name": "one",
+            "prompt": 21250,
+            "tokens": 3000,
+            "chunks": 710,
+            "ms_step": 53.94,
+            "tok_step": 4.23,
+            "tok_s": 78.4,
+            "error": null
+          }
+        ]
+      },
+      "metrics_delta": {
+        "d_generation_tokens": 3000.0,
+        "d_spec_accept_tokens": 0,
+        "d_spec_verify_ct": 0
+      }
+    },
+    "pair": {
+      "wall_s": 60.739,
+      "steps": {
+        "requests": [
+          {
+            "name": "t0",
+            "prompt": 18906,
+            "tokens": 3000,
+            "chunks": 544,
+            "ms_step": 94.37,
+            "tok_step": 5.51,
+            "tok_s": 58.5,
+            "error": null
+          },
+          {
+            "name": "t1",
+            "prompt": 20919,
+            "tokens": 3000,
+            "chunks": 637,
+            "ms_step": 90.94,
+            "tok_step": 4.71,
+            "tok_s": 51.9,
+            "error": null
+          }
+        ],
+        "window_s": 51.24,
+        "window_ms_step": [
+          94.37,
+          94.72
+        ],
+        "window_tok_s": 108.3
+      },
+      "metrics_delta": {
+        "d_generation_tokens": 6000.0,
+        "d_spec_accept_tokens": 0,
+        "d_spec_verify_ct": 0
+      }
+    }
+  },
+  "post_exit": {
+    "gpu_mem_mib": 2,
+    "mem_available_gib": 370.37,
+    "anon_hugepages_gib": 0.0,
+    "static_hugepages_total": 0
+  },
+  "log_stats": {
+    "fatal_count": 0,
+    "fatal_samples": [],
+    "xtier_cache_tail": [
+      "[xtier] XTier cache: 500 windows, hit 0.407, 25.4 distinct experts and 702 us CPU per layer call; 151648 swaps in 2510 rounds so far, 0 prompts, +41 of +95 slots",
+      "[xtier] XTier cache: 500 windows, hit 0.446, 33.1 distinct experts and 861 us CPU per layer call; 167500 swaps in 2760 rounds so far, 0 prompts, +41 of +95 slots",
+      "[xtier] XTier cache: 500 windows, hit 0.444, 26.4 distinct experts and 679 us CPU per layer call; 183324 swaps in 3009 rounds so far, 0 prompts, +41 of +95 slots",
+      "[2026-12-07 22:27:40 PID517445] xtier elastic cache: released 21 extra slots per layer (19.2 GiB) for a forward of 21250 tokens at a 21250-token context (needs 18.9 GiB) in 478 ms; +20 of +95 left (24 releases, 210 growth steps so far)",
+      "[xtier] XTier cache: 500 windows, hit 0.507, 29.0 distinct experts and 670 us CPU per layer call; 198977 swaps in 3259 rounds so far, 0 prompts, +41 of +95 slots",
+      "[xtier] XTier cache: 500 windows, hit 0.479, 29.2 distinct experts and 706 us CPU per layer call; 214598 swaps in 3509 rounds so far, 0 prompts, +41 of +95 slots",
+      "[2026-12-07 22:28:38 PID517445] xtier elastic cache: released 14 extra slots per layer (12.8 GiB) for a forward of 18906 tokens at a 18906-token context (needs 13.0 GiB) in 353 ms; +27 of +95 left (25 releases, 221 growth steps so far)",
+      "[2026-12-07 22:28:49 PID517445] xtier elastic cache: released 14 extra slots per layer (12.8 GiB) for a forward of 20919 tokens at a 20919-token context (needs 13.0 GiB) in 339 ms; +27 of +95 left (26 releases, 228 growth steps so far)",
+      "[xtier] XTier cache: 500 windows, hit 0.396, 33.1 distinct experts and 921 us CPU per layer call; 230598 swaps in 3759 rounds so far, 0 prompts, +41 of +95 slots",
+      "[xtier] XTier cache: 500 windows, hit 0.402, 56.3 distinct experts and 1547 us CPU per layer call; 246598 swaps in 4009 rounds so far, 0 prompts, +41 of +95 slots"
+    ],
+    "decode_batch_tail": [
+      "[2026-12-07 22:29:27 PID517445] Decode batch, #running-req: 2, #full token: 42112, full token usage: 0.08, #window_1024 token: 4352, window_1024 token usage: 0.06, mamba num: 8, mamba usage: 0.02, accept len: 5.06, accept rate: 0.58, cuda graph: True, gen throughput (token/s): 102.05, #queue-req: 0",
+      "[2026-12-07 22:29:30 PID517445] Decode batch, #running-req: 2, #full token: 42624, full token usage: 0.08, #window_1024 token: 4736, window_1024 token usage: 0.06, mamba num: 8, mamba usage: 0.02, accept len: 5.19, accept rate: 0.60, cuda graph: True, gen throughput (token/s): 107.40, #queue-req: 0",
+      "[2026-12-07 22:29:34 PID517445] Decode batch, #running-req: 2, #full token: 43264, full token usage: 0.08, #window_1024 token: 4864, window_1024 token usage: 0.07, mamba num: 8, mamba usage: 0.02, accept len: 4.97, accept rate: 0.57, cuda graph: True, gen throughput (token/s): 107.02, #queue-req: 0",
+      "[2026-12-07 22:29:38 PID517445] Decode batch, #running-req: 2, #full token: 43904, full token usage: 0.08, #window_1024 token: 4992, window_1024 token usage: 0.07, mamba num: 8, mamba usage: 0.02, accept len: 5.69, accept rate: 0.67, cuda graph: True, gen throughput (token/s): 113.84, #queue-req: 0",
+      "[2026-12-07 22:29:42 PID517445] Decode batch, #running-req: 2, #full token: 43904, full token usage: 0.08, #window_1024 token: 4480, window_1024 token usage: 0.06, mamba num: 8, mamba usage: 0.02, accept len: 5.62, accept rate: 0.66, cuda graph: True, gen throughput (token/s): 120.41, #queue-req: 0",
+      "[2026-12-07 22:29:46 PID517445] Decode batch, #running-req: 2, #full token: 44544, full token usage: 0.08, #window_1024 token: 4608, window_1024 token usage: 0.06, mamba num: 8, mamba usage: 0.02, accept len: 5.53, accept rate: 0.65, cuda graph: True, gen throughput (token/s): 116.60, #queue-req: 0",
+      "[2026-12-07 22:29:49 PID517445] Decode batch, #running-req: 2, #full token: 45184, full token usage: 0.09, #window_1024 token: 4992, window_1024 token usage: 0.07, mamba num: 8, mamba usage: 0.02, accept len: 5.65, accept rate: 0.66, cuda graph: True, gen throughput (token/s): 120.64, #queue-req: 0",
+      "[2026-12-07 22:29:53 PID517445] Decode batch, #running-req: 2, #full token: 45184, full token usage: 0.09, #window_1024 token: 4480, window_1024 token usage: 0.06, mamba num: 8, mamba usage: 0.02, accept len: 5.08, accept rate: 0.58, cuda graph: True, gen throughput (token/s): 112.28, #queue-req: 0",
+      "[2026-12-07 22:29:57 PID517445] Decode batch, #running-req: 2, #full token: 45824, full token usage: 0.09, #window_1024 token: 4864, window_1024 token usage: 0.07, mamba num: 8, mamba usage: 0.02, accept len: 5.39, accept rate: 0.63, cuda graph: True, gen throughput (token/s): 111.97, #queue-req: 0",
+      "[2026-12-07 22:30:00 PID517445] Decode batch, #running-req: 1, #full token: 24192, full token usage: 0.05, #window_1024 token: 2432, window_1024 token usage: 0.03, mamba num: 4, mamba usage: 0.01, accept len: 5.75, accept rate: 0.68, cuda graph: True, gen throughput (token/s): 114.98, #queue-req: 0"
+    ]
+  }
+}

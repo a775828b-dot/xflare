@@ -654,7 +654,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         release_unused()
 
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     if progress is not None:
         progress(f"Resident TP1 model tensors ({config.hot_slots} hot slots/layer): {weights.allocated_bytes / (1 << 30):.3f} GiB")
 
@@ -1099,7 +1099,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
     if feature_pool is not None:
         feature_pool.release_backing()
     try:
-        with phase(progress, "Prepare and tune SM120 kernels") as stage, core_storage.transient():
+        with phase(progress, "Prepare and tune SM120 kernels") as stage, core_storage.transient(allow_pinned=True):
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
         if speculation is not None:

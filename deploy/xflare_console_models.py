@@ -21,10 +21,15 @@ SERVED_MODEL = "DeepSeek-V4.1-Flash-1017"
 SHARED_POOL = "DeepSeek-V4.1-Flash-1017"
 
 UNCENSORED_CORES = {
+    "v242-r5-s59-lm64k-vl-up2549": (
+        ENV_ROOT / "cores" / "v242-r5-s59-lm64k-vl-up2549",
+        "59",
+        "v2.4.3 周度上游对齐版（hyperflare-inference@cb03867 + recipes@25492fa · 每周按 5 步 SOP 同步 + check_upstream --strict 零漂移守卫）· S=59 · 冷启 27.6s · 5×1024 c=1/4 升至 95.2/185.5 tok/s · 2.22M 显存 KV",
+    ),
     "v242-r5-s59-lm64k-vl": (
         ENV_ROOT / "cores" / "v242-r5-s59-lm64k-vl",
         "59",
-        "v2.4.2 终极无限制多模态旗舰（唯一锁定版）· S=59 · Recall v3（8 路 LCS + 链式后缀嫁接 + 64K 子环）· 原生 Vision + 静默热身（首条 0.22s）· 64K/256K 预填 >10.1K · 2.18M 显存/8G DDR5 KV",
+        "v2.4.2 终极无限制多模态旗舰（回滚备份版）· S=59 · Recall v3 · 原生 Vision + 静默热身 · 64K/256K 预填 >10.1K · 2.18M 显存/8G DDR5 KV",
     ),
 }
 
