@@ -1,0 +1,59 @@
+{
+  "stage": "3.2_step1_s0_all_cpu_and_cold_tail",
+  "date": "2026-12-08 04:26:04 +0800",
+  "xtier_nll_6x4096": 0.99946,
+  "xflare_s0_nll_6x4096": 0.99565,
+  "dnll_vs_xtier": -0.00381,
+  "gate_dnll_le_plus_0_005": true,
+  "pairwise_vs_xtier_top5": {
+    "ref": "xtier-inkling2-pre",
+    "test": "xflare-inkling2-s0",
+    "positions": 53235,
+    "kl_mean": 0.007035,
+    "kl_p99": 0.07118,
+    "top1_changed": 0.0383,
+    "nll_diff": -0.003811,
+    "kl_by_corpus": {
+      "docs": 0.00655,
+      "agent": 0.006989,
+      "zh": 0.010212
+    }
+  },
+  "s0_ppl_summary": {
+    "docs": {
+      "segments": 6,
+      "tokens": 24570,
+      "nll": 0.99154,
+      "ppl": 2.6954
+    },
+    "agent": {
+      "segments": 6,
+      "tokens": 24570,
+      "nll": 0.89782,
+      "ppl": 2.4542
+    },
+    "zh": {
+      "segments": 1,
+      "tokens": 4095,
+      "nll": 1.60732,
+      "ppl": 4.9894
+    },
+    "all": {
+      "segments": 13,
+      "tokens": 53235,
+      "nll": 0.99565,
+      "ppl": 2.7065
+    },
+    "elapsed_s": 316.92
+  },
+  "server_summary_lines": [
+    "[xflare-cold-tier] Activated Pure-Rust io_uring Cold-Expert Tail Engine (8 shards, O_DIRECT=true, entries=256)",
+    "[xflare-serve] Loaded 8-NUMA XFW2 pool 'Inkling-2-Small' (48L x 384E, ram_slots/L=352, vram_excl=true, cold_tail=36E, lanes=8/node, nta=false, prestash_k=0) in 18.76s",
+    "[xflare-serve] READY on http://127.0.0.1:18197 (max_ctx=32768 tok, total_boot=21.22s)",
+    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=30414 evictions=30222 read=544456.3MiB avg_wait=6.9us overlap_calls=7927 lookahead=0",
+    "[xflare-stage-dma SUMMARY] total_tiles=0 lookahead_hits=0 (0.0%) early_signals=0 trimmed_slots=0",
+    "[xflare-cpu SUMMARY] total_calls=16320 decode_calls=6096 avg_tok=1.00 avg_routes=8.00 avg_uniq=8.00 | avg_cpu=474.1us (p50=396.7 p95=872.5 p99=1329.9 prep=0.3 pack=0.1 max=2286.6us) | gpu_inter_layer=360.0us gpu_inter_step=2223.4us | est_step=41.90ms | prestash=0(aborts=0,hits=0) | dyn_swaps=0(gpu_hit=0.0%,aborts=0,evict=0us,repack=0us,dma=0us,pub=0us) | timeouts=0"
+  ],
+  "post_exit_gpu_mib": 2,
+  "status": "PASS"
+}

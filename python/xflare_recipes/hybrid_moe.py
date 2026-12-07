@@ -1232,7 +1232,7 @@ class PreparedHybridSiTUExperts:
         stage_end = self.runtime.config.resolved_stage_layer_end()
         if self.tokens > max_chunk:
             split = 1
-            for cand in (2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32):
+            for cand in (2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 64, 128):
                 if self.tokens % cand == 0 and (self.tokens // cand) <= max_chunk:
                     split = cand
                     break

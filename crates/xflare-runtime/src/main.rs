@@ -70,7 +70,6 @@ fn run_boot_warmup(addr: &str, model: &str, api_key: Option<&str>) -> Option<f64
         "model": model,
         "messages": [{"role": "user", "content": "Hi"}],
         "max_tokens": 2,
-        "temperature": 0.0,
         "stream": false
     })
     .to_string();
@@ -130,7 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut inspect_only = false;
     let mut console_telemetry = false;
     let mut boot_warmup = true;
-    let mut engram_cache_gib: f64 = 4.0;
+    let mut engram_cache_gib: f64 = 0.0;
     let mut engram_workers: Option<usize> = None;
     let mut host_kv_gib: f64 = 0.0;
     let mut mtp_draft_tokens: Option<usize> = None;
@@ -323,7 +322,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut load_options = LoadOptions::default();
-    load_options.embedding_table_cache_bytes = Some((engram_cache_gib * (1u64 << 30) as f64) as u64);
+    if engram_cache_gib > 0.0 {
+        load_options.embedding_table_cache_bytes = Some((engram_cache_gib * (1u64 << 30) as f64) as u64);
+    }
     if let Some(w) = engram_workers {
         load_options.embedding_table_workers = Some(w);
     }
@@ -393,7 +394,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if console_telemetry {
         eprintln!("[{}] Load weight begin (DSpark draft + CUDA graphs ready)", local_timestamp());
-        eprintln!("[{}] KV Cache is allocated (890 B/tok native compressed KV)", local_timestamp());
+        eprintln!("[{}] KV Cache is allocated (native paged KV)", local_timestamp());
         eprintln!("[{}] CUDA graph begin (static Ignition Core mapped)", local_timestamp());
     }
     let mut manifests = owner.manifests()?;
