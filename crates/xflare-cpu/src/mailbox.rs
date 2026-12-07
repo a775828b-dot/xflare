@@ -16,13 +16,23 @@ use crate::CpuRoute;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const MAILBOX_MAGIC: u32 = 0x5846_4C52; // "XFLR"
-pub const MAILBOX_ABI_VERSION: u32 = 4;
+pub const MAILBOX_ABI_VERSION: u32 = 9;
 pub const MAX_MAILBOX_TOKENS: usize = 256;
 pub const MAX_MAILBOX_HIDDEN: usize = 5120;
 pub const MAX_MAILBOX_ROUTES: usize = 1536;
+pub const MAX_MAILBOX_ROUTES_V9: usize = 4096;
 pub const MAX_HOT_LAYERS: usize = 64;
 pub const MAX_HOT_SLOTS_TRACKED: usize = 128;
 pub const MAILBOX_ALLOC_BYTES: usize = 8 * 1024 * 1024; // 8 MiB (4 THP pages on Node 0; 4x faster prefill chunks!)
+
+pub const MAILBOX_FLAG_HOT_HITS: u32 = 1 << 0;
+pub const MAILBOX_FLAG_ACTIVE_TOK_MASK: u32 = 1 << 1;
+pub const MAILBOX_FLAG_ROUTES_EXT: u32 = 1 << 2;
+pub const MAILBOX_FLAG_STAGE_V9: u32 = 1 << 3;
+
+pub const EXPERT_FMT_B12X_MXFP4: u32 = 0;
+pub const EXPERT_FMT_ROW_NVFP4: u32 = 1;
+pub const EXPERT_FMT_ROW_MXFP8: u32 = 2;
 
 pub const MAILBOX_CMD_MOE_FORWARD: u32 = 1;
 pub const MAILBOX_CMD_PRESTASH_L3: u32 = 2;
@@ -127,6 +137,42 @@ pub struct CpuShareDesc {
     pub cpu_eids: [u16; MAX_CPUSHARE_EXPERTS],
 }
 
+/// ABI v9 8-plane per-layer GPU hot-slot descriptor supporting multi-format experts
+/// (`EXPERT_FMT_B12X_MXFP4`, `EXPERT_FMT_ROW_NVFP4`, `EXPERT_FMT_ROW_MXFP8`, 128 B).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+pub struct LayerHotDescV9 {
+    pub hot_slot_map_ptr: u64,
+    pub w1_ptr: u64,
+    pub s1_ptr: u64,
+    pub g1_ptr: u64,
+    pub w2_ptr: u64,
+    pub s2_ptr: u64,
+    pub g2_ptr: u64,
+    pub aux_ptr: u64,
+    pub hot_slots: u32,
+    pub num_experts: u32,
+    pub expert_format: u32,
+    pub initialized: u32,
+    pub _pad: [u32; 12],
+}
+
+/// ABI v9 double-buffered GPU VRAM staging weight pointers supporting 6 planes (`w1, s1, g1, w2, s2, g2`)
+/// plus per-buffer `expert_format` (128 B).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+pub struct StageBufDescV9 {
+    pub w1_ptr: [u64; 2],
+    pub s1_ptr: [u64; 2],
+    pub g1_ptr: [u64; 2],
+    pub w2_ptr: [u64; 2],
+    pub s2_ptr: [u64; 2],
+    pub g2_ptr: [u64; 2],
+    pub expert_format: [u32; 2],
+    pub initialized: [u32; 2],
+    pub _pad: [u32; 4],
+}
+
 #[repr(C, align(64))]
 pub struct XFlareMailbox {
     pub door: DoorbellLine,
@@ -142,9 +188,13 @@ pub struct XFlareMailbox {
     pub layer_tiles: [LayerTileDesc; MAX_HOT_LAYERS],
     // ABI v6 tail (appended safely after `layer_tiles`; 0 on v3/v4/v5 Cores!)
     pub stage_bufs: StageBufDesc,
-    // ABI v7 tail (v2.3 Cooperative Prefill CPU-Share; 0 on v3..v6 Cores!)
+    // ABI v7/v8 tail (v2.3/v2.4 Cooperative Prefill CPU-Share; 0 on v3..v6 Cores!)
     pub cpushare: CpuShareDesc,
     pub cpushare_row_ids: [u32; MAX_CPUSHARE_BATCH_ROWS],
+    // ABI v9 tail (appended strictly after `cpushare_row_ids` so ALL v4..v8 Cores keep 100% identical offsets!)
+    pub routes_ext: [CpuRoute; MAX_MAILBOX_ROUTES_V9],
+    pub layer_hot_v9: [LayerHotDescV9; MAX_HOT_LAYERS],
+    pub stage_bufs_v9: StageBufDescV9,
 }
 
 impl XFlareMailbox {
@@ -167,6 +217,8 @@ impl XFlareMailbox {
             std::ptr::write_bytes((*p).layer_tiles.as_mut_ptr(), 0, MAX_HOT_LAYERS);
             std::ptr::write_bytes(&mut (*p).stage_bufs as *mut StageBufDesc, 0, 1);
             std::ptr::write_bytes(&mut (*p).cpushare as *mut CpuShareDesc, 0, 1);
+            std::ptr::write_bytes((*p).layer_hot_v9.as_mut_ptr(), 0, MAX_HOT_LAYERS);
+            std::ptr::write_bytes(&mut (*p).stage_bufs_v9 as *mut StageBufDescV9, 0, 1);
         }
         // Publish magic with Release so GPU kernels enable live CPU mailbox handshakes.
         self.abort.magic.store(MAILBOX_MAGIC, Ordering::Release);
@@ -181,5 +233,8 @@ const _: () = {
     assert!(std::mem::size_of::<LayerTileDesc>() == 32);
     assert!(std::mem::size_of::<StageBufDesc>() == 64);
     assert!(std::mem::size_of::<CpuShareDesc>() == 256);
+    assert!(std::mem::size_of::<LayerHotDescV9>() == 128);
+    assert!(std::mem::size_of::<StageBufDescV9>() == 128);
+    assert!(std::mem::offset_of!(XFlareMailbox, routes_ext) == 5_327_872);
     assert!(std::mem::size_of::<XFlareMailbox>() <= MAILBOX_ALLOC_BYTES);
 };
