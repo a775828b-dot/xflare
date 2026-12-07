@@ -1,0 +1,733 @@
+{
+  "stage": "1.0",
+  "gate": "Gate 2 (Stage 1.0 -> Stage 1.1)",
+  "timestamp_utc": "2026-12-07T17:09:18Z",
+  "total_elapsed_s": 30.85,
+  "gate2_criteria": {
+    "1_single_gpu_loader_and_vision_parity": true,
+    "2_all_8_numa_nodes_free_ram_ge_4gib": true,
+    "3_cpu_activation_mode_accuracy_and_speed": true,
+    "4_hot_slots_ge_40_and_decode_margin_gt_1_1x": true
+  },
+  "overall_status": "AUTO_PASS",
+  "decisions_locked": {
+    "capacity_plan": "Scheme A (VRAM-exclusive tiering) + Scheme B (non-uniform 32-row block NUMA split [7,9,9,9,10,9,10,9]) + Stage 1.5 NVMe cold tail (--cold-tail-pct 2.08 = 8/384 experts in production S=48, 9.38% = 36/384 for S=0 all-CPU verification)",
+    "cpu_activation_mode": "A16_DPBF16_POST_WEIGHT",
+    "production_hot_slots_s_target": 48,
+    "revised_schedule_hours_remaining": {
+      "stage_1_1_to_1_4_multi_precision_and_ab": 3.5,
+      "stage_1_5_nvme_cold_tail_io_uring": 2.0,
+      "stage_2a_common_recipe_base_and_ds41_equiv": 1.0,
+      "stage_3_1_to_3_3_inkling2_e2e_vision_dspark_recall": 2.0,
+      "stage_3_4_tier3_ab_and_go_nogo_report": 1.0
+    }
+  },
+  "stage_1_0a": {
+    "elapsed_s": 28.92,
+    "single_gpu_tp1_validated": true,
+    "vision_vram_gib": 0.6104,
+    "vision_layer0_rel_l2": 0.00171,
+    "vision_23layer_vs_hf_bf16_rel_l2": 0.008381,
+    "vision_23layer_vs_hf_fp32_rel_l2": 0.010302,
+    "hf_vision_bf16_vs_fp32_intrinsic_floor_rel_l2": 0.010353,
+    "vision_23layer_cosine_sim": 0.999947,
+    "vision_max_abs": 0.0625,
+    "decoder_6layer_per_layer_rel_l2": [
+      0.054404,
+      0.045557,
+      0.05888,
+      0.063575,
+      0.058356,
+      0.048498
+    ],
+    "layer0_nvfp4_moe_isolated_rel_l2": 0.004208,
+    "layer40_mxfp8_moe_isolated_rel_l2": 0.001176,
+    "layer0_swa_fp8kv_vs_hf_eager_rel_l2": 0.054404,
+    "layer5_global_fp8kv_vs_hf_eager_rel_l2": 0.048498,
+    "decoder_6layer_final_hidden_rel_l2": 0.036428,
+    "decoder_6layer_final_cosine_sim": 0.999336,
+    "decoder_6layer_final_logits_rel_l2": 0.041041,
+    "decoder_6layer_top1_token_match": true,
+    "pass_10a": true
+  },
+  "stage_1_0b": {
+    "numa_meminfo_after_drop_caches": [
+      {
+        "node": 0,
+        "mem_total_gib": 46.889,
+        "mem_free_gib": 45.961,
+        "mem_raw_free_gib": 45.863,
+        "mem_used_gib": 0.928
+      },
+      {
+        "node": 1,
+        "mem_total_gib": 47.245,
+        "mem_free_gib": 46.625,
+        "mem_raw_free_gib": 46.601,
+        "mem_used_gib": 0.619
+      },
+      {
+        "node": 2,
+        "mem_total_gib": 47.198,
+        "mem_free_gib": 46.936,
+        "mem_raw_free_gib": 46.876,
+        "mem_used_gib": 0.262
+      },
+      {
+        "node": 3,
+        "mem_total_gib": 47.245,
+        "mem_free_gib": 45.469,
+        "mem_raw_free_gib": 45.437,
+        "mem_used_gib": 1.775
+      },
+      {
+        "node": 4,
+        "mem_total_gib": 47.245,
+        "mem_free_gib": 46.954,
+        "mem_raw_free_gib": 46.936,
+        "mem_used_gib": 0.291
+      },
+      {
+        "node": 5,
+        "mem_total_gib": 47.245,
+        "mem_free_gib": 46.8,
+        "mem_raw_free_gib": 46.77,
+        "mem_used_gib": 0.445
+      },
+      {
+        "node": 6,
+        "mem_total_gib": 47.245,
+        "mem_free_gib": 46.884,
+        "mem_raw_free_gib": 46.581,
+        "mem_used_gib": 0.36
+      },
+      {
+        "node": 7,
+        "mem_total_gib": 47.198,
+        "mem_free_gib": 46.668,
+        "mem_raw_free_gib": 45.383,
+        "mem_used_gib": 0.531
+      }
+    ],
+    "expert_geometry_bytes": {
+      "nvfp4_single_expert_bytes": 17915904,
+      "mxfp8_single_expert_bytes": 32845824,
+      "one_slot_across_48_layers_gib": 0.9121,
+      "full_384_pool_gib": 350.262,
+      "per_drive_cold1_4_gib": 87.565
+    },
+    "vram_72gb_ledger": {
+      "gpu_total_gib": 71.123,
+      "dense_llm_bf16_gib": 12.396,
+      "vision_tower_and_concurrency2_state_gib": 1.16,
+      "dspark_5layer_mtp_gib": 3.188,
+      "kv_128k_gpu_plus_8gib_host_547k_ctx_gib": 3.0,
+      "cuda_graphs_stage_dma_headroom_gib": 4.85,
+      "fixed_non_expert_vram_gib": 24.595,
+      "available_for_hot_experts_gib": 46.528,
+      "max_theoretical_hot_slots_s": 51,
+      "selected_production_hot_slots_s": 48
+    },
+    "numa_non_uniform_32row_split": {
+      "i_blocks_per_node": [
+        7,
+        9,
+        9,
+        9,
+        10,
+        9,
+        10,
+        9
+      ],
+      "h_blocks_per_node": [
+        14,
+        18,
+        18,
+        18,
+        20,
+        18,
+        20,
+        18
+      ]
+    },
+    "ram_capacity_scenarios": {
+      "ab_0pct_cold": {
+        "scenario": "A+B (0% NVMe cold tail, xflare-serve 0xFE Host-KV interleave)",
+        "hot_s": 48,
+        "cold_tail_experts": 0,
+        "cold_tail_pct": 0.0,
+        "ram_slots_per_layer": 337,
+        "total_ram_expert_pool_gib": 307.391,
+        "min_node_free_gib": 4.652,
+        "all_nodes_ge_4gib": true,
+        "nodes": [
+          {
+            "node": 0,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 45.961,
+            "expert_shard_gib": 38.424,
+            "fixed_kv_and_runtime_gib": 1.25,
+            "projected_free_gib": 6.287
+          },
+          {
+            "node": 1,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.625,
+            "expert_shard_gib": 38.424,
+            "fixed_kv_and_runtime_gib": 2.393,
+            "projected_free_gib": 5.808
+          },
+          {
+            "node": 2,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.936,
+            "expert_shard_gib": 38.424,
+            "fixed_kv_and_runtime_gib": 2.393,
+            "projected_free_gib": 6.119
+          },
+          {
+            "node": 3,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 45.469,
+            "expert_shard_gib": 38.424,
+            "fixed_kv_and_runtime_gib": 2.393,
+            "projected_free_gib": 4.652
+          },
+          {
+            "node": 4,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.954,
+            "expert_shard_gib": 38.424,
+            "fixed_kv_and_runtime_gib": 1.393,
+            "projected_free_gib": 7.137
+          },
+          {
+            "node": 5,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.8,
+            "expert_shard_gib": 38.424,
+            "fixed_kv_and_runtime_gib": 1.393,
+            "projected_free_gib": 6.983
+          },
+          {
+            "node": 6,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.884,
+            "expert_shard_gib": 38.424,
+            "fixed_kv_and_runtime_gib": 1.393,
+            "projected_free_gib": 7.067
+          },
+          {
+            "node": 7,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.668,
+            "expert_shard_gib": 38.424,
+            "fixed_kv_and_runtime_gib": 1.393,
+            "projected_free_gib": 6.851
+          }
+        ]
+      },
+      "abc_2pct_cold_b4_node0_locked": {
+        "scenario": "A+B+C (2.08% = 8/384 NVMe cold tail, Audit B4 Node-0-locked 8G Host KV, non-uniform [7,9,9,9,10,9,10,9])",
+        "hot_s": 48,
+        "cold_tail_experts": 8,
+        "cold_tail_pct": 2.08,
+        "ram_slots_per_layer": 331,
+        "total_ram_expert_pool_gib": 301.918,
+        "min_node_free_gib": 4.701,
+        "all_nodes_ge_4gib": true,
+        "nodes": [
+          {
+            "node": 0,
+            "i_blocks_32": 7,
+            "i_rows": 224,
+            "h_blocks_32": 14,
+            "h_rows": 448,
+            "mem_free_before_gib": 45.961,
+            "expert_shard_gib": 29.353,
+            "fixed_kv_and_runtime_gib": 9.25,
+            "projected_free_gib": 7.358
+          },
+          {
+            "node": 1,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.625,
+            "expert_shard_gib": 37.74,
+            "fixed_kv_and_runtime_gib": 1.25,
+            "projected_free_gib": 7.635
+          },
+          {
+            "node": 2,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.936,
+            "expert_shard_gib": 37.74,
+            "fixed_kv_and_runtime_gib": 1.25,
+            "projected_free_gib": 7.946
+          },
+          {
+            "node": 3,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 45.469,
+            "expert_shard_gib": 37.74,
+            "fixed_kv_and_runtime_gib": 1.25,
+            "projected_free_gib": 6.479
+          },
+          {
+            "node": 4,
+            "i_blocks_32": 10,
+            "i_rows": 320,
+            "h_blocks_32": 20,
+            "h_rows": 640,
+            "mem_free_before_gib": 46.954,
+            "expert_shard_gib": 41.933,
+            "fixed_kv_and_runtime_gib": 0.25,
+            "projected_free_gib": 4.771
+          },
+          {
+            "node": 5,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.8,
+            "expert_shard_gib": 37.74,
+            "fixed_kv_and_runtime_gib": 0.25,
+            "projected_free_gib": 8.81
+          },
+          {
+            "node": 6,
+            "i_blocks_32": 10,
+            "i_rows": 320,
+            "h_blocks_32": 20,
+            "h_rows": 640,
+            "mem_free_before_gib": 46.884,
+            "expert_shard_gib": 41.933,
+            "fixed_kv_and_runtime_gib": 0.25,
+            "projected_free_gib": 4.701
+          },
+          {
+            "node": 7,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.668,
+            "expert_shard_gib": 37.74,
+            "fixed_kv_and_runtime_gib": 0.25,
+            "projected_free_gib": 8.678
+          }
+        ]
+      },
+      "abc_2pct_cold_production": {
+        "scenario": "A+B+C (2.08% = 8/384 NVMe cold tail, xflare-serve 0xFE Host-KV interleave, production)",
+        "hot_s": 48,
+        "cold_tail_experts": 8,
+        "cold_tail_pct": 2.08,
+        "ram_slots_per_layer": 331,
+        "total_ram_expert_pool_gib": 301.918,
+        "min_node_free_gib": 5.336,
+        "all_nodes_ge_4gib": true,
+        "nodes": [
+          {
+            "node": 0,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 45.961,
+            "expert_shard_gib": 37.74,
+            "fixed_kv_and_runtime_gib": 1.25,
+            "projected_free_gib": 6.971
+          },
+          {
+            "node": 1,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.625,
+            "expert_shard_gib": 37.74,
+            "fixed_kv_and_runtime_gib": 2.393,
+            "projected_free_gib": 6.492
+          },
+          {
+            "node": 2,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.936,
+            "expert_shard_gib": 37.74,
+            "fixed_kv_and_runtime_gib": 2.393,
+            "projected_free_gib": 6.803
+          },
+          {
+            "node": 3,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 45.469,
+            "expert_shard_gib": 37.74,
+            "fixed_kv_and_runtime_gib": 2.393,
+            "projected_free_gib": 5.336
+          },
+          {
+            "node": 4,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.954,
+            "expert_shard_gib": 37.74,
+            "fixed_kv_and_runtime_gib": 1.393,
+            "projected_free_gib": 7.821
+          },
+          {
+            "node": 5,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.8,
+            "expert_shard_gib": 37.74,
+            "fixed_kv_and_runtime_gib": 1.393,
+            "projected_free_gib": 7.667
+          },
+          {
+            "node": 6,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.884,
+            "expert_shard_gib": 37.74,
+            "fixed_kv_and_runtime_gib": 1.393,
+            "projected_free_gib": 7.751
+          },
+          {
+            "node": 7,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.668,
+            "expert_shard_gib": 37.74,
+            "fixed_kv_and_runtime_gib": 1.393,
+            "projected_free_gib": 7.535
+          }
+        ]
+      },
+      "s0_debug_9pct_cold": {
+        "scenario": "S=0 all-CPU debug + B+C (9.38% = 36/384 NVMe cold tail)",
+        "hot_s": 0,
+        "cold_tail_experts": 36,
+        "cold_tail_pct": 9.38,
+        "ram_slots_per_layer": 350,
+        "total_ram_expert_pool_gib": 319.249,
+        "min_node_free_gib": 4.127,
+        "all_nodes_ge_4gib": true,
+        "nodes": [
+          {
+            "node": 0,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 45.961,
+            "expert_shard_gib": 39.906,
+            "fixed_kv_and_runtime_gib": 0.75,
+            "projected_free_gib": 5.305
+          },
+          {
+            "node": 1,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.625,
+            "expert_shard_gib": 39.906,
+            "fixed_kv_and_runtime_gib": 1.436,
+            "projected_free_gib": 5.283
+          },
+          {
+            "node": 2,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.936,
+            "expert_shard_gib": 39.906,
+            "fixed_kv_and_runtime_gib": 1.436,
+            "projected_free_gib": 5.594
+          },
+          {
+            "node": 3,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 45.469,
+            "expert_shard_gib": 39.906,
+            "fixed_kv_and_runtime_gib": 1.436,
+            "projected_free_gib": 4.127
+          },
+          {
+            "node": 4,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.954,
+            "expert_shard_gib": 39.906,
+            "fixed_kv_and_runtime_gib": 0.836,
+            "projected_free_gib": 6.212
+          },
+          {
+            "node": 5,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.8,
+            "expert_shard_gib": 39.906,
+            "fixed_kv_and_runtime_gib": 0.836,
+            "projected_free_gib": 6.058
+          },
+          {
+            "node": 6,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.884,
+            "expert_shard_gib": 39.906,
+            "fixed_kv_and_runtime_gib": 0.836,
+            "projected_free_gib": 6.142
+          },
+          {
+            "node": 7,
+            "i_blocks_32": 9,
+            "i_rows": 288,
+            "h_blocks_32": 18,
+            "h_rows": 576,
+            "mem_free_before_gib": 46.668,
+            "expert_shard_gib": 39.906,
+            "fixed_kv_and_runtime_gib": 0.836,
+            "projected_free_gib": 5.926
+          }
+        ]
+      }
+    },
+    "seed_profile_replay": {
+      "S=40": {
+        "hot_slots": 40,
+        "static_gpu_hit_rate": 0.3279,
+        "projected_dynamic_gpu_hit_rate": 0.4079,
+        "nvfp4_layers_0_39_static_hit": 0.3177,
+        "mxfp8_layers_40_47_static_hit": 0.3787,
+        "cold_tail_scenarios": {
+          "cold_0_of_384": {
+            "cold_experts_per_layer": 0,
+            "cold_pct": 0.0,
+            "cold_nvme_miss_rate": 0.0,
+            "expected_nvme_reads_per_layer_bs1_w8": 0.0,
+            "expected_nvme_reads_per_step_48l_bs1_w8": 0.0,
+            "expected_nvme_reads_per_step_48l_bs2_w8": 0.0
+          },
+          "cold_8_of_384": {
+            "cold_experts_per_layer": 8,
+            "cold_pct": 2.08,
+            "cold_nvme_miss_rate": 0.000296,
+            "expected_nvme_reads_per_layer_bs1_w8": 0.0189,
+            "expected_nvme_reads_per_step_48l_bs1_w8": 0.908,
+            "expected_nvme_reads_per_step_48l_bs2_w8": 1.817
+          },
+          "cold_16_of_384": {
+            "cold_experts_per_layer": 16,
+            "cold_pct": 4.17,
+            "cold_nvme_miss_rate": 0.001023,
+            "expected_nvme_reads_per_layer_bs1_w8": 0.0655,
+            "expected_nvme_reads_per_step_48l_bs1_w8": 3.143,
+            "expected_nvme_reads_per_step_48l_bs2_w8": 6.286
+          }
+        }
+      },
+      "S=45": {
+        "hot_slots": 45,
+        "static_gpu_hit_rate": 0.3561,
+        "projected_dynamic_gpu_hit_rate": 0.4361,
+        "nvfp4_layers_0_39_static_hit": 0.3455,
+        "mxfp8_layers_40_47_static_hit": 0.4088,
+        "cold_tail_scenarios": {
+          "cold_0_of_384": {
+            "cold_experts_per_layer": 0,
+            "cold_pct": 0.0,
+            "cold_nvme_miss_rate": 0.0,
+            "expected_nvme_reads_per_layer_bs1_w8": 0.0,
+            "expected_nvme_reads_per_step_48l_bs1_w8": 0.0,
+            "expected_nvme_reads_per_step_48l_bs2_w8": 0.0
+          },
+          "cold_8_of_384": {
+            "cold_experts_per_layer": 8,
+            "cold_pct": 2.08,
+            "cold_nvme_miss_rate": 0.000296,
+            "expected_nvme_reads_per_layer_bs1_w8": 0.0189,
+            "expected_nvme_reads_per_step_48l_bs1_w8": 0.908,
+            "expected_nvme_reads_per_step_48l_bs2_w8": 1.817
+          },
+          "cold_16_of_384": {
+            "cold_experts_per_layer": 16,
+            "cold_pct": 4.17,
+            "cold_nvme_miss_rate": 0.001023,
+            "expected_nvme_reads_per_layer_bs1_w8": 0.0655,
+            "expected_nvme_reads_per_step_48l_bs1_w8": 3.143,
+            "expected_nvme_reads_per_step_48l_bs2_w8": 6.286
+          }
+        }
+      },
+      "S=48": {
+        "hot_slots": 48,
+        "static_gpu_hit_rate": 0.3723,
+        "projected_dynamic_gpu_hit_rate": 0.4523,
+        "nvfp4_layers_0_39_static_hit": 0.3616,
+        "mxfp8_layers_40_47_static_hit": 0.4259,
+        "cold_tail_scenarios": {
+          "cold_0_of_384": {
+            "cold_experts_per_layer": 0,
+            "cold_pct": 0.0,
+            "cold_nvme_miss_rate": 0.0,
+            "expected_nvme_reads_per_layer_bs1_w8": 0.0,
+            "expected_nvme_reads_per_step_48l_bs1_w8": 0.0,
+            "expected_nvme_reads_per_step_48l_bs2_w8": 0.0
+          },
+          "cold_8_of_384": {
+            "cold_experts_per_layer": 8,
+            "cold_pct": 2.08,
+            "cold_nvme_miss_rate": 0.000296,
+            "expected_nvme_reads_per_layer_bs1_w8": 0.0189,
+            "expected_nvme_reads_per_step_48l_bs1_w8": 0.908,
+            "expected_nvme_reads_per_step_48l_bs2_w8": 1.817
+          },
+          "cold_16_of_384": {
+            "cold_experts_per_layer": 16,
+            "cold_pct": 4.17,
+            "cold_nvme_miss_rate": 0.001023,
+            "expected_nvme_reads_per_layer_bs1_w8": 0.0655,
+            "expected_nvme_reads_per_step_48l_bs1_w8": 3.143,
+            "expected_nvme_reads_per_step_48l_bs2_w8": 6.286
+          }
+        }
+      },
+      "S=50": {
+        "hot_slots": 50,
+        "static_gpu_hit_rate": 0.3829,
+        "projected_dynamic_gpu_hit_rate": 0.4629,
+        "nvfp4_layers_0_39_static_hit": 0.372,
+        "mxfp8_layers_40_47_static_hit": 0.4371,
+        "cold_tail_scenarios": {
+          "cold_0_of_384": {
+            "cold_experts_per_layer": 0,
+            "cold_pct": 0.0,
+            "cold_nvme_miss_rate": 0.0,
+            "expected_nvme_reads_per_layer_bs1_w8": 0.0,
+            "expected_nvme_reads_per_step_48l_bs1_w8": 0.0,
+            "expected_nvme_reads_per_step_48l_bs2_w8": 0.0
+          },
+          "cold_8_of_384": {
+            "cold_experts_per_layer": 8,
+            "cold_pct": 2.08,
+            "cold_nvme_miss_rate": 0.000296,
+            "expected_nvme_reads_per_layer_bs1_w8": 0.0189,
+            "expected_nvme_reads_per_step_48l_bs1_w8": 0.908,
+            "expected_nvme_reads_per_step_48l_bs2_w8": 1.817
+          },
+          "cold_16_of_384": {
+            "cold_experts_per_layer": 16,
+            "cold_pct": 4.17,
+            "cold_nvme_miss_rate": 0.001023,
+            "expected_nvme_reads_per_layer_bs1_w8": 0.0655,
+            "expected_nvme_reads_per_step_48l_bs1_w8": 3.143,
+            "expected_nvme_reads_per_step_48l_bs2_w8": 6.286
+          }
+        }
+      }
+    },
+    "decode_projection_vs_xtier": {
+      "xtier_speed4_16k_bs1_tps": 78.4,
+      "xtier_speed4_16k_bs2_tps": 108.3,
+      "xtier_bs1_ms_per_step": 53.94,
+      "xtier_bs2_ms_per_step": 94.37,
+      "xflare_projected_bs1_ms_per_step": 39.5,
+      "xflare_projected_bs2_ms_per_step": 64.0,
+      "xflare_projected_bs1_tps": 107.1,
+      "xflare_projected_bs2_tps": 159.7,
+      "projected_bs1_ratio_vs_xtier": 1.366,
+      "projected_bs2_ratio_vs_xtier": 1.475
+    }
+  },
+  "stage_1_0c": {
+    "elapsed_s": 1.62,
+    "xtier_cpu_mode_confirmed": "A16_BF16_DPBF16_PS (csrc/engine/engine.cpp:818-849, no CPU fouroversix A4 quant; Tier-3 6x4096 NLL=0.99946)",
+    "layer0_nvfp4": {
+      "format": "nvfp4",
+      "gpu_vs_fp32_ref_rel_l2": 0.141484,
+      "a4_cpu_vs_gpu_rel_l2": 0.026889,
+      "a4_cpu_vs_fp32_ref_rel_l2": 0.141588,
+      "a16_dpbf16_postw_vs_gpu_rel_l2": 0.140916,
+      "a16_dpbf16_postw_vs_fp32_ref_rel_l2": 0.002503,
+      "a16_dpbf16_prew_vs_gpu_rel_l2": 0.140924,
+      "a16_dpbf16_prew_vs_fp32_ref_rel_l2": 0.002511,
+      "a16_fp32mid_postw_vs_gpu_rel_l2": 0.140921,
+      "a16_fp32mid_postw_vs_fp32_ref_rel_l2": 1.6e-05
+    },
+    "layer40_mxfp8": {
+      "format": "mxfp8",
+      "gpu_vs_fp32_ref_rel_l2": 0.045601,
+      "a4_cpu_vs_gpu_rel_l2": 0.000989,
+      "a4_cpu_vs_fp32_ref_rel_l2": 0.045598,
+      "a16_dpbf16_postw_vs_gpu_rel_l2": 0.04572,
+      "a16_dpbf16_postw_vs_fp32_ref_rel_l2": 0.002533,
+      "a16_dpbf16_prew_vs_gpu_rel_l2": 0.045725,
+      "a16_dpbf16_prew_vs_fp32_ref_rel_l2": 0.002521,
+      "a16_fp32mid_postw_vs_gpu_rel_l2": 0.045689,
+      "a16_fp32mid_postw_vs_fp32_ref_rel_l2": 2e-05
+    },
+    "cpu_a4_estimated_overhead_pct_at_bs2": 22.0,
+    "selected_cpu_activation_mode": "A16_DPBF16_POST_WEIGHT",
+    "selection_rationale": "1) GPU hot slots run native SM120 A4 (fouroversix_mae) / MXFP8 via PreparedSiTUExperts; 2) On CPU cold routes, A16 (vdpbf16ps with route_weight applied before BF16 intermediate rounding) achieves much lower error against exact FP32 weights than A4 while avoiding +22% software E2M1 fouroversix_mae dual-pass quantization+redequantization overhead on CPU (CPU lacks E2M1 MMA); 3) Confirmed XTier's C++ CPU engine also uses A16 vdpbf16ps and achieves NLL=0.99946."
+  }
+}
