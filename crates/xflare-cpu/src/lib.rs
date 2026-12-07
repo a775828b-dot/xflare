@@ -635,6 +635,9 @@ pub struct NodeWeightShard {
     pub gu_bytes_lut: Box<[u32]>,
     pub dn_bytes_lut: Box<[u32]>,
     pub stride_lut: Box<[u32]>,
+    pub layer_ram_base: Box<[usize]>,
+    pub layer_stride: Box<[u32]>,
+    pub layer_ram_slots: Box<[u16]>,
 }
 
 impl NodeWeightShard {
@@ -665,9 +668,30 @@ impl NodeWeightShard {
     ) -> std::io::Result<Self> {
         let inter_per_node = geom.inter / num_nodes;
         let hidden_per_node = geom.hidden / num_nodes;
-        let inter_col_offset = node * inter_per_node;
-        let hidden_col_offset = node * hidden_per_node;
+        Self::alloc_synthetic_nonuniform(
+            geom,
+            node,
+            node * inter_per_node,
+            inter_per_node,
+            node * hidden_per_node,
+            hidden_per_node,
+            layer_formats,
+            experts_per_layer,
+            use_hugetlb,
+        )
+    }
 
+    pub fn alloc_synthetic_nonuniform(
+        geom: MoeGeometry,
+        node: usize,
+        inter_col_offset: usize,
+        inter_per_node: usize,
+        hidden_col_offset: usize,
+        hidden_per_node: usize,
+        layer_formats: &[ExpertFormat],
+        experts_per_layer: usize,
+        use_hugetlb: bool,
+    ) -> std::io::Result<Self> {
         let num_layers = layer_formats.len().max(1);
         let total_experts = num_layers * experts_per_layer;
         let mut slot_byte_off = Vec::with_capacity(total_experts);
@@ -676,6 +700,9 @@ impl NodeWeightShard {
         let mut gu_bytes_lut = Vec::with_capacity(total_experts);
         let mut dn_bytes_lut = Vec::with_capacity(total_experts);
         let mut stride_lut = Vec::with_capacity(total_experts);
+        let mut layer_ram_base = Vec::with_capacity(num_layers);
+        let mut layer_stride = Vec::with_capacity(num_layers);
+        let layer_ram_slots = vec![experts_per_layer as u16; num_layers];
 
         let mut cur_off = 0usize;
         let mut max_stride = 0usize;
@@ -688,6 +715,8 @@ impl NodeWeightShard {
             let dn = hidden_per_node * fmt.down_row_bytes(geom.inter);
             let align = if layer_formats.len() == 1 && fmt == ExpertFormat::Mxfp4Block32 { 64 } else { 4096 };
             let stride = (meta + gu + dn + (align - 1)) & !(align - 1);
+            layer_ram_base.push(cur_off);
+            layer_stride.push(stride as u32);
             if l == 0 {
                 first_gu = gu;
                 first_dn = dn;
@@ -797,7 +826,15 @@ impl NodeWeightShard {
             gu_bytes_lut: gu_bytes_lut.into_boxed_slice(),
             dn_bytes_lut: dn_bytes_lut.into_boxed_slice(),
             stride_lut: stride_lut.into_boxed_slice(),
+            layer_ram_base: layer_ram_base.into_boxed_slice(),
+            layer_stride: layer_stride.into_boxed_slice(),
+            layer_ram_slots: layer_ram_slots.into_boxed_slice(),
         })
+    }
+
+    #[inline(always)]
+    pub fn slot_offset_for(&self, layer_id: usize, slot_idx: u16) -> usize {
+        self.layer_ram_base[layer_id] + (slot_idx as usize) * (self.layer_stride[layer_id] as usize)
     }
 
     #[inline(always)]
@@ -868,6 +905,7 @@ enum TaskKind {
     EmptyPing = 3,
     StageB12xTile = 4,
     RepackSingleExpert = 5,
+    UnpackSingleExpert = 6,
 }
 
 /// Shared execution context polled by all worker threads (spin-first, zero OS syscall during decode).
@@ -894,6 +932,8 @@ struct SharedExec {
     stage_count: AtomicU32,
     stage_experts: [u16; 32],
     stage_slab_ptr: AtomicU64,
+    unpack_layer_id: AtomicU32,
+    unpack_ram_slot: AtomicU32,
     stage_layout: stage::StageSlabLayout,
     single_layout: stage::StageSlabLayout,
 
@@ -2084,6 +2124,44 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
         return;
     }
 
+    if kind == TaskKind::UnpackSingleExpert as u32 {
+        let slab_base = exec.stage_slab_ptr.load(Ordering::Relaxed) as *const u8;
+        if !slab_base.is_null() {
+            let shard = &exec.shards[node];
+            let global_eid = exec.stage_experts[0] as usize;
+            let layer_id = exec.unpack_layer_id.load(Ordering::Relaxed) as usize;
+            let ram_slot = exec.unpack_ram_slot.load(Ordering::Relaxed) as u16;
+            let dst_off = shard.slot_offset_for(layer_id, ram_slot);
+            let fmt = shard.expert_format(global_eid);
+            let gu_blks = shard.inter_per_node / 32;
+            let gu_b0 = (lane * gu_blks) / exec.lanes_per_node;
+            let gu_b1 = ((lane + 1) * gu_blks) / exec.lanes_per_node;
+            let dn_blks = shard.hidden_per_node / 32;
+            let dn_b0 = (lane * dn_blks) / exec.lanes_per_node;
+            let dn_b1 = ((lane + 1) * dn_blks) / exec.lanes_per_node;
+            unsafe {
+                stage::unpack_expert_node_range_from_slab(
+                    shard,
+                    exec.geom,
+                    fmt,
+                    1,
+                    0,
+                    slab_base,
+                    dst_off,
+                    gu_b0 * 32,
+                    gu_b1 * 32,
+                    dn_b0 * 32,
+                    dn_b1 * 32,
+                );
+            }
+        }
+        if exec.node_phase_b_done_lanes[node].0.fetch_add(1, Ordering::AcqRel) + 1 == lanes {
+            exec.node_phase_b_done_lanes[node].0.store(0, Ordering::Relaxed);
+            exec.node_done_seq[node].0.store(seq, Ordering::Release);
+        }
+        return;
+    }
+
     if kind == TaskKind::PrestashL3 as u32 {
         let cnt = exec.prestash_count.load(Ordering::Relaxed) as usize;
         let shard = &exec.shards[node];
@@ -2370,6 +2448,7 @@ pub struct HostExpertEngine {
     seq: u64,
     blackhole: u64,
     slot_lut: [u16; 512],
+    pub tier_plan: Option<xfw::TieredPoolPlan>,
 }
 
 impl HostExpertEngine {
@@ -2428,14 +2507,81 @@ impl HostExpertEngine {
         Self::from_shards(geom, shards, lanes_per_node, use_nta_for_cold)
     }
 
+    /// Construct a synthetic engine with explicit non-uniform 32-row block NUMA splits (`Scheme B`).
+    pub fn new_synthetic_nonuniform(
+        geom: MoeGeometry,
+        layer_formats: &[ExpertFormat],
+        num_experts_per_layer: usize,
+        inter_blocks: &[usize],
+        hidden_blocks: &[usize],
+        lanes_per_node: usize,
+        use_hugetlb: bool,
+        use_nta_for_cold: bool,
+    ) -> std::io::Result<Self> {
+        let topo = NumaTopology::detect();
+        let num_nodes = topo.num_nodes;
+        assert_eq!(inter_blocks.len(), num_nodes);
+        assert_eq!(hidden_blocks.len(), num_nodes);
+
+        let mut i_off = 0usize;
+        let mut h_off = 0usize;
+        let fmts_vec = layer_formats.to_vec();
+        let mut shard_handles = Vec::with_capacity(num_nodes);
+        for n in 0..num_nodes {
+            let cpu0 = topo.node_cpus[n][0];
+            let fmts_n = fmts_vec.clone();
+            let i_n = inter_blocks[n] * 32;
+            let h_n = hidden_blocks[n] * 32;
+            let ic = i_off;
+            let hc = h_off;
+            i_off += i_n;
+            h_off += h_n;
+            shard_handles.push(thread::spawn(move || {
+                pin_current_thread(cpu0);
+                NodeWeightShard::alloc_synthetic_nonuniform(
+                    geom,
+                    n,
+                    ic,
+                    i_n,
+                    hc,
+                    h_n,
+                    &fmts_n,
+                    num_experts_per_layer,
+                    use_hugetlb,
+                )
+            }));
+        }
+        let mut shards = Vec::with_capacity(num_nodes);
+        for h in shard_handles {
+            shards.push(h.join().unwrap()?);
+        }
+        Self::from_shards(geom, shards, lanes_per_node, use_nta_for_cold)
+    }
+
     /// Load a full multi-layer `XFW` (v1 or v2) striped NUMA weight pool in parallel and launch worker pool.
     pub fn from_xfw_pool(
         manifest_path: &std::path::Path,
         lanes_per_node: usize,
         use_nta_for_cold: bool,
     ) -> std::io::Result<(xfw::XfwPoolManifest, Self)> {
-        let (manifest, geom, shards) = xfw::load_pool_parallel(manifest_path)?;
-        let engine = Self::from_shards(geom, shards, lanes_per_node, use_nta_for_cold)?;
+        Self::from_xfw_pool_tiered(
+            manifest_path,
+            lanes_per_node,
+            use_nta_for_cold,
+            &xfw::PoolTierConfig::default(),
+        )
+    }
+
+    /// Load a tiered `XFW` pool supporting Scheme A (`vram_exclusive`) and Stage 1.5 (`cold_tail_experts`).
+    pub fn from_xfw_pool_tiered(
+        manifest_path: &std::path::Path,
+        lanes_per_node: usize,
+        use_nta_for_cold: bool,
+        tier_cfg: &xfw::PoolTierConfig,
+    ) -> std::io::Result<(xfw::XfwPoolManifest, Self)> {
+        let (manifest, geom, plan, shards) = xfw::load_pool_tiered(manifest_path, tier_cfg)?;
+        let mut engine = Self::from_shards(geom, shards, lanes_per_node, use_nta_for_cold)?;
+        engine.tier_plan = Some(plan);
         Ok((manifest, engine))
     }
 
@@ -2485,6 +2631,8 @@ impl HostExpertEngine {
             stage_count: AtomicU32::new(0),
             stage_experts: [0u16; 32],
             stage_slab_ptr: AtomicU64::new(0),
+            unpack_layer_id: AtomicU32::new(0),
+            unpack_ram_slot: AtomicU32::new(0),
             stage_layout: stage::StageSlabLayout::for_geometry(geom, stage::STAGE_TILE_EXPERTS),
             single_layout: stage::StageSlabLayout::for_geometry(geom, 1),
             x_bf16,
@@ -2538,7 +2686,86 @@ impl HostExpertEngine {
         let disp_cpu = pick_cpu(&topo.node_cpus[0], lanes_per_node - 1);
         pin_current_thread(disp_cpu);
 
-        Ok(Self { exec, handles, seq: 0, blackhole: 0, slot_lut: [u16::MAX; 512] })
+        Ok(Self { exec, handles, seq: 0, blackhole: 0, slot_lut: [u16::MAX; 512], tier_plan: None })
+    }
+
+    #[inline]
+    pub fn is_expert_ram_resident(&self, layer_id: usize, local_eid: usize) -> bool {
+        let global_eid = layer_id * self.exec.geom.num_experts + local_eid;
+        self.exec.shards[0].is_ram_resident(global_eid)
+    }
+
+    pub fn alloc_swap_ram_slot(&mut self, layer_id: usize) -> Option<u16> {
+        self.tier_plan
+            .as_mut()
+            .and_then(|p| p.free_swap_slots.get_mut(layer_id))
+            .and_then(|v| v.pop())
+    }
+
+    pub fn free_swap_ram_slot(&mut self, layer_id: usize, slot: u16) {
+        if let Some(ref mut p) = self.tier_plan {
+            if let Some(v) = p.free_swap_slots.get_mut(layer_id) {
+                v.push(slot);
+            }
+        }
+    }
+
+    /// Scatter 1 expert across all 64 physical cores from `slab_base` (`slot = 0`) into `(layer_id, ram_slot)`
+    /// across all 8 NUMA shards, and atomically bind `global_eid -> ram_slot`!
+    pub fn unpack_and_bind_expert(
+        &mut self,
+        layer_id: usize,
+        local_eid: usize,
+        ram_slot: u16,
+        slab_base: *const u8,
+    ) {
+        let global_eid = layer_id * self.exec.geom.num_experts + local_eid;
+        self.seq += 1;
+        let seq = self.seq;
+        unsafe {
+            let dst = self.exec.stage_experts.as_ptr() as *mut u16;
+            *dst = global_eid as u16;
+        }
+        self.exec.stage_slab_ptr.store(slab_base as u64, Ordering::Relaxed);
+        self.exec.unpack_layer_id.store(layer_id as u32, Ordering::Relaxed);
+        self.exec.unpack_ram_slot.store(ram_slot as u32, Ordering::Relaxed);
+        self.exec.task_kind.store(TaskKind::UnpackSingleExpert as u32, Ordering::Relaxed);
+        self.exec.job_seq.0.store(seq, Ordering::Release);
+
+        let disp_lane = self.exec.lanes_per_node - 1;
+        run_worker_job(&self.exec, 0, disp_lane, seq, &mut self.blackhole);
+        for n in 0..self.exec.num_nodes {
+            while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
+                std::hint::spin_loop();
+            }
+        }
+
+        for n in 0..self.exec.num_nodes {
+            let sh = &self.exec.shards[n];
+            let off = sh.slot_offset_for(layer_id, ram_slot);
+            sh.slot_byte_off[global_eid].store(off, Ordering::Release);
+        }
+        if let Some(ref mut p) = self.tier_plan {
+            p.ram_slot_of_eid[layer_id][local_eid] = ram_slot;
+            p.eid_of_ram_slot[layer_id][ram_slot as usize] = local_eid as u16;
+        }
+    }
+
+    /// Unbind `local_eid` after its promotion to GPU VRAM has landed, returning its vacated physical
+    /// RAM slot to `free_swap_slots[layer_id]`!
+    pub fn unbind_and_reclaim_swap_expert(&mut self, layer_id: usize, local_eid: usize) {
+        let global_eid = layer_id * self.exec.geom.num_experts + local_eid;
+        for n in 0..self.exec.num_nodes {
+            self.exec.shards[n].slot_byte_off[global_eid].store(usize::MAX, Ordering::Release);
+        }
+        if let Some(ref mut p) = self.tier_plan {
+            let old_slot = p.ram_slot_of_eid[layer_id][local_eid];
+            if old_slot != u16::MAX {
+                p.ram_slot_of_eid[layer_id][local_eid] = u16::MAX;
+                p.eid_of_ram_slot[layer_id][old_slot as usize] = u16::MAX;
+                p.free_swap_slots[layer_id].push(old_slot);
+            }
+        }
     }
 
     pub fn set_nta_for_cold(&self, enabled: bool) {
@@ -3046,6 +3273,9 @@ impl HostExpertEngine {
             cfg.dyn_swaps_per_step,
             cfg.cuda_context,
         );
+        if self.tier_plan.as_ref().is_some_and(|p| p.vram_exclusive) {
+            swapper.set_vram_exclusive(true);
+        }
         let mut stage_dma: Option<swap::StageDmaEngine> = None;
         let mut stage_dma_failed = false;
         let mut cpushare: Option<swap::CpuShareEngine> = None;
@@ -3416,13 +3646,23 @@ impl HostExpertEngine {
                             );
                             if layer_id == num_layers - 1 {
                                 // Run pipelined async DMA swaps strictly inside the ~3.4-3.9 ms DSpark draft window!
-                                // NEVER call CUDA driver APIs during layers 0..38 so `gpu_inter_layer` stays at 0 overhead!
-                                swapper.run_inter_step_swaps(
+                                // Split borrow via raw pointer (only one closure runs at any instant on this single thread!).
+                                let eng_ptr: *mut HostExpertEngine = self;
+                                swapper.run_inter_step_swaps_tiered(
                                     &mb.door.doorbell_seq,
                                     last_seq,
                                     &mut miss_scores,
-                                    |global_eid, slab_ptr| {
-                                        self.repack_single_expert_b12x(global_eid, slab_ptr);
+                                    |global_eid, slab_ptr| unsafe {
+                                        (*eng_ptr).repack_single_expert_b12x(global_eid, slab_ptr);
+                                    },
+                                    |l, e| unsafe { (*eng_ptr).is_expert_ram_resident(l, e) },
+                                    |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
+                                    |l, s| unsafe { (*eng_ptr).free_swap_ram_slot(l, s) },
+                                    |l, old_e, ram_slot, d2h_ptr| unsafe {
+                                        (*eng_ptr).unpack_and_bind_expert(l, old_e, ram_slot, d2h_ptr);
+                                    },
+                                    |l, new_e| unsafe {
+                                        (*eng_ptr).unbind_and_reclaim_swap_expert(l, new_e);
                                     },
                                 );
                             }
@@ -4146,5 +4386,209 @@ mod p64_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_stage14_scheme_b_nonuniform_32row_numa_split_parity() {
+        // Production geometry H=4608 (144 blocks), I=2304 (72 blocks) with non-uniform B4 split [7,9,9,9,10,9,10,9]
+        let geom = MoeGeometry {
+            hidden: 4608,
+            inter: 2304,
+            num_experts: 4,
+            act: GatedAct::SiTU { gate_cap: 4.0, up_cap: 25.0 },
+        };
+        let fmts = [ExpertFormat::Nvfp4Block16, ExpertFormat::Mxfp8Block32];
+        let mut eng_uniform = HostExpertEngine::new_synthetic_with_formats(geom, &fmts, 4, 2, false, false).unwrap();
+        if eng_uniform.num_nodes() != 8 {
+            return;
+        }
+        let ib = [7, 9, 9, 9, 10, 9, 10, 9];
+        let hb = [14, 18, 18, 18, 20, 18, 20, 18];
+        let mut eng_nonuni =
+            HostExpertEngine::new_synthetic_nonuniform(geom, &fmts, 4, &ib, &hb, 2, false, false).unwrap();
+
+        // Copy exact weights from uniform shards -> GPU slab -> non-uniform shards!
+        let max_slab = stage::StageSlabLayout::for_format(geom, ExpertFormat::Mxfp8Block32, 1).slab_bytes;
+        let mut slab = vec![0u8; max_slab + 64];
+        let aligned_off = (64 - ((slab.as_ptr() as usize) & 63)) & 63;
+        let slab_ptr = unsafe { slab.as_mut_ptr().add(aligned_off) };
+        for l in 0..2 {
+            for e in 0..4 {
+                let ge = l * 4 + e;
+                eng_uniform.repack_single_expert_b12x(ge, slab_ptr);
+                eng_nonuni.unpack_and_bind_expert(l, e, e as u16, slab_ptr as *const u8);
+            }
+        }
+
+        let num_tokens = 8;
+        let mut x_bf16 = vec![0u16; num_tokens * geom.hidden];
+        for (i, w) in x_bf16.iter_mut().enumerate() {
+            *w = f32_to_bf16((((i * 19 + 3) % 37) as f32 - 18.0) * 0.04);
+        }
+        let routes = vec![
+            CpuRoute { expert_id: 0, token_id: 0, flags: 0, weight: 0.4 },
+            CpuRoute { expert_id: 1, token_id: 1, flags: 0, weight: 0.3 },
+            CpuRoute { expert_id: 1, token_id: 2, flags: 0, weight: 0.5 },
+            CpuRoute { expert_id: 4, token_id: 3, flags: 0, weight: 0.6 },
+            CpuRoute { expert_id: 5, token_id: 4, flags: 0, weight: 0.25 },
+            CpuRoute { expert_id: 5, token_id: 5, flags: 0, weight: 0.35 },
+            CpuRoute { expert_id: 5, token_id: 6, flags: 0, weight: 0.45 },
+        ];
+        let mut out_uni = vec![0.0f32; num_tokens * geom.hidden];
+        let mut out_non = vec![0.0f32; num_tokens * geom.hidden];
+        eng_uniform.forward_bf16(num_tokens, &x_bf16, &routes, &mut out_uni);
+        eng_nonuni.forward_bf16(num_tokens, &x_bf16, &routes, &mut out_non);
+        for (a, b) in out_uni.iter().zip(out_non.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "Scheme B non-uniform 32-row split mismatch!");
+        }
+        println!("Stage 1.4 Scheme B non-uniform [7,9,9,9,10,9,10,9] parity: 0/{} bit diffs!", out_uni.len());
+    }
+
+    #[test]
+    fn test_stage14_scheme_a_vram_exclusive_tiered_load_and_bidirectional_swap() {
+        let geom = MoeGeometry {
+            hidden: 512,
+            inter: 256,
+            num_experts: 8,
+            act: GatedAct::SiTU { gate_cap: 4.0, up_cap: 25.0 },
+        };
+        let fmts = [ExpertFormat::Nvfp4Block16, ExpertFormat::Mxfp8Block32];
+        let mut full_eng = HostExpertEngine::new_synthetic_with_formats(geom, &fmts, 8, 2, false, false).unwrap();
+
+        // Write XFW v2 pool to temp dir
+        let tmp_dir = std::env::temp_dir().join(format!("xfw_stage14_a_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let num_nodes = full_eng.num_nodes();
+        let mut shard_files = Vec::with_capacity(num_nodes);
+        for n in 0..num_nodes {
+            let sh = &full_eng.exec.shards[n];
+            let p = tmp_dir.join(format!("node{n}.xfw"));
+            let mut f = std::fs::File::create(&p).unwrap();
+            let mut ext = xfw::XfwHeaderV2Ext {
+                act_up_cap: 25.0,
+                inter_col_offset: sh.inter_col_offset as u32,
+                inter_per_node: sh.inter_per_node as u32,
+                hidden_col_offset: sh.hidden_col_offset as u32,
+                hidden_per_node: sh.hidden_per_node as u32,
+                ..Default::default()
+            };
+            let mut cur_file_off = xfw::XFW_HEADER_BYTES as u64;
+            for (l, &fmt) in fmts.iter().enumerate() {
+                let eid0 = l * 8;
+                ext.layer_formats[l] = fmt.code();
+                ext.layer_expert_stride[l] = sh.stride_lut[eid0];
+                ext.layer_gu_bytes[l] = sh.gu_bytes_lut[eid0];
+                ext.layer_dn_bytes[l] = sh.dn_bytes_lut[eid0];
+                ext.layer_file_offset[l] = cur_file_off;
+                cur_file_off += (sh.stride_lut[eid0] as u64) * 8;
+            }
+            let total_payload = cur_file_off - (xfw::XFW_HEADER_BYTES as u64);
+            let hdr = xfw::XfwHeader {
+                magic: xfw::XFW_MAGIC,
+                version: xfw::XFW_VERSION_V2,
+                num_layers: 2,
+                num_experts: 8,
+                hidden: geom.hidden as u32,
+                inter: geom.inter as u32,
+                num_nodes: num_nodes as u32,
+                node_id: n as u32,
+                act_kind: 2,
+                act_limit: 4.0,
+                expert_stride: sh.expert_stride as u64,
+                gu_bytes: sh.gate_up_bytes_per_expert as u64,
+                dn_bytes: sh.down_bytes_per_expert as u64,
+                payload_offset: xfw::XFW_HEADER_BYTES as u64,
+                total_payload_bytes: total_payload,
+            };
+            xfw::write_xfw_header_v2(&mut f, &hdr, &ext).unwrap();
+            let payload_slice = unsafe { std::slice::from_raw_parts(sh.buf.ptr, total_payload as usize) };
+            std::io::Write::write_all(&mut f, payload_slice).unwrap();
+            shard_files.push(p.to_string_lossy().to_string());
+        }
+        let manifest_path = tmp_dir.join("manifest.json");
+        let manifest = xfw::XfwPoolManifest {
+            format: "XFW2".to_string(),
+            model_name: "unit-test-scheme-a".to_string(),
+            source_checkpoint: "synthetic".to_string(),
+            num_layers: 2,
+            num_experts: 8,
+            hidden: geom.hidden,
+            inter: geom.inter,
+            num_nodes,
+            act_kind: "situ".to_string(),
+            act_limit: 4.0,
+            act_up_cap: 25.0,
+            expert_stride: full_eng.exec.shards[0].expert_stride,
+            layer_formats: vec!["nvfp4".to_string(), "mxfp8".to_string()],
+            inter_blocks_per_node: vec![],
+            hidden_blocks_per_node: vec![],
+            shard_files,
+        };
+        std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+
+        // Load with VRAM-exclusive tiering: experts [0, 1, 2] per layer live in GPU VRAM (excluded from RAM!)
+        let tier_cfg = xfw::PoolTierConfig {
+            vram_exclusive: true,
+            hot_slots: 3,
+            seed_profile_path: None,
+            explicit_hot_eids: Some(vec![vec![0, 1, 2], vec![0, 1, 2]]),
+            cold_tail_experts: 0,
+            spare_swap_slots_per_layer: 2,
+            spare_cold_slots_per_layer: 0,
+        };
+        let (_m, mut excl_eng) = HostExpertEngine::from_xfw_pool_tiered(&manifest_path, 2, false, &tier_cfg).unwrap();
+
+        // Verify hot experts 0..3 are NOT in RAM, warm experts 3..8 ARE in RAM, and RAM slots/layer = 5 + 2 = 7 < 8
+        for l in 0..2 {
+            assert_eq!(excl_eng.exec.shards[0].layer_ram_slots[l], 7);
+            for e in 0..3 {
+                assert!(!excl_eng.is_expert_ram_resident(l, e));
+            }
+            for e in 3..8 {
+                assert!(excl_eng.is_expert_ram_resident(l, e));
+            }
+        }
+
+        // Simulate bidirectional swap on Layer 0 (NVFP4) & Layer 1 (MXFP8):
+        // Evict GPU-hot expert `1` (from full_eng repacked GPU slab) into a spare RAM slot, and promote RAM expert `4`!
+        let max_slab = stage::StageSlabLayout::for_format(geom, ExpertFormat::Mxfp8Block32, 1).slab_bytes;
+        let mut d2h_slab = vec![0u8; max_slab + 64];
+        let mut h2d_slab = vec![0u8; max_slab + 64];
+        let d2h_ptr = unsafe { d2h_slab.as_mut_ptr().add((64 - ((d2h_slab.as_ptr() as usize) & 63)) & 63) };
+        let h2d_ptr = unsafe { h2d_slab.as_mut_ptr().add((64 - ((h2d_slab.as_ptr() as usize) & 63)) & 63) };
+
+        for l in 0..2 {
+            full_eng.repack_single_expert_b12x(l * 8 + 1, d2h_ptr);
+            let spare_slot = excl_eng.alloc_swap_ram_slot(l).expect("missing spare swap slot");
+            excl_eng.unpack_and_bind_expert(l, 1, spare_slot, d2h_ptr as *const u8);
+            excl_eng.repack_single_expert_b12x(l * 8 + 4, h2d_ptr);
+            excl_eng.unbind_and_reclaim_swap_expert(l, 4);
+            assert!(excl_eng.is_expert_ram_resident(l, 1));
+            assert!(!excl_eng.is_expert_ram_resident(l, 4));
+            assert_eq!(excl_eng.tier_plan.as_ref().unwrap().free_swap_slots[l].len(), 2);
+        }
+
+        // Verify `excl_eng` computes bit-exact output on newly D2H-evicted expert `1` + warm expert `5` across both layers!
+        let num_tokens = 4;
+        let mut x_bf16 = vec![0u16; num_tokens * geom.hidden];
+        for (i, w) in x_bf16.iter_mut().enumerate() {
+            *w = f32_to_bf16((((i * 11 + 5) % 31) as f32 - 15.0) * 0.05);
+        }
+        let routes = vec![
+            CpuRoute { expert_id: 1, token_id: 0, flags: 0, weight: 0.5 },
+            CpuRoute { expert_id: 5, token_id: 1, flags: 0, weight: 0.4 },
+            CpuRoute { expert_id: 9, token_id: 2, flags: 0, weight: 0.6 },
+            CpuRoute { expert_id: 13, token_id: 3, flags: 0, weight: 0.3 },
+        ];
+        let mut out_full = vec![0.0f32; num_tokens * geom.hidden];
+        let mut out_excl = vec![0.0f32; num_tokens * geom.hidden];
+        full_eng.forward_bf16(num_tokens, &x_bf16, &routes, &mut out_full);
+        excl_eng.forward_bf16(num_tokens, &x_bf16, &routes, &mut out_excl);
+        for (a, b) in out_full.iter().zip(out_excl.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "Scheme A bidirectional swap output mismatch!");
+        }
+        println!("Stage 1.4 Scheme A VRAM-exclusive load + bidirectional swap parity: 0/{} bit diffs!", out_full.len());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

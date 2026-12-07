@@ -1,14 +1,12 @@
-//! Model-agnostic `XFW` (v1 & v2) 8-NUMA striped multi-precision weight shard binary format & parallel loader.
+//! Model-agnostic `XFW` (v1 & v2) 8-NUMA striped multi-precision weight shard binary format & tiered loader.
 //!
-//! Layout on disk (4096-byte aligned for `O_DIRECT` zero-page-cache PCIe 5.0 NVMe streaming):
-//! - Bytes `[0..4096)`:
-//!   - `[0..72)`: `XfwHeader` (`magic = b"XFLRWT01"`, `version = 1 | 2`, geometry, activation, payload span).
-//!   - `[128..128 + size_of::<XfwHeaderV2Ext>())` (`version == 2` only): per-node non-uniform row offsets
-//!     plus per-layer `ExpertFormat`, `4096`-byte-aligned `expert_stride`, `gu_bytes`, `dn_bytes`, and
-//!     exact `layer_file_offset` so Stage 1.5 `io_uring + O_DIRECT` cold-tail reads any single expert in-place!
-//! - Bytes `[4096 .. 4096 + total_payload_bytes)`:
-//!   Contiguous per-node shard payload `[layer][expert]`, matching `NodeWeightShard` verbatim so
-//!   cold startup is a parallel `O_DIRECT` `pread()` directly into NUMA-bound 2 MiB THP RAM.
+//! Supports:
+//! - Full RAM residency (`vram_exclusive = false, cold_tail_experts = 0`, legacy DS4.1 mode).
+//! - **Scheme A (VRAM-Exclusive Tiering)**: skips loading GPU-resident `hot_slots` experts into RAM
+//!   (`~43.8 GiB` saved!), reserving `spare_swap_slots_per_layer` extra slots per layer for race-free
+//!   bidirectional PCIe 5.0 D2H eviction / H2D promotion.
+//! - **Stage 1.5 (NVMe Cold-Expert Tail Pool)**: skips loading bottom `cold_tail_experts` per layer into
+//!   RAM, reserving `spare_cold_slots_per_layer` cache slots per layer for in-place `io_uring + O_DIRECT` reads.
 
 use crate::{ExpertFormat, GatedAct, MoeGeometry, NodeWeightShard, NumaBuffer, NumaTopology};
 use serde::{Deserialize, Serialize};
@@ -17,6 +15,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::thread;
 
@@ -176,12 +175,213 @@ pub struct XfwPoolManifest {
     pub shard_files: Vec<String>,
 }
 
-/// Load one NUMA node's `.xfw` shard (v1 or v2) directly into `MPOL_BIND` + `MADV_HUGEPAGE` RAM via
-/// multi-threaded `MADV_POPULATE_WRITE` + `O_DIRECT` `pread` (QD=4/shard = QD=8/drive across 4x 9100 PRO).
-pub fn load_node_shard_xfw(
+/// Configuration for tiered GPU-VRAM / Host-RAM / NVMe-Cold-Tail loading.
+#[derive(Clone, Debug, Default)]
+pub struct PoolTierConfig {
+    pub vram_exclusive: bool,
+    pub hot_slots: usize,
+    pub seed_profile_path: Option<PathBuf>,
+    pub explicit_hot_eids: Option<Vec<Vec<u16>>>,
+    pub cold_tail_experts: usize,
+    pub spare_swap_slots_per_layer: usize,
+    pub spare_cold_slots_per_layer: usize,
+}
+
+impl PoolTierConfig {
+    pub fn is_full_ram(&self) -> bool {
+        (!self.vram_exclusive || self.hot_slots == 0) && self.cold_tail_experts == 0
+    }
+}
+
+/// Computed deterministic `[num_layers]` tier assignment shared across all 8 NUMA nodes.
+#[derive(Clone, Debug)]
+pub struct TieredPoolPlan {
+    pub vram_exclusive: bool,
+    pub num_layers: usize,
+    pub num_experts: usize,
+    /// `[layer][expert]`: initial logical RAM slot index `0..layer_ram_slots[layer]`, or `u16::MAX` if not in RAM.
+    pub ram_slot_of_eid: Vec<Vec<u16>>,
+    /// `[layer][ram_slot]`: initial `local_eid` occupying `ram_slot`, or `u16::MAX` if spare/free.
+    pub eid_of_ram_slot: Vec<Vec<u16>>,
+    /// `[layer]`: total physical RAM slots allocated for `layer` (`warm + spare_swap + spare_cold`).
+    pub layer_ram_slots: Vec<u16>,
+    /// `[layer]`: free logical RAM slots reserved exclusively for GPU<->RAM bidirectional swap.
+    pub free_swap_slots: Vec<Vec<u16>>,
+    /// `[layer]`:logical RAM slots managed by W-TinyLFU / cold-tail cache (`warm_slots` + `free_cold_slots`).
+    pub free_cold_slots: Vec<Vec<u16>>,
+    /// `[layer][expert]`: empirical frequency prior `[0..1]` from seed profile (used by W-TinyLFU cold tier).
+    pub freq_prior: Vec<Vec<f32>>,
+}
+
+/// Parse `seed_profile.json` counts in either `{"layer_ids":[...], "counts":[[...]]}` or `{"counts":[[...]]}`
+/// or `{"counts":{"0":[...]}}` schema.
+pub fn parse_seed_counts(path: &Path, num_layers: usize, num_experts: usize) -> Option<Vec<Vec<f64>>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let counts_val = v.get("counts")?;
+    let mut out = vec![vec![0.0f64; num_experts]; num_layers];
+
+    if let Some(lids) = v.get("layer_ids").and_then(|x| x.as_array()) {
+        let rows = counts_val.as_array()?;
+        for (idx, lid_v) in lids.iter().enumerate() {
+            let Some(lid) = lid_v.as_u64().map(|x| x as usize) else { continue };
+            if lid < num_layers && idx < rows.len() {
+                if let Some(r) = rows[idx].as_array() {
+                    for (e, val) in r.iter().take(num_experts).enumerate() {
+                        out[lid][e] = val.as_f64().unwrap_or(0.0);
+                    }
+                }
+            }
+        }
+        return Some(out);
+    }
+
+    if let Some(rows) = counts_val.as_array() {
+        for (l, r_val) in rows.iter().take(num_layers).enumerate() {
+            if let Some(r) = r_val.as_array() {
+                for (e, val) in r.iter().take(num_experts).enumerate() {
+                    out[l][e] = val.as_f64().unwrap_or(0.0);
+                }
+            }
+        }
+        return Some(out);
+    }
+
+    if let Some(obj) = counts_val.as_object() {
+        for l in 0..num_layers {
+            if let Some(r) = obj.get(&l.to_string()).and_then(|x| x.as_array()) {
+                for (e, val) in r.iter().take(num_experts).enumerate() {
+                    out[l][e] = val.as_f64().unwrap_or(0.0);
+                }
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+pub fn build_tier_plan(num_layers: usize, num_experts: usize, cfg: &PoolTierConfig) -> TieredPoolPlan {
+    let counts_opt = cfg
+        .seed_profile_path
+        .as_deref()
+        .and_then(|p| parse_seed_counts(p, num_layers, num_experts));
+
+    let hot_excl = if cfg.vram_exclusive {
+        cfg.hot_slots.min(num_experts)
+    } else {
+        0
+    };
+    let max_cold = num_experts.saturating_sub(hot_excl);
+    let cold_k = cfg.cold_tail_experts.min(max_cold);
+    let spare_swap = if hot_excl > 0 {
+        cfg.spare_swap_slots_per_layer.max(2)
+    } else {
+        0
+    };
+    let spare_cold = if cold_k > 0 {
+        cfg.spare_cold_slots_per_layer.max(4)
+    } else {
+        0
+    };
+
+    let mut ram_slot_of_eid = vec![vec![u16::MAX; num_experts]; num_layers];
+    let mut eid_of_ram_slot = Vec::with_capacity(num_layers);
+    let mut layer_ram_slots = Vec::with_capacity(num_layers);
+    let mut free_swap_slots = Vec::with_capacity(num_layers);
+    let mut free_cold_slots = Vec::with_capacity(num_layers);
+    let mut freq_prior = vec![vec![0.0f32; num_experts]; num_layers];
+
+    for l in 0..num_layers {
+        // Deterministic frequency ranking: descending count, tie-break ascending expert_id!
+        let mut order: Vec<usize> = (0..num_experts).collect();
+        if let Some(ref c_all) = counts_opt {
+            let row = &c_all[l];
+            let max_c = row.iter().copied().fold(0.0f64, f64::max).max(1e-9);
+            for e in 0..num_experts {
+                freq_prior[l][e] = (row[e] / max_c) as f32;
+            }
+            order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then_with(|| a.cmp(&b)));
+        }
+
+        let mut is_gpu_hot = vec![false; num_experts];
+        if hot_excl > 0 {
+            if let Some(ref exp_hot) = cfg.explicit_hot_eids {
+                if l < exp_hot.len() {
+                    for &e in exp_hot[l].iter().take(hot_excl) {
+                        if (e as usize) < num_experts {
+                            is_gpu_hot[e as usize] = true;
+                        }
+                    }
+                }
+            } else {
+                for &e in order.iter().take(hot_excl) {
+                    is_gpu_hot[e] = true;
+                }
+            }
+        }
+
+        let mut is_nvme_cold = vec![false; num_experts];
+        if cold_k > 0 {
+            let mut picked = 0usize;
+            for &e in order.iter().rev() {
+                if picked >= cold_k {
+                    break;
+                }
+                if !is_gpu_hot[e] {
+                    is_nvme_cold[e] = true;
+                    picked += 1;
+                }
+            }
+        }
+
+        // Assign RAM warm experts in ascending `e` order so disk reads coalesce into maximal contiguous runs!
+        let mut cur_slot: u16 = 0;
+        let mut slot_eids: Vec<u16> = Vec::new();
+        for e in 0..num_experts {
+            if !is_gpu_hot[e] && !is_nvme_cold[e] {
+                ram_slot_of_eid[l][e] = cur_slot;
+                slot_eids.push(e as u16);
+                cur_slot += 1;
+            }
+        }
+        let mut l_swap = Vec::with_capacity(spare_swap);
+        for _ in 0..spare_swap {
+            l_swap.push(cur_slot);
+            slot_eids.push(u16::MAX);
+            cur_slot += 1;
+        }
+        let mut l_cold = Vec::with_capacity(spare_cold);
+        for _ in 0..spare_cold {
+            l_cold.push(cur_slot);
+            slot_eids.push(u16::MAX);
+            cur_slot += 1;
+        }
+
+        layer_ram_slots.push(cur_slot);
+        eid_of_ram_slot.push(slot_eids);
+        free_swap_slots.push(l_swap);
+        free_cold_slots.push(l_cold);
+    }
+
+    TieredPoolPlan {
+        vram_exclusive: hot_excl > 0,
+        num_layers,
+        num_experts,
+        ram_slot_of_eid,
+        eid_of_ram_slot,
+        layer_ram_slots,
+        free_swap_slots,
+        free_cold_slots,
+        freq_prior,
+    }
+}
+
+/// Load one NUMA node's `.xfw` shard (v1 or v2) with optional VRAM-exclusive / NVMe-cold-tail tiering.
+pub fn load_node_shard_xfw_tiered(
     path: &Path,
     expected_node: usize,
     node_cpus: &[usize],
+    plan: Option<&TieredPoolPlan>,
 ) -> io::Result<(XfwHeader, Option<XfwHeaderV2Ext>, NodeWeightShard)> {
     let mut f_hdr = File::open(path)?;
     let mut page = [0u8; XFW_HEADER_BYTES];
@@ -195,87 +395,110 @@ pub fn load_node_shard_xfw(
     }
     drop(f_hdr);
 
-    let total_payload = hdr.total_payload_bytes as usize;
-    let payload_off = hdr.payload_offset as i64;
-    let buf = NumaBuffer::alloc_on_node_unfaulted(expected_node, total_payload)?;
-
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECT)
-        .open(path)
-        .or_else(|_| File::open(path))?;
-    let fd = file.as_raw_fd();
-
-    const TWO_MB: usize = 2 << 20;
-    const READERS_PER_NODE: usize = 4;
-    let n_readers = READERS_PER_NODE.min(node_cpus.len().max(1));
-    let raw_slice = (total_payload + n_readers - 1) / n_readers;
-    let slice_bytes = ((raw_slice + TWO_MB - 1) & !(TWO_MB - 1)).max(TWO_MB);
-    let base_addr = buf.ptr as usize;
-
-    let mut handles = Vec::with_capacity(n_readers);
-    for r in 0..n_readers {
-        let start = r * slice_bytes;
-        if start >= total_payload {
-            break;
-        }
-        let end = (start + slice_bytes).min(total_payload);
-        let pop_len = ((end - start) + TWO_MB - 1) & !(TWO_MB - 1);
-        let cpu = node_cpus[r % node_cpus.len()];
-        handles.push(thread::spawn(move || -> io::Result<()> {
-            crate::pin_current_thread(cpu);
-            let dst_base = (base_addr + start) as *mut u8;
-            unsafe {
-                let _ = libc::madvise(dst_base as *mut libc::c_void, pop_len, 23); // MADV_POPULATE_WRITE
-            }
-            const CHUNK: usize = 16 << 20;
-            let mut off = 0usize;
-            let len = end - start;
-            while off < len {
-                let want = (len - off).min(CHUNK);
-                let req = (want + 4095) & !4095;
-                let rc = unsafe {
-                    libc::pread(
-                        fd,
-                        dst_base.add(off) as *mut libc::c_void,
-                        req,
-                        payload_off + (start + off) as i64,
-                    )
-                };
-                if rc < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(err);
-                }
-                if rc == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!("Short read at slice {start}+{off}/{total_payload}"),
-                    ));
-                }
-                off += (rc as usize).min(want);
-            }
-            Ok(())
-        }));
-    }
-    for h in handles {
-        h.join().unwrap()?;
-    }
-    drop(file);
-
     let num_layers = hdr.num_layers as usize;
     let num_experts = hdr.num_experts as usize;
     let total_experts = num_layers * num_experts;
-    let mut slot_byte_off = Vec::with_capacity(total_experts);
-    let mut disk_byte_off = Vec::with_capacity(total_experts);
-    let mut expert_fmt = Vec::with_capacity(total_experts);
-    let mut gu_bytes_lut = Vec::with_capacity(total_experts);
-    let mut dn_bytes_lut = Vec::with_capacity(total_experts);
-    let mut stride_lut = Vec::with_capacity(total_experts);
 
     let (inter_col_offset, inter_per_node, hidden_col_offset, hidden_per_node) =
+        if let Some(ref ext) = ext_opt {
+            (
+                ext.inter_col_offset as usize,
+                ext.inter_per_node as usize,
+                ext.hidden_col_offset as usize,
+                ext.hidden_per_node as usize,
+            )
+        } else {
+            let i_n = (hdr.inter / hdr.num_nodes) as usize;
+            let h_n = (hdr.hidden / hdr.num_nodes) as usize;
+            (expected_node * i_n, i_n, expected_node * h_n, h_n)
+        };
+
+    // Fast legacy full-file sequential path when no experts are skipped
+    let is_tiered = plan.is_some_and(|p| {
+        p.vram_exclusive || p.layer_ram_slots.iter().any(|&s| (s as usize) != num_experts)
+    });
+
+    if !is_tiered {
+        let total_payload = hdr.total_payload_bytes as usize;
+        let payload_off = hdr.payload_offset as i64;
+        let buf = NumaBuffer::alloc_on_node_unfaulted(expected_node, total_payload)?;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+            .or_else(|_| File::open(path))?;
+        let fd = file.as_raw_fd();
+
+        const TWO_MB: usize = 2 << 20;
+        const READERS_PER_NODE: usize = 4;
+        let n_readers = READERS_PER_NODE.min(node_cpus.len().max(1));
+        let raw_slice = (total_payload + n_readers - 1) / n_readers;
+        let slice_bytes = ((raw_slice + TWO_MB - 1) & !(TWO_MB - 1)).max(TWO_MB);
+        let base_addr = buf.ptr as usize;
+
+        let mut handles = Vec::with_capacity(n_readers);
+        for r in 0..n_readers {
+            let start = r * slice_bytes;
+            if start >= total_payload {
+                break;
+            }
+            let end = (start + slice_bytes).min(total_payload);
+            let pop_len = ((end - start) + TWO_MB - 1) & !(TWO_MB - 1);
+            let cpu = node_cpus[r % node_cpus.len()];
+            handles.push(thread::spawn(move || -> io::Result<()> {
+                crate::pin_current_thread(cpu);
+                let dst_base = (base_addr + start) as *mut u8;
+                unsafe {
+                    let _ = libc::madvise(dst_base as *mut libc::c_void, pop_len, 23);
+                }
+                const CHUNK: usize = 16 << 20;
+                let mut off = 0usize;
+                let len = end - start;
+                while off < len {
+                    let want = (len - off).min(CHUNK);
+                    let req = (want + 4095) & !4095;
+                    let rc = unsafe {
+                        libc::pread(
+                            fd,
+                            dst_base.add(off) as *mut libc::c_void,
+                            req,
+                            payload_off + (start + off) as i64,
+                        )
+                    };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if rc == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("Short read at slice {start}+{off}/{total_payload}"),
+                        ));
+                    }
+                    off += (rc as usize).min(want);
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join().unwrap()?;
+        }
+        drop(file);
+
+        let mut slot_byte_off = Vec::with_capacity(total_experts);
+        let mut disk_byte_off = Vec::with_capacity(total_experts);
+        let mut expert_fmt = Vec::with_capacity(total_experts);
+        let mut gu_bytes_lut = Vec::with_capacity(total_experts);
+        let mut dn_bytes_lut = Vec::with_capacity(total_experts);
+        let mut stride_lut = Vec::with_capacity(total_experts);
+        let mut layer_ram_base = Vec::with_capacity(num_layers);
+        let mut layer_stride = Vec::with_capacity(num_layers);
+        let layer_ram_slots = vec![num_experts as u16; num_layers];
+
         if let Some(ref ext) = ext_opt {
             for l in 0..num_layers {
                 let fmt = ExpertFormat::from_code(ext.layer_formats[l]);
@@ -283,6 +506,8 @@ pub fn load_node_shard_xfw(
                 let gu = ext.layer_gu_bytes[l];
                 let dn = ext.layer_dn_bytes[l];
                 let l_file_off = ext.layer_file_offset[l];
+                layer_ram_base.push((l_file_off - hdr.payload_offset) as usize);
+                layer_stride.push(stride as u32);
                 for e in 0..num_experts {
                     let d_off = l_file_off + (e * stride) as u64;
                     let r_off = (d_off - hdr.payload_offset) as usize;
@@ -294,16 +519,14 @@ pub fn load_node_shard_xfw(
                     stride_lut.push(stride as u32);
                 }
             }
-            (
-                ext.inter_col_offset as usize,
-                ext.inter_per_node as usize,
-                ext.hidden_col_offset as usize,
-                ext.hidden_per_node as usize,
-            )
         } else {
             let stride = hdr.expert_stride as usize;
             let gu = hdr.gu_bytes as u32;
             let dn = hdr.dn_bytes as u32;
+            for l in 0..num_layers {
+                layer_ram_base.push(l * num_experts * stride);
+                layer_stride.push(stride as u32);
+            }
             for eid in 0..total_experts {
                 let r_off = eid * stride;
                 slot_byte_off.push(AtomicUsize::new(r_off));
@@ -313,10 +536,192 @@ pub fn load_node_shard_xfw(
                 dn_bytes_lut.push(dn);
                 stride_lut.push(stride as u32);
             }
-            let i_n = (hdr.inter / hdr.num_nodes) as usize;
-            let h_n = (hdr.hidden / hdr.num_nodes) as usize;
-            (expected_node * i_n, i_n, expected_node * h_n, h_n)
+        }
+
+        let shard = NodeWeightShard {
+            buf,
+            expert_stride: hdr.expert_stride as usize,
+            gate_up_bytes_per_expert: hdr.gu_bytes as usize,
+            down_bytes_per_expert: hdr.dn_bytes as usize,
+            inter_col_offset,
+            inter_per_node,
+            hidden_col_offset,
+            hidden_per_node,
+            slot_byte_off: slot_byte_off.into_boxed_slice(),
+            disk_byte_off: disk_byte_off.into_boxed_slice(),
+            expert_fmt: expert_fmt.into_boxed_slice(),
+            gu_bytes_lut: gu_bytes_lut.into_boxed_slice(),
+            dn_bytes_lut: dn_bytes_lut.into_boxed_slice(),
+            stride_lut: stride_lut.into_boxed_slice(),
+            layer_ram_base: layer_ram_base.into_boxed_slice(),
+            layer_stride: layer_stride.into_boxed_slice(),
+            layer_ram_slots: layer_ram_slots.into_boxed_slice(),
         };
+        return Ok((hdr, ext_opt, shard));
+    }
+
+    // --- Tiered Compact RAM Allocation & Coalesced O_DIRECT Run Loader ---
+    let plan = plan.unwrap();
+    let mut slot_byte_off = Vec::with_capacity(total_experts);
+    let mut disk_byte_off = Vec::with_capacity(total_experts);
+    let mut expert_fmt = Vec::with_capacity(total_experts);
+    let mut gu_bytes_lut = Vec::with_capacity(total_experts);
+    let mut dn_bytes_lut = Vec::with_capacity(total_experts);
+    let mut stride_lut = Vec::with_capacity(total_experts);
+    let mut layer_ram_base = Vec::with_capacity(num_layers);
+    let mut layer_stride = Vec::with_capacity(num_layers);
+    let layer_ram_slots = plan.layer_ram_slots.clone();
+
+    // Build `(disk_off, ram_off, len_bytes)` coalesced contiguous read runs (all 4096-aligned in XFW v2!)
+    let mut runs: Vec<(u64, usize, usize)> = Vec::new();
+    let mut cur_ram_base = 0usize;
+
+    for l in 0..num_layers {
+        let (fmt, stride, gu, dn, l_file_off) = if let Some(ref ext) = ext_opt {
+            (
+                ExpertFormat::from_code(ext.layer_formats[l]),
+                ext.layer_expert_stride[l] as usize,
+                ext.layer_gu_bytes[l],
+                ext.layer_dn_bytes[l],
+                ext.layer_file_offset[l],
+            )
+        } else {
+            let s = hdr.expert_stride as usize;
+            (
+                ExpertFormat::Mxfp4Block32,
+                s,
+                hdr.gu_bytes as u32,
+                hdr.dn_bytes as u32,
+                hdr.payload_offset + (l * num_experts * s) as u64,
+            )
+        };
+        layer_ram_base.push(cur_ram_base);
+        layer_stride.push(stride as u32);
+
+        for e in 0..num_experts {
+            let d_off = l_file_off + (e * stride) as u64;
+            let logical_slot = plan.ram_slot_of_eid[l][e];
+            let r_off = if logical_slot != u16::MAX {
+                let ro = cur_ram_base + (logical_slot as usize) * stride;
+                if let Some(last) = runs.last_mut() {
+                    if last.0 + (last.2 as u64) == d_off && last.1 + last.2 == ro && last.2 < (16 << 20) {
+                        last.2 += stride;
+                    } else {
+                        runs.push((d_off, ro, stride));
+                    }
+                } else {
+                    runs.push((d_off, ro, stride));
+                }
+                ro
+            } else {
+                usize::MAX
+            };
+            slot_byte_off.push(AtomicUsize::new(r_off));
+            disk_byte_off.push(d_off);
+            expert_fmt.push(fmt);
+            gu_bytes_lut.push(gu);
+            dn_bytes_lut.push(dn);
+            stride_lut.push(stride as u32);
+        }
+        cur_ram_base += (plan.layer_ram_slots[l] as usize) * stride;
+    }
+
+    let total_ram_bytes = cur_ram_base.max(4096);
+    let buf = NumaBuffer::alloc_on_node_unfaulted(expected_node, total_ram_bytes)?;
+
+    let can_direct = runs.iter().all(|&(d, r, len)| (d & 4095) == 0 && (r & 4095) == 0 && (len & 4095) == 0);
+    let file = if can_direct {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+            .or_else(|_| File::open(path))?
+    } else {
+        File::open(path)?
+    };
+    let fd = file.as_raw_fd();
+
+    const TWO_MB: usize = 2 << 20;
+    const READERS_PER_NODE: usize = 4;
+    let n_readers = READERS_PER_NODE.min(node_cpus.len().max(1));
+    let raw_slice = (total_ram_bytes + n_readers - 1) / n_readers;
+    let slice_bytes = ((raw_slice + TWO_MB - 1) & !(TWO_MB - 1)).max(TWO_MB);
+    let base_addr = buf.ptr as usize;
+    let runs_arc = Arc::new(runs);
+    let next_run = Arc::new(AtomicUsize::new(0));
+
+    // Phase 1: Parallel 2 MiB THP fault across `total_ram_bytes` on target NUMA node
+    let mut pop_handles = Vec::with_capacity(n_readers);
+    for r in 0..n_readers {
+        let start = r * slice_bytes;
+        if start >= total_ram_bytes {
+            break;
+        }
+        let end = (start + slice_bytes).min(total_ram_bytes);
+        let pop_len = ((end - start) + TWO_MB - 1) & !(TWO_MB - 1);
+        let cpu = node_cpus[r % node_cpus.len()];
+        pop_handles.push(thread::spawn(move || {
+            crate::pin_current_thread(cpu);
+            unsafe {
+                let dst = (base_addr + start) as *mut libc::c_void;
+                if libc::madvise(dst, pop_len, 23) != 0 {
+                    let p = dst as *mut u8;
+                    for off in (0..pop_len).step_by(4096) {
+                        std::ptr::write_volatile(p.add(off), 0);
+                    }
+                }
+            }
+        }));
+    }
+    for h in pop_handles {
+        h.join().unwrap();
+    }
+
+    // Phase 2: Parallel coalesced O_DIRECT `pread` of warm expert runs
+    let mut rd_handles = Vec::with_capacity(n_readers);
+    for r in 0..n_readers {
+        let cpu = node_cpus[r % node_cpus.len()];
+        let runs_r = Arc::clone(&runs_arc);
+        let next_r = Arc::clone(&next_run);
+        rd_handles.push(thread::spawn(move || -> io::Result<()> {
+            crate::pin_current_thread(cpu);
+            loop {
+                let idx = next_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= runs_r.len() {
+                    break;
+                }
+                let (d_off, r_off, len) = runs_r[idx];
+                let dst = (base_addr + r_off) as *mut u8;
+                let mut done = 0usize;
+                while done < len {
+                    let rc = unsafe {
+                        libc::pread(
+                            fd,
+                            dst.add(done) as *mut libc::c_void,
+                            len - done,
+                            (d_off + done as u64) as i64,
+                        )
+                    };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if rc == 0 {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Short read in tiered XFW load"));
+                    }
+                    done += rc as usize;
+                }
+            }
+            Ok(())
+        }));
+    }
+    for h in rd_handles {
+        h.join().unwrap()?;
+    }
+    drop(file);
 
     let shard = NodeWeightShard {
         buf,
@@ -333,12 +738,26 @@ pub fn load_node_shard_xfw(
         gu_bytes_lut: gu_bytes_lut.into_boxed_slice(),
         dn_bytes_lut: dn_bytes_lut.into_boxed_slice(),
         stride_lut: stride_lut.into_boxed_slice(),
+        layer_ram_base: layer_ram_base.into_boxed_slice(),
+        layer_stride: layer_stride.into_boxed_slice(),
+        layer_ram_slots: layer_ram_slots.into_boxed_slice(),
     };
     Ok((hdr, ext_opt, shard))
 }
 
-/// Load all 8 NUMA shards in parallel from an `XfwPoolManifest` (v1 or v2, target: < 8s on 4x 9100 PRO).
-pub fn load_pool_parallel(manifest_path: &Path) -> io::Result<(XfwPoolManifest, MoeGeometry, Vec<NodeWeightShard>)> {
+pub fn load_node_shard_xfw(
+    path: &Path,
+    expected_node: usize,
+    node_cpus: &[usize],
+) -> io::Result<(XfwHeader, Option<XfwHeaderV2Ext>, NodeWeightShard)> {
+    load_node_shard_xfw_tiered(path, expected_node, node_cpus, None)
+}
+
+/// Load all 8 NUMA shards in parallel with an optional `PoolTierConfig` (Scheme A + Stage 1.5).
+pub fn load_pool_tiered(
+    manifest_path: &Path,
+    tier_cfg: &PoolTierConfig,
+) -> io::Result<(XfwPoolManifest, MoeGeometry, TieredPoolPlan, Vec<NodeWeightShard>)> {
     let text = std::fs::read_to_string(manifest_path)?;
     let manifest: XfwPoolManifest = serde_json::from_str(&text)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -350,13 +769,17 @@ pub fn load_pool_parallel(manifest_path: &Path) -> io::Result<(XfwPoolManifest, 
         ));
     }
 
+    let plan = Arc::new(build_tier_plan(manifest.num_layers, manifest.num_experts, tier_cfg));
+    let use_plan = !tier_cfg.is_full_ram();
+
     let mut handles = Vec::with_capacity(topo.num_nodes);
     for (n, p_str) in manifest.shard_files.iter().enumerate() {
         let path = PathBuf::from(p_str);
         let cpus = topo.node_cpus[n].clone();
+        let plan_n = Arc::clone(&plan);
         handles.push(thread::spawn(move || {
             crate::pin_current_thread(cpus[0]);
-            load_node_shard_xfw(&path, n, &cpus)
+            load_node_shard_xfw_tiered(&path, n, &cpus, if use_plan { Some(&plan_n) } else { None })
         }));
     }
 
@@ -369,7 +792,14 @@ pub fn load_pool_parallel(manifest_path: &Path) -> io::Result<(XfwPoolManifest, 
         }
         shards.push(shard);
     }
-    Ok((manifest, first_geom.unwrap(), shards))
+    let owned_plan = Arc::try_unwrap(plan).unwrap_or_else(|a| (*a).clone());
+    Ok((manifest, first_geom.unwrap(), owned_plan, shards))
+}
+
+/// Legacy full-RAM parallel loader wrapper.
+pub fn load_pool_parallel(manifest_path: &Path) -> io::Result<(XfwPoolManifest, MoeGeometry, Vec<NodeWeightShard>)> {
+    let (manifest, geom, _plan, shards) = load_pool_tiered(manifest_path, &PoolTierConfig::default())?;
+    Ok((manifest, geom, shards))
 }
 
 pub fn write_xfw_header(file: &mut File, hdr: &XfwHeader) -> io::Result<()> {
