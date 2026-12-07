@@ -18,11 +18,12 @@
 //!   NEVER touches CUDA APIs during Layers `0..L-2` (`0.0 us` added to `gpu_inter_layer` and `gpu_inter_step`!).
 
 use crate::mailbox::{
-    CpuShareDesc, LayerHotDesc, LayerTileDesc, StageBufDesc, XFlareMailbox,
-    MAX_CPUSHARE_BATCH_ROWS, MAX_CPUSHARE_EXPERTS, MAX_HOT_LAYERS, MAX_HOT_SLOTS_TRACKED,
+    CpuShareDesc, LayerHotDesc, LayerHotDescV9, LayerTileDesc, StageBufDesc, StageBufDescV9,
+    XFlareMailbox, MAX_CPUSHARE_BATCH_ROWS, MAX_CPUSHARE_EXPERTS, MAX_HOT_LAYERS,
+    MAX_HOT_SLOTS_TRACKED,
 };
 use crate::stage::{StageSlabLayout, STAGE_TILE_EXPERTS};
-use crate::{CpuRoute, MoeGeometry};
+use crate::{CpuRoute, ExpertFormat, MoeGeometry};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,8 +34,101 @@ const CU_POINTER_ATTRIBUTE_CONTEXT: u32 = 1;
 const MPOL_INTERLEAVE: i32 = 3;
 const SYS_MBIND: libc::c_long = 237;
 pub const MAX_SWAPS_PER_STEP: usize = 24;
-const STAGE_CACHE_SLABS: usize = 12; // 12 x 573.75 MiB = 6.72 GiB Socket-0 pinned layer cache (0 DMA contention!)
+const MAX_STAGE_CACHE_SLABS: usize = 12; // up to 12 slabs (dynamically capped to <= 4 GiB when slab_bytes > 640 MiB!)
 const MAX_CONST_SCALARS: usize = 512; // covers -1 and 0..511 (all expert IDs & slot IDs!)
+
+/// Format-agnostic GPU hot-slot plane pointers (unifies ABI v4..v8 `LayerHotDesc` and ABI v9 `LayerHotDescV9`).
+#[derive(Clone, Copy, Debug)]
+pub struct HotLayerPlanes {
+    pub hot_slot_map_ptr: u64,
+    pub w1_ptr: u64,
+    pub s1_ptr: u64,
+    pub g1_ptr: u64,
+    pub w2_ptr: u64,
+    pub s2_ptr: u64,
+    pub g2_ptr: u64,
+    pub hot_slots: u32,
+    pub num_experts: u32,
+    pub fmt: ExpertFormat,
+}
+
+impl HotLayerPlanes {
+    pub fn from_v8(d: &LayerHotDesc) -> Option<Self> {
+        if d.initialized == 0 || d.hot_slot_map_ptr == 0 {
+            return None;
+        }
+        Some(Self {
+            hot_slot_map_ptr: d.hot_slot_map_ptr,
+            w1_ptr: d.w1_fp4_ptr,
+            s1_ptr: d.w1_bs_ptr,
+            g1_ptr: 0,
+            w2_ptr: d.w2_fp4_ptr,
+            s2_ptr: d.w2_bs_ptr,
+            g2_ptr: 0,
+            hot_slots: d.hot_slots,
+            num_experts: d.num_experts,
+            fmt: ExpertFormat::Mxfp4Block32,
+        })
+    }
+
+    pub fn from_v9(d: &LayerHotDescV9) -> Option<Self> {
+        if d.initialized == 0 || d.hot_slot_map_ptr == 0 {
+            return None;
+        }
+        Some(Self {
+            hot_slot_map_ptr: d.hot_slot_map_ptr,
+            w1_ptr: d.w1_ptr,
+            s1_ptr: d.s1_ptr,
+            g1_ptr: d.g1_ptr,
+            w2_ptr: d.w2_ptr,
+            s2_ptr: d.s2_ptr,
+            g2_ptr: d.g2_ptr,
+            hot_slots: d.hot_slots,
+            num_experts: d.num_experts,
+            fmt: ExpertFormat::from_code(d.expert_format as u8),
+        })
+    }
+}
+
+/// Format-agnostic double-buffered Stage-DMA plane pointers (unifies ABI v6..v8 and ABI v9).
+#[derive(Clone, Copy, Debug)]
+pub struct StagePlanes {
+    pub w1_ptr: u64,
+    pub s1_ptr: u64,
+    pub g1_ptr: u64,
+    pub w2_ptr: u64,
+    pub s2_ptr: u64,
+    pub g2_ptr: u64,
+    pub fmt: ExpertFormat,
+}
+
+impl StagePlanes {
+    pub fn from_v8(d: &StageBufDesc, buf_id: usize) -> Self {
+        let b = buf_id & 1;
+        Self {
+            w1_ptr: d.w1_fp4_ptr[b],
+            s1_ptr: d.w1_bs_ptr[b],
+            g1_ptr: 0,
+            w2_ptr: d.w2_fp4_ptr[b],
+            s2_ptr: d.w2_bs_ptr[b],
+            g2_ptr: 0,
+            fmt: ExpertFormat::Mxfp4Block32,
+        }
+    }
+
+    pub fn from_v9(d: &StageBufDescV9, buf_id: usize) -> Self {
+        let b = buf_id & 1;
+        Self {
+            w1_ptr: d.w1_ptr[b],
+            s1_ptr: d.s1_ptr[b],
+            g1_ptr: d.g1_ptr[b],
+            w2_ptr: d.w2_ptr[b],
+            s2_ptr: d.s2_ptr[b],
+            g2_ptr: d.g2_ptr[b],
+            fmt: ExpertFormat::from_code(d.expert_format[b] as u8),
+        }
+    }
+}
 
 type CuDevicePrimaryCtxRetain = unsafe extern "C" fn(*mut *mut c_void, i32) -> i32;
 type CuPointerGetAttribute = unsafe extern "C" fn(*mut c_void, u32, u64) -> i32;
@@ -112,7 +206,7 @@ struct CudaDriver {
 unsafe impl Send for CudaDriver {}
 
 impl CudaDriver {
-    fn load(single_layout: StageSlabLayout, explicit_ctx: usize, dev_ptr_hint: u64) -> Result<Self, String> {
+    fn load(max_single_slab_bytes: usize, explicit_ctx: usize, dev_ptr_hint: u64) -> Result<Self, String> {
         unsafe {
             let lib = libc::dlopen(b"libcuda.so.1\0".as_ptr() as *const i8, libc::RTLD_LAZY);
             if lib.is_null() {
@@ -148,7 +242,7 @@ impl CudaDriver {
             if rc != CUDA_SUCCESS || stream.is_null() {
                 return Err(format!("cuStreamCreate failed: rc={rc}"));
             }
-            let slot_stride = single_layout.slab_bytes;
+            let slot_stride = (max_single_slab_bytes + 4095) & !4095;
             let raw_len = (slot_stride * MAX_SWAPS_PER_STEP + 4096 + (2 * 1024 * 1024 - 1))
                 & !(2 * 1024 * 1024 - 1);
             // Round 3: Interleave hot-swap staging slabs across ALL 4 Socket-0 NUMA nodes (0x0F, 12 DDR5 channels)
@@ -259,39 +353,102 @@ impl CudaDriver {
 
     fn enqueue_expert_dma(
         &self,
-        desc: &LayerHotDesc,
+        desc: &HotLayerPlanes,
         victim_slot: usize,
-        layout: &StageSlabLayout,
+        geom: MoeGeometry,
         slab_idx: usize,
     ) -> bool {
+        let layout = StageSlabLayout::for_format(geom, desc.fmt, 1);
         unsafe {
             let src = self.slab_ptr(slab_idx);
             let s = victim_slot as u64;
             let rc1 = (self.cu_memcpy_htod_async)(
-                desc.w1_fp4_ptr + s * (layout.w1_fp4_bytes as u64),
+                desc.w1_ptr + s * (layout.w1_fp4_bytes as u64),
                 src.add(layout.w1_fp4_off) as *const c_void,
                 layout.w1_fp4_bytes,
                 self.stream,
             );
             let rc2 = (self.cu_memcpy_htod_async)(
-                desc.w1_bs_ptr + s * (layout.w1_bs_bytes as u64),
+                desc.s1_ptr + s * (layout.w1_bs_bytes as u64),
                 src.add(layout.w1_bs_off) as *const c_void,
                 layout.w1_bs_bytes,
                 self.stream,
             );
             let rc3 = (self.cu_memcpy_htod_async)(
-                desc.w2_fp4_ptr + s * (layout.w2_fp4_bytes as u64),
+                desc.w2_ptr + s * (layout.w2_fp4_bytes as u64),
                 src.add(layout.w2_fp4_off) as *const c_void,
                 layout.w2_fp4_bytes,
                 self.stream,
             );
             let rc4 = (self.cu_memcpy_htod_async)(
-                desc.w2_bs_ptr + s * (layout.w2_bs_bytes as u64),
+                desc.s2_ptr + s * (layout.w2_bs_bytes as u64),
                 src.add(layout.w2_bs_off) as *const c_void,
                 layout.w2_bs_bytes,
                 self.stream,
             );
-            rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS && rc4 == CUDA_SUCCESS
+            let mut ok = rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS && rc4 == CUDA_SUCCESS;
+            if ok && layout.g1_bytes > 0 && desc.g1_ptr != 0 && desc.g2_ptr != 0 {
+                let hs = desc.hot_slots as u64;
+                let g1_src = src.add(layout.g1_off);
+                let g2_src = src.add(layout.g2_off);
+                let r5 = (self.cu_memcpy_htod_async)(desc.g1_ptr + s * 4, g1_src as *const c_void, 4, self.stream);
+                let r6 = (self.cu_memcpy_htod_async)(desc.g1_ptr + (hs + s) * 4, g1_src.add(4) as *const c_void, 4, self.stream);
+                let r7 = (self.cu_memcpy_htod_async)(desc.g2_ptr + s * 4, g2_src as *const c_void, 4, self.stream);
+                let r8 = (self.cu_memcpy_htod_async)(desc.g2_ptr + (hs + s) * 4, g2_src.add(4) as *const c_void, 4, self.stream);
+                ok = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS && r7 == CUDA_SUCCESS && r8 == CUDA_SUCCESS;
+            }
+            ok
+        }
+    }
+
+    #[allow(dead_code)]
+    fn enqueue_expert_d2h(
+        &self,
+        desc: &HotLayerPlanes,
+        victim_slot: usize,
+        geom: MoeGeometry,
+        slab_idx: usize,
+    ) -> bool {
+        let layout = StageSlabLayout::for_format(geom, desc.fmt, 1);
+        unsafe {
+            let dst = self.slab_ptr(slab_idx);
+            let s = victim_slot as u64;
+            let rc1 = (self.cu_memcpy_dtoh_async)(
+                dst.add(layout.w1_fp4_off) as *mut c_void,
+                desc.w1_ptr + s * (layout.w1_fp4_bytes as u64),
+                layout.w1_fp4_bytes,
+                self.stream,
+            );
+            let rc2 = (self.cu_memcpy_dtoh_async)(
+                dst.add(layout.w1_bs_off) as *mut c_void,
+                desc.s1_ptr + s * (layout.w1_bs_bytes as u64),
+                layout.w1_bs_bytes,
+                self.stream,
+            );
+            let rc3 = (self.cu_memcpy_dtoh_async)(
+                dst.add(layout.w2_fp4_off) as *mut c_void,
+                desc.w2_ptr + s * (layout.w2_fp4_bytes as u64),
+                layout.w2_fp4_bytes,
+                self.stream,
+            );
+            let rc4 = (self.cu_memcpy_dtoh_async)(
+                dst.add(layout.w2_bs_off) as *mut c_void,
+                desc.s2_ptr + s * (layout.w2_bs_bytes as u64),
+                layout.w2_bs_bytes,
+                self.stream,
+            );
+            let mut ok = rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS && rc4 == CUDA_SUCCESS;
+            if ok && layout.g1_bytes > 0 && desc.g1_ptr != 0 && desc.g2_ptr != 0 {
+                let hs = desc.hot_slots as u64;
+                let g1_dst = dst.add(layout.g1_off);
+                let g2_dst = dst.add(layout.g2_off);
+                let r5 = (self.cu_memcpy_dtoh_async)(g1_dst as *mut c_void, desc.g1_ptr + s * 4, 4, self.stream);
+                let r6 = (self.cu_memcpy_dtoh_async)(g1_dst.add(4) as *mut c_void, desc.g1_ptr + (hs + s) * 4, 4, self.stream);
+                let r7 = (self.cu_memcpy_dtoh_async)(g2_dst as *mut c_void, desc.g2_ptr + s * 4, 4, self.stream);
+                let r8 = (self.cu_memcpy_dtoh_async)(g2_dst.add(4) as *mut c_void, desc.g2_ptr + (hs + s) * 4, 4, self.stream);
+                ok = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS && r7 == CUDA_SUCCESS && r8 == CUDA_SUCCESS;
+            }
+            ok
         }
     }
 
@@ -319,7 +476,7 @@ impl Drop for CudaDriver {
 }
 
 struct LayerState {
-    desc: Option<LayerHotDesc>,
+    desc: Option<HotLayerPlanes>,
     tiles: Option<LayerTileDesc>,
     /// For every cold expert `e`, `(tile_idx, pos)` in `tile_eids_2d`, or `(u16::MAX, u16::MAX)` if hot.
     cold_loc: Vec<(u16, u16)>,
@@ -345,6 +502,7 @@ struct SwapItem {
 }
 
 pub struct DynamicHotSwapper {
+    geom: MoeGeometry,
     num_layers: usize,
     num_experts: usize,
     max_swaps_per_step: usize,
@@ -355,7 +513,7 @@ pub struct DynamicHotSwapper {
     swap_cooldown: u16,
     budget_us: u64,
     cuda_context: usize,
-    single_layout: StageSlabLayout,
+    max_single_slab_bytes: usize,
     driver: Option<CudaDriver>,
     driver_failed: bool,
     layers: Vec<LayerState>,
@@ -381,7 +539,24 @@ impl DynamicHotSwapper {
         max_swaps_per_step: usize,
         cuda_context: usize,
     ) -> Self {
-        let single_layout = StageSlabLayout::for_geometry(geom, 1);
+        Self::new_with_max_slab(
+            geom,
+            StageSlabLayout::for_geometry(geom, 1).slab_bytes,
+            num_layers,
+            num_experts,
+            max_swaps_per_step,
+            cuda_context,
+        )
+    }
+
+    pub fn new_with_max_slab(
+        geom: MoeGeometry,
+        max_single_slab_bytes: usize,
+        num_layers: usize,
+        num_experts: usize,
+        max_swaps_per_step: usize,
+        cuda_context: usize,
+    ) -> Self {
         let max_per_layer = std::env::var("XFLARE_SWAP_PER_LAYER")
             .ok().and_then(|s| s.parse().ok()).unwrap_or(2usize).clamp(1, 4);
         let ema_decay = std::env::var("XFLARE_SWAP_DECAY")
@@ -410,6 +585,7 @@ impl DynamicHotSwapper {
             })
             .collect();
         Self {
+            geom,
             num_layers,
             num_experts,
             max_swaps_per_step: max_swaps_per_step.min(MAX_SWAPS_PER_STEP),
@@ -420,7 +596,7 @@ impl DynamicHotSwapper {
             swap_cooldown,
             budget_us,
             cuda_context,
-            single_layout,
+            max_single_slab_bytes,
             driver: None,
             driver_failed: false,
             layers,
@@ -447,13 +623,13 @@ impl DynamicHotSwapper {
         if !self.is_enabled() || self.driver.is_some() || self.cuda_context == 0 {
             return;
         }
-        match CudaDriver::load(self.single_layout, self.cuda_context, 0) {
+        match CudaDriver::load(self.max_single_slab_bytes, self.cuda_context, 0) {
             Ok(drv) => {
                 eprintln!(
                     "[xflare-swap] Activated Phase 3.5 Zero-Sync 3-Stage Async DMA Hot-Slot Swapper (ctx={}, max_swaps={}/step, slab={:.1} MiB)",
                     if drv.native_ctx { "helios-native" } else { "primary-fallback" },
                     self.max_swaps_per_step,
-                    (self.single_layout.slab_bytes * MAX_SWAPS_PER_STEP) as f64 / (1024.0 * 1024.0)
+                    (drv.slot_stride * MAX_SWAPS_PER_STEP) as f64 / (1024.0 * 1024.0)
                 );
                 self.driver = Some(drv);
             }
@@ -473,25 +649,51 @@ impl DynamicHotSwapper {
         hot_hits: &[u32; MAX_HOT_SLOTS_TRACKED],
         miss_eids: &[u16],
     ) {
+        if let Some(planes) = HotLayerPlanes::from_v8(layer_desc) {
+            self.observe_layer_planes(layer, planes, tile_desc, has_hot_hits, hot_hits, miss_eids);
+        }
+    }
+
+    pub fn observe_layer_auto(
+        &mut self,
+        layer: usize,
+        v8_desc: &LayerHotDesc,
+        v9_desc: &LayerHotDescV9,
+        tile_desc: &LayerTileDesc,
+        has_hot_hits: bool,
+        hot_hits: &[u32; MAX_HOT_SLOTS_TRACKED],
+        miss_eids: &[u16],
+    ) {
+        if let Some(planes) = HotLayerPlanes::from_v9(v9_desc).or_else(|| HotLayerPlanes::from_v8(v8_desc)) {
+            self.observe_layer_planes(layer, planes, tile_desc, has_hot_hits, hot_hits, miss_eids);
+        }
+    }
+
+    pub fn observe_layer_planes(
+        &mut self,
+        layer: usize,
+        layer_desc: HotLayerPlanes,
+        tile_desc: &LayerTileDesc,
+        has_hot_hits: bool,
+        hot_hits: &[u32; MAX_HOT_SLOTS_TRACKED],
+        miss_eids: &[u16],
+    ) {
         if !self.is_enabled() || layer >= self.num_layers || layer >= MAX_HOT_LAYERS {
             return;
         }
-        if layer_desc.initialized == 0 || layer_desc.hot_slot_map_ptr == 0 {
-            return;
-        }
         if self.driver.is_none() {
-            let hint_ptr = if layer_desc.w1_fp4_ptr != 0 {
-                layer_desc.w1_fp4_ptr
+            let hint_ptr = if layer_desc.w1_ptr != 0 {
+                layer_desc.w1_ptr
             } else {
                 layer_desc.hot_slot_map_ptr
             };
-            match CudaDriver::load(self.single_layout, self.cuda_context, hint_ptr) {
+            match CudaDriver::load(self.max_single_slab_bytes, self.cuda_context, hint_ptr) {
                 Ok(drv) => {
                     eprintln!(
                         "[xflare-swap] Activated Phase 3.5 Zero-Sync 3-Stage Async DMA Hot-Slot Swapper (ctx={}, max_swaps={}/step, slab={:.1} MiB)",
                         if drv.native_ctx { "helios-native" } else { "primary-fallback" },
                         self.max_swaps_per_step,
-                        (self.single_layout.slab_bytes * MAX_SWAPS_PER_STEP) as f64 / (1024.0 * 1024.0)
+                        (drv.slot_stride * MAX_SWAPS_PER_STEP) as f64 / (1024.0 * 1024.0)
                     );
                     self.driver = Some(drv);
                 }
@@ -517,7 +719,7 @@ impl DynamicHotSwapper {
                     st.ema[eid] = 3.0;
                 }
             }
-            st.desc = Some(*layer_desc);
+            st.desc = Some(layer_desc);
             st.hot_slots = s;
             st.slot_to_eid = slot_to_eid;
             st.eid_to_slot = gpu_map;
@@ -675,7 +877,7 @@ impl DynamicHotSwapper {
                     .driver
                     .as_ref()
                     .unwrap()
-                    .enqueue_expert_dma(&desc, item.slot, &self.single_layout, slot_idx);
+                    .enqueue_expert_dma(&desc, item.slot, self.geom, slot_idx);
                 self.dma_enq_ns += t_d.elapsed().as_nanos() as u64;
                 if ok {
                     self.dma_queue.push(item);
@@ -807,7 +1009,9 @@ impl DynamicHotSwapper {
 ///   3. GPU `b12x stage_moe` Tensor Core compute on `stage_buf[1 - buf_id]` (`4.97 ms` at 64K!)
 /// Zero `cuStreamSynchronize` (spins on non-blocking `cuStreamQuery`), zero SM copy kernel!
 pub struct StageDmaEngine {
-    layout: StageSlabLayout,
+    geom: MoeGeometry,
+    slab_stride: usize,
+    num_slabs: usize,
     _lib: *mut c_void,
     _ctx: *mut c_void,
     stream: *mut c_void,
@@ -818,9 +1022,9 @@ pub struct StageDmaEngine {
     cu_mem_host_unregister: CuMemHostUnregister,
     raw_ptr: *mut u8,
     raw_len: usize,
-    /// Cached global expert IDs sitting pre-repacked in Socket-0 pinned `slab[0..STAGE_CACHE_SLABS]`.
-    cached_ids: [[u16; STAGE_TILE_EXPERTS]; STAGE_CACHE_SLABS],
-    cached_valid: [bool; STAGE_CACHE_SLABS],
+    /// Cached global expert IDs sitting pre-repacked in Socket-0 pinned `slab[0..num_slabs]`.
+    cached_ids: [[u16; STAGE_TILE_EXPERTS]; MAX_STAGE_CACHE_SLABS],
+    cached_valid: [bool; MAX_STAGE_CACHE_SLABS],
     next_evict: usize,
     /// Fallback learned per-layer cold tiles (populated automatically on Chunk 0 if `layer_tiles` isn't published yet).
     recorded_layer_tiles: Vec<Vec<[u16; STAGE_TILE_EXPERTS]>>,
@@ -841,7 +1045,24 @@ unsafe impl Send for StageDmaEngine {}
 impl StageDmaEngine {
     pub fn init(geom: MoeGeometry, explicit_ctx: usize, dev_ptr_hint: u64) -> Result<Self, String> {
         let layout = StageSlabLayout::for_geometry(geom, STAGE_TILE_EXPERTS);
-        let raw_len = (layout.slab_bytes * STAGE_CACHE_SLABS + (2 * 1024 * 1024 - 1))
+        Self::init_with_max_slab(geom, layout.slab_bytes, explicit_ctx, dev_ptr_hint)
+    }
+
+    pub fn init_with_max_slab(
+        geom: MoeGeometry,
+        max_tile_slab_bytes: usize,
+        explicit_ctx: usize,
+        dev_ptr_hint: u64,
+    ) -> Result<Self, String> {
+        let slab_stride = (max_tile_slab_bytes + 4095) & !4095;
+        // Keep 12 slabs for <= 640 MiB/slab (DS4.1 573.75 MiB), and cap total pinned Socket-0 cache to <= 4.0 GiB
+        // for larger formats (e.g. MXFP8 1.00 GiB/slab -> 3..4 slabs = <= 1.0 GiB/node on Nodes 0..3!).
+        let num_slabs = if slab_stride <= 640 * 1024 * 1024 {
+            MAX_STAGE_CACHE_SLABS
+        } else {
+            ((4usize << 30) / slab_stride).clamp(2, MAX_STAGE_CACHE_SLABS)
+        };
+        let raw_len = (slab_stride * num_slabs + (2 * 1024 * 1024 - 1))
             & !(2 * 1024 * 1024 - 1);
         unsafe {
             let lib = libc::dlopen(b"libcuda.so.1\0".as_ptr() as *const i8, libc::RTLD_LAZY);
@@ -918,11 +1139,13 @@ impl StageDmaEngine {
             eprintln!(
                 "[xflare-stage-dma] Activated v2 Zero-Contention Layer-Ahead DMA Engine (ctx={}, Socket-0 0x0F, {} slabs = {:.1} MiB pinned, 57.5 GB/s)",
                 if native_ctx { "helios-native" } else { "primary-fallback" },
-                STAGE_CACHE_SLABS,
+                num_slabs,
                 raw_len as f64 / (1024.0 * 1024.0)
             );
             Ok(Self {
-                layout,
+                geom,
+                slab_stride,
+                num_slabs,
                 _lib: lib,
                 _ctx: ctx,
                 stream,
@@ -933,8 +1156,8 @@ impl StageDmaEngine {
                 cu_mem_host_unregister,
                 raw_ptr: raw as *mut u8,
                 raw_len,
-                cached_ids: [[u16::MAX; STAGE_TILE_EXPERTS]; STAGE_CACHE_SLABS],
-                cached_valid: [false; STAGE_CACHE_SLABS],
+                cached_ids: [[u16::MAX; STAGE_TILE_EXPERTS]; MAX_STAGE_CACHE_SLABS],
+                cached_valid: [false; MAX_STAGE_CACHE_SLABS],
                 next_evict: 0,
                 recorded_layer_tiles: vec![Vec::new(); MAX_HOT_LAYERS],
                 total_tiles: 0,
@@ -953,12 +1176,12 @@ impl StageDmaEngine {
 
     #[inline(always)]
     fn slab_ptr(&self, idx: usize) -> *mut u8 {
-        unsafe { self.raw_ptr.add((idx % STAGE_CACHE_SLABS) * self.layout.slab_bytes) }
+        unsafe { self.raw_ptr.add((idx % self.num_slabs) * self.slab_stride) }
     }
 
     #[inline(always)]
     fn find_cached_slab(&self, ids: &[u16; STAGE_TILE_EXPERTS]) -> Option<usize> {
-        for s in 0..STAGE_CACHE_SLABS {
+        for s in 0..self.num_slabs {
             if self.cached_valid[s] && self.cached_ids[s] == *ids {
                 return Some(s);
             }
@@ -971,7 +1194,7 @@ impl StageDmaEngine {
             return;
         }
         let v = &mut self.recorded_layer_tiles[layer_id];
-        if !v.iter().any(|x| x == ids) && v.len() < STAGE_CACHE_SLABS {
+        if !v.iter().any(|x| x == ids) && v.len() < self.num_slabs {
             v.push(*ids);
         }
     }
@@ -987,7 +1210,7 @@ impl StageDmaEngine {
         if layer_id < MAX_HOT_LAYERS {
             let td = layer_tiles[layer_id];
             if td.initialized != 0 && td.tile_eids_ptr != 0 && td.num_tiles > 0 {
-                let nt = (td.num_tiles as usize).min(STAGE_CACHE_SLABS);
+                let nt = (td.num_tiles as usize).min(self.num_slabs);
                 let ts = (td.tile_size as usize).min(STAGE_TILE_EXPERTS);
                 let mut flat = vec![-1i32; nt * (td.tile_size as usize)];
                 let rc = unsafe {
@@ -1051,6 +1274,43 @@ impl StageDmaEngine {
         doorbell_seq: &AtomicU64,
         last_seq: u64,
         dst: &StageBufDesc,
+        repack_slice: F,
+        on_dma_wait_step: W,
+        on_dma_ready: R,
+    ) -> bool
+    where
+        F: FnMut(&[u16; STAGE_TILE_EXPERTS], usize, usize, *mut u8),
+        W: FnMut() -> bool,
+        R: FnMut(),
+    {
+        let planes = StagePlanes::from_v8(dst, buf_id);
+        self.execute_tile_planes(
+            layer_id,
+            cur_ids,
+            next_ids,
+            next_layer_hint,
+            layer_tiles,
+            num_experts,
+            doorbell_seq,
+            last_seq,
+            &planes,
+            repack_slice,
+            on_dma_wait_step,
+            on_dma_ready,
+        )
+    }
+
+    pub fn execute_tile_planes<F, W, R>(
+        &mut self,
+        layer_id: usize,
+        cur_ids: &[u16; STAGE_TILE_EXPERTS],
+        next_ids: Option<&[u16; STAGE_TILE_EXPERTS]>,
+        next_layer_hint: Option<usize>,
+        layer_tiles: &[LayerTileDesc; MAX_HOT_LAYERS],
+        num_experts: usize,
+        doorbell_seq: &AtomicU64,
+        last_seq: u64,
+        dst: &StagePlanes,
         mut repack_slice: F,
         mut on_dma_wait_step: W,
         mut on_dma_ready: R,
@@ -1060,8 +1320,7 @@ impl StageDmaEngine {
         W: FnMut() -> bool,
         R: FnMut(),
     {
-        let b = buf_id & 1;
-        if dst.w1_fp4_ptr[b] == 0 {
+        if dst.w1_ptr == 0 {
             return false;
         }
         let mut valid_slots = 0usize;
@@ -1078,12 +1337,11 @@ impl StageDmaEngine {
         self.trimmed_slots += (STAGE_TILE_EXPERTS - valid_slots) as u64;
         self.record_tile(layer_id, cur_ids);
 
-        // Step 1: Lookup `cur_ids` across all 12 Socket-0 pinned slabs (100% hit in steady-state Step C!).
         let src_slab = if let Some(hit) = self.find_cached_slab(cur_ids) {
             self.lookahead_hits += 1;
             hit
         } else {
-            let s = self.next_evict % STAGE_CACHE_SLABS;
+            let s = self.next_evict % self.num_slabs;
             self.next_evict += 1;
             repack_slice(cur_ids, 0, valid_slots, self.slab_ptr(s));
             self.cached_ids[s] = *cur_ids;
@@ -1091,48 +1349,62 @@ impl StageDmaEngine {
             s
         };
 
-        // Step 2: Enqueue exact-size Hardware Copy Engine DMA (`valid_slots` experts only!) -> GPU VRAM `stage_buf[b]`.
-        let te = self.layout.tile_experts;
-        let b_w1 = (self.layout.w1_fp4_bytes / te) * valid_slots;
-        let b_s1 = (self.layout.w1_bs_bytes / te) * valid_slots;
-        let b_w2 = (self.layout.w2_fp4_bytes / te) * valid_slots;
-        let b_s2 = (self.layout.w2_bs_bytes / te) * valid_slots;
+        let layout = StageSlabLayout::for_format(self.geom, dst.fmt, STAGE_TILE_EXPERTS);
+        let te = layout.tile_experts;
+        let b_w1 = (layout.w1_fp4_bytes / te) * valid_slots;
+        let b_s1 = (layout.w1_bs_bytes / te) * valid_slots;
+        let b_w2 = (layout.w2_fp4_bytes / te) * valid_slots;
+        let b_s2 = (layout.w2_bs_bytes / te) * valid_slots;
         let src = self.slab_ptr(src_slab);
         let t_dma0 = std::time::Instant::now();
         let ok = unsafe {
             let rc1 = (self.cu_memcpy_htod_async)(
-                dst.w1_fp4_ptr[b],
-                src.add(self.layout.w1_fp4_off) as *const c_void,
+                dst.w1_ptr,
+                src.add(layout.w1_fp4_off) as *const c_void,
                 b_w1,
                 self.stream,
             );
             let rc2 = (self.cu_memcpy_htod_async)(
-                dst.w1_bs_ptr[b],
-                src.add(self.layout.w1_bs_off) as *const c_void,
+                dst.s1_ptr,
+                src.add(layout.w1_bs_off) as *const c_void,
                 b_s1,
                 self.stream,
             );
             let rc3 = (self.cu_memcpy_htod_async)(
-                dst.w2_fp4_ptr[b],
-                src.add(self.layout.w2_fp4_off) as *const c_void,
+                dst.w2_ptr,
+                src.add(layout.w2_fp4_off) as *const c_void,
                 b_w2,
                 self.stream,
             );
             let rc4 = (self.cu_memcpy_htod_async)(
-                dst.w2_bs_ptr[b],
-                src.add(self.layout.w2_bs_off) as *const c_void,
+                dst.s2_ptr,
+                src.add(layout.w2_bs_off) as *const c_void,
                 b_s2,
                 self.stream,
             );
-            rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS && rc4 == CUDA_SUCCESS
+            let mut res = rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS && rc4 == CUDA_SUCCESS;
+            if res && layout.g1_bytes > 0 && dst.g1_ptr != 0 && dst.g2_ptr != 0 {
+                // Copy full `[2, STAGE_TILE_EXPERTS]` outer scales (256 B each -> both row 0 amax and row 1 denom!)
+                let r5 = (self.cu_memcpy_htod_async)(
+                    dst.g1_ptr,
+                    src.add(layout.g1_off) as *const c_void,
+                    layout.g1_bytes,
+                    self.stream,
+                );
+                let r6 = (self.cu_memcpy_htod_async)(
+                    dst.g2_ptr,
+                    src.add(layout.g2_off) as *const c_void,
+                    layout.g2_bytes,
+                    self.stream,
+                );
+                res = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS;
+            }
+            res
         };
         if !ok {
             return false;
         }
 
-        // Step 3: NEVER run competing 64-core NT repacks during PCIe DMA if `next_ids` is already cached OR
-        // we are at the end of a layer (`next_layer_hint.is_some()` -> pre-repack whole next layer in Step B!).
-        // Only fall back to 1-tile overlapped repack on cold Chunk 0 misses when `next_ids` isn't cached yet.
         let mut signaled = false;
         if next_layer_hint.is_none() {
             if let Some(nids) = next_ids {
@@ -1143,12 +1415,11 @@ impl StageDmaEngine {
                             n_valid = i + 1;
                         }
                     }
-                    let mut nb = self.next_evict % STAGE_CACHE_SLABS;
+                    let mut nb = self.next_evict % self.num_slabs;
                     if nb == src_slab {
-                        nb = (nb + 1) % STAGE_CACHE_SLABS;
+                        nb = (nb + 1) % self.num_slabs;
                     }
                     self.next_evict = nb + 1;
-                    // Mark invalid until all slices finish
                     self.cached_valid[nb] = false;
                     let mut s0 = 0usize;
                     while s0 < n_valid {
@@ -1167,7 +1438,6 @@ impl StageDmaEngine {
             }
         }
 
-        // Wait cleanly (zero CPU DDR5/xGMI contention -> 56.4 GB/s PCIe 5.0 H2D!) and signal GPU immediately!
         if !signaled {
             unsafe {
                 while (self.cu_stream_query)(self.stream) != CUDA_SUCCESS {
@@ -1180,7 +1450,7 @@ impl StageDmaEngine {
         }
         let tile_dma_ns = t_dma0.elapsed().as_nanos() as u64;
         self.chunk_dma_ns += tile_dma_ns;
-        self.chunk_bytes += (b_w1 + b_s1 + b_w2 + b_s2) as u64;
+        self.chunk_bytes += (b_w1 + b_s1 + b_w2 + b_s2 + layout.g1_bytes + layout.g2_bytes) as u64;
         self.chunk_tiles += 1;
         self.total_tiles += 1;
         if self.chunk_tiles == 220 || (next_layer_hint == Some(0) && self.chunk_tiles >= 80) {
@@ -1198,13 +1468,10 @@ impl StageDmaEngine {
             self.chunk_aborts = 0;
         }
 
-        // Step 4 (POST-SIGNAL!): End of Layer `L` -> GPU is now inside the ~176 ms Step D + Step A/B window
-        // with ZERO PCIe DMA running! Pre-repack ALL tiles of `next_layer` into `slab[0..n_tiles]` (~25 ms),
-        // polling `doorbell_seq` before every 8-expert slice so short prefills / suffix calls NEVER block!
         if let Some(next_l) = next_layer_hint {
             if doorbell_seq.load(Ordering::Acquire) == last_seq {
                 let t_rep0 = std::time::Instant::now();
-                let mut next_tiles = Vec::with_capacity(STAGE_CACHE_SLABS);
+                let mut next_tiles = Vec::with_capacity(self.num_slabs);
                 self.fetch_layer_tiles(next_l, layer_tiles, num_experts, &mut next_tiles);
                 if next_tiles.is_empty() {
                     if let Some(nids) = next_ids {
@@ -1212,7 +1479,7 @@ impl StageDmaEngine {
                     }
                 }
                 'prepack: for (ti, tile) in next_tiles.iter().enumerate() {
-                    if ti >= STAGE_CACHE_SLABS {
+                    if ti >= self.num_slabs {
                         break;
                     }
                     if doorbell_seq.load(Ordering::Acquire) != last_seq {
@@ -1231,7 +1498,7 @@ impl StageDmaEngine {
                     if n_valid == 0 {
                         continue;
                     }
-                    let dst_slab = ti % STAGE_CACHE_SLABS;
+                    let dst_slab = ti % self.num_slabs;
                     self.cached_valid[dst_slab] = false;
                     let mut s0 = 0usize;
                     while s0 < n_valid {

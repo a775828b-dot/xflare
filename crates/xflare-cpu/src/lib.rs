@@ -3025,8 +3025,22 @@ impl HostExpertEngine {
         let mut prestash_aborts: u64 = 0;
         let mut prestash_hits: u64 = 0;
         let mut gpu_timeouts: u64 = 0;
-        let mut swapper = swap::DynamicHotSwapper::new(
+        let mut max_single_slab_bytes = stage::StageSlabLayout::for_geometry(self.exec.geom, 1).slab_bytes;
+        let mut max_tile_slab_bytes =
+            stage::StageSlabLayout::for_geometry(self.exec.geom, stage::STAGE_TILE_EXPERTS).slab_bytes;
+        for &fmt in self.exec.shards[0].expert_fmt.iter() {
+            let s1 = stage::StageSlabLayout::for_format(self.exec.geom, fmt, 1).slab_bytes;
+            let st = stage::StageSlabLayout::for_format(self.exec.geom, fmt, stage::STAGE_TILE_EXPERTS).slab_bytes;
+            if s1 > max_single_slab_bytes {
+                max_single_slab_bytes = s1;
+            }
+            if st > max_tile_slab_bytes {
+                max_tile_slab_bytes = st;
+            }
+        }
+        let mut swapper = swap::DynamicHotSwapper::new_with_max_slab(
             self.exec.geom,
+            max_single_slab_bytes,
             num_layers,
             num_experts,
             cfg.dyn_swaps_per_step,
@@ -3036,12 +3050,9 @@ impl HostExpertEngine {
         let mut stage_dma_failed = false;
         let mut cpushare: Option<swap::CpuShareEngine> = None;
         let mut cpushare_failed = false;
-        // Eagerly initialize CUDA streams & Socket-0 pinned DMA slabs on Helios's native CUcontext
-        // BEFORE serving request #1 (while GPU is 100% idle -> zero CUPTI deadlock & fast first 64K!).
-        // Note: `CpuShareEngine` stays lazy-init (saves 1.28 GiB pinned host RAM for pure GPU Stage-DMA Cores!).
         if cfg.cuda_context != 0 {
             swapper.eager_init();
-            match swap::StageDmaEngine::init(self.exec.geom, cfg.cuda_context, 0) {
+            match swap::StageDmaEngine::init_with_max_slab(self.exec.geom, max_tile_slab_bytes, cfg.cuda_context, 0) {
                 Ok(eng) => stage_dma = Some(eng),
                 Err(e) => {
                     eprintln!("[xflare-stage-dma] WARNING: eager init failed ({e})");
@@ -3146,12 +3157,23 @@ impl HostExpertEngine {
                     mb.done.done_seq.store(seq, Ordering::Release);
                 }
                 mailbox::MAILBOX_CMD_STAGE_DMA_TILE => {
-                    let buf_id = (mb.door.flags as usize) & 1;
+                    let buf_id = (door_flags as usize) & 1;
+                    let use_stage_v9 = (door_flags & mailbox::MAILBOX_FLAG_STAGE_V9) != 0;
                     if layer_id == 0 && buf_id == 0 {
                         swapper.try_flush_pending(true, None);
                     }
                     if stage_dma.is_none() && !stage_dma_failed {
-                        match swap::StageDmaEngine::init(self.exec.geom, cfg.cuda_context, mb.stage_bufs.w1_fp4_ptr[0]) {
+                        let hint_ptr = if use_stage_v9 {
+                            mb.stage_bufs_v9.w1_ptr[buf_id]
+                        } else {
+                            mb.stage_bufs.w1_fp4_ptr[0]
+                        };
+                        match swap::StageDmaEngine::init_with_max_slab(
+                            self.exec.geom,
+                            max_tile_slab_bytes,
+                            cfg.cuda_context,
+                            hint_ptr,
+                        ) {
                             Ok(eng) => stage_dma = Some(eng),
                             Err(e) => {
                                 eprintln!("[xflare-stage-dma] FATAL: {e}");
@@ -3171,7 +3193,6 @@ impl HostExpertEngine {
                             if (r.flags & 1) == 0 {
                                 cur_ids[pos] = layer_off + r.expert_id;
                             } else {
-                                // flags=1: same layer; flags=3: layer+1 tile 0; flags=5: layer 0 tile 0 (next chunk)
                                 let next_layer_off = match r.flags {
                                     3 => {
                                         let nl = (layer_id + 1).min(num_layers - 1);
@@ -3188,14 +3209,16 @@ impl HostExpertEngine {
                                 has_next = true;
                             }
                         }
-                        let dst = mb.stage_bufs;
+                        let planes = if use_stage_v9 {
+                            swap::StagePlanes::from_v9(&mb.stage_bufs_v9, buf_id)
+                        } else {
+                            swap::StagePlanes::from_v8(&mb.stage_bufs, buf_id)
+                        };
                         let next_opt = if has_next { Some(&next_ids) } else { None };
-                        // Split borrow cleanly: use raw ptr to `self` inside closures (only one closure runs at a time!)
                         let eng_ptr: *mut HostExpertEngine = self;
                         let mut signaled = false;
-                        let ok = eng.execute_tile_v2(
+                        let ok = eng.execute_tile_planes(
                             layer_id,
-                            buf_id,
                             &cur_ids,
                             next_opt,
                             next_layer_hint,
@@ -3203,7 +3226,7 @@ impl HostExpertEngine {
                             num_experts,
                             &mb.door.doorbell_seq,
                             last_seq,
-                            &dst,
+                            &planes,
                             |ids, s0, s1, slab_ptr| unsafe {
                                 (*eng_ptr).stage_b12x_tile_range(ids, s0, s1, slab_ptr)
                             },
@@ -3382,9 +3405,10 @@ impl HostExpertEngine {
                         }
                         // Phase 3.5: Observe GPU hot hits + CPU misses (post-done_seq -> 0 us latency penalty!)
                         if swapper.is_enabled() && layer_id < mailbox::MAX_HOT_LAYERS {
-                            swapper.observe_layer(
+                            swapper.observe_layer_auto(
                                 layer_id,
                                 &mb.layer_hot[layer_id],
+                                &mb.layer_hot_v9[layer_id],
                                 &mb.layer_tiles[layer_id],
                                 (door_flags & 1) != 0,
                                 &hot_hits_snap,
@@ -4068,5 +4092,59 @@ mod p64_tests {
             assert_eq!(a.to_bits(), b.to_bits(), "XFW v2 roundtrip bit mismatch!");
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_stage13_multiformat_repack_and_unpack_roundtrip_bit_exact() {
+        let geom = MoeGeometry {
+            hidden: 512,
+            inter: 256,
+            num_experts: 8,
+            act: GatedAct::SiTU { gate_cap: 4.0, up_cap: 25.0 },
+        };
+        let fmts = [
+            ExpertFormat::Mxfp4Block32,
+            ExpertFormat::Nvfp4Block16,
+            ExpertFormat::Mxfp8Block32,
+        ];
+        let mut engine = HostExpertEngine::new_synthetic_with_formats(geom, &fmts, 8, 2, false, false).unwrap();
+
+        for (l, &fmt) in fmts.iter().enumerate() {
+            let layout1 = stage::StageSlabLayout::for_format(geom, fmt, 1);
+            let mut slab = vec![0u8; layout1.slab_bytes + 64];
+            let aligned_off = (64 - ((slab.as_ptr() as usize) & 63)) & 63;
+            let slab_ptr = unsafe { slab.as_mut_ptr().add(aligned_off) };
+
+            let src_eid = l * 8 + 2;
+            let dst_eid = l * 8 + 7;
+            engine.repack_single_expert_b12x(src_eid, slab_ptr);
+
+            // Unpack from slab back into `dst_eid`'s RAM slot across all 8 NUMA shards and verify 100% bit-exactness!
+            for n in 0..engine.num_nodes() {
+                let sh = &engine.exec.shards[n];
+                let dst_off = sh.slot_byte_off[dst_eid].load(Ordering::Relaxed);
+                let src_off = sh.slot_byte_off[src_eid].load(Ordering::Relaxed);
+                let valid_bytes = sh.total_expert_bytes(src_eid);
+                unsafe {
+                    ptr::write_bytes(sh.buf.ptr.add(dst_off), 0xAA, valid_bytes);
+                    stage::unpack_expert_node_range_from_slab(
+                        sh,
+                        geom,
+                        fmt,
+                        1,
+                        0,
+                        slab_ptr as *const u8,
+                        dst_off,
+                        0,
+                        sh.inter_per_node,
+                        0,
+                        sh.hidden_per_node,
+                    );
+                    let s_slice = std::slice::from_raw_parts(sh.buf.ptr.add(src_off), valid_bytes);
+                    let d_slice = std::slice::from_raw_parts(sh.buf.ptr.add(dst_off), valid_bytes);
+                    assert_eq!(s_slice, d_slice, "Stage 1.3 repack->unpack mismatch on fmt={fmt:?} node={n}");
+                }
+            }
+        }
     }
 }

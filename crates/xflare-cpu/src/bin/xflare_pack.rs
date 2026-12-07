@@ -203,6 +203,7 @@ fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut model_dir: Option<PathBuf> = None;
     let mut out_dirs: Vec<PathBuf> = Vec::new();
+    let mut layer_offset: usize = 0;
     let mut num_layers: usize = 0;
     let mut num_experts: usize = 0;
     let mut hidden: usize = 0;
@@ -223,6 +224,7 @@ fn main() -> io::Result<()> {
         match args[i].as_str() {
             "--model-dir" => { i += 1; model_dir = Some(PathBuf::from(&args[i])); }
             "--out-dirs" => { i += 1; out_dirs = args[i].split(',').map(PathBuf::from).collect(); }
+            "--layer-offset" => { i += 1; layer_offset = args[i].parse().unwrap(); }
             "--num-layers" => { i += 1; num_layers = args[i].parse().unwrap(); }
             "--num-experts" => { i += 1; num_experts = args[i].parse().unwrap(); }
             "--hidden" => { i += 1; hidden = args[i].parse().unwrap(); }
@@ -311,7 +313,8 @@ fn main() -> io::Result<()> {
 
     // Collect and open all referenced safetensors shard files
     let mut needed_shards: HashMap<String, ()> = HashMap::new();
-    for l in 0..num_layers {
+    for l_local in 0..num_layers {
+        let l = layer_offset + l_local;
         if is_fused {
             let lp = format!("{base_prefix}layers.{l}.mlp.experts");
             for suf in &[
@@ -354,7 +357,8 @@ fn main() -> io::Result<()> {
 
     // Build per-layer source & format descriptors
     let mut layer_sources: Vec<LayerSource> = Vec::with_capacity(num_layers);
-    for l in 0..num_layers {
+    for l_local in 0..num_layers {
+        let l = layer_offset + l_local;
         if !is_fused {
             layer_sources.push(LayerSource::SplitPerExpertMxfp4 {
                 layer_prefix: format!("{base_prefix}layers.{l}.ffn.experts"),

@@ -438,7 +438,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|a| a.first())
             .and_then(|v| v.as_str())
             .or_else(|| config.get("model_id").and_then(|v| v.as_str()))
-            .unwrap_or("DeepSeek-V4.1-Flash-1017")
+            .or_else(|| core_path.file_name().and_then(|v| v.to_str()))
+            .unwrap_or("default")
             .to_string()
     });
     let warmup_key = api_key.clone();
