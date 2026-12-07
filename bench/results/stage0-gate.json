@@ -1,0 +1,83 @@
+{
+  "gate": "Stage 0 -> Stage 1.0 Auto-Pass Gate (Audit Approval Point 1)",
+  "date": "2026-12-08 00:07:00 +0800",
+  "upstream_upgrade": {
+    "hyperflare_inference": {
+      "before": "f705086b75c6cc5186dbbc867386cb905dc3a95a",
+      "after": "cb0386701d891ae83058424c77bca632d0fee200",
+      "rollback_branch": "xflare-tested-f705086"
+    },
+    "hyperflare_recipes": {
+      "before": "a4f44d5e86380149a3b145178fdc1a27fc3fb698",
+      "after": "25492fac3a1d117f6a020e5335a6aa1123410da5",
+      "rollback_branch": "xflare-tested-a4f44d5"
+    },
+    "flashinfer_python": {
+      "before": "5a8ceed80ccc58e11a4d49ccc910f52967699c09",
+      "after": "2041c6c49425db9aee9b455a9d70215281b2e4e1"
+    },
+    "contract_guard": {
+      "python_symbols": 40,
+      "rust_tokens": 11,
+      "breaking_errors": 0,
+      "ast_drifts": 0,
+      "status": "PASS"
+    }
+  },
+  "checks": {
+    "ppl_53k_dnll_le_0.001": {
+      "threshold": 0.001,
+      "measured_dnll": -0.002926,
+      "kl_mean": 0.009451,
+      "positions": 53235,
+      "pass": true
+    },
+    "greedy_and_vision_100pct": {
+      "greedy_e2e": "PASS",
+      "vision_split_short": true,
+      "vision_long_16k": true,
+      "niah_64k": true,
+      "niah_256k": true,
+      "pass": true
+    },
+    "prefill_ge_98pct_baseline": {
+      "niah_64k_ratio": 1.0134,
+      "niah_256k_ratio": 0.9999,
+      "ctx_64k_ratio": 0.995,
+      "ctx_256k_ratio": 0.9938,
+      "ctx_480k_ratio": 1.0035,
+      "min_ratio": 0.9938,
+      "threshold": 0.98,
+      "pass": true
+    },
+    "decode_ge_98pct_baseline": {
+      "decode_ci_c1_pre": 90.93,
+      "decode_ci_c1_post": 95.15,
+      "decode_ci_c1_ratio": 1.0464,
+      "decode_ci_c4_pre": 180.68,
+      "decode_ci_c4_post": 185.48,
+      "decode_ci_c4_ratio": 1.0266,
+      "decode_speed_c4_ratio": 0.9899,
+      "speed4_pair_ratio": 0.9868,
+      "threshold": 0.98,
+      "pass": true
+    },
+    "zero_timeouts_and_clean_exit": {
+      "boot_s_pre": 30.085,
+      "boot_s_post": 27.555,
+      "cpu_avg_us_pre": 455.1,
+      "cpu_avg_us_post": 385.8,
+      "timeouts": 0,
+      "dyn_swap_aborts": 0,
+      "post_exit_gpu_mib": 2,
+      "static_hugepages_total": 0,
+      "pass": true
+    },
+    "r10_ds41_decode_gap_solvable_root_cause": {
+      "identified": true,
+      "finding": "XFlare per-step latency is already faster than XTier on the identical Uncensored checkpoint (bs=2 16K batch step 30.9 ms vs XTier ~41.0 ms; GPU hot-slot hit 69.8% vs 66.5%); the tok/s difference comes purely from draft truncation width capping mean_accept at 2.73 vs XTier 7-step draft 3.8-4.1, directly solvable in Stage 3.3 by matching speculative draft width.",
+      "pass": true
+    }
+  },
+  "overall_status": "AUTO_PASS"
+}

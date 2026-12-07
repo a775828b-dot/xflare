@@ -28,11 +28,11 @@ from ignition.cli.config import Configuration
 from ignition.development import publisher as dev_publisher
 from ignition.parameters import PromptLogprobsParameters, SpeculationParameters
 from ignition.preparation.core_snapshot import export_options
-from ignition.preparation.core_storage import CoreStorage
 from ignition.preparation.model_core import export_core
 from ignition.preparation.module_images import ModuleImages
 from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, RECIPE
 from xflare_recipes.deepseek41 import XFlareTP1Config, prepare_rank_tp1
+from xflare_recipes.storage import XFlareCoreStorage
 
 
 def main() -> int:
@@ -157,7 +157,7 @@ def main() -> int:
 
     recorder = ModuleImages()
     torch.cuda.set_device(0)
-    storage = CoreStorage(world=1, local_ranks=1)
+    storage = XFlareCoreStorage(world=1, local_ranks=1)
     with recorder:
         with storage:
             prepared = prepare_rank_tp1(args.model, cfg, progress=progress, core_storage=storage)

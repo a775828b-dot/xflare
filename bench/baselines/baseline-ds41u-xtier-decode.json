@@ -1,0 +1,349 @@
+{
+  "date": "2026-12-07 21:54:48 +0800",
+  "engine": "xtier",
+  "xtier_commit": "13fced9bbbb962221dfd13585853aad69312764c",
+  "card_id": "ds41uncensored",
+  "defaults": {
+    "packs": "on",
+    "spec": "on",
+    "context": "524288",
+    "threads": "112",
+    "verify": "compact",
+    "recall": "on",
+    "engram": "4",
+    "elastic": "on",
+    "slots": "37",
+    "chunk": "49152",
+    "cold": "off",
+    "missgpu": "off",
+    "cpushare": "on",
+    "interleave": "72",
+    "kvoffload": "100"
+  },
+  "cmd": [
+    "/data/fast/workspaces/qwen-runtime/run-ds1017-storage.sh",
+    "--prefill-decode-interval",
+    "72",
+    "--enable-hierarchical-cache",
+    "--hicache-host-memory-mode",
+    "buffer_only",
+    "--hicache-ratio",
+    "1.25",
+    "--hicache-write-policy",
+    "write_through",
+    "--hicache-mem-layout",
+    "page_first",
+    "--hicache-io-backend",
+    "kernel",
+    "--hicache-storage-prefetch-policy",
+    "timeout",
+    "--hicache-storage-backend",
+    "dynamic",
+    "--hicache-storage-backend-extra-config",
+    "{\"backend_name\":\"xtier_nvme\",\"module_path\":\"xtier.kvstore.backend\",\"class_name\":\"XTierNVMeStorage\",\"interface_v1\":1}"
+  ],
+  "env_subset": {
+    "BATCH": "49152",
+    "CONTEXT": "524288",
+    "DSPARK": "1",
+    "KV_POOL": "1048576",
+    "SGLANG_RAGGED_VERIFY_MODE": "compact",
+    "XTIER_CACHE_ELASTIC": "1",
+    "XTIER_CACHE_ELASTIC_MAX_SLOTS": "68",
+    "XTIER_CACHE_ELASTIC_TORCH_GUARD_GIB": "1.6",
+    "XTIER_CACHE_PROFILE": "/data/fast/cold1/models/DeepSeek-V4.1-Flash-1017-Uncensored/xtier-seed.json",
+    "XTIER_CACHE_SLOTS": "37",
+    "XTIER_COLD": "0",
+    "XTIER_COLD_KEY": "DeepSeek-V4.1-Flash-1017-Uncensored",
+    "XTIER_COLD_PATHS": "",
+    "XTIER_DRAFT_PATH": "/data/fast/cold1/models/DeepSeek-V4.1-Flash-1017-Uncensored-draft",
+    "XTIER_ENGRAM_CACHE_GIB": "4",
+    "XTIER_GPU_PREFILL_MIN": "640",
+    "XTIER_HYBRID_PREFILL_MAX": "640",
+    "XTIER_KV_OFFLOAD": "1",
+    "XTIER_KV_SIZE_GIB": "100",
+    "XTIER_MODEL_PATH": "/data/fast/cold1/models/DeepSeek-V4.1-Flash-1017-Uncensored",
+    "XTIER_PREFILL_CPU_SHARE": "1",
+    "XTIER_RECALL": "1",
+    "XTIER_SERVED_MODEL": "DeepSeek-V4.1-Flash-1017",
+    "XTIER_THREADS": "112"
+  },
+  "boot": {
+    "ready_s": 222.855,
+    "gpu_mem_mib": 53528,
+    "mem_available_gib": 72.19,
+    "anon_hugepages_gib": 0.0,
+    "static_hugepages_total": 0
+  },
+  "decode_speed": {
+    "c1": {
+      "summary": {
+        "concurrency": 1,
+        "tokens": 512,
+        "per_request": 118.4,
+        "aggregate": 118.6
+      },
+      "rounds": [
+        {
+          "aggregate": 141.2930201374517,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 1.674384593963623,
+              "decode": 141.01705720749572,
+              "first": 1796651912.733827,
+              "last": 1796651916.3575022
+            }
+          ]
+        },
+        {
+          "aggregate": 95.88611491508154,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.3251841068267822,
+              "decode": 95.69883734688801,
+              "first": 1796651916.6849792,
+              "last": 1796651922.024647
+            }
+          ]
+        }
+      ],
+      "sglang_spec_metrics": {
+        "d_generation_tokens": 1024.0,
+        "d_spec_accept_tokens": 0,
+        "d_spec_verify_ct": 0
+      }
+    },
+    "c2": {
+      "summary": {
+        "concurrency": 2,
+        "tokens": 512,
+        "per_request": 91.4,
+        "aggregate": 130.1
+      },
+      "rounds": [
+        {
+          "aggregate": 142.55072200747995,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.8693068027496338,
+              "decode": 96.9779253199749,
+              "first": 1796651923.014185,
+              "last": 1796651928.2834253
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.8700532913208008,
+              "decode": 71.15037695147883,
+              "first": 1796651923.0156212,
+              "last": 1796651930.197593
+            }
+          ]
+        },
+        {
+          "aggregate": 117.67203264353891,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 2.7144343852996826,
+              "decode": 80.62787142527334,
+              "first": 1796651932.9140508,
+              "last": 1796651939.2518096
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.3496532440185547,
+              "decode": 116.81577483531635,
+              "first": 1796651930.5496569,
+              "last": 1796651934.924066
+            }
+          ]
+        }
+      ],
+      "sglang_spec_metrics": {
+        "d_generation_tokens": 2048.0,
+        "d_spec_accept_tokens": 0,
+        "d_spec_verify_ct": 0
+      }
+    },
+    "c4": {
+      "summary": {
+        "concurrency": 4,
+        "tokens": 512,
+        "per_request": 56.6,
+        "aggregate": 169.8
+      },
+      "rounds": [
+        {
+          "aggregate": 149.30196181490692,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 3.166059970855713,
+              "decode": 70.03604503543009,
+              "first": 1796651942.5577781,
+              "last": 1796651949.854021
+            },
+            {
+              "tokens": 512,
+              "ttft": 3.1666033267974854,
+              "decode": 47.18824836144251,
+              "first": 1796651942.5588813,
+              "last": 1796651953.3878486
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.27764153480529785,
+              "decode": 39.41682349581717,
+              "first": 1796651939.6706812,
+              "last": 1796651952.6346889
+            },
+            {
+              "tokens": 512,
+              "ttft": 3.162421464920044,
+              "decode": 62.913386683806074,
+              "first": 1796651942.5559933,
+              "last": 1796651950.678271
+            }
+          ]
+        },
+        {
+          "aggregate": 190.32809072572675,
+          "requests": [
+            {
+              "tokens": 512,
+              "ttft": 0.5624151229858398,
+              "decode": 68.76806543140857,
+              "first": 1796651953.951729,
+              "last": 1796651961.3825037
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.5593600273132324,
+              "decode": 47.913351091592865,
+              "first": 1796651953.9493525,
+              "last": 1796651964.6144383
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.5607068538665771,
+              "decode": 47.49773671594189,
+              "first": 1796651953.9513116,
+              "last": 1796651964.709719
+            },
+            {
+              "tokens": 512,
+              "ttft": 0.5575857162475586,
+              "decode": 68.77310531767986,
+              "first": 1796651953.9509742,
+              "last": 1796651961.3812044
+            }
+          ]
+        }
+      ],
+      "sglang_spec_metrics": {
+        "d_generation_tokens": 4096.0,
+        "d_spec_accept_tokens": 0,
+        "d_spec_verify_ct": 0
+      }
+    }
+  },
+  "speed4_16k": {
+    "one": {
+      "wall_s": 24.89,
+      "steps": {
+        "requests": [
+          {
+            "name": "one",
+            "prompt": 16026,
+            "tokens": 3000,
+            "chunks": 814,
+            "ms_step": 28.33,
+            "tok_step": 3.69,
+            "tok_s": 130.3,
+            "error": null
+          }
+        ]
+      },
+      "metrics_delta": {
+        "d_generation_tokens": 3000.0,
+        "d_spec_accept_tokens": 0,
+        "d_spec_verify_ct": 0
+      }
+    },
+    "pair": {
+      "wall_s": 34.424,
+      "steps": {
+        "requests": [
+          {
+            "name": "t0",
+            "prompt": 15304,
+            "tokens": 3000,
+            "chunks": 769,
+            "ms_step": 40.12,
+            "tok_step": 3.9,
+            "tok_s": 97.4,
+            "error": null
+          },
+          {
+            "name": "t1",
+            "prompt": 17042,
+            "tokens": 3000,
+            "chunks": 819,
+            "ms_step": 40.09,
+            "tok_step": 3.66,
+            "tok_s": 91.5,
+            "error": null
+          }
+        ],
+        "window_s": 30.17,
+        "window_ms_step": [
+          40.49,
+          40.49
+        ],
+        "window_tok_s": 186.9
+      },
+      "metrics_delta": {
+        "d_generation_tokens": 6000.0,
+        "d_spec_accept_tokens": 0,
+        "d_spec_verify_ct": 0
+      }
+    }
+  },
+  "post_exit": {
+    "gpu_mem_mib": 2,
+    "mem_available_gib": 370.83,
+    "anon_hugepages_gib": 0.0,
+    "static_hugepages_total": 0
+  },
+  "log_stats": {
+    "fatal_count": 0,
+    "fatal_samples": [],
+    "xtier_cache_tail": [
+      "[xtier] XTier cache: 500 windows, hit 0.560, 29.8 distinct experts and 531 us CPU per layer call; 30795 swaps in 489 rounds so far, 0 prompts, +23 of +32 slots",
+      "[2026-12-07 21:59:25 PID515928] xtier elastic cache: released 23 extra slots per layer (16.1 GiB) for a forward of 16026 tokens at a 16026-token context, no need seen bounds it in 398 ms; +0 of +32 left (3 releases, 36 growth steps so far)",
+      "[2026-12-07 21:59:59 PID515928] xtier elastic cache: +23 of +32 extra slots per layer usable (16.1 GiB) (3 releases, 48 growth steps so far)",
+      "[xtier] XTier cache: 500 windows, hit 0.539, 32.8 distinct experts and 608 us CPU per layer call; 46780 swaps in 739 rounds so far, 0 prompts, +23 of +32 slots",
+      "[2026-12-07 22:00:11 PID515928] xtier elastic cache: released 14 extra slots per layer (9.8 GiB) for a forward of 154 tokens at a 16026-token context (needs 9.6 GiB) in 258 ms; +9 of +32 left (4 releases, 48 growth steps so far)",
+      "[xtier] XTier cache: 500 windows, hit 0.665, 22.0 distinct experts and 305 us CPU per layer call; 62774 swaps in 989 rounds so far, 0 prompts, +23 of +32 slots",
+      "[xtier] XTier cache: 500 windows, hit 0.659, 22.3 distinct experts and 303 us CPU per layer call; 78766 swaps in 1239 rounds so far, 0 prompts, +23 of +32 slots",
+      "[2026-12-07 22:00:36 PID515928] xtier elastic cache: released 13 extra slots per layer (9.1 GiB) for a forward of 15304 tokens at a 15304-token context (needs 9.4 GiB) in 213 ms; +10 of +32 left (5 releases, 55 growth steps so far)",
+      "[2026-12-07 22:00:41 PID515928] xtier elastic cache: released 18 extra slots per layer (12.6 GiB) for a forward of 17042 tokens at a 17042-token context (needs 13.2 GiB) in 347 ms; +4 of +32 left (6 releases, 61 growth steps so far)",
+      "[xtier] XTier cache: 500 windows, hit 0.594, 29.5 distinct experts and 475 us CPU per layer call; 94724 swaps in 1489 rounds so far, 0 prompts, +23 of +32 slots"
+    ],
+    "decode_batch_tail": [
+      "[2026-12-07 22:01:03 PID515928] Decode batch, #running-req: 2, #full token: 36352, full token usage: 0.03, #window_128 token: 2048, window_128 token usage: 0.02, accept len: 4.11, accept rate: 0.62, cap len: 5.25, cuda graph: True, gen throughput (token/s): 194.24, #queue-req: 0",
+      "[2026-12-07 22:01:05 PID515928] Decode batch, #running-req: 2, #full token: 36352, full token usage: 0.03, #window_128 token: 2048, window_128 token usage: 0.02, accept len: 3.89, accept rate: 0.58, cap len: 5.40, cuda graph: True, gen throughput (token/s): 186.23, #queue-req: 0",
+      "[2026-12-07 22:01:06 PID515928] Decode batch, #running-req: 2, #full token: 36352, full token usage: 0.03, #window_128 token: 1536, window_128 token usage: 0.01, accept len: 3.81, accept rate: 0.56, cap len: 5.25, cuda graph: True, gen throughput (token/s): 191.39, #queue-req: 0",
+      "[2026-12-07 22:01:08 PID515928] Decode batch, #running-req: 2, #full token: 36352, full token usage: 0.03, #window_128 token: 1536, window_128 token usage: 0.01, accept len: 3.64, accept rate: 0.53, cap len: 4.95, cuda graph: True, gen throughput (token/s): 180.90, #queue-req: 0",
+      "[2026-12-07 22:01:10 PID515928] Decode batch, #running-req: 2, #full token: 37632, full token usage: 0.04, #window_128 token: 2304, window_128 token usage: 0.02, accept len: 3.88, accept rate: 0.57, cap len: 5.25, cuda graph: True, gen throughput (token/s): 187.46, #queue-req: 0",
+      "[2026-12-07 22:01:11 PID515928] Decode batch, #running-req: 2, #full token: 37632, full token usage: 0.04, #window_128 token: 1792, window_128 token usage: 0.02, accept len: 4.40, accept rate: 0.68, cap len: 5.70, cuda graph: True, gen throughput (token/s): 202.27, #queue-req: 0",
+      "[2026-12-07 22:01:13 PID515928] Decode batch, #running-req: 2, #full token: 37632, full token usage: 0.04, #window_128 token: 1792, window_128 token usage: 0.02, accept len: 4.36, accept rate: 0.67, cap len: 5.62, cuda graph: True, gen throughput (token/s): 199.71, #queue-req: 0",
+      "[2026-12-07 22:01:15 PID515928] Decode batch, #running-req: 2, #full token: 38912, full token usage: 0.04, #window_128 token: 2560, window_128 token usage: 0.02, accept len: 3.16, accept rate: 0.43, cap len: 4.65, cuda graph: True, gen throughput (token/s): 166.78, #queue-req: 0",
+      "[2026-12-07 22:01:16 PID515928] Decode batch, #running-req: 2, #full token: 38912, full token usage: 0.04, #window_128 token: 2304, window_128 token usage: 0.02, accept len: 4.34, accept rate: 0.67, cap len: 5.70, cuda graph: True, gen throughput (token/s): 190.52, #queue-req: 0",
+      "[2026-12-07 22:01:18 PID515928] Decode batch, #running-req: 2, #full token: 38912, full token usage: 0.04, #window_128 token: 1792, window_128 token usage: 0.02, accept len: 3.77, accept rate: 0.56, cap len: 5.40, cuda graph: True, gen throughput (token/s): 175.34, #queue-req: 0"
+    ]
+  }
+}

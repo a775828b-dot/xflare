@@ -114,3 +114,17 @@ systemctl --user restart qwen-webui.service
 ```
 
 > **运维副作用说明**：`scripts/run-xflare-ds41.sh` 启动前会执行 `sudo -n sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'` 以保障 `268.95 GiB` `XFW1` 100% 命中 2 MiB THP。该操作会清空宿主机 Linux 页缓存，在单机单模型互斥部署下安全可控。
+
+---
+
+## 五、每周上游同步升级标准流程（Weekly Upstream Sync SOP）
+
+参照 XTier 对齐官方 SGLang 的周度升级制度，XFlare 每周同步上游 `NVIDIA/hyperflare-inference`（`ignition` / `heliopause` / `helios`）、`local-inference-lab/hyperflare-recipes` 与 `flashinfer-python[b12x]` 时，固定按以下 **5 步闭环流程**执行（零上游源码补丁）：
+
+| 步骤 | 执行动作与命令要点 | 硬性门禁 / 回滚动作 |
+|---|---|---|
+| **1. 冻结基线与打回滚锚点** | 停服确认 `GPU <= 10 MiB`、`HugePages_Total == 0`；在 `src/hyperflare-inference` 与 `src/hyperflare-recipes` 打 `xflare-tested-<short_sha>` 分支；备份 `env.sh`、`target/release/xflare-serve`、`pip-freeze.before.txt` 与 `flashinfer` site-packages 到 `rollback/<YYYYMMDD>-pre-upgrade/`，运行 `scripts/upstream-rollback.sh --dry-run`。 | `--dry-run` 必须输出 `DRY-RUN VERIFIED`；现役旧 Core 目录保留不动作为即时回滚备份。 |
+| **2. 锁定配套 SHA 与契约扫描** | 先读取 `hyperflare-recipes` 目标提交 `uv.lock` 中锁定的 `hyperflare-inference` 与 `flashinfer-python` 精确 SHA（严禁跨 `uv.lock` 混升未配对的新提交）；`git checkout` 对应 SHA，用 `uv pip install --no-deps --reinstall` 更新 `flashinfer-python` 与 `src/hyperflare-inference/heliopause`；`diff pip-freeze.{before,after}.txt` 确认 `torch` 与 `nvidia-cu13` 零变动；运行 `python tools/check_upstream.py --allow-ast-drift --cargo-check` 逐条审阅 `[AST DRIFT]`，适配或确认兼容后执行 `--freeze` 与 `--strict --cargo-check`。 | `check_upstream.py --strict --cargo-check` 必须 `status=PASS breaking=0 ast_drifts=0`。 |
+| **3. 纯 Rust 运行时重编与旧 Core 校验** | 执行 `cargo test --release -p xflare-cpu` 与 `cargo build --release --manifest-path crates/xflare-runtime/Cargo.toml`；用新编出的 `xflare-serve --core <OLD_CORE> --inspect-only` 校验旧 Core 图表与信箱契约向后兼容。 | 单测全绿，旧 Core 输出 `INSPECT_OK`。 |
+| **4. 重导主力 Core（严守傲腾与调优红线）** | 若 `csrc/` 自定义 CUDA 算子有改动则先清空 `kernel-cache/forwards`（保留 `~/.cache/b12x`）；`unset PYTORCH_CUDA_ALLOC_CONF`，对含傲腾 Engram 表的模型先跑 `scripts/bind-engram-optane.sh --preseed-cache`，带 `--autotune-effort default`（DS4.1 加 `--mla-compute-mode bf16`）导出至新目录 `<CORE>-up<short_sha>`，导出后立即 `--bind <NEW_CORE> && --gc-cache`。 | `PREPARE_OK` & `EXPORT_OK`，静态图数量与显存 KV 页数不退化。 |
+| **5. 同口径回归门禁、切换与旧 Core 退役** | 全程经 `low_cpu.sh` 跑同口径回归（53K NLL `ΔNLL ≤ +0.001`、贪婪/Vision 100% PASS、预填与解码均 `≥ 98%` 升级前基线、`timeouts == 0`）；达标后更新 `deploy/xflare_console_models.py` 与交接记录；退役旧 Core 前**必须先 `sudo -n umount` 卸载 `weights/engram-{0,1}-weights.safetensors` 并用 `findmnt` 确认**，再删除目录并 `--gc-cache`。 | 任一门禁未达标则立即执行 `scripts/upstream-rollback.sh --apply`（10 秒离线回滚至升级前状态）。 |
