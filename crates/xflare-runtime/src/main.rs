@@ -137,6 +137,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut scheduler_policy: Option<String> = None;
     let mut spec_fixed_width: Option<usize> = None;
     let mut adaptive_alpha: Option<f64> = None;
+    let mut vram_exclusive = false;
+    let mut cold_tail_pct: f64 = 0.0;
     let mut publisher_keys: Vec<PathBuf> = Vec::new();
 
     let mut i = 1;
@@ -160,6 +162,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--scheduler-policy" => { i += 1; scheduler_policy = Some(args[i].clone()); }
             "--spec-fixed-width" => { i += 1; spec_fixed_width = Some(args[i].parse()?); }
             "--adaptive-alpha" => { i += 1; adaptive_alpha = Some(args[i].parse()?); }
+            "--vram-exclusive" => { vram_exclusive = true; }
+            "--cold-tail-pct" => { i += 1; cold_tail_pct = args[i].parse()?; }
             "--publisher-keys" => { i += 1; publisher_keys.push(PathBuf::from(&args[i])); }
             "--no-nta" => { use_nta = false; }
             "--verify-weights" => { verify_weights = true; }
@@ -216,15 +220,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let fail_flag = Arc::clone(&pool_failed);
             let dump_p = dump_profile.clone();
             let seed_p = seed_profile.clone();
+            let core_for_tier = core_path.clone();
             cpu_thread = Some(thread::spawn(move || {
                 let t_pool = Instant::now();
-                match HostExpertEngine::from_xfw_pool(&pool_path, lanes_per_node, use_nta) {
+                let mut explicit_hot: Option<Vec<Vec<u16>>> = None;
+                let hot_init_path = core_for_tier.join("xflare_hot_init.json");
+                if vram_exclusive && hot_init_path.is_file() {
+                    if let Ok(txt) = std::fs::read_to_string(&hot_init_path) {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if let Some(rows) = val.get("hot_eids").and_then(|v| v.as_array()) {
+                                let parsed: Vec<Vec<u16>> = rows
+                                    .iter()
+                                    .map(|r| {
+                                        r.as_array()
+                                            .map(|a| {
+                                                a.iter()
+                                                    .filter_map(|x| x.as_u64().map(|u| u as u16))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default()
+                                    })
+                                    .collect();
+                                if !parsed.is_empty() {
+                                    explicit_hot = Some(parsed);
+                                }
+                            }
+                        }
+                    }
+                }
+                let cold_k = if cold_tail_pct > 0.0 {
+                    // Read num_experts from manifest JSON to convert pct -> count
+                    std::fs::read_to_string(&pool_path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .and_then(|v| v.get("num_experts").and_then(|e| e.as_u64()))
+                        .map(|ne| ((ne as f64) * (cold_tail_pct / 100.0)).round() as usize)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let tier_cfg = xflare_cpu::xfw::PoolTierConfig {
+                    vram_exclusive,
+                    hot_slots,
+                    seed_profile_path: seed_p.clone(),
+                    explicit_hot_eids: explicit_hot,
+                    cold_tail_experts: cold_k,
+                    spare_swap_slots_per_layer: if vram_exclusive { 2 } else { 0 },
+                    spare_cold_slots_per_layer: if cold_k > 0 { 4 } else { 0 },
+                };
+                match HostExpertEngine::from_xfw_pool_tiered(&pool_path, lanes_per_node, use_nta, &tier_cfg) {
                     Ok((xfw_manifest, mut engine)) => {
+                        let ram_slots_l0 = engine
+                            .tier_plan
+                            .as_ref()
+                            .and_then(|p| p.layer_ram_slots.first().copied())
+                            .unwrap_or(xfw_manifest.num_experts as u16);
                         eprintln!(
-                            "[xflare-serve] Loaded 8-NUMA XFW1 pool '{}' ({}L x {}E, lanes={}/node, nta={}, prestash_k={}) in {:.2}s",
+                            "[xflare-serve] Loaded 8-NUMA {} pool '{}' ({}L x {}E, ram_slots/L={}, vram_excl={}, cold_tail={}E, lanes={}/node, nta={}, prestash_k={}) in {:.2}s",
+                            xfw_manifest.format,
                             xfw_manifest.model_name,
                             xfw_manifest.num_layers,
                             xfw_manifest.num_experts,
+                            ram_slots_l0,
+                            vram_exclusive,
+                            cold_k,
                             lanes_per_node,
                             use_nta,
                             prestash_k,
