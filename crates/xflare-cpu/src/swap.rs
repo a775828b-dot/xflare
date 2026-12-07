@@ -635,6 +635,34 @@ impl DynamicHotSwapper {
         self.max_swaps_per_step > 0 && !self.driver_failed
     }
 
+    /// Populate bitset of local expert IDs in `layer_id` currently in-flight across the 4-stage
+    /// GPU<->RAM swap pipeline so `ColdTierEngine` never evicts them before promotion/reclaim completes.
+    pub fn fill_inflight_eid_mask(&self, layer_id: usize, mask: &mut [u64; 8]) {
+        if let Some(ls) = self.layers.get(layer_id) {
+            for (e, &in_fl) in ls.cand_in_flight.iter().enumerate() {
+                if in_fl && (e >> 6) < 8 {
+                    mask[e >> 6] |= 1u64 << (e & 63);
+                }
+            }
+        }
+        for it in self
+            .d2h_queue
+            .iter()
+            .chain(self.evicted_queue.iter())
+            .chain(self.dma_queue.iter())
+            .chain(self.reclaim_queue.iter())
+        {
+            if it.layer == layer_id {
+                if (it.old_eid >> 6) < 8 {
+                    mask[it.old_eid >> 6] |= 1u64 << (it.old_eid & 63);
+                }
+                if (it.new_eid >> 6) < 8 {
+                    mask[it.new_eid >> 6] |= 1u64 << (it.new_eid & 63);
+                }
+            }
+        }
+    }
+
     /// Eagerly initialize CUDA stream & pinned staging slab on Helios's native `CUcontext`
     /// while the GPU is 100% idle (before serving any requests -> zero CUPTI / context-lock deadlock!).
     pub fn eager_init(&mut self) {

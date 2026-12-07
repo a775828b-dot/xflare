@@ -14,6 +14,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
+pub mod cold_tier;
 pub mod mailbox;
 pub mod stage;
 pub mod swap;
@@ -2449,6 +2450,7 @@ pub struct HostExpertEngine {
     blackhole: u64,
     slot_lut: [u16; 512],
     pub tier_plan: Option<xfw::TieredPoolPlan>,
+    pub cold_tier: Option<cold_tier::ColdTierEngine>,
 }
 
 impl HostExpertEngine {
@@ -2580,8 +2582,14 @@ impl HostExpertEngine {
         tier_cfg: &xfw::PoolTierConfig,
     ) -> std::io::Result<(xfw::XfwPoolManifest, Self)> {
         let (manifest, geom, plan, shards) = xfw::load_pool_tiered(manifest_path, tier_cfg)?;
+        let cold_eng = if tier_cfg.cold_tail_experts > 0 {
+            Some(cold_tier::ColdTierEngine::open(&manifest, &plan)?)
+        } else {
+            None
+        };
         let mut engine = Self::from_shards(geom, shards, lanes_per_node, use_nta_for_cold)?;
         engine.tier_plan = Some(plan);
+        engine.cold_tier = cold_eng;
         Ok((manifest, engine))
     }
 
@@ -2686,7 +2694,15 @@ impl HostExpertEngine {
         let disp_cpu = pick_cpu(&topo.node_cpus[0], lanes_per_node - 1);
         pin_current_thread(disp_cpu);
 
-        Ok(Self { exec, handles, seq: 0, blackhole: 0, slot_lut: [u16::MAX; 512], tier_plan: None })
+        Ok(Self {
+            exec,
+            handles,
+            seq: 0,
+            blackhole: 0,
+            slot_lut: [u16::MAX; 512],
+            tier_plan: None,
+            cold_tier: None,
+        })
     }
 
     #[inline]
@@ -2772,9 +2788,84 @@ impl HostExpertEngine {
         self.exec.use_nta_for_cold.store(enabled, Ordering::Relaxed);
     }
 
+    /// Complete any pending L+1 async `io_uring` cold-expert lookahead prefetch and bind its RAM slot.
+    #[inline]
+    pub fn complete_cold_lookahead_if_any(&mut self) {
+        if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+            if ct.has_inflight() {
+                if let Err(e) = ct.complete_inflight(&self.exec.shards, plan) {
+                    eprintln!("[xflare-cold-tier] ERROR completing lookahead io_uring fetch: {e}");
+                }
+            }
+        }
+    }
+
+    /// Submit an async L+1 cold-expert lookahead prefetch via `io_uring` during GPU Attention.
+    pub fn submit_cold_lookahead(&mut self, layer_id: usize, local_eids: &[u16], swap_pin_mask: &[u64; 8]) {
+        if local_eids.is_empty() {
+            return;
+        }
+        if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+            let avail = ct.count_available_ram_slots(layer_id, swap_pin_mask, plan);
+            if avail == 0 {
+                return;
+            }
+            let n = local_eids.len().min(avail).min(2);
+            if let Ok(submitted) =
+                ct.submit_missing_experts(layer_id, &local_eids[..n], swap_pin_mask, &self.exec.shards, plan)
+            {
+                ct.lookahead_prefetches += submitted as u64;
+            }
+        }
+    }
+
+    /// Ensure a slice of global expert IDs are RAM-resident (fetching any NVMe cold-tail misses via `io_uring`).
+    fn ensure_global_experts_resident(&mut self, global_experts: &[u16]) {
+        if self.cold_tier.is_none() {
+            return;
+        }
+        self.complete_cold_lookahead_if_any();
+        let num_e = self.exec.geom.num_experts;
+        let mut by_layer: Vec<(usize, [u64; 8], Vec<u16>)> = Vec::new();
+        for &gid_u16 in global_experts {
+            if gid_u16 == u16::MAX {
+                continue;
+            }
+            let gid = gid_u16 as usize;
+            let lid = gid / num_e;
+            let eid = gid % num_e;
+            let idx = if let Some(pos) = by_layer.iter().position(|x| x.0 == lid) {
+                pos
+            } else {
+                by_layer.push((lid, [0u64; 8], Vec::new()));
+                by_layer.len() - 1
+            };
+            if (eid >> 6) < 8 {
+                by_layer[idx].1[eid >> 6] |= 1u64 << (eid & 63);
+            }
+            if !self.exec.shards[0].is_ram_resident(gid) && !by_layer[idx].2.contains(&(eid as u16)) {
+                by_layer[idx].2.push(eid as u16);
+            }
+        }
+        if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+            for (lid, pin_mask, missing) in by_layer {
+                if !missing.is_empty() {
+                    if let Err(e) =
+                        ct.ensure_experts_resident_sync(lid, &missing, &pin_mask, &self.exec.shards, plan)
+                    {
+                        panic!("[xflare-cold-tier] FATAL cold fetch failed for layer {lid}: {e}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Repack 1 single expert across ALL 64 physical cores (8 NUMA nodes x 8 lanes) into a
     /// `StageSlabLayout::for_geometry(geom, 1)` pinned buffer in ~0.36 ms (zero cache-line sharing).
     pub fn repack_single_expert_b12x(&mut self, global_eid: usize, slab_base: *mut u8) {
+        if self.cold_tier.is_some() && !self.exec.shards[0].is_ram_resident(global_eid) {
+            self.ensure_global_experts_resident(&[global_eid as u16]);
+        }
         self.seq += 1;
         let seq = self.seq;
         unsafe {
@@ -2821,6 +2912,9 @@ impl HostExpertEngine {
         let end = end_slot.min(global_experts.len()).min(stage::STAGE_TILE_EXPERTS);
         if start_slot >= end || slab_ptr.is_null() {
             return;
+        }
+        if self.cold_tier.is_some() {
+            self.ensure_global_experts_resident(&global_experts[start_slot..end]);
         }
         self.seq += 1;
         let seq = self.seq;
@@ -2972,7 +3066,7 @@ impl HostExpertEngine {
             }
         }
         self.exec.x_bf16_ext.store(0, Ordering::Relaxed);
-        self.execute_grouped_routes(num_tokens, [u64::MAX; 4], routes, out_f32, ptr::null_mut());
+        self.dispatch_routes_tiered(num_tokens, [u64::MAX; 4], routes, &[0u64; 8], out_f32, ptr::null_mut());
     }
 
     /// Execute full two-phase hybrid CPU MoE forward directly from raw contiguous BF16 activations.
@@ -2987,8 +3081,42 @@ impl HostExpertEngine {
         out_f32: &mut [f32],
         out_bf16_opt: *mut u16,
     ) {
+        self.forward_bf16_tiered_direct(
+            num_tokens,
+            active_tok_mask,
+            x_bf16,
+            routes,
+            &[0u64; 8],
+            out_f32,
+            out_bf16_opt,
+        );
+    }
+
+    /// Tiered 2-pass NVMe/CPU overlapped BF16 MoE forward (`Stage 1.5`).
+    /// - Fast path (all `routes` RAM-resident): 0 extra copies, 1-pass L1D stack accumulator -> `out_bf16_opt`.
+    /// - Cold-miss path (`>0` non-resident experts): submits async 4x9100 PRO `O_DIRECT + io_uring` reads
+    ///   BEFORE Pass 1 CPU compute, runs Pass 1 across all 64 cores overlapped with NVMe DMA, reaps CQEs,
+    ///   accumulates Pass 2 cold experts in exact FP32 (sub-batching if `missing > available_ram_slots`),
+    ///   and packs active token rows to BF16 once.
+    pub fn forward_bf16_tiered_direct(
+        &mut self,
+        num_tokens: usize,
+        active_tok_mask: [u64; 4],
+        x_bf16: &[u16],
+        routes: &[CpuRoute],
+        swap_pin_mask: &[u64; 8],
+        out_f32: &mut [f32],
+        out_bf16_opt: *mut u16,
+    ) {
         self.exec.x_bf16_ext.store(x_bf16.as_ptr() as u64, Ordering::Relaxed);
-        self.execute_grouped_routes(num_tokens, active_tok_mask, routes, out_f32, out_bf16_opt);
+        self.dispatch_routes_tiered(
+            num_tokens,
+            active_tok_mask,
+            routes,
+            swap_pin_mask,
+            out_f32,
+            out_bf16_opt,
+        );
     }
 
     /// Execute full two-phase hybrid CPU MoE forward directly from raw contiguous BF16 activations.
@@ -3000,6 +3128,233 @@ impl HostExpertEngine {
         out_f32: &mut [f32],
     ) {
         self.forward_bf16_direct(num_tokens, [u64::MAX; 4], x_bf16, routes, out_f32, ptr::null_mut());
+    }
+
+    fn dispatch_routes_tiered(
+        &mut self,
+        num_tokens: usize,
+        active_tok_mask: [u64; 4],
+        routes: &[CpuRoute],
+        swap_pin_mask: &[u64; 8],
+        out_f32: &mut [f32],
+        out_bf16_opt: *mut u16,
+    ) {
+        let max_r = routes.len().min(MAX_ROUTES);
+        if max_r == 0 || num_tokens == 0 {
+            return;
+        }
+        if self.cold_tier.is_none() {
+            self.execute_grouped_routes(num_tokens, active_tok_mask, &routes[..max_r], out_f32, out_bf16_opt);
+            return;
+        }
+
+        // Complete any completed L+1 lookahead fetch before checking RAM residency!
+        self.complete_cold_lookahead_if_any();
+
+        let num_e = self.exec.geom.num_experts;
+        let mut any_missing = false;
+        let mut first_missing_layer = usize::MAX;
+        let mut multi_layer_missing = false;
+        let mut seen_access = [0u64; 8];
+        let base_layer = (routes[0].expert_id as usize) / num_e;
+
+        for r in &routes[..max_r] {
+            let gid = r.expert_id as usize;
+            let lid = gid / num_e;
+            let eid = gid % num_e;
+            if lid == base_layer && (eid >> 6) < 8 {
+                let bit = 1u64 << (eid & 63);
+                if (seen_access[eid >> 6] & bit) == 0 {
+                    seen_access[eid >> 6] |= bit;
+                    if let Some(ref mut ct) = self.cold_tier {
+                        ct.record_access(lid, eid);
+                    }
+                }
+            }
+            if !self.exec.shards[0].is_ram_resident(gid) {
+                any_missing = true;
+                if first_missing_layer == usize::MAX {
+                    first_missing_layer = lid;
+                } else if first_missing_layer != lid {
+                    multi_layer_missing = true;
+                }
+            }
+        }
+
+        // Zero-overhead fast path when 100% of routed experts are RAM-resident!
+        if !any_missing {
+            self.execute_grouped_routes(num_tokens, active_tok_mask, &routes[..max_r], out_f32, out_bf16_opt);
+            return;
+        }
+
+        // Fallback if a synthetic multi-layer batch mixes missing experts across >1 layer in one call
+        if multi_layer_missing {
+            let gids: Vec<u16> = routes[..max_r].iter().map(|r| r.expert_id).collect();
+            self.ensure_global_experts_resident(&gids);
+            self.execute_grouped_routes(num_tokens, active_tok_mask, &routes[..max_r], out_f32, out_bf16_opt);
+            return;
+        }
+
+        let layer_id = first_missing_layer;
+        let mut ram_routes: Vec<CpuRoute> = Vec::with_capacity(max_r);
+        let mut cold_routes: Vec<CpuRoute> = Vec::with_capacity(32);
+        let mut missing_unique: Vec<u16> = Vec::with_capacity(16);
+        let mut missing_mask = [0u64; 8];
+        let mut pass1_pin_mask = *swap_pin_mask;
+
+        for &r in &routes[..max_r] {
+            let gid = r.expert_id as usize;
+            let lid = gid / num_e;
+            let eid = gid % num_e;
+            if self.exec.shards[0].is_ram_resident(gid) {
+                ram_routes.push(r);
+                if lid == layer_id && (eid >> 6) < 8 {
+                    pass1_pin_mask[eid >> 6] |= 1u64 << (eid & 63);
+                }
+            } else {
+                cold_routes.push(r);
+                if (eid >> 6) < 8 {
+                    let bit = 1u64 << (eid & 63);
+                    if (missing_mask[eid >> 6] & bit) == 0 {
+                        missing_mask[eid >> 6] |= bit;
+                        missing_unique.push(eid as u16);
+                    }
+                }
+            }
+        }
+
+        let max_io_batch = (256usize / self.exec.num_nodes.max(1)).min(16).max(1);
+        let avail_before = match (self.cold_tier.as_ref(), self.tier_plan.as_ref()) {
+            (Some(ct), Some(plan)) => ct.count_available_ram_slots(layer_id, &pass1_pin_mask, plan),
+            _ => 0,
+        };
+        let overlap_cnt = missing_unique.len().min(avail_before).min(max_io_batch);
+
+        // If 0 RAM hits and all cold misses fit in 1 batch, fetch and run 1-pass L1D direct pack!
+        if ram_routes.is_empty() && overlap_cnt == missing_unique.len() {
+            if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+                ct.submit_missing_experts(layer_id, &missing_unique, &pass1_pin_mask, &self.exec.shards, plan)
+                    .expect("[xflare-cold-tier] submit_missing_experts failed");
+                ct.complete_inflight(&self.exec.shards, plan)
+                    .expect("[xflare-cold-tier] complete_inflight failed");
+            }
+            self.execute_grouped_routes(num_tokens, active_tok_mask, &cold_routes, out_f32, out_bf16_opt);
+            return;
+        }
+
+        // Kick off async 4x9100 PRO `O_DIRECT + io_uring` reads BEFORE Pass 1 CPU compute!
+        if overlap_cnt > 0 {
+            if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+                let submitted = ct
+                    .submit_missing_experts(
+                        layer_id,
+                        &missing_unique[..overlap_cnt],
+                        &pass1_pin_mask,
+                        &self.exec.shards,
+                        plan,
+                    )
+                    .expect("[xflare-cold-tier] overlapped submit_missing_experts failed");
+                if submitted > 0 && !ram_routes.is_empty() {
+                    ct.decode_overlap_calls += 1;
+                }
+            }
+        }
+
+        let h = self.exec.geom.hidden;
+        let skip_inactive_zero = self.exec.skip_inactive_zero.load(Ordering::Relaxed);
+        let tok_active = |t: usize| -> bool {
+            let w = t >> 6;
+            w < 4 && (active_tok_mask[w] & (1u64 << (t & 63))) != 0
+        };
+
+        // Initialize FP32 accumulator for active rows (overlapped with in-flight NVMe DMA!)
+        if !out_bf16_opt.is_null() {
+            unsafe {
+                for t in 0..num_tokens {
+                    if tok_active(t) {
+                        ptr::write_bytes(out_f32.as_mut_ptr().add(t * h), 0, h);
+                    } else if !skip_inactive_zero {
+                        ptr::write_bytes(out_bf16_opt.add(t * h), 0, h);
+                    }
+                }
+            }
+        }
+
+        // Pass 1: 64-core CPU compute on RAM-resident experts (overlapped with 4x9100 PRO NVMe DMA!)
+        if !ram_routes.is_empty() {
+            self.execute_grouped_routes(num_tokens, active_tok_mask, &ram_routes, out_f32, ptr::null_mut());
+        }
+
+        let mut batch_routes: Vec<CpuRoute> = Vec::with_capacity(cold_routes.len());
+
+        // Reap overlapped `io_uring` CQEs and run Pass 2 on first cold batch
+        if overlap_cnt > 0 {
+            if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+                ct.complete_inflight(&self.exec.shards, plan)
+                    .expect("[xflare-cold-tier] overlapped complete_inflight failed");
+            }
+            let mut batch_mask = [0u64; 8];
+            for &e in &missing_unique[..overlap_cnt] {
+                let ei = e as usize;
+                batch_mask[ei >> 6] |= 1u64 << (ei & 63);
+            }
+            batch_routes.clear();
+            for &r in &cold_routes {
+                let ei = (r.expert_id as usize) % num_e;
+                if (batch_mask[ei >> 6] & (1u64 << (ei & 63))) != 0 {
+                    batch_routes.push(r);
+                }
+            }
+            if !batch_routes.is_empty() {
+                self.execute_grouped_routes(num_tokens, active_tok_mask, &batch_routes, out_f32, ptr::null_mut());
+            }
+        }
+
+        // Any overflow cold experts (`missing_unique[overlap_cnt..]`, e.g. S=0 full-layer prefill chunk):
+        // Pass 1 is finished, so `ram_routes` are now unpinned and evictable!
+        if overlap_cnt < missing_unique.len() {
+            let sub_cap = match (self.cold_tier.as_ref(), self.tier_plan.as_ref()) {
+                (Some(ct), Some(plan)) => ct
+                    .count_available_ram_slots(layer_id, swap_pin_mask, plan)
+                    .min(max_io_batch)
+                    .max(1),
+                _ => 1,
+            };
+            for chunk in missing_unique[overlap_cnt..].chunks(sub_cap) {
+                if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+                    ct.submit_missing_experts(layer_id, chunk, swap_pin_mask, &self.exec.shards, plan)
+                        .expect("[xflare-cold-tier] overflow submit_missing_experts failed");
+                    ct.complete_inflight(&self.exec.shards, plan)
+                        .expect("[xflare-cold-tier] overflow complete_inflight failed");
+                }
+                let mut batch_mask = [0u64; 8];
+                for &e in chunk {
+                    let ei = e as usize;
+                    batch_mask[ei >> 6] |= 1u64 << (ei & 63);
+                }
+                batch_routes.clear();
+                for &r in &cold_routes {
+                    let ei = (r.expert_id as usize) % num_e;
+                    if (batch_mask[ei >> 6] & (1u64 << (ei & 63))) != 0 {
+                        batch_routes.push(r);
+                    }
+                }
+                if !batch_routes.is_empty() {
+                    self.execute_grouped_routes(num_tokens, active_tok_mask, &batch_routes, out_f32, ptr::null_mut());
+                }
+            }
+        }
+
+        // Final single BF16 rounding pass from FP32 accumulator -> `out_bf16_opt`
+        if !out_bf16_opt.is_null() {
+            unsafe {
+                for t in 0..num_tokens {
+                    if tok_active(t) {
+                        pack_f32_to_bf16_avx512(out_f32.as_ptr().add(t * h), out_bf16_opt.add(t * h), h);
+                    }
+                }
+            }
+        }
     }
 
     fn execute_grouped_routes(
@@ -3363,6 +3718,25 @@ impl HostExpertEngine {
                     if layer_id == 0 && slab_id == 0 {
                         // Ensure any in-flight inter-step tile-map DMA has 100% landed before 16K prefill reads tiles
                         swapper.try_flush_pending(true, None);
+            self.complete_cold_lookahead_if_any();
+            if let Some(ref ct) = self.cold_tier {
+                let mb_read = ct.total_bytes_read as f64 / (1024.0 * 1024.0);
+                let avg_wait_us = if ct.total_fetches > 0 {
+                    (ct.total_io_wait_ns as f64) / (ct.total_fetches as f64 * 1000.0)
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_wait={:.1}us overlap_calls={} lookahead={}",
+                    ct.direct_io_enabled,
+                    ct.total_fetches,
+                    ct.total_evictions,
+                    mb_read,
+                    avg_wait_us,
+                    ct.decode_overlap_calls,
+                    ct.lookahead_prefetches,
+                );
+            }
                     }
                     let layout = self.exec.stage_layout;
                     if cfg.stage_slab_addr != 0 && cfg.stage_slab_nbytes >= layout.total_bytes {
@@ -3391,6 +3765,25 @@ impl HostExpertEngine {
                     let use_stage_v9 = (door_flags & mailbox::MAILBOX_FLAG_STAGE_V9) != 0;
                     if layer_id == 0 && buf_id == 0 {
                         swapper.try_flush_pending(true, None);
+            self.complete_cold_lookahead_if_any();
+            if let Some(ref ct) = self.cold_tier {
+                let mb_read = ct.total_bytes_read as f64 / (1024.0 * 1024.0);
+                let avg_wait_us = if ct.total_fetches > 0 {
+                    (ct.total_io_wait_ns as f64) / (ct.total_fetches as f64 * 1000.0)
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_wait={:.1}us overlap_calls={} lookahead={}",
+                    ct.direct_io_enabled,
+                    ct.total_fetches,
+                    ct.total_evictions,
+                    mb_read,
+                    avg_wait_us,
+                    ct.decode_overlap_calls,
+                    ct.lookahead_prefetches,
+                );
+            }
                     }
                     if stage_dma.is_none() && !stage_dma_failed {
                         let hint_ptr = if use_stage_v9 {
@@ -3481,6 +3874,25 @@ impl HostExpertEngine {
                 mailbox::MAILBOX_CMD_CPUSHARE_START => {
                     if layer_id == 0 {
                         swapper.try_flush_pending(true, None);
+            self.complete_cold_lookahead_if_any();
+            if let Some(ref ct) = self.cold_tier {
+                let mb_read = ct.total_bytes_read as f64 / (1024.0 * 1024.0);
+                let avg_wait_us = if ct.total_fetches > 0 {
+                    (ct.total_io_wait_ns as f64) / (ct.total_fetches as f64 * 1000.0)
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_wait={:.1}us overlap_calls={} lookahead={}",
+                    ct.direct_io_enabled,
+                    ct.total_fetches,
+                    ct.total_evictions,
+                    mb_read,
+                    avg_wait_us,
+                    ct.decode_overlap_calls,
+                    ct.lookahead_prefetches,
+                );
+            }
                     }
                     if cpushare.is_none() && !cpushare_failed {
                         match swap::CpuShareEngine::init(self.exec.geom, cfg.cuda_context, mb.cpushare.x_gpu_ptr) {
@@ -3561,14 +3973,19 @@ impl HostExpertEngine {
                         active_routes = num_routes;
                         t_after_zero_ns = t0.elapsed().as_nanos() as u64;
 
+                        let mut swap_pin_mask = [0u64; 8];
+                        if self.cold_tier.is_some() && swapper.is_enabled() {
+                            swapper.fill_inflight_eid_mask(layer_id, &mut swap_pin_mask);
+                        }
                         // Direct-pack Phase B: each NUMA lane zeroes its own L1 tile & packs directly -> mb.out_bf16!
                         // When GPU `combine` skips inactive rows (`flags & 2 != 0`), CPU skips zeroing inactive rows too!
                         self.exec.skip_inactive_zero.store((door_flags & 2) != 0, Ordering::Relaxed);
-                        self.forward_bf16_direct(
+                        self.forward_bf16_tiered_direct(
                             num_tokens,
                             active_tok_mask,
                             &mb.x_bf16[..num_tokens * h],
                             &routes_local[..num_routes],
+                            &swap_pin_mask,
                             &mut out_f32[..out_len],
                             mb.out_bf16.as_ptr() as *mut u16,
                         );
@@ -3645,6 +4062,7 @@ impl HostExpertEngine {
                                 &miss_local_eids[..miss_local_cnt],
                             );
                             if layer_id == num_layers - 1 {
+                                self.complete_cold_lookahead_if_any();
                                 // Run pipelined async DMA swaps strictly inside the ~3.4-3.9 ms DSpark draft window!
                                 // Split borrow via raw pointer (only one closure runs at any instant on this single thread!).
                                 let eng_ptr: *mut HostExpertEngine = self;
@@ -3712,6 +4130,16 @@ impl HostExpertEngine {
                                 top_idx[b] = idx;
                             }
                             if found > 0 {
+                                if self.cold_tier.is_some() && top_val[0] >= 1.5 {
+                                    let cand_e = top_idx[0] as usize;
+                                    if !self.is_expert_ram_resident(next_l, cand_e) {
+                                        let mut swap_pin_next = [0u64; 8];
+                                        if swapper.is_enabled() {
+                                            swapper.fill_inflight_eid_mask(next_l, &mut swap_pin_next);
+                                        }
+                                        self.submit_cold_lookahead(next_l, &[top_idx[0]], &swap_pin_next);
+                                    }
+                                }
                                 let next_off = (next_l * num_experts) as u16;
                                 let mut global_ids = [0u16; 16];
                                 for j in 0..found {
@@ -3777,6 +4205,25 @@ impl HostExpertEngine {
                 (0.0, 0.0, 0.0)
             };
             swapper.try_flush_pending(true, None);
+            self.complete_cold_lookahead_if_any();
+            if let Some(ref ct) = self.cold_tier {
+                let mb_read = ct.total_bytes_read as f64 / (1024.0 * 1024.0);
+                let avg_wait_us = if ct.total_fetches > 0 {
+                    (ct.total_io_wait_ns as f64) / (ct.total_fetches as f64 * 1000.0)
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_wait={:.1}us overlap_calls={} lookahead={}",
+                    ct.direct_io_enabled,
+                    ct.total_fetches,
+                    ct.total_evictions,
+                    mb_read,
+                    avg_wait_us,
+                    ct.decode_overlap_calls,
+                    ct.lookahead_prefetches,
+                );
+            }
             if let Some(ref eng) = stage_dma {
                 eprintln!(
                     "[xflare-stage-dma SUMMARY] total_tiles={} lookahead_hits={} ({:.1}%) early_signals={} trimmed_slots={}",
@@ -4589,6 +5036,234 @@ mod p64_tests {
             assert_eq!(a.to_bits(), b.to_bits(), "Scheme A bidirectional swap output mismatch!");
         }
         println!("Stage 1.4 Scheme A VRAM-exclusive load + bidirectional swap parity: 0/{} bit diffs!", out_full.len());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_stage15_cold_tier_io_uring_two_pass_overlap_and_s0_overflow_parity() {
+        use std::io::Write;
+        let geom = MoeGeometry {
+            hidden: 256,
+            inter: 256,
+            num_experts: 16,
+            act: GatedAct::SiTU { gate_cap: 4.0, up_cap: 25.0 },
+        };
+        let layer_fmts = [ExpertFormat::Nvfp4Block16, ExpertFormat::Mxfp8Block32];
+        let mut full_eng =
+            HostExpertEngine::new_synthetic_with_formats(geom, &layer_fmts, 16, 2, false, false).unwrap();
+        let num_nodes = full_eng.num_nodes();
+
+        let tmp_dir = std::env::temp_dir().join(format!("xflare_test_stage15_cold_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut shard_files = Vec::new();
+        for n in 0..num_nodes {
+            let sh = &full_eng.exec.shards[n];
+            let p = tmp_dir.join(format!("node{n}.xfw"));
+            let mut f = std::fs::File::create(&p).unwrap();
+            let mut ext = xfw::XfwHeaderV2Ext {
+                act_up_cap: 25.0,
+                inter_col_offset: sh.inter_col_offset as u32,
+                inter_per_node: sh.inter_per_node as u32,
+                hidden_col_offset: sh.hidden_col_offset as u32,
+                hidden_per_node: sh.hidden_per_node as u32,
+                ..Default::default()
+            };
+            let mut cur_file_off = xfw::XFW_HEADER_BYTES as u64;
+            for (l, &fmt) in layer_fmts.iter().enumerate() {
+                let eid0 = l * 16;
+                ext.layer_formats[l] = fmt.code();
+                ext.layer_expert_stride[l] = sh.stride_lut[eid0];
+                ext.layer_gu_bytes[l] = sh.gu_bytes_lut[eid0];
+                ext.layer_dn_bytes[l] = sh.dn_bytes_lut[eid0];
+                ext.layer_file_offset[l] = cur_file_off;
+                cur_file_off += (sh.stride_lut[eid0] as u64) * 16;
+            }
+            let total_payload = cur_file_off - (xfw::XFW_HEADER_BYTES as u64);
+            let hdr = xfw::XfwHeader {
+                magic: xfw::XFW_MAGIC,
+                version: xfw::XFW_VERSION_V2,
+                num_layers: 2,
+                num_experts: 16,
+                hidden: geom.hidden as u32,
+                inter: geom.inter as u32,
+                num_nodes: num_nodes as u32,
+                node_id: n as u32,
+                act_kind: 2,
+                act_limit: 4.0,
+                expert_stride: sh.expert_stride as u64,
+                gu_bytes: sh.gate_up_bytes_per_expert as u64,
+                dn_bytes: sh.down_bytes_per_expert as u64,
+                payload_offset: xfw::XFW_HEADER_BYTES as u64,
+                total_payload_bytes: total_payload,
+            };
+            xfw::write_xfw_header_v2(&mut f, &hdr, &ext).unwrap();
+            let payload_slice = unsafe { std::slice::from_raw_parts(sh.buf.ptr, total_payload as usize) };
+            f.write_all(payload_slice).unwrap();
+            f.sync_all().unwrap();
+            shard_files.push(p.to_string_lossy().to_string());
+        }
+
+        let manifest_path = tmp_dir.join("manifest.json");
+        let manifest = xfw::XfwPoolManifest {
+            format: "XFW2".to_string(),
+            model_name: "unit-test-stage15-cold".to_string(),
+            source_checkpoint: "synthetic".to_string(),
+            num_layers: 2,
+            num_experts: 16,
+            hidden: geom.hidden,
+            inter: geom.inter,
+            num_nodes,
+            act_kind: "situ".to_string(),
+            act_limit: 4.0,
+            act_up_cap: 25.0,
+            expert_stride: full_eng.exec.shards[0].expert_stride,
+            layer_formats: vec!["nvfp4".to_string(), "mxfp8".to_string()],
+            inter_blocks_per_node: vec![],
+            hidden_blocks_per_node: vec![],
+            shard_files,
+        };
+        std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+
+        // Scheme A + Stage 1.5:
+        // - 3 GPU-hot experts [0, 1, 2] excluded from RAM
+        // - 7 warm experts [3..10] loaded into RAM
+        // - 6 cold-tail experts [10..16] left on NVMe!
+        // - 2 spare swap slots + 4 spare cold slots -> total RAM slots/layer = 7 + 2 + 4 = 13 (< 16, warm+cold=11 < 13 non-GPU!)
+        let tier_cfg = xfw::PoolTierConfig {
+            vram_exclusive: true,
+            hot_slots: 3,
+            seed_profile_path: None,
+            explicit_hot_eids: Some(vec![vec![0, 1, 2], vec![0, 1, 2]]),
+            cold_tail_experts: 6,
+            spare_swap_slots_per_layer: 2,
+            spare_cold_slots_per_layer: 4,
+        };
+        let (_m, mut cold_eng) =
+            HostExpertEngine::from_xfw_pool_tiered(&manifest_path, 2, false, &tier_cfg).unwrap();
+        assert!(cold_eng.cold_tier.is_some());
+        for l in 0..2 {
+            assert_eq!(cold_eng.exec.shards[0].layer_ram_slots[l], 13);
+            for e in 3..10 {
+                assert!(cold_eng.is_expert_ram_resident(l, e));
+            }
+            for e in 10..16 {
+                assert!(!cold_eng.is_expert_ram_resident(l, e));
+            }
+        }
+
+        // 1. Test 2-pass CPU/NVMe overlap on Layer 0 (NVFP4) mixing warm experts [3, 5, 8] + cold experts [12, 15]!
+        let num_tokens = 4;
+        let mut x_bf16 = vec![0u16; num_tokens * geom.hidden];
+        for (i, w) in x_bf16.iter_mut().enumerate() {
+            *w = f32_to_bf16((((i * 13 + 7) % 37) as f32 - 18.0) * 0.04);
+        }
+        let l0_routes = vec![
+            CpuRoute { expert_id: 3, token_id: 0, flags: 0, weight: 0.45 },
+            CpuRoute { expert_id: 12, token_id: 0, flags: 0, weight: 0.55 },
+            CpuRoute { expert_id: 5, token_id: 1, flags: 0, weight: 0.35 },
+            CpuRoute { expert_id: 15, token_id: 1, flags: 0, weight: 0.65 },
+            CpuRoute { expert_id: 8, token_id: 2, flags: 0, weight: 0.50 },
+            CpuRoute { expert_id: 12, token_id: 2, flags: 0, weight: 0.50 },
+        ];
+        let active_mask = [0b0111u64, 0, 0, 0];
+        let mut f32_full = vec![0.0f32; num_tokens * geom.hidden];
+        let mut f32_cold = vec![0.0f32; num_tokens * geom.hidden];
+        let mut bf16_full = vec![0xFFFFu16; num_tokens * geom.hidden];
+        let mut bf16_cold = vec![0xFFFFu16; num_tokens * geom.hidden];
+
+        // Kick off L+1 lookahead for Layer 1 cold expert `14` before running Layer 0!
+        cold_eng.submit_cold_lookahead(1, &[14], &[0u64; 8]);
+        full_eng.forward_bf16_direct(
+            num_tokens,
+            active_mask,
+            &x_bf16,
+            &l0_routes,
+            &mut f32_full,
+            bf16_full.as_mut_ptr(),
+        );
+        cold_eng.forward_bf16_tiered_direct(
+            num_tokens,
+            active_mask,
+            &x_bf16,
+            &l0_routes,
+            &[0u64; 8],
+            &mut f32_cold,
+            bf16_cold.as_mut_ptr(),
+        );
+        assert!(cold_eng.is_expert_ram_resident(0, 12));
+        assert!(cold_eng.is_expert_ram_resident(0, 15));
+        // Lookahead for Layer 1 expert `14` was completed automatically!
+        assert!(cold_eng.is_expert_ram_resident(1, 14));
+        // Inactive token 3 must be zeroed identically!
+        for c in 0..geom.hidden {
+            assert_eq!(bf16_cold[3 * geom.hidden + c], 0);
+        }
+        let mut num_sq = 0.0f64;
+        let mut den_sq = 0.0f64;
+        for i in 0..(3 * geom.hidden) {
+            let a = f32::from_bits((bf16_full[i] as u32) << 16) as f64;
+            let b = f32::from_bits((bf16_cold[i] as u32) << 16) as f64;
+            num_sq += (a - b) * (a - b);
+            den_sq += a * a;
+        }
+        let rel_l2_l0 = (num_sq / den_sq.max(1e-30)).sqrt();
+        assert!(rel_l2_l0 < 1e-3, "Layer 0 2-pass cold-tier BF16 rel_l2 too high: {rel_l2_l0}");
+
+        // 2. Test full-layer overflow on Layer 1 (MXFP8): route ALL 13 non-GPU experts [3..16] in 1 batch
+        // (13 unique experts > 9 warm+cold RAM slots -> forces Pass 1 + sub-batched overflow Pass 2!)
+        let mut l1_routes = Vec::new();
+        for e in 3..16 {
+            l1_routes.push(CpuRoute {
+                expert_id: (16 + e) as u16,
+                token_id: ((e - 3) % num_tokens) as u8,
+                flags: 0,
+                weight: 0.125,
+            });
+        }
+        let mut out_l1_full = vec![0.0f32; num_tokens * geom.hidden];
+        let mut out_l1_cold = vec![0.0f32; num_tokens * geom.hidden];
+        full_eng.forward_bf16(num_tokens, &x_bf16, &l1_routes, &mut out_l1_full);
+        cold_eng.forward_bf16(num_tokens, &x_bf16, &l1_routes, &mut out_l1_cold);
+        let mut n2 = 0.0f64;
+        let mut d2 = 0.0f64;
+        for (a, b) in out_l1_full.iter().zip(out_l1_cold.iter()) {
+            let da = (*a as f64) - (*b as f64);
+            n2 += da * da;
+            d2 += (*a as f64) * (*a as f64);
+        }
+        let rel_l2_l1 = (n2 / d2.max(1e-30)).sqrt();
+        assert!(rel_l2_l1 < 1e-6, "Layer 1 overflow cold-tier FP32 rel_l2 too high: {rel_l2_l1}");
+        // Verify swap slots were NEVER touched by cold-tier evictions!
+        assert_eq!(cold_eng.tier_plan.as_ref().unwrap().free_swap_slots[0].len(), 2);
+        assert_eq!(cold_eng.tier_plan.as_ref().unwrap().free_swap_slots[1].len(), 2);
+
+        // 3. Test `stage_b12x_tile` when tile includes evicted/NVMe cold experts on Layer 0 & Layer 1!
+        let max_tile_bytes =
+            stage::StageSlabLayout::for_format(geom, ExpertFormat::Mxfp8Block32, stage::STAGE_TILE_EXPERTS).slab_bytes;
+        let mut slab_full = vec![0u8; max_tile_bytes + 64];
+        let mut slab_cold = vec![0u8; max_tile_bytes + 64];
+        let p_full = unsafe { slab_full.as_mut_ptr().add((64 - ((slab_full.as_ptr() as usize) & 63)) & 63) };
+        let p_cold = unsafe { slab_cold.as_mut_ptr().add((64 - ((slab_cold.as_ptr() as usize) & 63)) & 63) };
+        let tile_l1 = [16 + 3, 16 + 7, 16 + 11, 16 + 13, 16 + 15];
+        full_eng.stage_b12x_tile(&tile_l1, p_full);
+        cold_eng.stage_b12x_tile(&tile_l1, p_cold);
+        let s_full = unsafe { std::slice::from_raw_parts(p_full, max_tile_bytes) };
+        let s_cold = unsafe { std::slice::from_raw_parts(p_cold, max_tile_bytes) };
+        assert_eq!(s_full, s_cold, "Cold-tier stage_b12x_tile slab mismatch!");
+
+        let ct = cold_eng.cold_tier.as_ref().unwrap();
+        println!(
+            "Stage 1.5 Cold-Tier io_uring test passed: O_DIRECT={} fetches={} evictions={} overlap_calls={} lookahead={} rel_l2_l0={:.2e} rel_l2_l1={:.2e}",
+            ct.direct_io_enabled,
+            ct.total_fetches,
+            ct.total_evictions,
+            ct.decode_overlap_calls,
+            ct.lookahead_prefetches,
+            rel_l2_l0,
+            rel_l2_l1,
+        );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
