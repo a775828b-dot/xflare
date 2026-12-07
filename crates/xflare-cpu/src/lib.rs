@@ -29,7 +29,7 @@ use std::thread::{self, JoinHandle};
 
 pub const MAX_NODES: usize = 16;
 pub const MAX_TOKENS: usize = 256;
-pub const MAX_ROUTES: usize = 1536; // 256 tokens * 6 top_k max
+pub const MAX_ROUTES: usize = 4096; // 256 tokens * 16 top_k max (ABI v9 `routes_ext`)
 
 /// Activation function kind (model-agnostic).
 #[derive(Clone, Copy, Debug)]
@@ -527,7 +527,7 @@ struct SharedExec {
     // Active job payload (written before job_seq.store(Release))
     num_tokens_active: AtomicU32,
     num_groups: AtomicU32,
-    groups: [ExpertGroup; MAX_ROUTES],
+    groups: Box<[ExpertGroup]>,
     prestash_count: AtomicU32,
     prestash_experts: [u16; 32],
     // Phase 3 double-buffered GPU H2D staging parameters
@@ -1581,7 +1581,7 @@ impl HostExpertEngine {
             task_kind: AtomicU32::new(0),
             num_tokens_active: AtomicU32::new(0),
             num_groups: AtomicU32::new(0),
-            groups: [ExpertGroup::default(); MAX_ROUTES],
+            groups: vec![ExpertGroup::default(); MAX_ROUTES].into_boxed_slice(),
             prestash_count: AtomicU32::new(0),
             prestash_experts: [0u16; 32],
             stage_start: AtomicU32::new(0),
@@ -1887,12 +1887,13 @@ impl HostExpertEngine {
         // 2. O(R) direct-indexed grouping by expert_id (up to MAX_GROUP_M tokens/group, zero sort!)
         let mut n_groups = 0usize;
         let mut row_cursor = 0usize;
-        let mut touched_keys = [0u16; MAX_ROUTES];
+        let mut touched_keys = [0u16; 512];
         let mut n_touched = 0usize;
+        let max_r = routes.len().min(MAX_ROUTES);
         let groups_mut = unsafe {
             std::slice::from_raw_parts_mut(self.exec.groups.as_ptr() as *mut ExpertGroup, MAX_ROUTES)
         };
-        for r in routes {
+        for r in &routes[..max_r] {
             let key = (r.expert_id as usize) & 511;
             let mut placed = false;
             let slot = self.slot_lut[key];
@@ -2148,9 +2149,9 @@ impl HostExpertEngine {
         if let Some(ref flag) = cfg.cuda_ready {
             flag.store(true, Ordering::Release);
         }
-        // Pre-allocate scratch arrays ONCE outside hot loop (avoids 15 KiB stack memset on every decode layer!)
-        let mut miss_local_eids = vec![0u16; mailbox::MAX_MAILBOX_ROUTES];
-        let mut routes_local = vec![CpuRoute::default(); mailbox::MAX_MAILBOX_ROUTES];
+        // Pre-allocate scratch arrays ONCE outside hot loop (avoids stack memset on every decode layer!)
+        let mut miss_local_eids = vec![0u16; mailbox::MAX_MAILBOX_ROUTES_V9];
+        let mut routes_local = vec![CpuRoute::default(); mailbox::MAX_MAILBOX_ROUTES_V9];
         let mut hot_hits_snap = [0u32; mailbox::MAX_HOT_SLOTS_TRACKED];
 
         while !stop.load(Ordering::Relaxed) {
@@ -2187,9 +2188,16 @@ impl HostExpertEngine {
             }
 
             let cmd = mb.door.cmd;
+            let door_flags = mb.door.flags;
+            let use_routes_ext = (door_flags & mailbox::MAILBOX_FLAG_ROUTES_EXT) != 0;
+            let max_routes_cap = if use_routes_ext {
+                mailbox::MAX_MAILBOX_ROUTES_V9
+            } else {
+                mailbox::MAX_MAILBOX_ROUTES
+            };
             let layer_id = (mb.door.layer_id as usize).min(num_layers - 1);
             let num_tokens = (mb.door.num_tokens as usize).min(mailbox::MAX_MAILBOX_TOKENS);
-            let num_routes = (mb.door.num_routes as usize).min(mailbox::MAX_MAILBOX_ROUTES);
+            let num_routes = (mb.door.num_routes as usize).min(max_routes_cap);
 
             match cmd {
                 mailbox::MAILBOX_CMD_EMPTY_PING => {
@@ -2385,7 +2393,7 @@ impl HostExpertEngine {
                         let layer_off = layer_id * num_experts;
                         let mut active_tok_mask = [0u64; 4]; // bitset up to 256 tokens
                         for i in 0..num_routes {
-                            let mut r = mb.routes[i];
+                            let mut r = if use_routes_ext { mb.routes_ext[i] } else { mb.routes[i] };
                             let tid = r.token_id as usize;
                             if tid < 256 {
                                 active_tok_mask[tid >> 6] |= 1u64 << (tid & 63);
@@ -2431,7 +2439,7 @@ impl HostExpertEngine {
                         for i in 0..active_routes {
                             let local_e = (routes_local[i].expert_id as usize).saturating_sub(layer_off);
                             if local_e < num_experts {
-                                if num_tokens <= 64 && miss_local_cnt < mailbox::MAX_MAILBOX_ROUTES {
+                                if num_tokens <= 64 && miss_local_cnt < mailbox::MAX_MAILBOX_ROUTES_V9 {
                                     miss_local_eids[miss_local_cnt] = local_e as u16;
                                     miss_local_cnt += 1;
                                 }
@@ -2858,5 +2866,52 @@ mod p64_tests {
         }
         assert_eq!(diffs, 0, "Round 4 L1-local Phase B bit-exact parity failed: {diffs} diffs!");
         println!("Round 4 L1-local Phase B parity OK: 0/{} bit diffs!", ref_bf16.len());
+    }
+
+    #[test]
+    fn test_mailbox_abi_v9_and_2048_routes() {
+        assert_eq!(mailbox::MAILBOX_ABI_VERSION, 9);
+        assert_eq!(std::mem::offset_of!(mailbox::XFlareMailbox, routes_ext), 5_327_872);
+        assert!(mailbox::XFlareMailbox::byte_size() <= mailbox::MAILBOX_ALLOC_BYTES);
+
+        let geom = MoeGeometry {
+            hidden: 256,
+            inter: 256,
+            num_experts: 32,
+            act: GatedAct::ClampedSwiGlu { limit: 7.0 },
+        };
+        let mut engine = HostExpertEngine::new_synthetic(geom, 32, 2, false, false).unwrap();
+        let num_tokens = 256;
+        let top_k = 8; // 256 * 8 = 2048 routes (> legacy 1536 MAX_MAILBOX_ROUTES)
+        let h_blks = geom.hidden / 32;
+        let mut x_mxfp8 = vec![0u8; num_tokens * geom.hidden];
+        let x_scales = vec![125u8; num_tokens * h_blks];
+        for (i, b) in x_mxfp8.iter_mut().enumerate() {
+            *b = ((i * 17 + 5) as u8) & 0x3F;
+        }
+        let mut routes = Vec::with_capacity(num_tokens * top_k);
+        for t in 0..num_tokens {
+            for k in 0..top_k {
+                let eid = ((t * 7 + k * 5) % 32) as u16;
+                routes.push(CpuRoute {
+                    expert_id: eid,
+                    token_id: t as u8,
+                    flags: 0,
+                    weight: 0.125,
+                });
+            }
+        }
+        let ref_out = engine.forward_scalar_ref(&x_mxfp8, &x_scales, &routes, num_tokens);
+        let mut simd_out = vec![0.0f32; num_tokens * geom.hidden];
+        engine.forward_mxfp8(num_tokens, &x_mxfp8, &x_scales, &routes, &mut simd_out);
+        let mut sum_sq_err = 0.0f64;
+        let mut sum_sq_ref = 0.0f64;
+        for (&a, &b) in ref_out.iter().zip(simd_out.iter()) {
+            let d = (a - b) as f64;
+            sum_sq_err += d * d;
+            sum_sq_ref += (a as f64) * (a as f64);
+        }
+        let rel_l2 = (sum_sq_err / sum_sq_ref.max(1e-30)).sqrt();
+        assert!(rel_l2 < 1e-5, "ABI v9 2048-route parity failed: rel_l2={rel_l2}");
     }
 }
