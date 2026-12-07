@@ -121,9 +121,9 @@ class HybridMoeRuntime:
         ] = {}
         self.suppress_stage: bool = False
         self.skip_prepare: bool = False
-        self._empty_u8 = persistent_copy(torch.empty((0,), dtype=torch.uint8, device=device))
-        self._empty_f32 = persistent_copy(torch.empty((0,), dtype=torch.float32, device=device))
-        self._empty_i32_1d = persistent_copy(torch.empty((0,), dtype=torch.int32, device=device))
+        self._sentinel_u8: torch.Tensor | None = None
+        self._sentinel_f32: torch.Tensor | None = None
+        self._sentinel_i32_1d: torch.Tensor | None = None
         # Shared preparation-only example buffers keyed by shape to avoid 40x VRAM duplication!
         self._example_routes: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
         self._example_mxfp8: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -194,6 +194,19 @@ class HybridMoeRuntime:
             self.stage_experts_pair = (stage_experts, stage_experts_1)
             self.stage_tensors_pair = (t0, t1)
 
+    def get_v9_sentinels(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Lazily allocate non-empty recorded persistent 1-element sentinels for ABI v9 optional planes."""
+        if self._sentinel_u8 is None:
+            self._sentinel_u8 = persistent_copy(torch.zeros((1,), dtype=torch.uint8, device=self.device))
+            record_numeric_tensor(self._sentinel_u8)
+        if self._sentinel_f32 is None:
+            self._sentinel_f32 = persistent_copy(torch.zeros((1,), dtype=torch.float32, device=self.device))
+            record_numeric_tensor(self._sentinel_f32)
+        if self._sentinel_i32_1d is None:
+            self._sentinel_i32_1d = persistent_copy(torch.zeros((1,), dtype=torch.int32, device=self.device))
+            record_numeric_tensor(self._sentinel_i32_1d)
+        return self._sentinel_u8, self._sentinel_f32, self._sentinel_i32_1d
+
     def register_stage_experts_for_format(
         self,
         expert_format: int,
@@ -201,22 +214,23 @@ class HybridMoeRuntime:
         stage_experts_1: Any,
     ) -> None:
         """Bind double-buffered 6-plane staging weight containers (`MiniExperts` NVFP4 or MXFP8) for ABI v9 DMA."""
+        _, sf32, _ = self.get_v9_sentinels()
         has_gain = int(expert_format) == EXPERT_FMT_ROW_NVFP4
         t0 = (
             stage_experts_0.w13,
             stage_experts_0.s13,
-            stage_experts_0.g13 if has_gain else self._empty_f32,
+            stage_experts_0.g13 if has_gain else sf32,
             stage_experts_0.w2,
             stage_experts_0.s2,
-            stage_experts_0.g2 if has_gain else self._empty_f32,
+            stage_experts_0.g2 if has_gain else sf32,
         )
         t1 = (
             stage_experts_1.w13,
             stage_experts_1.s13,
-            stage_experts_1.g13 if has_gain else self._empty_f32,
+            stage_experts_1.g13 if has_gain else sf32,
             stage_experts_1.w2,
             stage_experts_1.s2,
-            stage_experts_1.g2 if has_gain else self._empty_f32,
+            stage_experts_1.g2 if has_gain else sf32,
         )
         self.stage_experts_by_fmt[int(expert_format)] = (stage_experts_0, stage_experts_1)
         self.stage_tensors_v9_by_fmt[int(expert_format)] = (t0, t1)
@@ -234,15 +248,16 @@ class HybridMoeRuntime:
                     hot_weights.w2_blockscale,
                 )
             elif hasattr(hot_weights, "w13"):
+                _, sf32, _ = self.get_v9_sentinels()
                 fmt = self.config.format_for_layer(layer)
                 has_gain = fmt == EXPERT_FMT_ROW_NVFP4
                 self.layer_hot_tensors_v9[layer] = (
                     hot_weights.w13,
                     hot_weights.s13,
-                    hot_weights.g13 if has_gain else self._empty_f32,
+                    hot_weights.g13 if has_gain else sf32,
                     hot_weights.w2,
                     hot_weights.s2,
-                    hot_weights.g2 if has_gain else self._empty_f32,
+                    hot_weights.g2 if has_gain else sf32,
                 )
 
     def register_layer_map(
@@ -1345,13 +1360,14 @@ class PreparedHybridSiTUExperts:
             if self.hot_tensors_v9 is not None:
                 hw1, hs1, hg1, hw2, hs2, hg2 = self.hot_tensors_v9
             else:
-                eu8, ef32 = self.runtime._empty_u8, self.runtime._empty_f32
-                hw1 = hs1 = hw2 = hs2 = eu8
-                hg1 = hg2 = ef32
+                su8, sf32, _ = self.runtime.get_v9_sentinels()
+                hw1 = hs1 = hw2 = hs2 = su8
+                hg1 = hg2 = sf32
             if self.tile_2d is not None:
                 te2d, tm2d = self.tile_2d
             else:
-                te2d = tm2d = self.runtime._empty_i32_1d
+                _, _, si32 = self.runtime.get_v9_sentinels()
+                te2d = tm2d = si32
             torch.ops.xflare.hybrid_moe_dispatch_v9(
                 self.mailbox_view,
                 self.dev_seq_state,
