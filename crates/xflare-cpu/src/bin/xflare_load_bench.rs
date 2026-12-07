@@ -28,8 +28,7 @@ fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let manifest_path = PathBuf::from(
         args.get(1)
-            .map(String::as_str)
-            .unwrap_or("/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1017/manifest.json"),
+            .expect("Usage: xflare_load_bench <manifest.json> [lanes]"),
     );
     let lanes: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(8);
 
@@ -88,7 +87,7 @@ fn main() -> std::io::Result<()> {
     }
     let rel_l2 = (diff_sq.sqrt()) / ref_sq.sqrt().max(1e-12);
     println!(
-        "[T1.1 PARITY] Real DS4.1 weights AVX-512 vs scalar ref: rel_l2={:.3e}, ref_norm={:.4}",
+        "[T1.1 PARITY] Real packed weights AVX-512 vs scalar ref: rel_l2={:.3e}, ref_norm={:.4}",
         rel_l2,
         ref_sq.sqrt()
     );
