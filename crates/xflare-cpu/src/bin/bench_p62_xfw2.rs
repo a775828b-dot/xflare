@@ -146,7 +146,7 @@ unsafe fn run_b12x_gate_up_blocks(
         let nt_half = inter / 256; // 9 for I=2304
         let limit = match geom.act {
             GatedAct::ClampedSwiGlu { limit } => limit,
-            GatedAct::SwiGlu => 0.0,
+            _ => 0.0,
         };
         let perm_4x4 = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
         let qp0 = _mm512_setr_epi64(0, 0, 0, 0, 1, 1, 1, 1);
