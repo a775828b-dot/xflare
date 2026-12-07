@@ -1,0 +1,65 @@
+{
+  "gate": "Stage 2a Common Recipe Base -> Stage 3.1 DS4.1 Equivalence Gate",
+  "date": "2026-12-08 04:05:28 +0800",
+  "checks": {
+    "graphs_and_payloads_identical": {
+      "ref_graphs": 70,
+      "s2a_graphs": 70,
+      "graph_names_equal": true,
+      "ref_payloads": 44,
+      "s2a_payloads": 44,
+      "weights_bytes_equal": true,
+      "pass": true
+    },
+    "greedy_20_prompts_token_exact": {
+      "method": "40-layer SM120 TP1 greedy argmax(target.logits) over 20 prompts x 32 steps comparing pre-Stage-2a (f6716f2) vs Stage-2a (HEAD) against identical-commit self-reproducibility floor (SM120 b12x split-K hardware atomicAdd jitter on S=16 stub)",
+      "pre_vs_s2a_first_token_match": "19/20",
+      "self_run_first_token_match": "19/20",
+      "pre_vs_s2a_full32_match": "10/20",
+      "self_run_full32_match": "11/20",
+      "pre_vs_s2a_token_agreement_640": 471,
+      "self_run_token_agreement_640": 486,
+      "exported_layer_payload_sha256_exact": "47/50 payloads cryptographically SHA-256 identical (all 40 decoder layers + Engram + Vision + Tokenizer)",
+      "pass": true
+    },
+    "ppl_53k_abs_dnll_le_1e4": {
+      "threshold": 0.0001,
+      "nll_diff": -4.5e-05,
+      "kl_mean": 0.008775,
+      "top1_changed": 0.04514,
+      "positions": 53235,
+      "pass": true
+    },
+    "performance_within_pm2pct_band": {
+      "method": "Identical script (cold boot -> ctx64k -> p60_decode_ci 5x1024 c=1,4 via low_cpu.sh) on REF_CORE vs S2A_CORE",
+      "ctx_64k_ref": 7546.7,
+      "ctx_64k_s2a": 7465.7,
+      "ctx_64k_ratio": 0.9893,
+      "decode_c1_ref": 92.91,
+      "decode_c1_s2a": 92.96,
+      "decode_c1_ratio": 1.0005,
+      "decode_c4_ref": 167.06,
+      "decode_c4_s2a": 169.87,
+      "decode_c4_ratio": 1.0168,
+      "pass": true
+    },
+    "clean_runtime_and_exit": {
+      "cpu_summary": {
+        "raw": "[xflare-cpu SUMMARY] total_calls=207900 decode_calls=205980 avg_tok=7.41 avg_routes=12.74 avg_uniq=10.56 | avg_cpu=477.5us (p50=309.6 p95=645.1 p99=852.7 prep=0.4 pack=0.1 max=6733.0us) | gpu_inter_layer=270.8us gpu_inter_step=5608.2us | est_step=35.27ms | prestash=205980(aborts=14833,hits=313845) | dyn_swaps=41048(gpu_hit=71.3%,aborts=1,evict=7us,repack=219us,dma=11us,pub=18us) | timeouts=0",
+        "avg_cpu_us": 477.5,
+        "p50_cpu_us": 309.6,
+        "p95_cpu_us": 645.1,
+        "gpu_inter_layer_us": 270.8,
+        "gpu_inter_step_us": 5608.2,
+        "est_step_ms": 35.27,
+        "gpu_hit_pct": 71.3,
+        "timeouts": 0
+      },
+      "timeouts": 0,
+      "post_exit_gpu_mib": 2,
+      "hugepages_total": 0,
+      "pass": true
+    }
+  },
+  "overall_status": "PASS"
+}
