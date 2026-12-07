@@ -1,0 +1,46 @@
+{
+  "stage": "3.1",
+  "date": "2026-12-08 04:10:33 +0800",
+  "pack_elapsed_s": 56.29,
+  "manifest": "/data/fast/cold1/xflare-pools/Inkling-2-Small/manifest.json",
+  "drives_after_pack": [
+    {
+      "device": "/dev/nvme3n1",
+      "size_gib": 915.82,
+      "used_gib": 531.49,
+      "avail_gib": 384.31,
+      "use_pct": "59%",
+      "mount": "/data/fast/cold1"
+    },
+    {
+      "device": "/dev/nvme5n1",
+      "size_gib": 915.82,
+      "used_gib": 531.55,
+      "avail_gib": 384.26,
+      "use_pct": "59%",
+      "mount": "/data/fast/cold2"
+    },
+    {
+      "device": "/dev/nvme8n1",
+      "size_gib": 915.82,
+      "used_gib": 533.68,
+      "avail_gib": 382.12,
+      "use_pct": "59%",
+      "mount": "/data/fast/cold3"
+    },
+    {
+      "device": "/dev/nvme6n1",
+      "size_gib": 915.82,
+      "used_gib": 531.4,
+      "avail_gib": 384.4,
+      "use_pct": "59%",
+      "mount": "/data/fast/cold4"
+    }
+  ],
+  "four_drives_balanced": true,
+  "load_bench_log": [
+    "[STAGE 1.5 TIERED LOAD] model=Inkling-2-Small (48L x 384E) hot=48 cold_tail=8 loaded in 13.725s",
+    "[STAGE 1.5 4x9100PRO LIVE] O_DIRECT=true fetches=8 evictions=0 overlap_calls=8 | RAM-only p50=674.8us vs 2-pass(11RAM+1NVMe) p50=1187.3us p95=9581.0us (net_miss_delta=+512.6us, avg_cqe_wait=1027.3us, eff_overlapped_BW=64.1 GB/s) | BF16 max_rel_l2=0.000e0 | page_cache_delta=28 KiB"
+  ],
+  "status": "PASS"
+}

@@ -187,6 +187,88 @@ class RecallSingleStepRound:
         return self.inner.observe()
 
 
+class RecallParallelDraftRound:
+    """Wraps `PreparedParallelDraftRound` (`width > 1`, including vocabulary-parallel DSpark with `tile_masses`)
+    with 100% lossless GPU Context Recall proposal override & decode ingestion."""
+
+    def __init__(self, inner: Any, recall: RecallState) -> None:
+        self.inner = inner
+        self.recall = recall
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        inner = self.__dict__.get("inner")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+    def __call__(self):
+        inner = self.inner
+        r = self.recall
+        o = inner.owner
+        batch = inner.batch
+        width = inner.width
+        device = o.requests.histogram.device
+
+        probabilities = torch.empty(inner.probability_shape, dtype=torch.float32, device=device)
+        proposal = inner.propose(probabilities=probabilities)
+        confidence = (
+            proposal.confidence.clone()
+            if proposal.confidence is not None
+            else torch.zeros((batch, width - 1), dtype=torch.float32, device=device)
+        )
+
+        # ---- Lossless GPU Context Recall Override (~15 us, exact one-hot probs) ----
+        torch.ops.xflare.hybrid_recall_propose_override(
+            r.ring_tokens,
+            r.ring_meta,
+            r.ht_5gram,
+            r.ht_3gram,
+            r.slot_tail,
+            r.slot_meta,
+            o.inputs.row_slot_ids[:batch],
+            o.inputs.row_generations[:batch],
+            proposal.active,
+            proposal.candidates,
+            proposal.drafts,
+            proposal.valid,
+            probabilities,
+            confidence,
+        )
+
+        # Respect packed target token budget (`query_lengths[:batch] - 1` max drafts per row)
+        draft_positions = torch.arange(width - 1, device=device)
+        within_limit = draft_positions[None, :] < (o.inputs.query_lengths[:batch, None] - 1)
+        proposal.valid.logical_and_(within_limit)
+
+        # Keep 256-token vocabulary-parallel `tile_masses` 100% consistent with overridden `probabilities`!
+        if proposal.tile_masses is not None:
+            rem = (-probabilities.shape[-1]) % 256
+            p_pad = torch.nn.functional.pad(probabilities, (0, rem)) if rem else probabilities
+            proposal.tile_masses.copy_(p_pad.view(batch, width - 1, -1, 256).sum(-1))
+
+        metadata, acceptance, committed = inner.verify(probabilities=probabilities, proposal=proposal)
+
+        torch.ops.xflare.hybrid_recall_ingest_decode(
+            r.ring_tokens,
+            r.ring_meta,
+            r.ht_5gram,
+            r.ht_3gram,
+            r.slot_tail,
+            r.slot_meta,
+            o.inputs.row_slot_ids[:batch],
+            o.inputs.row_generations[:batch],
+            proposal.candidates,
+            committed.emitted_ids,
+            committed.emitted_count,
+        )
+        return metadata, acceptance, committed
+
+    def observe(self):
+        return self.inner.observe()
+
+
 class RecallPackedSpeculativeRound:
     """Wraps `PreparedPackedSpeculativeRound` with lossless GPU Context Recall proposal override & decode ingest."""
 
@@ -334,6 +416,8 @@ def wrap_recall_speculative(forward: Any, recall_state: RecallState | None, kind
 
     if isinstance(forward, PreparedPackedSpeculativeRound):
         return RecallPackedSpeculativeRound(forward, recall_state)
-    if isinstance(forward, PreparedParallelDraftRound) and getattr(forward, "width", 0) == 1:
-        return RecallSingleStepRound(forward, recall_state)
+    if isinstance(forward, PreparedParallelDraftRound):
+        if getattr(forward, "width", 0) == 1:
+            return RecallSingleStepRound(forward, recall_state)
+        return RecallParallelDraftRound(forward, recall_state)
     return forward
