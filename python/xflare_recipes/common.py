@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Model-agnostic recipe utilities for XFlare Hybrid CPU/GPU MoE export.
+
+Provides:
+- Canonical per-layer expert format constants matching `crates/xflare-cpu` & ABI v9 (`0/1/2`).
+- `load_hot_expert_profile(...)`: loads `.safetensors` knapsack or `.json` routing frequency profiles.
+- `write_hot_init_manifest(...)`: writes `<core_dir>/xflare_hot_init.json` for VRAM-exclusive `xflare-serve`.
+- `SelectiveExpertLoaderMixin`: filters checkpoint `_selected_names()` for both per-expert split
+  (`layers.<L>.ffn.experts.<E>.*`) and per-layer fused (`...layers.<L>.mlp.experts.*`) MoE checkpoints.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Iterable
+
+import torch
+
+EXPERT_FMT_B12X_MXFP4 = 0
+EXPERT_FMT_ROW_NVFP4 = 1
+EXPERT_FMT_ROW_MXFP8 = 2
+
+EXPERT_FMT_CODE_BY_NAME: dict[str, int] = {
+    "mxfp4": EXPERT_FMT_B12X_MXFP4,
+    "b12x_mxfp4": EXPERT_FMT_B12X_MXFP4,
+    "nvfp4": EXPERT_FMT_ROW_NVFP4,
+    "mxfp8": EXPERT_FMT_ROW_MXFP8,
+}
+
+
+def load_hot_expert_profile(
+    profile_path: Path | str | None,
+    *,
+    num_layers: int,
+    num_experts: int,
+    hot_slots: int,
+    weighted_knapsack: bool = False,
+) -> list[list[int]]:
+    """Load per-layer hot expert rankings from `.safetensors` (`knapsack.priority_order` +
+    optional `knapsack.layer_weights`) or `.json` (`xtier-seed.json`), or fall back to `[0..S-1]`."""
+    clamped_slots = max(0, min(hot_slots, num_experts))
+    default_ids = list(range(clamped_slots))
+    if clamped_slots == 0:
+        return [[] for _ in range(num_layers)]
+    if profile_path is None or not Path(profile_path).is_file():
+        return [list(default_ids) for _ in range(num_layers)]
+    p = Path(profile_path)
+    if p.suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        raw = load_file(str(p))
+        po = raw["knapsack.priority_order"].to(torch.int64).tolist()
+        alloc = [clamped_slots] * num_layers
+        if weighted_knapsack and "knapsack.layer_weights" in raw:
+            lw = raw["knapsack.layer_weights"].float().tolist()
+            total_w = sum(lw)
+            budget = clamped_slots * num_layers
+            # Clamp minimum per layer >= 8 so b12x route_topk always fits cleanly
+            alloc = [max(8, min(num_experts, int(round(w / total_w * budget)))) for w in lw]
+            diff = budget - sum(alloc)
+            if diff != 0:
+                order = sorted(range(num_layers), key=lambda i: lw[i], reverse=(diff > 0))
+                for idx in order[: abs(diff)]:
+                    alloc[idx] += 1 if diff > 0 else -1
+        return [[int(x) for x in po[l][: alloc[l]]] for l in range(num_layers)]
+
+    raw = json.loads(p.read_text())
+    # Native `xtier-seed.json` format: {"layer_ids": [...], "counts": [[384], ...]}
+    if isinstance(raw, dict) and "layer_ids" in raw and "counts" in raw:
+        lids = raw["layer_ids"]
+        cnts = raw["counts"]
+        lmap = {int(lid): idx for idx, lid in enumerate(lids)}
+        out = []
+        for l in range(num_layers):
+            if l in lmap:
+                row = cnts[lmap[l]]
+                # Python's Timsort is stable: sorting ascending range(E) by `row[e]` with `reverse=True`
+                # breaks ties deterministically by ascending `e` (`(count, -eid)` descending), matching Rust!
+                ranked = sorted(range(len(row)), key=lambda e: row[e], reverse=True)
+                out.append(ranked[:clamped_slots])
+            else:
+                out.append(list(default_ids))
+        return out
+
+    out = []
+    # Support common seed layouts: {"layers": {"0": [...]}} or {"0": [...]} or list[list[int]]
+    layers_obj = raw.get("layers", raw) if isinstance(raw, dict) else raw
+    for l in range(num_layers):
+        entry = None
+        if isinstance(layers_obj, list) and l < len(layers_obj):
+            entry = layers_obj[l]
+        elif isinstance(layers_obj, dict):
+            entry = layers_obj.get(str(l)) or layers_obj.get(l)
+        if isinstance(entry, dict):
+            entry = entry.get("order") or entry.get("hot") or entry.get("experts")
+        if isinstance(entry, list) and len(entry) >= clamped_slots:
+            out.append([int(x) for x in entry[:clamped_slots]])
+        else:
+            out.append(list(default_ids))
+    return out
+
+
+def write_hot_init_manifest(
+    export_dir: Path | str,
+    hot_ids_per_layer: list[list[int]],
+    *,
+    model_name: str = "",
+    layer_formats: list[str] | None = None,
+) -> Path:
+    """Persist exact initial GPU hot-slot `[layer][slot]` expert IDs to `<export_dir>/xflare_hot_init.json`
+    so `xflare-serve --vram-exclusive` excludes the exact same experts from Host RAM."""
+    out_dir = Path(export_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "xflare_hot_init.json"
+    payload: dict[str, object] = {
+        "num_layers": len(hot_ids_per_layer),
+        "hot_slots": len(hot_ids_per_layer[0]) if hot_ids_per_layer else 0,
+        "hot_eids": [[int(e) for e in row] for row in hot_ids_per_layer],
+    }
+    if model_name:
+        payload["model_name"] = model_name
+    if layer_formats is not None:
+        payload["layer_formats"] = list(layer_formats)
+    out_path.write_text(json.dumps(payload, indent=2) + "\n")
+    return out_path
+
+
+class SelectiveExpertLoaderMixin:
+    """Mixin for Ignition checkpoint loaders filtering routed-expert and optional Vision tensors.
+
+    Supports two routed-expert checkpoint conventions:
+    1. Per-expert split layout (`split_expert_marker=".ffn.experts."`, `split_layer_prefix="layers."`,
+       `split_prefix_parts=5`): keeps only `<L>.<E>` prefixes present in `hot_ids_per_layer`.
+    2. Per-layer fused layout (`fused_expert_marker=".mlp.experts."`, `fused_layer_prefix="model.llm.layers."`):
+       keeps fused tensors only for layers where `len(hot_ids_per_layer[L]) > 0` (so `S=0` skips reading
+       the entire 350 GiB routed-expert tensor set during export!).
+    """
+
+    include_vision: bool = True
+    _hot_prefix_set: set[str]
+    _hot_fused_layer_prefixes: set[str]
+    _vision_skip_prefixes: tuple[str, ...] = ("vision.", "aligner.", "image_")
+    _split_layer_prefix: str = "layers."
+    _split_expert_marker: str = ".ffn.experts."
+    _split_prefix_parts: int = 5
+    _fused_layer_prefix: str = "model.llm.layers."
+    _fused_expert_marker: str = ".mlp.experts."
+
+    def init_selective_expert_filter(
+        self,
+        hot_ids_per_layer: list[list[int]],
+        *,
+        include_vision: bool = True,
+        vision_prefixes: tuple[str, ...] = ("vision.", "aligner.", "image_"),
+        split_layer_prefix: str = "layers.",
+        split_expert_marker: str = ".ffn.experts.",
+        split_prefix_parts: int = 5,
+        fused_layer_prefix: str = "model.llm.layers.",
+        fused_expert_marker: str = ".mlp.experts.",
+    ) -> None:
+        self.include_vision = include_vision
+        self._vision_skip_prefixes = vision_prefixes
+        self._split_layer_prefix = split_layer_prefix
+        self._split_expert_marker = split_expert_marker
+        self._split_prefix_parts = split_prefix_parts
+        self._fused_layer_prefix = fused_layer_prefix
+        self._fused_expert_marker = fused_expert_marker
+        self._hot_prefix_set = set()
+        self._hot_fused_layer_prefixes = set()
+        for layer, eids in enumerate(hot_ids_per_layer):
+            if len(eids) > 0:
+                self._hot_fused_layer_prefixes.add(f"{fused_layer_prefix}{layer}{fused_expert_marker}")
+            for eid in eids:
+                self._hot_prefix_set.add(f"{split_layer_prefix}{layer}{split_expert_marker}{eid}.")
+
+    def filter_selected_tensor_names(self, base_names: Iterable[str]) -> set[str]:
+        selected: set[str] = set()
+        for name in base_names:
+            if not self.include_vision and self._vision_skip_prefixes and name.startswith(self._vision_skip_prefixes):
+                continue
+            if self._split_expert_marker and self._split_expert_marker in name and name.startswith(self._split_layer_prefix):
+                parts = name.split(".")
+                if len(parts) >= self._split_prefix_parts:
+                    pref = ".".join(parts[: self._split_prefix_parts]) + "."
+                    if pref not in self._hot_prefix_set:
+                        continue
+            if self._fused_expert_marker and self._fused_expert_marker in name and name.startswith(self._fused_layer_prefix):
+                # Keep fused expert tensor only if this layer retains >0 GPU hot slots (or stage buffer on L0/first fmt)
+                matched = any(name.startswith(fp) for fp in self._hot_fused_layer_prefixes)
+                if not matched:
+                    continue
+            selected.add(name)
+        return selected

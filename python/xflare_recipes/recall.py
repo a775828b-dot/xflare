@@ -316,3 +316,24 @@ class RecallPackedSpeculativeRound:
             committed.emitted_count,
         )
         return metadata, acceptance, committed
+
+
+def wrap_recall_prefill(forward: Any, recall_state: RecallState | None, graph_kind: str) -> Any:
+    """Attach lossless GPU Context Recall prompt ingestion to `prefill` / `terminal_prefill` graphs."""
+    if recall_state is not None and graph_kind in ("prefill", "terminal_prefill"):
+        return RecallPrefillGeneration(forward, recall_state)
+    return forward
+
+
+def wrap_recall_speculative(forward: Any, recall_state: RecallState | None, kind: str) -> Any:
+    """Attach lossless GPU Context Recall proposal override & decode ingestion to speculative graphs."""
+    if recall_state is None or kind != "speculative":
+        return forward
+    from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
+    from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+
+    if isinstance(forward, PreparedPackedSpeculativeRound):
+        return RecallPackedSpeculativeRound(forward, recall_state)
+    if isinstance(forward, PreparedParallelDraftRound) and getattr(forward, "width", 0) == 1:
+        return RecallSingleStepRound(forward, recall_state)
+    return forward

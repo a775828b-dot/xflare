@@ -99,6 +99,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
+from .common import SelectiveExpertLoaderMixin, load_hot_expert_profile
 from .hybrid_moe import (
     HybridLayerExperts,
     HybridMoeConfig,
@@ -108,82 +109,13 @@ from .hybrid_moe import (
 from .layer_major import LayerMajorPreparedDecoder, SUB_CHUNK_TOKENS
 from .ops import install_fast_ngram_copy_hook
 from .recall import (
-    RecallPackedSpeculativeRound,
-    RecallPrefillGeneration,
-    RecallSingleStepRound,
     RecallState,
+    wrap_recall_prefill,
+    wrap_recall_speculative,
 )
 
 
-def load_hot_expert_profile(
-    profile_path: Path | str | None,
-    *,
-    num_layers: int,
-    num_experts: int,
-    hot_slots: int,
-    weighted_knapsack: bool = False,
-) -> list[list[int]]:
-    """Load per-layer hot expert rankings from `.safetensors` (`knapsack.priority_order` +
-    optional `knapsack.layer_weights`) or `.json` (`xtier-seed.json`), or fall back to `[0..S-1]`."""
-    default_ids = list(range(min(hot_slots, num_experts)))
-    if profile_path is None or not Path(profile_path).is_file():
-        return [list(default_ids) for _ in range(num_layers)]
-    p = Path(profile_path)
-    if p.suffix == ".safetensors":
-        from safetensors.torch import load_file
-
-        raw = load_file(str(p))
-        po = raw["knapsack.priority_order"].to(torch.int64).tolist()
-        alloc = [hot_slots] * num_layers
-        if weighted_knapsack and "knapsack.layer_weights" in raw:
-            lw = raw["knapsack.layer_weights"].float().tolist()
-            total_w = sum(lw)
-            budget = hot_slots * num_layers
-            # Clamp minimum per layer >= 8 so b12x route_topk (top_k=6) always fits cleanly
-            alloc = [max(8, min(num_experts, int(round(w / total_w * budget)))) for w in lw]
-            diff = budget - sum(alloc)
-            if diff != 0:
-                order = sorted(range(num_layers), key=lambda i: lw[i], reverse=(diff > 0))
-                for idx in order[: abs(diff)]:
-                    alloc[idx] += 1 if diff > 0 else -1
-        return [[int(x) for x in po[l][: alloc[l]]] for l in range(num_layers)]
-
-    raw = json.loads(p.read_text())
-    # Native `xtier-seed.json` format: {"layer_ids": [...], "counts": [[384], ...]}
-    if isinstance(raw, dict) and "layer_ids" in raw and "counts" in raw:
-        lids = raw["layer_ids"]
-        cnts = raw["counts"]
-        lmap = {int(lid): idx for idx, lid in enumerate(lids)}
-        out = []
-        for l in range(num_layers):
-            if l in lmap:
-                row = cnts[lmap[l]]
-                ranked = sorted(range(len(row)), key=lambda e: row[e], reverse=True)
-                out.append(ranked[:hot_slots])
-            else:
-                out.append(list(default_ids))
-        return out
-
-    out: list[list[int]] = []
-    # Support common seed layouts: {"layers": {"0": [...]}} or {"0": [...]} or list[list[int]]
-    layers_obj = raw.get("layers", raw) if isinstance(raw, dict) else raw
-    for l in range(num_layers):
-        entry = None
-        if isinstance(layers_obj, list) and l < len(layers_obj):
-            entry = layers_obj[l]
-        elif isinstance(layers_obj, dict):
-            entry = layers_obj.get(str(l)) or layers_obj.get(l)
-        if isinstance(entry, dict):
-            # e.g. {"order": [...]} or {"hot": [...]} or {"scores": [...]}
-            entry = entry.get("order") or entry.get("hot") or entry.get("experts")
-        if isinstance(entry, list) and len(entry) >= hot_slots:
-            out.append([int(x) for x in entry[:hot_slots]])
-        else:
-            out.append(list(default_ids))
-    return out
-
-
-class XFlareDeepSeekWeightLoader(DeepSeekWeightLoader):
+class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoader):
     """Selective TP1 checkpoint loader: reads only the `S` GPU-hot experts per layer."""
 
     def __init__(
@@ -202,11 +134,15 @@ class XFlareDeepSeekWeightLoader(DeepSeekWeightLoader):
         self.hot_ids_per_layer = hot_ids_per_layer
         self.cold_order_per_layer = cold_order_per_layer
         self.hybrid_runtime = hybrid_runtime
-        self.include_vision = include_vision
-        self._hot_prefix_set: set[str] = set()
-        for layer, eids in enumerate(hot_ids_per_layer):
-            for eid in eids:
-                self._hot_prefix_set.add(f"layers.{layer}.ffn.experts.{eid}.")
+        self.init_selective_expert_filter(
+            hot_ids_per_layer,
+            include_vision=include_vision,
+            vision_prefixes=("vision.", "aligner.", "image_"),
+            split_layer_prefix="layers.",
+            split_expert_marker=".ffn.experts.",
+            split_prefix_parts=5,
+            fused_expert_marker="",
+        )
         super().__init__(
             manifest,
             device,
@@ -219,20 +155,7 @@ class XFlareDeepSeekWeightLoader(DeepSeekWeightLoader):
         )
 
     def _selected_names(self):
-        selected = set()
-        for name in super()._selected_names():
-            if not self.include_vision and name.startswith(("vision.", "aligner.", "image_")):
-                continue
-            if ".ffn.experts." in name and name.startswith("layers."):
-                # Only ingest the `S` GPU-hot experts per layer; all 384 stay on host/NVMe!
-                # Extract "layers.<L>.ffn.experts.<E>."
-                parts = name.split(".")
-                if len(parts) >= 5:
-                    pref = ".".join(parts[:5]) + "."
-                    if pref not in self._hot_prefix_set:
-                        continue
-            selected.add(name)
-        return selected
+        return self.filter_selected_tensor_names(super()._selected_names())
 
     def load_layer(self, layer, *, draft=False):
         if draft:
@@ -1012,8 +935,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                             context_factory=PreparedContext if graph_kind == "scored_prefill" else _CONTEXT,
                             sample=sample,
                         )
-                        if recall_state is not None and graph_kind in ("prefill", "terminal_prefill"):
-                            forward = RecallPrefillGeneration(forward, recall_state)
+                        forward = wrap_recall_prefill(forward, recall_state, graph_kind)
                         fields = (
                             (*forward_inputs, "vision_token_indices", "vision_feature_slot")
                             if mode == "prefill" and vision_state is not None
@@ -1024,14 +946,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                         add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
 
         def add_spec(name, forward, kind, rows, tokens, fields, **kw):
-            if recall_state is not None and kind == "speculative":
-                from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
-                from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
-
-                if isinstance(forward, PreparedPackedSpeculativeRound):
-                    forward = RecallPackedSpeculativeRound(forward, recall_state)
-                elif isinstance(forward, PreparedParallelDraftRound) and forward.width == 1:
-                    forward = RecallSingleStepRound(forward, recall_state)
+            forward = wrap_recall_speculative(forward, recall_state, kind)
             add(name, forward, kind, rows, tokens, fields, **kw)
 
         confidence = _prepare_speculation_catalog(
