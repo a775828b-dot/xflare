@@ -23,17 +23,19 @@ set -euo pipefail
 ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
 PORT="${PORT:-18087}"
 SERVED="${XFLARE_SERVED_MODEL:-Inkling-2-Small}"
-CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/inkling2-s32-lm32k-vl-dspark}"
+CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/inkling2-s31-lm67k-vl-dspark}"
 POOL="${XFLARE_POOL:-/data/fast/cold1/xflare-pools/Inkling-2-Small/manifest.json}"
 SEED="${XFLARE_SEED_PROFILE:-/data/fast/cold1/models/Inkling-2-Small/xtier-seed.json}"
-HOT_SLOTS="${XFLARE_HOT_SLOTS:-32}"
-COLD_TAIL_PCT="${XFLARE_COLD_TAIL_PCT:-4.69}"
+HOT_SLOTS="${XFLARE_HOT_SLOTS:-31}"
+COLD_TAIL_PCT="${XFLARE_COLD_TAIL_PCT:-1.04}"
 VRAM_EXCL="${XFLARE_VRAM_EXCLUSIVE:-1}"
-LANES="${XFLARE_LANES_PER_NODE:-8}"
-PRESTASH_K="${XFLARE_PRESTASH_K:-6}"
-DYN_SWAPS="${XFLARE_DYN_SWAPS:-8}"
-ADAPTIVE_ALPHA="${XFLARE_ADAPTIVE_ALPHA:-}"
-HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-8}"
+LANES="${XFLARE_LANES_PER_NODE:-12}"
+PRESTASH_K="${XFLARE_PRESTASH_K:-2}"
+DYN_SWAPS="${XFLARE_DYN_SWAPS:-16}"
+SPEC_FIXED_WIDTH="${XFLARE_SPEC_FIXED_WIDTH:-0}"
+ADAPTIVE_ALPHA="${XFLARE_ADAPTIVE_ALPHA:-0.50}"
+HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-6}"
+export XFLARE_HOST_NUMA_MASK="${XFLARE_HOST_NUMA_MASK:-0xEE}"
 
 BIN="${ENV_ROOT}/target/release/xflare-serve"
 if [[ ! -x "${BIN}" ]]; then
@@ -79,11 +81,14 @@ fi
 if [[ "${HOST_KV_GIB}" != "0" ]]; then
   EXTRA_ARGS+=(--host-kv-gib "${HOST_KV_GIB}")
 fi
+if [[ -n "${SPEC_FIXED_WIDTH}" && "${SPEC_FIXED_WIDTH}" != "0" ]]; then
+  EXTRA_ARGS+=(--spec-fixed-width "${SPEC_FIXED_WIDTH}")
+fi
 if [[ -n "${ADAPTIVE_ALPHA}" ]]; then
   EXTRA_ARGS+=(--adaptive-alpha "${ADAPTIVE_ALPHA}")
 fi
 
-echo "[xflare] Starting pure-Rust xflare-serve for Inkling-2-Small on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, vram_excl=${VRAM_EXCL}, cold_tail=${COLD_TAIL_PCT}%, lanes=${LANES}/node, prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}, alpha=${ADAPTIVE_ALPHA:-auto(1.0)}, host_kv=${HOST_KV_GIB} GiB)"
+echo "[xflare] Starting pure-Rust xflare-serve for Inkling-2-Small on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, vram_excl=${VRAM_EXCL}, cold_tail=${COLD_TAIL_PCT}%, lanes=${LANES}/node, prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}, spec_width=${SPEC_FIXED_WIDTH:-adaptive}, alpha=${ADAPTIVE_ALPHA:-auto(1.0)}, host_kv=${HOST_KV_GIB} GiB)"
 exec "${BIN}" \
   --core "${CORE}" \
   --pool "${POOL}" \

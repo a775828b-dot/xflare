@@ -238,9 +238,12 @@ class RecallParallelDraftRound:
         )
 
         # Respect packed target token budget (`query_lengths[:batch] - 1` max drafts per row)
+        raw_limits = o.inputs.query_lengths[:batch]
         draft_positions = torch.arange(width - 1, device=device)
-        within_limit = draft_positions[None, :] < (o.inputs.query_lengths[:batch, None] - 1)
+        within_limit = draft_positions[None, :] < (raw_limits[:, None] - 1)
         proposal.valid.logical_and_(within_limit)
+        if proposal.confidence is not None:
+            proposal.confidence.copy_(confidence)
 
         # Keep 256-token vocabulary-parallel `tile_masses` 100% consistent with overridden `probabilities`!
         if proposal.tile_masses is not None:
@@ -248,7 +251,10 @@ class RecallParallelDraftRound:
             p_pad = torch.nn.functional.pad(probabilities, (0, rem)) if rem else probabilities
             proposal.tile_masses.copy_(p_pad.view(batch, width - 1, -1, 256).sum(-1))
 
-        metadata, acceptance, committed = inner.verify(probabilities=probabilities, proposal=proposal)
+        metadata, acceptance, committed = inner.verify(
+            probabilities=probabilities,
+            proposal=proposal,
+        )
 
         torch.ops.xflare.hybrid_recall_ingest_decode(
             r.ring_tokens,

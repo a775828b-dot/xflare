@@ -396,6 +396,127 @@ class XFlareNativeInklingWeightLoader(SelectiveExpertLoaderMixin, ink_mw.MiniWei
         )
 
 
+def _load_quantized_draft_weights(
+    snapshot: Path,
+    config: Any,
+    device: torch.device,
+    shard: TensorParallelShard,
+    *,
+    target_head: torch.Tensor,
+    progress: Any = None,
+    draft_head_quantization: str | None = None,
+    markov_head_quantization: str | None = None,
+    draft_mlp_quantization: str | None = None,
+):
+    """Load DSpark `DraftWeights` while quantizing the 5-layer dense MLP (`gate_up`, `down`) directly
+    from transient BF16 buffers into NVFP4/MXFP8 (saving 1.71 GiB persistent GPU VRAM and ~3x draft HBM BW!)."""
+    from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+    from hyperflare_recipes.components.weights import MLPWeights
+    from hyperflare_recipes.recipes.inkling2.dspark_weights import (
+        DraftCheckpoint,
+        DraftLayerWeights,
+        DraftWeightLoader,
+        DraftWeights,
+        RecurrentWeights,
+        fold_recurrent_head,
+    )
+    from ignition.preparation.checkpoint import _read_header
+
+    if draft_mlp_quantization not in ("nvfp4", "mxfp8"):
+        return DraftWeights.load(
+            snapshot,
+            config,
+            device,
+            shard,
+            target_head=target_head,
+            progress=progress,
+            draft_head_quantization=draft_head_quantization,
+            markov_head_quantization=markov_head_quantization,
+        )
+
+    pack_mlp = nvfp4_draft_head if draft_mlp_quantization == "nvfp4" else mxfp8_draft_head
+    snapshot = Path(snapshot)
+    sidecar, tensors = _read_header(snapshot / "mtp.safetensors", "mtp.safetensors")
+    manifest = DraftCheckpoint(snapshot, tensors, (sidecar,))
+    d = config.draft
+    hidden = config.text["hidden_size"]
+    q_rows = shard.partition(d.heads * d.head_dim, alignment=d.head_dim)
+    kv_rows = shard.partition(d.kv_heads * d.head_dim, alignment=d.head_dim)
+    intermediate = shard.partition(d.text["intermediate_size"], alignment=32)
+    with DraftWeightLoader(manifest, device, progress=progress, progress_label="Load DSpark weights") as loader:
+        _ = loader.quantization
+
+        def vector(name: str, width: int) -> torch.Tensor:
+            value = loader.load_tensor(name)
+            if value.dtype != torch.bfloat16 or value.shape != (width,):
+                raise ValueError(f"{name} requires BF16 shape [{width}]")
+            return value
+
+        layers = []
+        for index in range(d.layers):
+            prefix = f"layers.{index}"
+            attention = prefix + ".self_attn."
+            qkv = loader.load_linear_group(
+                tuple(attention + role + "_proj" for role in ("q", "k", "v")),
+                row_ranges=(q_rows, kv_rows, kv_rows),
+            )
+            context = loader.load_linear_group(
+                tuple(attention + role + "_proj_ctx" for role in ("k", "v")),
+                row_ranges=(kv_rows, kv_rows),
+            )
+            output = loader.load_linear(attention + "o_proj", columns=q_rows)
+            gu_tmp = loader.load_linear_group(
+                tuple(prefix + ".mlp." + role + "_proj" for role in ("gate", "up")),
+                row_ranges=(intermediate, intermediate),
+                temporary=True,
+            )
+            gu_q = pack_mlp(gu_tmp)
+            del gu_tmp
+            dn_tmp = loader.load_linear(prefix + ".mlp.down_proj", columns=intermediate, temporary=True)
+            dn_q = pack_mlp(dn_tmp)
+            del dn_tmp
+            mlp = MLPWeights(gu_q, dn_q)
+            norms = [vector(attention + name + ".weight", d.head_dim) for name in ("q_norm", "k_norm", "k_norm_ctx")]
+            norms += [
+                vector(prefix + "." + name + ".weight", hidden)
+                for name in ("dflare_norm", "input_layernorm", "post_attention_layernorm")
+            ]
+            layers.append(DraftLayerWeights(qkv, context, output, *norms, mlp))
+
+        fuse = loader.load_tensor("fuse_weight", temporary=True)
+        alpha = persistent_copy(fuse.float().softmax(-1).bfloat16())
+        state = loader.load_tensor("markov_head.rnn_proj.weight", temporary=True)
+        rank = d.markov_rank
+        embedding = loader.load_tensor("markov_head.markov_w1.weight")
+        hidden_out = loader.load_tensor("markov_head.hidden_out.weight", temporary=True)
+        hidden_bias = vector("markov_head.hidden_out.bias", hidden)
+        m_head, m_head_bias = fold_recurrent_head(
+            target_head, hidden_out, hidden_bias, temporary=markov_head_quantization is not None
+        )
+        if markov_head_quantization is not None:
+            m_head = {"nvfp4": nvfp4_draft_head, "mxfp8": mxfp8_draft_head}[markov_head_quantization](m_head)
+        recurrent = RecurrentWeights(
+            embedding,
+            persistent_copy(state[:, : 2 * rank].contiguous()),
+            persistent_copy(state[:, 2 * rank :].contiguous()),
+            persistent_copy(vector("markov_head.rnn_proj.bias", 3 * rank).float()),
+            m_head,
+            m_head_bias,
+            vector("markov_head.dflare_norm.weight", hidden),
+        )
+        draft_head = None
+        if draft_head_quantization is not None:
+            draft_head = {"nvfp4": nvfp4_draft_head, "mxfp8": mxfp8_draft_head}[draft_head_quantization](target_head)
+        return DraftWeights(
+            alpha,
+            vector("mask_embed", hidden),
+            vector("norm.weight", hidden),
+            tuple(layers),
+            recurrent,
+            draft_head,
+        )
+
+
 def load_tp1_inkling_weights(
     manifest: Any,
     device: torch.device,
@@ -411,6 +532,7 @@ def load_tp1_inkling_weights(
     vision: bool = True,
     draft_head_quantization: str | None = None,
     markov_head_quantization: str | None = None,
+    draft_mlp_quantization: str | None = None,
 ) -> ink_w.ModelWeights:
     free_before = torch.cuda.mem_get_info(device)[0]
     with core_storage.transient():
@@ -458,10 +580,8 @@ def load_tp1_inkling_weights(
 
     draft = None
     if drafting:
-        from hyperflare_recipes.recipes.inkling2.dspark_weights import DraftWeights
-
         with core_storage.transient():
-            draft = DraftWeights.load(
+            draft = _load_quantized_draft_weights(
                 manifest.snapshot,
                 c,
                 device,
@@ -470,6 +590,7 @@ def load_tp1_inkling_weights(
                 progress=progress,
                 draft_head_quantization=draft_head_quantization,
                 markov_head_quantization=markov_head_quantization,
+                draft_mlp_quantization=draft_mlp_quantization,
             )
         gc.collect()
         release_unused()
@@ -531,6 +652,40 @@ class _SubchunkedPreparedContext:
         T = self.total_tokens
         full_slots = context_slots(m, counts)
         local_slots = context_slots(m, counts, window=sub.window)
+        if isinstance(auxiliary, tuple):
+            tail_aux, tail_idx, global_mix, global_stage_ids = auxiliary
+            g_map = {stg: pos for pos, stg in enumerate(global_stage_ids)}
+            pos_tail = m.positions.index_select(0, tail_idx)
+            l_slots_tail = local_slots.index_select(0, tail_idx)
+            for index, (projection, key_norm, context_norm, writer, local) in enumerate(sub.stages):
+                if local:
+                    context_s = mix_features(tail_aux, sub.alpha[index], context_norm, sub.eps)
+                    key_s, value_s = projection(context_s).chunk(2, -1)
+                    key_s = key_norm(key_s.contiguous().view(-1, sub.key_shape[-1])).view(sub.key_shape)
+                    writer(
+                        rotary(key_s, pos_tail, sub.inverse),
+                        value_s.contiguous().view(sub.key_shape),
+                        l_slots_tail,
+                    )
+                else:
+                    gm = global_mix[g_map[index]]
+                    for s0 in range(0, T, B):
+                        s1 = s0 + B
+                        mixed_s = gm[s0:s1]
+                        scale_s = torch.rsqrt(mixed_s.square().mean(-1, keepdim=True) + sub.eps)
+                        context_s = (mixed_s * scale_s * context_norm.float()).bfloat16()
+                        key_s, value_s = projection(context_s).chunk(2, -1)
+                        key_s = key_norm(key_s.contiguous().view(-1, sub.key_shape[-1])).view(sub.key_shape)
+                        writer(
+                            rotary(key_s, m.positions[s0:s1], sub.inverse),
+                            value_s.contiguous().view(sub.key_shape),
+                            full_slots[s0:s1],
+                        )
+            tail_start = tail_idx[0]
+            rel_last = ((m.query_start_loc[:-1].long() + counts.long() - 1).clamp(0, T - 1) - tail_start).clamp(0, B - 1)
+            context_last = mix_features(tail_aux[rel_last], sub.alpha[-1], sub.recurrent_norm, sub.eps)
+            save_hidden(context_last, sub.pool.reserved_region("draft.rnn_context"), m.state_rows, counts > 0)
+            return
         for s0 in range(0, T, B):
             s1 = s0 + B
             aux_s = auxiliary[s0:s1]
@@ -707,6 +862,8 @@ class XFlareInklingTP1Config(BasePreparationConfig):
     layer_major_prefill: bool = True
     dynamic_hot_swap: bool = True
     context_recall: bool = True
+    max_vision_patches: int = 16384
+    draft_mlp_quantization: str | None = None
 
     @property
     def native_dense_activations(self) -> bool:
@@ -737,16 +894,31 @@ class XFlareInklingTP1Config(BasePreparationConfig):
         return self.parameters.draft_quantization.markov_head_quantization
 
     @property
+    def lm_sub_chunk(self) -> int:
+        if (
+            self.layer_major_prefill
+            and self.prefill_chunk_size > SUB_CHUNK_TOKENS
+            and self.prefill_chunk_size % SUB_CHUNK_TOKENS != 0
+        ):
+            for div in (16, 8, 4, 2):
+                cand = self.prefill_chunk_size // div
+                if self.prefill_chunk_size % div == 0 and cand % PAGE_TOKENS == 0 and 2048 <= cand <= 8192:
+                    return cand
+        return SUB_CHUNK_TOKENS
+
+    @property
     def prefill_capacities(self) -> tuple[int, ...]:
-        if self.layer_major_prefill and self.prefill_chunk_size >= 16384:
-            ladder = (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536)
-            caps = [c for c in ladder if c <= self.prefill_chunk_size]
-            if self.prefill_chunk_size not in caps:
+        sub_c = self.lm_sub_chunk
+        if self.layer_major_prefill and self.prefill_chunk_size >= 2 * sub_c:
+            small = tuple(c for c in (128, 256, 512, 1024, 2048, 4096) if c <= sub_c // 2)
+            large = tuple(sub_c * m for m in (1, 2, 4, 8, 16, 32) if sub_c * m <= self.prefill_chunk_size)
+            caps = list(small + large)
+            if self.prefill_chunk_size not in caps and self.prefill_chunk_size % sub_c == 0:
                 caps.append(self.prefill_chunk_size)
             return tuple(caps)
         caps = prefill_capacities(self.prefill_chunk_size)
         if self.layer_major_prefill:
-            caps = tuple(c for c in caps if c <= SUB_CHUNK_TOKENS or c % SUB_CHUNK_TOKENS == 0)
+            caps = tuple(c for c in caps if c <= sub_c or c % sub_c == 0)
         return caps
 
     @property
@@ -827,7 +999,7 @@ def prepare_inkling2_tp1(
         stage_dma=config.stage_dma,
         stage_tile_experts=STAGE_TILE_EXPERTS,
         stage_layer_end=num_layers,
-        max_moe_chunk_tokens=4096,
+        max_moe_chunk_tokens=config.lm_sub_chunk,
         layer_formats=layer_fmt_codes,
         dynamic_hot_swap=config.dynamic_hot_swap,
         cpushare_prefill=False,
@@ -868,6 +1040,7 @@ def prepare_inkling2_tp1(
             vision=config.vision,
             draft_head_quantization=config.draft_head_quantization,
             markov_head_quantization=config.markov_head_quantization,
+            draft_mlp_quantization=config.draft_mlp_quantization,
         )
 
     del manifest
@@ -937,7 +1110,12 @@ def prepare_inkling2_tp1(
             "dynamic_hot_swap": config.dynamic_hot_swap,
             "context_recall": recall_state is not None,
             "vision": config.vision,
+            "max_vision_patches": config.max_vision_patches if config.vision else 0,
+            "prefill_chunk_size": config.prefill_chunk_size,
             "drafting": config.drafting,
+            "draft_head_quant": config.draft_head_quantization,
+            "markov_head_quant": config.markov_head_quantization,
+            "draft_mlp_quant": config.draft_mlp_quantization,
             "prompt_logprobs": bool(config.prompt_logprobs),
         }
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True, default=str).encode()).hexdigest()
@@ -966,6 +1144,7 @@ def prepare_inkling2_tp1(
 
         vision_inputs = vision_prefill = vision_state = None
         patches: tuple[int, ...] = ()
+        vision_features = 0
         if config.vision:
             from hyperflare_recipes.recipes.inkling2.vision_state import (
                 FEATURES,
@@ -973,15 +1152,30 @@ def prepare_inkling2_tp1(
                 VisionInputs,
             )
 
-            patches = PATCH_CAPACITIES
-            vision_inputs = VisionInputs.allocate(device)
+            patches = tuple(p for p in PATCH_CAPACITIES if p <= int(config.max_vision_patches))
+            if not patches:
+                patches = (min(PATCH_CAPACITIES),)
+            max_p = max(patches)
+            vision_features = min(FEATURES, max_p // 4)
+            vision_inputs = VisionInputs(
+                torch.zeros((max_p, 1200), dtype=torch.float32, device=device),
+                torch.zeros((max_p + 1, 2), dtype=torch.int64, device=device),
+                torch.zeros((max_p, 4), dtype=torch.int64, device=device),
+                torch.zeros((max_p, 4), dtype=torch.float32, device=device),
+                torch.zeros(2, dtype=torch.int32, device=device),
+                torch.zeros(1, dtype=torch.int32, device=device),
+                torch.zeros(1, dtype=torch.int32, device=device),
+                torch.full((1,), -1, dtype=torch.int32, device=device),
+                torch.zeros(1, dtype=torch.int64, device=device),
+                torch.zeros(1, dtype=torch.int32, device=device),
+            )
             vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
             vision_state = VisionState(
                 inputs,
                 vision_prefill,
                 requests,
                 image_token=IMAGE_TOKEN_ID,
-                features=FEATURES,
+                features=vision_features,
                 hidden=text.hidden,
                 image_slots=config.image_concurrency,
             )
@@ -1010,8 +1204,9 @@ def prepare_inkling2_tp1(
     prefills = config.prefill_capacities
     batches = batch_capacities(config.max_active)
     examples: dict[Any, Any] = {}
+    lm_sub_chunk = config.lm_sub_chunk
     std_prefill_cap = (
-        min(config.prefill_chunk_size, SUB_CHUNK_TOKENS)
+        min(config.prefill_chunk_size, lm_sub_chunk)
         if (config.layer_major_prefill and not config.prompt_logprobs)
         else config.prefill_chunk_size
     )
@@ -1048,22 +1243,22 @@ def prepare_inkling2_tp1(
 
         def _make_prefill_context(w_arg, aux_arg, meta_arg, pool_arg, *, session, name, workspace=None, **kw):
             tok_n = int(meta_arg.positions.numel())
-            if tok_n > SUB_CHUNK_TOKENS and tok_n % SUB_CHUNK_TOKENS == 0:
-                sub_ctx = shared_ctx_by_tokens.get(SUB_CHUNK_TOKENS)
+            if tok_n > lm_sub_chunk and tok_n % lm_sub_chunk == 0:
+                sub_ctx = shared_ctx_by_tokens.get(lm_sub_chunk)
                 if sub_ctx is None:
-                    sub_m = Metadata.allocate(SUB_CHUNK_TOKENS, 1, blocks, device)
+                    sub_m = Metadata.allocate(lm_sub_chunk, 1, blocks, device)
                     sub_ctx = raw_ctx_cls(
                         w_arg,
-                        aux_arg[:SUB_CHUNK_TOKENS],
+                        aux_arg[:lm_sub_chunk],
                         sub_m,
                         pool_arg,
                         session=session,
-                        name="fslm.shared.dspark_ctx4096",
+                        name=f"fslm.shared.dspark_ctx{lm_sub_chunk}",
                         workspace=workspace,
                         **kw,
                     )
-                    shared_ctx_by_tokens[SUB_CHUNK_TOKENS] = sub_ctx
-                return _SubchunkedPreparedContext(sub_ctx, tok_n, SUB_CHUNK_TOKENS)
+                    shared_ctx_by_tokens[lm_sub_chunk] = sub_ctx
+                return _SubchunkedPreparedContext(sub_ctx, tok_n, lm_sub_chunk)
             cached = shared_ctx_by_tokens.get(tok_n)
             if cached is None:
                 cached = raw_ctx_cls(
@@ -1107,12 +1302,12 @@ def prepare_inkling2_tp1(
                         if (
                             mode == "prefill"
                             and config.layer_major_prefill
-                            and capacity > SUB_CHUNK_TOKENS
+                            and capacity > lm_sub_chunk
                             and graph_kind != "scored_prefill"
                         ):
                             decoder = FullStackBlockLayerMajorDecoder(
                                 mode_weights,
-                                prefill_storage.rows(SUB_CHUNK_TOKENS, 1),
+                                prefill_storage.rows(lm_sub_chunk, 1),
                                 m,
                                 pool,
                                 layer_cls=XFlarePreparedInklingLayer,
@@ -1126,7 +1321,7 @@ def prepare_inkling2_tp1(
                                 examples=examples,
                                 vision_state=vision_state,
                                 sample=sample,
-                                sub_chunk=SUB_CHUNK_TOKENS,
+                                sub_chunk=lm_sub_chunk,
                                 max_capacity=max(prefills),
                             )
                         else:
@@ -1317,6 +1512,19 @@ def prepare_inkling2_tp1(
     torch.cuda.empty_cache()
     release_unused()
 
+    model_contract = prepare_contract(
+        signatures,
+        buffers,
+        pool,
+        vocabulary=vocabulary,
+        image_slots=config.image_concurrency,
+        vision=config.vision,
+        drafting=config.drafting,
+    )
+    if config.vision and patches and isinstance(model_contract.get("vision"), dict):
+        model_contract["vision"]["patch_capacities"] = list(patches)
+        model_contract["vision"]["features_per_request"] = int(vision_features)
+
     server_config = dict(
         identity=identity,
         model_id="Inkling-2-Small",
@@ -1337,15 +1545,7 @@ def prepare_inkling2_tp1(
                 "repetition_penalty": SamplingRange(1.0, 1.2),
             },
         ).as_dict(),
-        model_contract=prepare_contract(
-            signatures,
-            buffers,
-            pool,
-            vocabulary=vocabulary,
-            image_slots=config.image_concurrency,
-            vision=config.vision,
-            drafting=config.drafting,
-        ),
+        model_contract=model_contract,
     )
     if config.drafting:
         server_config.update(

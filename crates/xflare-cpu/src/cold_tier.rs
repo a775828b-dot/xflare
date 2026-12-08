@@ -533,7 +533,11 @@ impl ColdTierEngine {
             if w < 8 && (pinned_eids_mask[w] & (1u64 << (e & 63))) != 0 {
                 continue;
             }
-            let score = 0.70 * self.live_freq[layer_id][e] + 0.30 * (plan.freq_prior[layer_id][e] * 4.0);
+            // Scale normalized `freq_prior` (mean = 1 / num_experts) by `num_experts * 8.0` so warm experts
+            // (mean prior ~ 8.0) strongly outrank NVMe cold-tail experts (prior ~ 0.0..0.5) and bulk Stage-DMA
+            // scans rotate strictly among `spare_cold_slots` without evicting warm RAM experts!
+            let prior_scaled = plan.freq_prior[layer_id][e] * (self.num_experts as f32) * 8.0;
+            let score = 0.50 * self.live_freq[layer_id][e] + 0.50 * prior_scaled;
             if score < best_score {
                 best_score = score;
                 best_victim_eid = Some(e);
@@ -600,7 +604,7 @@ impl ColdTierEngine {
                     format!("No unpinned RAM slot available in layer {layer_id} for cold expert {local_e}"),
                 ));
             };
-            self.live_freq[layer_id][local_e] += 1.5;
+            self.live_freq[layer_id][local_e] = (self.live_freq[layer_id][local_e] + 0.25).min(2.0);
             for n in 0..num_nodes {
                 let sh = &shards[n];
                 let file_off = sh.disk_byte_off[global_eid];
