@@ -1,9 +1,11 @@
-# XFlare 工程开发交接（2026-12-06 v2.4.2 终极无限制多模态 Recall v3 单卡旗舰交付版）
+# XFlare 工程开发交接（2026-12-08 v0.2.0 / v2.5 通用多精度与 NVMe 冷专家发布 + 9100 PRO 整理版）
 
-> **当前状态**：**v2.4 十小时交替调优与 CUPTI 剖析（Rounds 1–6）+ v2.4.1 原生多模态 Vision 视觉与静默热身 + v2.4.2 无损 GPU Context Recall v3 与 Helios 变长验证调参已全部闭环验收并上线交付**！  
-> **交付定位**：XFlare 专注交付唯一终极无限制多模态旗舰档 **`v242-r5-s59-lm64k-vl`**（**`DeepSeek-V4.1-Flash-1017-Uncensored`**，`S=59` + **Recall v3** + 原生 Vision + 静默热身，WebUI 仅保留单卡 **`XFLARE-DS41-U`**），官方版本继续由 XTier 承载；二者共享 100% 比特一致的 `268.95 GiB` 四盘条带化 `XFW1` 专家池与双傲腾 P5800X `188.8 GiB` Engram 表。  
-> **GitHub 公开仓库**：`https://github.com/a775828b-dot/xflare`（本地镜像 `D:\claude_a\xflare`、服务器工作区 `/data/fast/workspaces/xflare`，三端同步一致）。  
-> **严格隔离声明**：`/data/fast/workspaces/xtier`（`git status` 100% clean）、`/data/fast/workspaces/xtier-dev/env` 及上游 `hyperflare-inference` / `hyperflare-recipes` **零修改**；4× Samsung 9100 PRO 严格保持 **`49% / 49% / 49% / 49%`** 均衡；`HugePages_Total == 0`。
+> **当前状态**：**XFlare `v0.2.0`（内部里程碑 `v2.5`）**已合并 `main` 并发布 GitHub Release（`https://github.com/a775828b-dot/xflare/releases/tag/v0.2.0`）。  
+> **线上分工与存储变更（2026-12-08 用户指令生效）**：
+> 1. **`DeepSeek-V4.1-Flash-1017-Uncensored` 无限制版现由 XFlare 独占承载**：已清理 4×9100 PRO 上的原始 `cold{1..4}/models/DeepSeek-V4.1-Flash-1017-Uncensored{,-draft}`（释放 `299 GiB`），并从 XTier 启动台下线 `DSV4.1-1017-U` 卡片；XFlare `XFLARE-DS41-U`（`v242-r5-s59-lm64k-vl-up2549` / `v242-r5-s59-lm64k-vl`）仅依赖自身 Core、4×9100 PRO 共享 `xflare-pools/DeepSeek-V4.1-Flash-1017`（`272 GiB`）及双傲腾只读 Engram，官方版继续由 XTier `DSV4.1-1017` 承载。
+> 2. **`Inkling-2-Small` 验证结项并全量归档至 FX700（后续 XTier 与 XFlare 均不再使用）**：原始权重（解引用整合为单目录 `367G`）、XTier `xtier-cold`（`351G`）、XFlare `XFW v2` 池（`351G`）及 `nvme1` 上的 `inkling2-s{31,32}-lm67k-vl-dspark` Core（`88G`）共 **`1,157G`** 已全部迁移归档至 FX700 模型存储盘 `/data/fast/ds41/models/Inkling-2-Small` 与 `/data/fast/ds41/models/Inkling-2-Small-archive/`（并回收 `nvme1` `core-cache` 中 `102G` Inkling 独占构建缓存），并从 XTier 与 XFlare WebUI 启动台同步下线；4×9100 PRO 降至 **`21%`** 严格均衡（每盘 `192G / 916G`，合计剩余 `2.9 TB`），990 PRO（`nvme1`）回落至 **`61%`**（剩余 `363G`），FX700（`/data/fast/ds41`）占用 **`60%`**（剩余 `1.6T`）。
+> **GitHub 公开仓库**：`https://github.com/a775828b-dot/xflare`（本地、服务器工作区与 `origin/main` 三端对齐）。  
+> **严格隔离声明**：`/data/fast/workspaces/xtier`（`git status` 100% clean）、`/data/fast/workspaces/xtier-dev/env` 及上游 `hyperflare-inference` / `hyperflare-recipes` **零修改**；`HugePages_Total == 0`。
 
 ---
 
@@ -12,10 +14,10 @@
 | 项目 | 位置 / 实测值 |
 |---|---|
 | **服务器代码仓库** | `/data/fast/workspaces/xflare`（与 `origin/main` 同步） |
-| **独立工具链与 Core 根目录** | `/data/fast/nvme1/xflare-env`（CUDA 13.2.86 + Rust 1.94 + `uv` venv + `core-cache`；**剩余 `365 GiB`（`61%`）**，仅保留唯一多模态 Recall v3 终极 Core） |
+| **独立工具链与 Core 根目录** | `/data/fast/nvme1/xflare-env`（CUDA 13.2.86 + Rust 1.94 + `uv` venv + `core-cache`；**990 PRO 已用 `553G` / 剩余 `363G`（`61%`）**，已清出 Inkling Core 与 `102G` 独占构建缓存，仅保留 DS4.1 多模态 Recall v3 Core） |
 | **唯一现役终极 Core** | `/data/fast/nvme1/xflare-env/cores/v242-r5-s59-lm64k-vl`（`S=59` · **Recall v3（8 路组相联上下文哈希 + 16-tok LCS + `4×64K` 子环 + 链式后缀嫁接 + `T>0` 最优保留）** · **原生 DeepSeek-V4.1 Vision** `image_concurrency=2` · 64K LM · `71` 静态图 / `4,947` 核 · `max_active=4` · `512K` 上下文 · **`2,184,448` 显存 KV（`517` 快照槽）+ `8 GiB` Host KV（`~9.3M` 总池）** · 双傲腾 Engram 只读直挂） |
 | **纯 Rust 生产二进制** | `/data/fast/nvme1/xflare-env/target/release/xflare-serve`（含 Helios Native `CUcontext`、启动静默自热身 `run_boot_warmup()`、`--no-warmup` 开关、Phase B L1 栈累加 CPU 核、Socket-0 12-slab 57.57 GB/s `StageDmaEngine` 与 `DynamicHotSwapper v2` 滞回稳态参数） |
-| **四盘条带化专家池（`XFW1`）** | `/data/fast/cold{1..4}/xflare-pools/DeepSeek-V4.1-Flash-1017/`（`268.95 GiB`，**官方与无限制版 100% 共用**，4×9100 PRO 严格 `49%` 均衡） |
+| **四盘条带化专家池（`XFW1`）** | `/data/fast/cold{1..4}/xflare-pools/DeepSeek-V4.1-Flash-1017/`（`268.95 GiB`，**官方与无限制版 100% 共用**，4×9100 PRO 严格 `21%` 均衡、每盘剩余 `725G`） |
 | **双盘傲腾 Engram 表（原位只读）** | `/data/fast/p5800x1/xflare-engram/engram-0-weights.safetensors`（`98.3 GB`，52%）与 `/data/fast/p5800x2/xflare-engram/engram-1-weights.safetensors`（`98.3 GB`，53%）；通过 `scripts/bind-engram-optane.sh` 只读 bind-mount |
 | **生产启动封装脚本** | `/data/fast/workspaces/xflare/scripts/run-xflare-ds41.sh`（默认 `v242-r5-s59-lm64k-vl`、`HOT_SLOTS=59`、`DYN_SWAPS=8`、`PRESTASH_K=6`、`HOST_KV_GIB=8`、`ENGRAM_WORKERS=0`、默认 `adaptive_alpha=1.0`、自动校验傲腾绑定、`drop_caches=3`、`ulimit -c 0`） |
 | **WebUI 启动台私有插件** | `/data/fast/workspaces/qwen-runtime/xflare_console_models.py`（仅注册单卡 **`XFLARE-DS41-U`**，`order=29`，显式隐藏 `xflare_ds41`；端口 `:39504`，对外模型名 `DeepSeek-V4.1-Flash-1017`，接入 `:8000` Usage Proxy 多模态图文直通与 `xtier-dev.scope`；原 `xtier_launcher.py` 备份于 `xtier_launcher.py.bak-before-xflare-20261205`） |
@@ -23,7 +25,7 @@
 
 ### 六条不可突破的工程与运维红线
 1. **绝不修改 `/data/fast/workspaces/xtier` 或 `/data/fast/workspaces/xtier-dev/env`**（WebUI 仅通过私有插件接入）。
-2. **绝不向无 DRAM 缓存的 HP FX700 写大文件**（`/`、`/data/fast/ds41`、`/data/video`）；**4× Samsung 9100 PRO（`cold1..4`）必须保持均衡（当前全盘 49%）**。
+2. **日常运行严禁向无 DRAM 缓存的 HP FX700 写高频热数据**（`/`、`/data/fast/ds41`、`/data/video` 仅作只读或冷归档盘）；**4× Samsung 9100 PRO（`cold1..4`）必须保持均衡（当前全盘 `21%`）**。
 3. **Ignition 离线导出前必须 `unset PYTORCH_CUDA_ALLOC_CONF` 且先执行 `scripts/bind-engram-optane.sh --preseed-cache`**，导出完成后立即执行 `--bind <CORE> && --gc-cache`。
 4. **删除任何 Core 目录前，必须先 `sudo -n umount` 其 `weights/engram-{0,1}-weights.safetensors` 只读绑定并 `findmnt` 确认已卸载**。
 5. **Helios Host-RAM 二级 KV 严禁在本机超过 `--host-kv-gib 8.0`**（上游 `cuMemCreate(HOST_NUMA=0)` 硬锁 Node 0 `48.01 GiB`，`8.0 GiB` + `MPOL_INTERLEAVE 0xFE` 是精确无抖动上限）。
@@ -137,9 +139,13 @@ systemctl --user restart qwen-webui.service
 - **三级专家存储与 8-NUMA 内存安全**：
   1. **L1 GPU 热槽（Scheme A `--vram-exclusive` + 非对称弹性热槽）**：4 阶段零同步 D2H 驱逐回写 + H2D 晋升流水线，DDR5 池不重复保留 GPU 热专家；Decode 零额外显存复用 `11.93 GiB` 预填竞技场扩展只读弹性热槽（`L0–39 NVFP4` `32+9=41` 槽 / `L40–47 MXFP8` `32+23=55` 槽，`gpu_hit` 达 `47.9%–50.7%`）；
   2. **L2 8-NUMA `2 MiB` THP 池（Scheme B）**：支持非 256 整除维度的非均匀 32 行对齐切分，全程 `MPOL_INTERLEAVE` 保障满载下全 8 个 NUMA 节点 `MemFree >= 2.81 GiB`，`HugePages_Total == 0`；
-  3. **L3 4×9100 PRO `O_DIRECT + io_uring` 冷尾（Stage 1.5）**：`XFW v2` 4 KiB 扇区对齐四盘条带池（`/data/fast/cold{1..4}/xflare-pools/Inkling-2-Small/`，四盘严格 `59% / 59% / 59% / 59%` 均衡），最冷 `1.04%`（`4` 专家/层）驻留 NVMe 按需异步双趟直读（`192` 次拉取 `0` 驱逐 `0` 超时）。
-- **`Inkling-2-Small` 通用架构验证生产路径与实测要点**：
-  - 现役生产 Core：`/data/fast/nvme1/xflare-env/cores/inkling2-s32-lm67k-vl-dspark`（`S=32` + 非对称弹性 `+9/+23` 槽 · `53` 张静态图 · **`540,672` 纯显存 KV** + `6 GiB` DDR5 二级 KV · `67,584` `cuBLAS` FP32 路由单趟 LM 预填 · 23L ViT 视觉并发=2 · 5L DSpark NVFP4 + Recall v3；旧核 `inkling2-s31-lm67k-vl-dspark` 保留为回滚备份）；
-  - 启动封装脚本：`scripts/run-xflare-inkling2.sh`（默认 `HOT_SLOTS=32, LANES=12, PRESTASH_K=4, DYN_SWAPS=16, ADAPTIVE_ALPHA=0.55`，端口 `:18087`，WebUI 卡片 `XFLARE-INKLING2`，`order=39`）；
-  - 核心实测：`64K NIAH 3,788.1 tok/s` 与 `500K` 冷预填 `1,615.8 tok/s` 均反超 XTier `v0.1.16`，`64K/262K` `context_speed` 提速 `+42.4%/+26.7%` 至 `3,647.0 / 2,323.9 tok/s`，CPU `p50` 层延迟 `-54.2%` 至 `556.3 µs`，Decode `c=1` 稳态 `61.23–64.39` / `c=2` 满载 `74.14–74.55 tok/s`，`DS4.1` 零回退；
-  - 原始验收存档：`bench/results/stage3.3-core-s32.json`、`bench/results/stage3.4-inkling2-ab.json`、`bench/results/stage3.4-webui-inkling2-e2e.json`。
+  3. **L3 4×9100 PRO `O_DIRECT + io_uring` 冷尾（Stage 1.5）**：`XFW v2` 4 KiB 扇区对齐四盘条带池（验证期位于 `/data/fast/cold{1..4}/xflare-pools/Inkling-2-Small/`、四盘 `59%` 均衡；2026-12-08 结项后已全量归档至 FX700），最冷 `1.04%`（`4` 专家/层）驻留 NVMe 按需异步双趟直读（`192` 次拉取 `0` 驱逐 `0` 超时）。
+- **`Inkling-2-Small` 通用架构验证结论与 FX700 归档记录（2026-12-08 停用下线）**：
+  - **归档去向（后续 XTier 与 XFlare 均不再使用）**：`Inkling-2-Small` 全部内容已迁出 4×9100 PRO 与 `nvme1`，归档于 FX700 模型存储盘（`/dev/nvme2n1p1` → `/data/fast/ds41`，归档后占用 `2.2T / 3.7T = 60%`，剩余 `1.6T`）：
+    - 完整自包含 HF 原始权重（已用 `rsync -aL` 解引用四盘软链并校验 0 断链）：`/data/fast/ds41/models/Inkling-2-Small/`（`367G`，含 24 个 safetensors 分片与 `mtp.safetensors`）
+    - XTier 冷专家池归档：`/data/fast/ds41/models/Inkling-2-Small-archive/xtier-cold/cold{1..4}/`（`351G`）
+    - XFlare `XFW v2` 池归档：`/data/fast/ds41/models/Inkling-2-Small-archive/xflare-pools/cold{1..4}/`（`351G`）
+    - XFlare 编译 Core 归档：`/data/fast/ds41/models/Inkling-2-Small-archive/xflare-cores/inkling2-s{31,32}-lm67k-vl-dspark/`（`88G`；并同步清理 `nvme1` `core-cache` 中 `102G` Inkling 独占构建缓存，990 PRO 回落至 `61%` / 剩余 `363G`）
+  - **WebUI 下线**：`deploy/xflare_console_models.py` 已移除 `XFLARE-INKLING2` 卡片注册（XFlare WebUI 保持唯一单卡 `XFLARE-DS41-U`），`qwen-runtime/xtier_launcher.py` 已同步移除 XTier `inkling2` 卡片；`qwen-runtime/xtier_ds1017_storage.py` 已移除 XTier `ds41uncensored`（无限制版统一由 XFlare 承载）；
+  - **实测结项成绩**：`64K NIAH 3,788.1 tok/s` 与 `500K` 冷预填 `1,615.8 tok/s` 均反超 XTier `v0.1.16`，`64K/262K` `context_speed` 提速 `+42.4%/+26.7%` 至 `3,647.0 / 2,323.9 tok/s`，CPU `p50` 层延迟 `-54.2%` 至 `556.3 µs`，Decode `c=1` 稳态 `61.23–64.39` / `c=2` 满载 `74.14–74.55 tok/s`，`DS4.1` 零回退；
+  - 原始验收存档保留于仓库：`bench/results/stage3.3-core-s32.json`、`bench/results/stage3.4-inkling2-ab.json`、`bench/results/stage3.4-webui-inkling2-e2e.json`。

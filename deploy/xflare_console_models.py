@@ -1,10 +1,10 @@
 """Private WebUI console wiring for XFlare pure-Rust SM120 Hybrid MoE (zero modifications to /data/fast/workspaces/xtier).
 
-Registers XFlare's pure-Rust SM120 hybrid MoE launch cards inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`):
-  1. `XFLARE-DS41-U` (`:39504`, `DeepSeek-V4.1-Flash-1017` Uncensored, `order=29`)
-  2. `XFLARE-INKLING2` (`:18087`, `Inkling-2-Small` 594B/17B mixed NVFP4+MXFP8 + 4x9100 PRO io_uring cold tail, `order=39`)
-Both share `xtier-dev.scope`, `:8000` Usage Proxy, mutual exclusion with all production profiles and XTier cards,
-and power-save auto-stop/resume.
+Registers XFlare's pure-Rust SM120 hybrid MoE launch card inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`):
+  - `XFLARE-DS41-U` (`:39504`, `DeepSeek-V4.1-Flash-1017` Uncensored, `order=29`; exclusive owner of the Uncensored variant)
+  - Note (2026-12-08): `Inkling-2-Small` architecture/NVMe-cold-tier validation is complete (released in XFlare v0.2.0) and all
+    Inkling-2-Small assets have been archived to FX700 (`/data/fast/ds41/models/Inkling-2-Small*`); retired from both XTier & XFlare WebUI.
+Shares `xtier-dev.scope`, `:8000` Usage Proxy, mutual exclusion with all production profiles and XTier cards, and power-save auto-stop/resume.
 """
 from __future__ import annotations
 
@@ -410,9 +410,10 @@ def _make_inkling2_card(model_id: str, name: str, code: str, order: int, core_ma
 
 
 def configure(models: dict) -> dict:
-    """Inject XFlare pure-Rust cards (`XFLARE-DS41-U` and `XFLARE-INKLING2`) into WebUI console."""
-    # Ensure official DS4.1 XFlare card is never registered (official DS4.1 checkpoint runs on XTier)
+    """Inject XFlare pure-Rust card (`XFLARE-DS41-U`) into WebUI console."""
+    # Ensure official DS4.1 XFlare card and archived Inkling-2-Small card are never registered
     models.pop("xflare_ds41", None)
+    models.pop("xflare_inkling2", None)
     if any(p.is_dir() for p, _, _ in UNCENSORED_CORES.values()):
         models["xflare_ds41_uncensored"] = _make_card(
             "xflare_ds41_uncensored",
@@ -420,13 +421,5 @@ def configure(models: dict) -> dict:
             "XFLARE-DS41-U",
             29,
             UNCENSORED_CORES,
-        )
-    if any(p.is_dir() for p, _, _ in INKLING2_CORES.values()):
-        models["xflare_inkling2"] = _make_inkling2_card(
-            "xflare_inkling2",
-            "XFlare v2.5 · Inkling-2-Small（594B/17B 混合精度 NVFP4+MXFP8 + 4×9100 PRO 冷尾旗舰）",
-            "XFLARE-INKLING2",
-            39,
-            INKLING2_CORES,
         )
     return models
