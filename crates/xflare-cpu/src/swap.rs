@@ -33,7 +33,7 @@ const CU_MEMHOSTREGISTER_PORTABLE: u32 = 1;
 const CU_POINTER_ATTRIBUTE_CONTEXT: u32 = 1;
 const MPOL_INTERLEAVE: i32 = 3;
 const SYS_MBIND: libc::c_long = 237;
-pub const MAX_SWAPS_PER_STEP: usize = 24;
+pub const MAX_SWAPS_PER_STEP: usize = 48;
 const MAX_STAGE_CACHE_SLABS: usize = 12; // up to 12 slabs (dynamically capped to <= 4 GiB when slab_bytes > 640 MiB!)
 const MAX_CONST_SCALARS: usize = 512; // covers -1 and 0..511 (all expert IDs & slot IDs!)
 
@@ -259,7 +259,27 @@ impl CudaDriver {
                 let _ = cu_stream_destroy(stream);
                 return Err(format!("mmap({raw_len}) failed"));
             }
-            let nodemask: libc::c_ulong = 0x0F;
+            // Protect Node 0 (PCIe/CUDA primary driver node) and Node 4 (Socket-1 imbalance partner):
+            // interleave decode hot-swap slabs across Nodes 5..7 on 8-NUMA systems (0xE0), or Nodes 1..N-1.
+            let n_nodes = std::fs::read_dir("/sys/devices/system/node")
+                .ok()
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .filter(|e| {
+                            e.file_name()
+                                .to_str()
+                                .is_some_and(|s| s.starts_with("node") && s[4..].chars().all(|c| c.is_ascii_digit()))
+                        })
+                        .count()
+                })
+                .unwrap_or(1);
+            let nodemask: libc::c_ulong = if n_nodes >= 8 {
+                0xE0
+            } else if n_nodes >= 2 {
+                (((1u64 << n_nodes.min(63)) - 1) & !1u64) as libc::c_ulong
+            } else {
+                0x01
+            };
             let _ = libc::syscall(
                 SYS_MBIND,
                 raw_host,
@@ -569,13 +589,13 @@ impl DynamicHotSwapper {
         let ema_decay = std::env::var("XFLARE_SWAP_DECAY")
             .ok().and_then(|s| s.parse().ok()).unwrap_or(0.94f32).clamp(0.70, 0.995);
         let swap_ratio = std::env::var("XFLARE_SWAP_RATIO")
-            .ok().and_then(|s| s.parse().ok()).unwrap_or(1.35f32).clamp(1.0, 3.0);
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(1.45f32).clamp(1.0, 3.0);
         let swap_bias = std::env::var("XFLARE_SWAP_BIAS")
-            .ok().and_then(|s| s.parse().ok()).unwrap_or(1.0f32).clamp(0.0, 5.0);
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(1.20f32).clamp(0.0, 5.0);
         let swap_cooldown = std::env::var("XFLARE_SWAP_COOLDOWN")
-            .ok().and_then(|s| s.parse().ok()).unwrap_or(4u16).min(16);
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(8u16).min(32);
         let budget_us = std::env::var("XFLARE_SWAP_BUDGET_US")
-            .ok().and_then(|s| s.parse().ok()).unwrap_or(2400u64).clamp(1000, 10000);
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(2200u64).clamp(1000, 10000);
         let layers = (0..num_layers)
             .map(|_| LayerState {
                 desc: None,
@@ -1019,7 +1039,12 @@ impl DynamicHotSwapper {
         }
 
         // --- STAGE 1: Pick next batch of candidates ---
-        if !self.evicted_queue.is_empty() || !self.d2h_queue.is_empty() || doorbell_seq.load(Ordering::Acquire) != last_seq {
+        let s1_busy = if self.vram_exclusive {
+            !self.d2h_queue.is_empty()
+        } else {
+            !self.evicted_queue.is_empty()
+        };
+        if s1_busy || doorbell_seq.load(Ordering::Acquire) != last_seq {
             return;
         }
         let mut cands: Vec<(f32, usize, usize, usize, usize)> = Vec::with_capacity(self.num_layers * self.max_per_layer);
@@ -1266,9 +1291,28 @@ impl StageDmaEngine {
                 let _ = cu_stream_destroy(stream);
                 return Err(format!("mmap({raw_len}) failed"));
             }
-            // Interleave across ALL 4 NUMA nodes of Socket 0 (mask 0x0F, 12 DDR5 channels local to GPU
-            // PCIe 5.0 Root Complex -> 57.5 GB/s uncontended DMA, zero cross-socket xGMI hops!).
-            let nodemask: libc::c_ulong = 0x0F;
+            // Interleave across Socket-0 Nodes 1..3 (mask 0x0E, 9 DDR5 channels = ~174 GB/s local to GPU
+            // PCIe 5.0 Root Complex -> 57.5 GB/s uncontended DMA, zero cross-socket xGMI hops, while keeping
+            // Node 0 completely free for CUDA driver pinned pages!).
+            let n_nodes = std::fs::read_dir("/sys/devices/system/node")
+                .ok()
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .filter(|e| {
+                            e.file_name()
+                                .to_str()
+                                .is_some_and(|s| s.starts_with("node") && s[4..].chars().all(|c| c.is_ascii_digit()))
+                        })
+                        .count()
+                })
+                .unwrap_or(1);
+            let nodemask: libc::c_ulong = if n_nodes >= 4 {
+                0x0E
+            } else if n_nodes >= 2 {
+                (((1u64 << n_nodes.min(63)) - 1) & !1u64) as libc::c_ulong
+            } else {
+                0x01
+            };
             let _ = libc::syscall(
                 SYS_MBIND,
                 raw,

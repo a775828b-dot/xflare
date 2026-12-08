@@ -1075,17 +1075,37 @@ class FullStackBlockLayerMajorDecoder:
             self.vision_state.inject(metadata, partial_all)
         partial_all.masked_fill_((metadata.positions < 0)[:, None], 0)
 
+        num_blocks = (len(self.sub_layers) + res_blk - 1) // res_blk
+        blocks_buf = torch.empty((num_blocks, T, H), dtype=torch.bfloat16, device=device)
         blocks_all: list[torch.Tensor] = []
         tap_map: dict[int, int] = {
             layer_idx: slot
             for slot, layer_idx in enumerate(self.taps_cfg)
             if layer_idx < len(self.sub_layers)
         }
-        aux_buf = (
-            torch.empty((T, len(self.taps_cfg), H), dtype=torch.bfloat16, device=device)
-            if (w.draft is not None and self.need_output and len(self.taps_cfg) > 0)
-            else None
+        want_aux = bool(w.draft is not None and self.need_output and len(self.taps_cfg) > 0)
+        compact_aux = bool(
+            want_aux
+            and hasattr(w.draft, "alpha")
+            and hasattr(w.config.draft, "local_layers")
+            and hasattr(w.config.draft, "window")
+            and int(w.config.draft.window) <= B
         )
+        global_stage_ids: tuple[int, ...] = ()
+        global_mix: torch.Tensor | None = None
+        tail_aux: torch.Tensor | None = None
+        tail_idx: torch.Tensor | None = None
+        aux_buf: torch.Tensor | None = None
+        if compact_aux:
+            global_stage_ids = tuple(
+                i for i in range(int(w.config.draft.layers)) if i not in w.config.draft.local_layers
+            )
+            global_mix = torch.zeros((len(global_stage_ids), T, H), dtype=torch.float32, device=device)
+            tail_aux = torch.empty((B, len(self.taps_cfg), H), dtype=torch.bfloat16, device=device)
+            tail_start = (metadata.lengths[0].long() - B).clamp(min=0)
+            tail_idx = (tail_start + torch.arange(B, device=device, dtype=torch.long)).clamp(0, T - 1)
+        elif want_aux:
+            aux_buf = torch.empty((T, len(self.taps_cfg), H), dtype=torch.bfloat16, device=device)
 
         # Reusable per-layer full-token buffers (shared across all 48 layers!)
         attn_all = torch.empty((T, H), dtype=torch.bfloat16, device=device)
@@ -1096,8 +1116,17 @@ class FullStackBlockLayerMajorDecoder:
         # 2. Layer-Major loop across all 48 layers
         for idx, sub_layer in enumerate(self.sub_layers):
             is_blk_start = (idx % res_blk) == 0
-            if aux_buf is not None and idx in tap_map:
-                aux_buf[:, tap_map[idx]].copy_(partial_all)
+            if idx in tap_map:
+                slot = tap_map[idx]
+                if compact_aux and tail_aux is not None and tail_idx is not None and global_mix is not None:
+                    tail_aux[:, slot].copy_(partial_all.index_select(0, tail_idx))
+                    if global_stage_ids:
+                        p_f32 = partial_all.float()
+                        for g_pos, stg_idx in enumerate(global_stage_ids):
+                            global_mix[g_pos].add_(p_f32 * w.draft.alpha[stg_idx, slot].float())
+                        del p_f32
+                elif aux_buf is not None:
+                    aux_buf[:, slot].copy_(partial_all)
 
             # Phase A (4K sub-chunks): ResidualMix -> Attention -> CausalConv(+commit) -> MLPMix -> Router
             for s in range(M):
@@ -1106,7 +1135,7 @@ class FullStackBlockLayerMajorDecoder:
                 if sub_layer.input_mix is None:
                     streams = tuple(norm(partial_all[s0:s1]) for norm in sub_layer.input_norms)
                 else:
-                    src_tuple = tuple(b[s0:s1] for b in blocks_all) + (partial_all[s0:s1],)
+                    src_tuple = tuple(b[s0:s1].contiguous() for b in blocks_all) + (partial_all[s0:s1],)
                     streams = sub_layer.input_mix(src_tuple)
                 _, attn_part, _ = sub_layer.attention.attend(streams, sm)
                 attn_raw = attn_part.to(torch.bfloat16)
@@ -1116,12 +1145,12 @@ class FullStackBlockLayerMajorDecoder:
                 del attn_prev, attn_raw
                 attn_all[s0:s1].copy_(attn_s)
 
-                base_srcs = tuple(b[s0:s1] for b in blocks_all) + (partial_all[s0:s1],)
+                base_srcs = tuple(b[s0:s1].contiguous() for b in blocks_all) + (partial_all[s0:s1],)
                 if is_blk_start:
                     mlp_in_s = sub_layer.mlp_mix((*base_srcs, attn_s))[0]
                 else:
                     mlp_in_s = sub_layer.mlp_mix(base_srcs, addend=attn_s)[0]
-                del attn_s
+                del attn_s, base_srcs
                 mlp_in_all[s0:s1].copy_(mlp_in_s)
                 routes_s = sub_layer.router(
                     sub_layer.router_projection(mlp_in_s.float()),
@@ -1132,13 +1161,16 @@ class FullStackBlockLayerMajorDecoder:
                 del mlp_in_s, routes_s
 
             # Phase B (FULL T tokens): ONE single PCIe 5.0 Stage-DMA v9 pass across all T tokens!
-            expert_full = self.full_experts[idx](mlp_in_all, ids_all, weights_all)
+            # Reuse `mlp_in_all` in-place for the MoE output after `first_quant(mlp_in_all)` finishes (saves 1.0 GiB at 64K!).
+            expert_full = self.full_experts[idx](
+                mlp_in_all, ids_all, weights_all, out_chunks=[mlp_in_all], accumulate_into_chunks=False
+            )
 
             # Phase C (4K sub-chunks): MLP CausalConv(+commit) + exact FP32->BF16 ResidualState update
             if is_blk_start:
-                prev_partial = partial_all
-                blocks_all.append(prev_partial)
-                partial_all = torch.empty((T, H), dtype=torch.bfloat16, device=device)
+                blk_slot = len(blocks_all)
+                blocks_buf[blk_slot].copy_(partial_all)
+                blocks_all.append(blocks_buf[blk_slot])
                 for s in range(M):
                     s0, s1 = s * B, (s + 1) * B
                     sm = sub_metas[s]
@@ -1162,17 +1194,40 @@ class FullStackBlockLayerMajorDecoder:
 
         del attn_all, ids_all, weights_all
         if not self.need_output:
-            del mlp_in_all, blocks_all, partial_all, sub_metas
+            del mlp_in_all, blocks_all, blocks_buf, partial_all, sub_metas, aux_buf, global_mix, tail_aux, tail_idx
             return None, None, None, ()
 
+        if compact_aux and tail_aux is not None and tail_idx is not None and global_mix is not None:
+            norm_all = mlp_in_all
+            for s in range(M):
+                s0, s1 = s * B, (s + 1) * B
+                srcs_s = tuple(b[s0:s1].contiguous() for b in blocks_all) + (partial_all[s0:s1],)
+                norm_all[s0:s1].copy_(self.sub_output_mix(srcs_s)[0])
+                del srcs_s
+            del blocks_all, blocks_buf, partial_all, sub_metas
+            tail_aux[:, -1].copy_(norm_all.index_select(0, tail_idx))
+            if global_stage_ids:
+                n_f32 = norm_all.float()
+                for g_pos, stg_idx in enumerate(global_stage_ids):
+                    global_mix[g_pos].add_(n_f32 * w.draft.alpha[stg_idx, -1].float())
+                del n_f32
+            compact_ret = (tail_aux, tail_idx, global_mix, global_stage_ids)
+            if not self.sample:
+                del norm_all
+                return None, None, compact_ret, ()
+            sampled_hidden = norm_all[metadata.sample_indices].contiguous()
+            del norm_all
+            logits = self.logits(sampled_hidden)[:, : t.valid_vocabulary].contiguous()
+            return sampled_hidden, logits, compact_ret, ()
+
         if aux_buf is not None:
-            # Write final normalized hidden state directly into `aux_buf[:, -1]` (saves 2.81 GiB at 64K!)
             del mlp_in_all
             for s in range(M):
                 s0, s1 = s * B, (s + 1) * B
-                srcs_s = tuple(b[s0:s1] for b in blocks_all) + (partial_all[s0:s1],)
+                srcs_s = tuple(b[s0:s1].contiguous() for b in blocks_all) + (partial_all[s0:s1],)
                 aux_buf[s0:s1, -1].copy_(self.sub_output_mix(srcs_s)[0])
-            del blocks_all, partial_all, sub_metas
+                del srcs_s
+            del blocks_all, blocks_buf, partial_all, sub_metas
             if not self.sample:
                 return None, None, aux_buf, ()
             sampled_hidden = aux_buf[metadata.sample_indices, -1].contiguous()
@@ -1185,7 +1240,7 @@ class FullStackBlockLayerMajorDecoder:
             s0, s1 = s * B, (s + 1) * B
             srcs_s = tuple(b[s0:s1] for b in blocks_all) + (partial_all[s0:s1],)
             norm_all[s0:s1].copy_(self.sub_output_mix(srcs_s)[0])
-        del blocks_all, partial_all, sub_metas
+        del blocks_all, blocks_buf, partial_all, sub_metas
 
         if not self.sample:
             del norm_all

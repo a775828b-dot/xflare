@@ -128,3 +128,17 @@ systemctl --user restart qwen-webui.service
 | **3. 纯 Rust 运行时重编与旧 Core 校验** | 执行 `cargo test --release -p xflare-cpu` 与 `cargo build --release --manifest-path crates/xflare-runtime/Cargo.toml`；用新编出的 `xflare-serve --core <OLD_CORE> --inspect-only` 校验旧 Core 图表与信箱契约向后兼容。 | 单测全绿，旧 Core 输出 `INSPECT_OK`。 |
 | **4. 重导主力 Core（严守傲腾与调优红线）** | 若 `csrc/` 自定义 CUDA 算子有改动则先清空 `kernel-cache/forwards`（保留 `~/.cache/b12x`）；`unset PYTORCH_CUDA_ALLOC_CONF`，对含傲腾 Engram 表的模型先跑 `scripts/bind-engram-optane.sh --preseed-cache`，带 `--autotune-effort default`（DS4.1 加 `--mla-compute-mode bf16`）导出至新目录 `<CORE>-up<short_sha>`，导出后立即 `--bind <NEW_CORE> && --gc-cache`。 | `PREPARE_OK` & `EXPORT_OK`，静态图数量与显存 KV 页数不退化。 |
 | **5. 同口径回归门禁、切换与旧 Core 退役** | 全程经 `low_cpu.sh` 跑同口径回归（53K NLL `ΔNLL ≤ +0.001`、贪婪/Vision 100% PASS、预填与解码均 `≥ 98%` 升级前基线、`timeouts == 0`）；达标后更新 `deploy/xflare_console_models.py` 与交接记录；退役旧 Core 前**必须先 `sudo -n umount` 卸载 `weights/engram-{0,1}-weights.safetensors` 并用 `findmnt` 确认**，再删除目录并 `--gc-cache`。 | 任一门禁未达标则立即执行 `scripts/upstream-rollback.sh --apply`（10 秒离线回滚至升级前状态）。 |
+
+---
+
+## 六、v2.5 100% 模型无关多精度泛化架构与 `Inkling-2-Small` 交付记录（`feat/generalize` · 审核点 3）
+
+- **零模型特化核心引擎**：`crates/xflare-cpu`、`crates/xflare-runtime` 与 `csrc/hybrid_moe` 源码已通过递归审计（`0` 模型特化字符串），统一升级至 **Mailbox ABI v9（6 平面 + 4096 扩展路由）**，原生支持单模型层间混合精度（如 L0–39 `NVFP4` + L40–47 `MXFP8`）与 `SiTU` 软截断 / `SwiGLU` 激活。
+- **三级专家存储与 8-NUMA 内存安全**：
+  1. **L1 GPU 热槽（Scheme A `--vram-exclusive`）**：4 阶段零同步 D2H 驱逐回写 + H2D 晋升流水线，DDR5 池不重复保留 GPU 热专家；
+  2. **L2 8-NUMA `2 MiB` THP 池（Scheme B）**：支持非 256 整除维度的非均匀 32 行对齐切分，全程 `MPOL_INTERLEAVE` 保障满载下全 8 个 NUMA 节点 `MemFree >= 2.41 GiB`（`Node 0 = 4.14 GiB`），`HugePages_Total == 0`；
+  3. **L3 4×9100 PRO `O_DIRECT + io_uring` 冷尾（Stage 1.5）**：`XFW v2` 4 KiB 扇区对齐四盘条带池（`/data/fast/cold{1..4}/xflare-pools/Inkling-2-Small/`，四盘严格 `59% / 59% / 59% / 59%` 均衡），最冷 `1.04%`（`4` 专家/层）驻留 NVMe 按需异步直读（`0` 驱逐抖动、`0` 超时）。
+- **`Inkling-2-Small` 生产路径与启动命令**：
+  - 现役生产 Core：`/data/fast/nvme1/xflare-env/cores/inkling2-s31-lm67k-vl-dspark`（`S=31` · `45` 张静态图 · `546K` 纯显存 KV + `6 GiB` DDR5 二级 KV · `67,584` 单趟流式紧凑辅助缓冲 LM 预填 · 23L ViT 视觉并发=2 · 5L DSpark NVFP4 + Recall v3）；
+  - 启动封装脚本：`scripts/run-xflare-inkling2.sh`（端口 `:18087`，WebUI 卡片 `XFLARE-INKLING2`，`order=39`）；
+  - 原始验收存档：`bench/results/stage3.3-core.json`、`bench/results/stage3.4-inkling2-ab.json`、`bench/results/stage3.4-webui-inkling2-e2e.json`。

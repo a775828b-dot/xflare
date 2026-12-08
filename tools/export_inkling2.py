@@ -57,8 +57,10 @@ def main() -> int:
     ap.add_argument("--mtp-only", action="store_true", default=False)
     ap.add_argument("--draft-head-quant", choices=("none", "nvfp4", "mxfp8"), default="none")
     ap.add_argument("--markov-head-quant", choices=("none", "nvfp4", "mxfp8"), default="none")
+    ap.add_argument("--draft-mlp-quant", choices=("none", "nvfp4", "mxfp8"), default="none")
     ap.add_argument("--vision", action="store_true", default=False)
     ap.add_argument("--image-concurrency", type=int, default=2)
+    ap.add_argument("--max-vision-patches", type=int, default=16384)
     ap.add_argument("--stage-prefill", action="store_true", default=False)
     ap.add_argument("--no-stage-dma", action="store_true", default=False)
     ap.add_argument("--layer-major-prefill", action="store_true", default=False)
@@ -138,6 +140,8 @@ def main() -> int:
         layer_major_prefill=args.layer_major_prefill,
         dynamic_hot_swap=args.dynamic_hot_swap,
         context_recall=args.context_recall,
+        max_vision_patches=args.max_vision_patches,
+        draft_mlp_quantization=None if (not args.dspark or args.draft_mlp_quant == "none") else args.draft_mlp_quant,
         snapshot_budget_bytes=args.snapshot_budget_mib << 20,
         headroom_bytes=args.headroom_mib << 20,
     )

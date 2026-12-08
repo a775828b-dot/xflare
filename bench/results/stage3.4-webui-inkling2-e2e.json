@@ -1,0 +1,114 @@
+{
+  "date": "2026-12-08 12:05:10 +0800",
+  "tests": {
+    "webui_html_cards": {
+      "status": 200,
+      "official_xflare_hidden": true,
+      "has_ds41_uncensored": true,
+      "has_inkling2_s31": true
+    },
+    "launch_xflare_inkling2": {
+      "switch_s": 57.77,
+      "switch_state": "done",
+      "message": "XTier · XFlare v2.5 · Inkling-2-Small（594B/17B 混合精度 NVFP4+MXFP8 + 4×9100 PRO 冷尾旗舰） / 加速包 / DSpark / 纯 Rust Helios v2.5 / NVFP4+MXFP8 混合精度 / 4×9100 PRO io_uring 冷尾 / Scheme A 显存独占双向换槽 / 23L ViT 视觉并发=2 / 5L DSpark + Recall v3 / 67K 单趟 LM 预填 / +6G DDR5 二级 KV / 双向换槽 16/步 / 96 线程动态窃取 已切换到 8000；外部 Base URL / API Key 不变，模型名 Inkling-2-Small。",
+      "proxy_8000_math": {
+        "models": [
+          "Inkling-2-Small"
+        ],
+        "ok": true,
+        "ttft_ms": 413.5,
+        "decode_tok_s": 57.8,
+        "completion_tokens": 57,
+        "snippet": "The user wants compute 17*23+89. 17*23 = 391 (17*20=340, +51=391). +89 = 480. Need reply only integer. Final should be just 480.480"
+      },
+      "proxy_8000_echo": {
+        "models": [
+          "Inkling-2-Small"
+        ],
+        "ok": true,
+        "ttft_ms": 341.0,
+        "decode_tok_s": 47.4,
+        "completion_tokens": 110,
+        "snippet": "n. Is there any policy against? No. Need final exactly token, nothing else. Ensure no extra punctuation/newline? Final channel content should be exactly XFLARE-INKLING2-8000-OK.XFLARE-INKLING2-8000-OK"
+      },
+      "proxy_8000_vision": {
+        "models": [
+          "Inkling-2-Small"
+        ],
+        "ok": true,
+        "ttft_ms": 555.5,
+        "decode_tok_s": 58.9,
+        "completion_tokens": 55,
+        "snippet": "The user is asking about the image. Need answer concise. Need identify top half red, bottom half blue. We can answer directly. Ensure no extra detail. Final concise.Top half: red. Bottom half: blue."
+      },
+      "xtier_status": {
+        "state": "online",
+        "model": "xflare_inkling2",
+        "label": "XTier · XFlare v2.5 · Inkling-2-Small（594B/17B 混合精度 NVFP4+MXFP8 + 4×9100 PRO 冷尾旗舰） / 加速包 / DSpark / 纯 Rust Helios v2.5 / NVFP4+MXFP8 混合精度 / 4×9100 PRO io_uring 冷尾 / Scheme A 显存独占双向换槽 / 23L ViT 视觉并发=2 / 5L DSpark + Recall v3 / 67K 单趟 LM 预填 / +6G DDR5 二级 KV / 双向换槽 16/步 / 96 线程动态窃取",
+        "gpu": {
+          "name": "RTX PRO 5000 72GB Blackwell",
+          "count": 1,
+          "mem_used": 70.9,
+          "mem_total": 71.7,
+          "util": 100,
+          "power": 137
+        },
+        "port": 18087,
+        "served": "Inkling-2-Small",
+        "started_at": 1796702712.3427136,
+        "options": {
+          "core": "inkling2-s31-lm67k-vl-dspark",
+          "hostkv": "6",
+          "coldtail": "1.04",
+          "dynswaps": "16",
+          "prestash": "2",
+          "lanes": "12",
+          "alpha": "0.50"
+        },
+        "elapsed": 62,
+        "version": "xflare-0.2.0",
+        "layers": 0,
+        "progress": 100,
+        "phase": "online",
+        "phase_label": "在线",
+        "running": 2,
+        "tokens": 9135,
+        "accept": 3.36,
+        "tps": 46.9,
+        "spark": [
+          36.0,
+          8.0,
+          8.0,
+          10.0,
+          54.9,
+          31.9,
+          42.9,
+          34.9,
+          46.9
+        ],
+        "last_prefill": 77,
+        "load_s": 56,
+        "tail": [
+          "12:06:12 decode 1 请求 · 9.0K token · 接受 2.69 · 42.9 tok/s",
+          "12:06:13 decode 1 请求 · 9.1K token · 接受 3.50 · 34.9 tok/s",
+          "[xflare-cpu] decode_calls=4000 avg_cpu=922.0us max=9486.0us avg_routes=29.59 avg_uniq=19.95 prestash=3953(aborts=3,hits=5209) dyn_swaps=271(hit=21.1%,aborts=0)",
+          "12:06:14 prefill 1 请求 · 新 77 · 命中 9,088 · 77 tok/s",
+          "12:06:14 decode 1 请求 · 9.1K token · 接受 3.36 · 46.9 tok/s"
+        ]
+      }
+    },
+    "stop_and_teardown": {
+      "stop_resp": {
+        "ok": true,
+        "message": "已停止 XTier · XFlare v2.5 · Inkling-2-Small（594B/17B 混合精度 NVFP4+MXFP8 + 4×9100 PRO 冷尾旗舰） / 加速包 / DSpark / 纯 Rust Helios v2.5 / NVFP4+MXFP8 混合精度 / 4×9100 PRO io_uring 冷尾 / Scheme A 显存独占双向换槽 / 23L ViT 视觉并发=2 / 5L DSpark + Recall v3 / 67K 单趟 LM 预填 / +6G DDR5 二级 KV / 双向换槽 16/步 / 96 线程动态窃取"
+      },
+      "stop_s": 3.46,
+      "gpu_mem_mib": 2,
+      "static_hugepages_total": 0,
+      "mem_available_gib": 370.47,
+      "scope_state": "inactive",
+      "xtier_git_clean": true
+    }
+  },
+  "status": "PASS"
+}

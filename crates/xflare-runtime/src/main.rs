@@ -59,17 +59,16 @@ fn fetch_metrics_json(addr: &str) -> Option<serde_json::Value> {
     serde_json::from_str(body).ok()
 }
 
-/// Issue one silent 2-token self-warmup request directly to the local Helios listener (bypassing
-/// `:8000` usage proxy) so CUDA Graphs, Engram pages, and CPU worker caches are hot before READY.
-fn run_boot_warmup(addr: &str, model: &str, api_key: Option<&str>) -> Option<f64> {
-    let t0 = Instant::now();
-    let mut stream = TcpStream::connect(addr).ok()?;
+fn send_warmup_chat(addr: &str, model: &str, api_key: Option<&str>, prompt: &str, max_tokens: u32) -> bool {
+    let Ok(mut stream) = TcpStream::connect(addr) else {
+        return false;
+    };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let payload = serde_json::json!({
         "model": model,
-        "messages": [{"role": "user", "content": "Hi"}],
-        "max_tokens": 2,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
         "stream": false
     })
     .to_string();
@@ -81,14 +80,28 @@ fn run_boot_warmup(addr: &str, model: &str, api_key: Option<&str>) -> Option<f64
         "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
-    stream.write_all(req.as_bytes()).ok()?;
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
     let mut resp = String::new();
     let _ = stream.read_to_string(&mut resp);
-    if resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200") {
-        Some(t0.elapsed().as_secs_f64())
-    } else {
-        None
+    resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200")
+}
+
+/// Issue silent `c=1` and `c=2` self-warmup requests directly to the local Helios listener (bypassing
+/// `:8000` usage proxy) so CUDA Graphs, Helios's `batch=1` & `batch=2` speculative `CostModel`,
+/// Engram pages, and CPU worker caches are hot and calibrated before READY.
+fn run_boot_warmup(addr: &str, model: &str, api_key: Option<&str>) -> Option<f64> {
+    let t0 = Instant::now();
+    if !send_warmup_chat(addr, model, api_key, "Hi", 12) {
+        return None;
     }
+    let _ = thread::scope(|s| {
+        let h1 = s.spawn(|| send_warmup_chat(addr, model, api_key, "Count 1 to 9", 12));
+        let h2 = s.spawn(|| send_warmup_chat(addr, model, api_key, "List A to G", 12));
+        h1.join().unwrap_or(false) && h2.join().unwrap_or(false)
+    });
+    Some(t0.elapsed().as_secs_f64())
 }
 
 fn load_publishers(paths: &[PathBuf]) -> Result<Vec<Publisher>, Box<dyn std::error::Error>> {
@@ -196,6 +209,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let authorized = verified.authorize(&ns, verify_weights)?;
 
+    // Interleave host heap allocations (`cpu_thread` + Helios Host-RAM KV Offload + Frontend/Vision)
+    // across NUMA Nodes 1..7 (`0xFE` or `XFLARE_HOST_NUMA_MASK`) BEFORE spawning threads, while every
+    // per-node `NumaBuffer` weight shard still binds strictly to its own node via `SYS_mbind(MPOL_BIND)`!
+    let numa_nodes = std::fs::read_dir("/sys/devices/system/node")
+        .ok()
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|s| s.starts_with("node") && s[4..].chars().all(|c| c.is_ascii_digit()))
+                })
+                .count()
+        })
+        .unwrap_or(1);
+    const MPOL_DEFAULT: libc::c_int = 0;
+    const MPOL_INTERLEAVE: libc::c_int = 3;
+    const SYS_SET_MEMPOLICY: libc::c_long = 238;
+    if numa_nodes >= 2 {
+        let default_mask: u64 = ((1u64 << numa_nodes.min(64)) - 1) & !1u64;
+        let mask: u64 = std::env::var("XFLARE_HOST_NUMA_MASK")
+            .ok()
+            .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+            .filter(|&m| m != 0)
+            .unwrap_or(default_mask);
+        let rc = unsafe {
+            libc::syscall(
+                SYS_SET_MEMPOLICY,
+                MPOL_INTERLEAVE,
+                &mask as *const u64,
+                64usize,
+            )
+        };
+        if rc == 0 {
+            eprintln!(
+                "[xflare-serve] Set Helios host-alloc NUMA policy: MPOL_INTERLEAVE mask=0x{:x} ({} nodes)",
+                mask,
+                mask.count_ones()
+            );
+        }
+    }
+
     // Launch 4x9100 PRO O_DIRECT XFW1 pool loader IN PARALLEL with GPU Core loading!
     let cpu_stop = Arc::new(AtomicBool::new(false));
     let mb_addr_slot = Arc::new(AtomicUsize::new(0));
@@ -265,7 +320,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     explicit_hot_eids: explicit_hot,
                     cold_tail_experts: cold_k,
                     spare_swap_slots_per_layer: if vram_exclusive { 2 } else { 0 },
-                    spare_cold_slots_per_layer: if cold_k > 0 { 4 } else { 0 },
+                    spare_cold_slots_per_layer: if cold_k > 0 { cold_k.min(5) } else { 0 },
                 };
                 match HostExpertEngine::from_xfw_pool_tiered(&pool_path, lanes_per_node, use_nta, &tier_cfg) {
                     Ok((xfw_manifest, mut engine)) => {
@@ -344,61 +399,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("[{}] [xtier] xflare-0.2.0: hooks installed", local_timestamp());
         eprintln!("[{}] Load weight begin (GPU Core + 4x9100 PRO XFW1 pool)", local_timestamp());
     }
-    // Interleave Helios host allocations (Engram scales/row-cache + Host-RAM KV Offload) across
-    // NUMA Nodes 1..7 (`0xFE`, or all nodes if < 2) so Node 0 never suffers pinned-memory exhaustion
-    // / `kswapd0` preemption alongside its 33.75 GiB XFW1 shard + OS page cache + PCIe mailbox!
-    let numa_nodes = std::fs::read_dir("/sys/devices/system/node")
-        .ok()
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter(|e| {
-                    e.file_name()
-                        .to_str()
-                        .is_some_and(|s| s.starts_with("node") && s[4..].chars().all(|c| c.is_ascii_digit()))
-                })
-                .count()
-        })
-        .unwrap_or(1);
-    const MPOL_DEFAULT: libc::c_int = 0;
-    const MPOL_INTERLEAVE: libc::c_int = 3;
-    const SYS_SET_MEMPOLICY: libc::c_long = 238;
-    if numa_nodes >= 2 {
-        let default_mask: u64 = ((1u64 << numa_nodes.min(64)) - 1) & !1u64; // Nodes 1..N-1 (protect Node 0!)
-        let mask: u64 = std::env::var("XFLARE_HOST_NUMA_MASK")
-            .ok()
-            .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
-            .filter(|&m| m != 0)
-            .unwrap_or(default_mask);
-        let rc = unsafe {
-            libc::syscall(
-                SYS_SET_MEMPOLICY,
-                MPOL_INTERLEAVE,
-                &mask as *const u64,
-                64usize,
-            )
-        };
-        if rc == 0 {
-            eprintln!(
-                "[xflare-serve] Set Helios host-alloc NUMA policy: MPOL_INTERLEAVE mask=0x{:x} ({} nodes)",
-                mask,
-                mask.count_ones()
-            );
-        }
-    }
     let progress = StartupProgress::stderr();
     let owner = unsafe { NativeModel::load(authorized, &[0], &load_options, &progress)? };
-    if numa_nodes >= 2 {
-        unsafe {
-            let _ = libc::syscall(SYS_SET_MEMPOLICY, MPOL_DEFAULT, std::ptr::null::<u64>(), 0usize);
-        }
-    }
     if console_telemetry {
         eprintln!("[{}] Load weight begin (DSpark draft + CUDA graphs ready)", local_timestamp());
         eprintln!("[{}] KV Cache is allocated (native paged KV)", local_timestamp());
         eprintln!("[{}] CUDA graph begin (static Ignition Core mapped)", local_timestamp());
     }
     let mut manifests = owner.manifests()?;
-    let manifest = manifests.remove(0);
+    let mut manifest = manifests.remove(0);
 
     let mb_desc = manifest
         .buffers
@@ -469,6 +478,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         while !cuda_ready_flag.load(Ordering::Acquire) && !cpu_stop.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(5));
         }
+        // Replace export-time GPU-stub durations (~3 ms without CPU MoE) on speculative/decode graphs
+        // with monotonic hybrid priors so Helios never starves c=2 lanes on uncalibrated stub shapes;
+        // Helios automatically overwrites each shape with live hardware measurements once executed.
+        for g in &mut manifest.graphs {
+            if (g.name.starts_with("speculative") || g.name.starts_with("decode"))
+                && g.estimated_duration_ns < 20_000_000
+            {
+                let packed = g.packed_tokens().max(1) as u64;
+                let draft_ns = if g.draft_tokens > 0 { 4_600_000u64 } else { 0u64 };
+                g.estimated_duration_ns = 33_000_000u64 + draft_ns + 4_500_000u64 * packed;
+            }
+        }
     } else {
         eprintln!("[xflare-serve] WARNING: no --pool specified; running GPU-hot-only (dry-run mode)");
     }
@@ -536,6 +557,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match run_boot_warmup(&addr_s, &warmup_model, warmup_key.as_deref()) {
             Some(dt) => eprintln!("[xflare-serve] Boot self-warmup complete in {:.2}s (first-request TTFT primed)", dt),
             None => eprintln!("[xflare-serve] WARNING: boot self-warmup skipped/failed (continuing)"),
+        }
+    }
+    if numa_nodes >= 2 {
+        unsafe {
+            let _ = libc::syscall(SYS_SET_MEMPOLICY, MPOL_DEFAULT, std::ptr::null::<u64>(), 0usize);
         }
     }
 

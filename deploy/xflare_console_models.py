@@ -1,9 +1,10 @@
-"""Private WebUI console wiring for XFlare v2.4.2 Ultimate (zero modifications to /data/fast/workspaces/xtier).
+"""Private WebUI console wiring for XFlare pure-Rust SM120 Hybrid MoE (zero modifications to /data/fast/workspaces/xtier).
 
-Registers ONLY the single ultimate Uncensored pure-Rust SM120 hybrid MoE launch card (`XFLARE-DS41-U`)
-inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`). The official checkpoint stays on XTier.
-Shares `xtier-dev.scope`, `:39504`, served model name `DeepSeek-V4.1-Flash-1017`, `:8000` Usage Proxy,
-mutual exclusion with all production profiles and XTier cards, and power-save auto-stop/resume.
+Registers XFlare's pure-Rust SM120 hybrid MoE launch cards inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`):
+  1. `XFLARE-DS41-U` (`:39504`, `DeepSeek-V4.1-Flash-1017` Uncensored, `order=29`)
+  2. `XFLARE-INKLING2` (`:18087`, `Inkling-2-Small` 594B/17B mixed NVFP4+MXFP8 + 4x9100 PRO io_uring cold tail, `order=39`)
+Both share `xtier-dev.scope`, `:8000` Usage Proxy, mutual exclusion with all production profiles and XTier cards,
+and power-save auto-stop/resume.
 """
 from __future__ import annotations
 
@@ -14,6 +15,8 @@ XFLARE_REPO = Path("/data/fast/workspaces/xflare")
 ENV_ROOT = Path("/data/fast/nvme1/xflare-env")
 POOL_ROOT = Path("/data/fast/cold1/xflare-pools")
 SERVED_MODEL = "DeepSeek-V4.1-Flash-1017"
+INKLING2_SERVED_MODEL = "Inkling-2-Small"
+INKLING2_POOL = "Inkling-2-Small"
 
 # Official and Uncensored share 100% bit-identical routed experts (verified across 3,200 tensors / 40 layers)
 # and 188.8 GiB dual-Optane Engram tables; only 38 attn.wo_b.weight tensors differ, so XFlare Uncensored
@@ -30,6 +33,14 @@ UNCENSORED_CORES = {
         ENV_ROOT / "cores" / "v242-r5-s59-lm64k-vl",
         "59",
         "v2.4.2 终极无限制多模态旗舰（回滚备份版）· S=59 · Recall v3 · 原生 Vision + 静默热身 · 64K/256K 预填 >10.1K · 2.18M 显存/8G DDR5 KV",
+    ),
+}
+
+INKLING2_CORES = {
+    "inkling2-s31-lm67k-vl-dspark": (
+        ENV_ROOT / "cores" / "inkling2-s31-lm67k-vl-dspark",
+        "31",
+        "v2.5 泛化多精度终极版（594B/17B · L0–39 NVFP4 + L40–47 MXFP8 · S=31 热槽 · 546K 显存 KV · 67K 单趟 LM 预填 · 23L ViT 视觉并发=2 · 5L DSpark NVFP4 + Recall v3 · 4×9100 PRO io_uring 冷尾 1.04%）",
     ),
 }
 
@@ -219,9 +230,184 @@ def _make_card(model_id: str, name: str, code: str, order: int, core_map: dict) 
     }
 
 
+def _build_xflare_inkling2(o: dict, port: int, core_map: dict, pool_name: str = INKLING2_POOL):
+    for i in range(1, 5):
+        if not os.path.ismount(f"/data/fast/cold{i}"):
+            raise ValueError(f"9100 PRO /data/fast/cold{i} 未挂载，拒绝启动")
+
+    default_key = next(iter(core_map))
+    core_key = o.get("core", default_key)
+    if core_key not in core_map or not core_map[core_key][0].is_dir():
+        for k, (p, _, _) in core_map.items():
+            if p.is_dir():
+                core_key = k
+                break
+    core_dir, hot_slots, _ = core_map[core_key]
+    if not core_dir.is_dir():
+        raise ValueError(f"XFlare Inkling-2 Core 不存在：{core_dir}")
+
+    pool_manifest = POOL_ROOT / pool_name / "manifest.json"
+    if not pool_manifest.is_file():
+        raise ValueError(f"XFW2 四盘条带池不存在：{pool_manifest}")
+
+    env = {
+        "PORT": str(port),
+        "XFLARE_SERVED_MODEL": INKLING2_SERVED_MODEL,
+        "XFLARE_CORE": str(core_dir),
+        "XFLARE_POOL": str(pool_manifest),
+        "XFLARE_SEED_PROFILE": "/data/fast/cold1/models/Inkling-2-Small/xtier-seed.json",
+        "XFLARE_HOT_SLOTS": hot_slots,
+        "XFLARE_COLD_TAIL_PCT": str(o.get("coldtail", "1.04")),
+        "XFLARE_VRAM_EXCLUSIVE": "1",
+        "XFLARE_LANES_PER_NODE": str(o.get("lanes", "12")),
+        "XFLARE_PRESTASH_K": str(o.get("prestash", "2")),
+        "XFLARE_DYN_SWAPS": str(o.get("dynswaps", "16")),
+        "XFLARE_SPEC_FIXED_WIDTH": str(o.get("specwidth", "0")),
+        "XFLARE_ADAPTIVE_ALPHA": str(o.get("alpha", "0.50")),
+        "XFLARE_HOST_KV_GIB": str(o.get("hostkv", "6")),
+        "XFLARE_HOST_NUMA_MASK": "0xEE",
+        "XFLARE_ENV_ROOT": str(ENV_ROOT),
+    }
+    return env, [str(XFLARE_REPO / "scripts" / "run-xflare-inkling2.sh")]
+
+
+def _tags_xflare_inkling2(o: dict) -> list[str]:
+    tags = [
+        "纯 Rust Helios v2.5",
+        "NVFP4+MXFP8 混合精度",
+        "4×9100 PRO io_uring 冷尾",
+        "Scheme A 显存独占双向换槽",
+        "23L ViT 视觉并发=2",
+        "5L DSpark + Recall v3",
+        "67K 单趟 LM 预填",
+    ]
+    hkv = o.get("hostkv", "6")
+    if hkv != "0":
+        tags.append(f"+{hkv}G DDR5 二级 KV")
+    ds = o.get("dynswaps", "16")
+    tags.append(f"双向换槽 {ds}/步" if ds != "0" else "静态热槽")
+    lanes = int(o.get("lanes", "12"))
+    tags.append(f"{lanes * 8} 线程动态窃取")
+    return tags
+
+
+def _inkling2_options(core_map: dict):
+    choices = _core_choices(core_map)
+    default_core = choices[0][0]
+    return [
+        {
+            "key": "core",
+            "label": "编译 Core 档位",
+            "default": default_core,
+            "choices": choices,
+            "unavailable": _core_unavailable(core_map),
+            "hint": "594B 总参 / 17B 激活混合精度（L0–39 NVFP4 + L40–47 MXFP8 + SiTU 软截断），S=31 热槽 + 67K 单趟 LM 预填 + 23L ViT 视觉 + 5L DSpark NVFP4 + Recall v3。",
+        },
+        {
+            "key": "hostkv",
+            "label": "DDR5 二级 KV 池",
+            "default": "6",
+            "choices": [
+                ["6", "6 GiB · 546K 显存 KV + ~300K DDR5 二级 KV（Node 1..3/5..7 交织 · 推荐）"],
+                ["8", "8 GiB · 红线 5 上限"],
+                ["0", "关 · 仅使用 546K 显存 KV 池"],
+            ],
+            "hint": "遵循红线 5（<= 8 GiB），通过 MPOL_INTERLEAVE 0xEE 保护 Node 0 与 Node 4，全 8 NUMA 节点 MemFree >= 2.0 GiB。",
+        },
+        {
+            "key": "coldtail",
+            "label": "NVMe 冷尾比例",
+            "default": "1.04",
+            "choices": [
+                ["1.04", "1.04%（4 专家/层驻留 4×9100 PRO · 4 备用槽零驱逐 · 推荐）"],
+                ["2.08", "2.08%（8 专家/层驻留 4×9100 PRO · 更高宿主余量）"],
+            ],
+            "hint": "纯 Rust O_DIRECT + io_uring 异步双趟重叠冷专家尾层，4×9100 PRO 四盘严格均衡。",
+        },
+        {
+            "key": "dynswaps",
+            "label": "双向动态换槽",
+            "default": "8",
+            "choices": [
+                ["8", "8 专家/步 · 4 阶段零同步 D2H+H2D 稳态无抖动（推荐）"],
+                ["16", "16 专家/步 · 激进换槽"],
+                ["0", "关 · 纯静态热槽"],
+            ],
+            "hint": "Scheme A 显存独占下 4 阶段无阻塞 D2H 驱逐回写 + H2D 晋升流水线，零 cuStreamSynchronize。",
+        },
+        {
+            "key": "prestash",
+            "label": "闲窗 L3 预取 (K)",
+            "default": "2",
+            "choices": [
+                ["2", "K=2 · 注意力闲窗低争用 L3 预取（推荐）"],
+                ["4", "K=4 · 宽预取"],
+                ["0", "关"],
+            ],
+            "hint": "在 GPU 注意力闲窗将高频未命中专家预读入 8×32 MiB CCD L3。",
+        },
+        {
+            "key": "lanes",
+            "label": "CPU 专家线程",
+            "default": "12",
+            "choices": [
+                ["12", "96 线程（12/NUMA · 动态工作窃取 + L1D 栈累加 · 推荐）"],
+                ["8", "64 物理核（8/NUMA · 零 SMT 静态分区）"],
+                ["14", "112 线程（14/NUMA）"],
+            ],
+            "hint": "动态引导分块（零 OS 抢占屏障尾延迟）+ Phase B L1D 栈累加 AVX-512 VBMI 双块 NVFP4/MXFP8 内核。",
+        },
+        {
+            "key": "alpha",
+            "label": "DSpark 自适应阈值",
+            "default": "0.50",
+            "choices": [
+                ["0.50", "alpha=0.50 · L2 碰撞纯度开方对齐（实测最优 · 推荐）"],
+                ["1.0", "alpha=1.0 · 保守自适应"],
+                ["0.25", "alpha=0.25 · 激进宽验证"],
+            ],
+            "hint": "Helios DSpark 变长投机验证阈值调节系数。",
+        },
+    ]
+
+
+def _make_inkling2_card(model_id: str, name: str, code: str, order: int, core_map: dict) -> dict:
+    return {
+        "id": model_id,
+        "name": name,
+        "code": code,
+        "order": order,
+        "port": 18087,
+        "served": INKLING2_SERVED_MODEL,
+        "spec": "DSpark",
+        "arch": "48 层 · 384 专家 (L0–39 NVFP4 + L40–47 MXFP8 + SiTU) · 纯 Rust Helios + 8-NUMA AVX-512 VBMI + 4×9100 PRO io_uring 冷尾 + 23L ViT 视觉 + 5L DSpark + Recall v3",
+        "hardware": "RTX PRO 5000 · 2×EPYC 9334 NPS4 · :18087",
+        "ready_timeout": 180,
+        "guard_gib": 8,
+        "bench": {
+            "kind": "agent",
+            "dec": "54.1 / 59.4",
+            "pre": "2562 / 1834",
+            "title": (
+                "2026-12-08 XFlare v2.5 100% 模型无关多精度泛化架构 · Inkling-2-Small (594B/17B, L0–39 NVFP4 + L40–47 MXFP8 + SiTU) 同机实测："
+                "生产 Core `inkling2-s31-lm67k-vl-dspark`（S=31 · 546K 纯显存 KV + 6G DDR5 二级 KV · 67K 单趟 LM 预填 · 23L ViT 视觉并发=2 · 5L DSpark NVFP4 + Recall v3 · 4×9100 PRO O_DIRECT io_uring 冷尾 1.04%）："
+                "冷启就绪 33.08s（较 XTier 127.53s 快 3.86×）；6×4096 PPL ΔNLL=-0.00342 (PASS)，Copy c=1/c=2 0/8 差异，64K/262K NIAH 100%；"
+                "多模态 Vision 4/4 24.46s（较 XTier 32.23s 快 1.32×）+ 分色短图 + 16K 图文 + 双图并发全 PASS；"
+                "64K/262K/500K 续轮缓存 TTFT 仅 0.202s / 0.326s / 0.471s（500K 全量命中）；"
+                "Decode c=1 54.1（稳态 57.3）/ c=2 59.4 tok/s，speed4 pair 68.0–75.6 tok/s；"
+                "Scheme A+B 保障全 8 NUMA 节点 MemFree >= 2.41 GiB（Node0 4.14 GiB），27,990 次换槽 + 192 次 NVMe 冷尾拉取 0 驱逐 0 超时，四盘 59% 严格均衡。"
+            ),
+        },
+        "options": _inkling2_options(core_map),
+        "notes": [],
+        "build": lambda o, port, cm=core_map: _build_xflare_inkling2(o, port, cm, INKLING2_POOL),
+        "tags": _tags_xflare_inkling2,
+    }
+
+
 def configure(models: dict) -> dict:
-    """Inject ONLY the single ultimate XFlare Uncensored card (`XFLARE-DS41-U`) into WebUI console."""
-    # Ensure official XFlare card is never registered (official checkpoint runs on XTier)
+    """Inject XFlare pure-Rust cards (`XFLARE-DS41-U` and `XFLARE-INKLING2`) into WebUI console."""
+    # Ensure official DS4.1 XFlare card is never registered (official DS4.1 checkpoint runs on XTier)
     models.pop("xflare_ds41", None)
     if any(p.is_dir() for p, _, _ in UNCENSORED_CORES.values()):
         models["xflare_ds41_uncensored"] = _make_card(
@@ -230,5 +416,13 @@ def configure(models: dict) -> dict:
             "XFLARE-DS41-U",
             29,
             UNCENSORED_CORES,
+        )
+    if any(p.is_dir() for p, _, _ in INKLING2_CORES.values()):
+        models["xflare_inkling2"] = _make_inkling2_card(
+            "xflare_inkling2",
+            "XFlare v2.5 · Inkling-2-Small（594B/17B 混合精度 NVFP4+MXFP8 + 4×9100 PRO 冷尾旗舰）",
+            "XFLARE-INKLING2",
+            39,
+            INKLING2_CORES,
         )
     return models

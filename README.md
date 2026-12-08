@@ -84,7 +84,8 @@ python tools/t06a_sm120_tp1_spike.py \
 |---|---|---|---:|---:|---|
 | **DeepSeek-V4.1-Flash-1017-Uncensored**<br>（40 层 MoE，384 专家，MXFP4 + Engram + DSpark） | `deepseek41` | ✅ 原生 Vision<br>（`image_concurrency=2`） | `512K` / `4` | `2.18M` 显存<br>`+ 8 GiB` DDR5<br>（`~9.3M` 总池） | **现役旗舰（`v2.4.2` / `v242-r5-s59-lm64k-vl`）**：`S=59`、71 张静态图、Recall v3 后缀嫁接、启动静默热身、64K/256K 冷预填破万、三语料 53K `ΔNLL=+0.00455` PASS、单卡 WebUI 图文 E2E PASS |
 | **DeepSeek-V4.1-Flash-1017（官方版）**<br>（40 层 MoE，384 专家，MXFP4 + Engram + DSpark） | `deepseek41` | ✅ 同构支持 | `512K` / `4` | `2.18–3.16M` 显存<br>`+ 8 GiB` DDR5 | **完整验证通过（v2.2 `Core-A v2` / `Core-B 128K`）**：三语料 53K `bf16` `NLL=1.19944`、`auto` `ΔNLL=+0.00038` PASS；与无限制版仅差 38 层 `attn.wo_b.weight`，100% 共享 `268.95 GiB` `XFW1` 路由专家池与双傲腾 Engram 表，按同套 v2.4.2 配方导出即获同等能力（本机线上分工由 XTier 承载官方版、XFlare 承载无限制旗舰） |
-| **其他 HyperFlare / Ignition 支持的 MoE 模型** | 可扩展 | 随上游配方 | 按显存定容 | 按显存定容 | 运行期 `xflare-cpu` 与 `xflare-runtime` 零模型硬编码；新增模型只需在 `python/xflare_recipes/` 新增对应 Ignition 混合导出配方与打包几何配置 |
+| **Inkling-2-Small**<br>（594B 总参 / 17B 激活，48 层 MoE，384 专家，L0–39 NVFP4 + L40–47 MXFP8 + SiTU + 5L DSpark） | `inkling2` | ✅ 原生 23L ViT<br>（`image_concurrency=2`） | `546K` / `2` | `546K` 显存<br>`+ 6 GiB` DDR5 | **v2.5 多精度泛化完整验证（`inkling2-s31-lm67k-vl-dspark`）**：`S=31`、45 张静态图、冷启 `33.08s`（快于 XTier `3.86×`）、`6×4096 ΔNLL=-0.00342` PASS、`Copy 0/8` PASS、`Vision 4/4` `24.46s`（快于 XTier `1.32×`）、`64K/262K` NIAH `100%`、4×9100 PRO `O_DIRECT + io_uring` 冷尾 `1.04%` + 全 8 NUMA 节点 `MemFree >= 2.41 GiB`、WebUI `XFLARE-INKLING2` (`:18087`) 上线 |
+| **其他 HyperFlare / Ignition 支持的 MoE 模型** | 可扩展 | 随上游配方 | 按显存定容 | 按显存定容 | 运行期 `xflare-cpu` 与 `xflare-runtime` 零模型硬编码（`crates/` 与 `csrc/` 源码 0 模型特化字符串）；新增模型只需在 `python/xflare_recipes/` 新增对应 Ignition 混合导出配方与打包几何配置 |
 
 ---
 
@@ -175,6 +176,7 @@ python tools/t06a_sm120_tp1_spike.py \
 
 ## 更新记录
 
+- **2026-12-08（`feat/generalize` · v2.5 模型无关多精度泛化架构 + `Inkling-2-Small` 验收）**：完成 `crates/` 与 `csrc/` 100% 零模型特化重构（ABI v9 6 平面 + `NVFP4/MXFP8/MXFP4` + `SiTU/SwiGLU` AVX-512 VBMI 双核，`487.5 / 542.9 GB/s`）、`XFW v2` 4 KiB 对齐条带池、Scheme A `--vram-exclusive` 双向零同步 D2H/H2D 换槽、Scheme B 非均匀 32 行 NUMA 切分与纯 Rust 4×9100 PRO `O_DIRECT + io_uring` 冷专家尾引擎；建立每周上游对齐 SOP 与 `tools/check_upstream.py --strict`（40 符号 + 11 Rust 令牌 0 漂移）；完成 `Inkling-2-Small` (`594B/17B`) `inkling2-s31-lm67k-vl-dspark` 导出、Stage 3.4 全套 A/B 落盘（[stage3.4-inkling2-ab.json](bench/results/stage3.4-inkling2-ab.json)）与 WebUI `XFLARE-INKLING2` (`:18087`) 接入。
 - **2026-12-06（`v0.1.0` 首个公开发布版 · 内部里程碑 v2.4.2）**：落地**无损 GPU Context Recall v3**（零额外显存 `16.01 MiB`：真 8 路组相联上下文哈希、16-tok LCS、`4×64K` 子环、链式后缀嫁接、`T>0` 共识分布保留，`5/5` GPU 单测全过）并完成 Helios 变长验证五点实机 A/B 调参（科学锁定默认 `adaptive_alpha=1.00`）；导出并上线唯一旗舰 Core `v242-r5-s59-lm64k-vl`：`c=1` 5×1024 升至 **`99.2`（峰 `115.8`，`+4.5%`）**、`c=4` **`179.2 ± 1.70`（std 缩 `3×`）**、同域 `c=4` 破纪录 **`211.9 tok/s`**、148 KB SVG 改写 `106.2`（`T=0.6 103.5`）、原样复述 `147.4 tok/s`，安全退役旧版 Core 并同步 WebUI 启动台与交接页。
 - **2026-12-06（v2.4.1）**：接入原生 DeepSeek-V4.1 多模态 Vision（`--vision --image-concurrency 2`，短图与 `15.5K` 长上下文图文 100% PASS）与启动静默自热身（冷启首条 TTFT `3.93 s → 0.21 s`）；CUPTI 根治未开 `--autotune-effort default` 导致的 `UnifiedPrefillMGKernel` `3.13×` FP8 慢核陷阱，`256K` 冷预填飙至 `10,250 tok/s`。
 - **2026-12-06（v2.4）**：完成 Rounds 1–6 十小时交替调优与 CUPTI 深度剖析——统一 Helios Native `CUcontext`（`Stage-DMA 28.95 → 57.54 GB/s`）、`452×` 向量化 Engram 信箱核、Phase B L1 栈累加 CPU 核、`DynamicHotSwapper v2` 同层多换槽、`64K / 256K` 冷预填双双破万，并通过三语料 `53,235` token 零精度损失门禁（`ΔNLL=+0.00455` PASS）与十小时硬件热稳压测（峰值详情见 [v24-thermals-peak-20261206.json](bench/results/v24-thermals-peak-20261206.json)）。
