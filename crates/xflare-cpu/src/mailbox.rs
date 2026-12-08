@@ -29,6 +29,7 @@ pub const MAILBOX_FLAG_HOT_HITS: u32 = 1 << 0;
 pub const MAILBOX_FLAG_ACTIVE_TOK_MASK: u32 = 1 << 1;
 pub const MAILBOX_FLAG_ROUTES_EXT: u32 = 1 << 2;
 pub const MAILBOX_FLAG_STAGE_V9: u32 = 1 << 3;
+pub const MAILBOX_FLAG_STAGE_RING_V9: u32 = 1 << 4;
 
 pub const EXPERT_FMT_B12X_MXFP4: u32 = 0;
 pub const EXPERT_FMT_ROW_NVFP4: u32 = 1;
@@ -41,8 +42,11 @@ pub const MAILBOX_CMD_STAGE_B12X_TILE: u32 = 4;
 pub const MAILBOX_CMD_STAGE_DMA_TILE: u32 = 5;
 pub const MAILBOX_CMD_CPUSHARE_START: u32 = 6;
 pub const MAILBOX_CMD_CPUSHARE_COLLECT: u32 = 7;
+pub const MAILBOX_CMD_STAGE_PREFETCH_RING: u32 = 8;
+pub const MAILBOX_CMD_ELASTIC_INVALIDATE: u32 = 9;
 pub const MAX_CPUSHARE_EXPERTS: usize = 64;
 pub const MAX_CPUSHARE_BATCH_ROWS: usize = 16384;
+pub const MAX_STAGE_RING_BUFS: usize = 8;
 
 #[repr(C, align(64))]
 pub struct DoorbellLine {
@@ -173,6 +177,52 @@ pub struct StageBufDescV9 {
     pub _pad: [u32; 4],
 }
 
+/// Cache-line isolated control state for read-only elastic GPU hot-expert slots sharing a prefill workspace arena (64 B).
+#[repr(C, align(64))]
+pub struct ElasticCtrlLine {
+    pub elastic_epoch: AtomicU64,
+    pub active_elastic_count: AtomicU32,
+    pub _pad: [u32; 13],
+}
+
+/// Multi-buffer (`<= 8`) GPU VRAM Stage-DMA ring pointers for Phase-A attention-overlapped tile prefetching
+/// and full-layer autonomous streaming Stage-DMA (`total_tiles`, `cpu_ready_tiles`, `gpu_consumed_tiles`) (448 B).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+pub struct StageRingDescV9 {
+    pub w1_ptr: [u64; MAX_STAGE_RING_BUFS],
+    pub s1_ptr: [u64; MAX_STAGE_RING_BUFS],
+    pub g1_ptr: [u64; MAX_STAGE_RING_BUFS],
+    pub w2_ptr: [u64; MAX_STAGE_RING_BUFS],
+    pub s2_ptr: [u64; MAX_STAGE_RING_BUFS],
+    pub g2_ptr: [u64; MAX_STAGE_RING_BUFS],
+    pub num_bufs: u32,
+    pub expert_format: u32,
+    pub initialized: u32,
+    pub total_tiles: u32,
+    pub cpu_ready_tiles: u32,
+    pub gpu_consumed_tiles: u32,
+    pub _pad: [u32; 10],
+}
+
+impl StageRingDescV9 {
+    #[inline(always)]
+    pub fn store_cpu_ready(&self, val: u32) {
+        unsafe {
+            let p = &self.cpu_ready_tiles as *const u32 as *const AtomicU32;
+            (*p).store(val, Ordering::Release);
+        }
+    }
+
+    #[inline(always)]
+    pub fn load_gpu_consumed(&self) -> u32 {
+        unsafe {
+            let p = &self.gpu_consumed_tiles as *const u32 as *const AtomicU32;
+            (*p).load(Ordering::Acquire)
+        }
+    }
+}
+
 #[repr(C, align(64))]
 pub struct XFlareMailbox {
     pub door: DoorbellLine,
@@ -195,6 +245,10 @@ pub struct XFlareMailbox {
     pub routes_ext: [CpuRoute; MAX_MAILBOX_ROUTES_V9],
     pub layer_hot_v9: [LayerHotDescV9; MAX_HOT_LAYERS],
     pub stage_bufs_v9: StageBufDescV9,
+    // ABI v9.1 elastic hot-slot + multi-buffer Stage-DMA ring tail (appended strictly after `stage_bufs_v9`!)
+    pub elastic_ctrl: ElasticCtrlLine,
+    pub layer_elastic_v9: [LayerHotDescV9; MAX_HOT_LAYERS],
+    pub stage_ring_v9: StageRingDescV9,
 }
 
 impl XFlareMailbox {
@@ -210,6 +264,8 @@ impl XFlareMailbox {
         self.abort.abort_flag.store(0, Ordering::Relaxed);
         self.abort.timeout_count.store(0, Ordering::Relaxed);
         self.abort.abi_version.store(MAILBOX_ABI_VERSION, Ordering::Relaxed);
+        self.elastic_ctrl.elastic_epoch.store(0, Ordering::Relaxed);
+        self.elastic_ctrl.active_elastic_count.store(0, Ordering::Relaxed);
         unsafe {
             let p = self as *const Self as *mut Self;
             std::ptr::write_bytes((*p).hot_hits.as_mut_ptr(), 0, MAX_HOT_SLOTS_TRACKED);
@@ -219,6 +275,8 @@ impl XFlareMailbox {
             std::ptr::write_bytes(&mut (*p).cpushare as *mut CpuShareDesc, 0, 1);
             std::ptr::write_bytes((*p).layer_hot_v9.as_mut_ptr(), 0, MAX_HOT_LAYERS);
             std::ptr::write_bytes(&mut (*p).stage_bufs_v9 as *mut StageBufDescV9, 0, 1);
+            std::ptr::write_bytes((*p).layer_elastic_v9.as_mut_ptr(), 0, MAX_HOT_LAYERS);
+            std::ptr::write_bytes(&mut (*p).stage_ring_v9 as *mut StageRingDescV9, 0, 1);
         }
         // Publish magic with Release so GPU kernels enable live CPU mailbox handshakes.
         self.abort.magic.store(MAILBOX_MAGIC, Ordering::Release);
@@ -235,6 +293,9 @@ const _: () = {
     assert!(std::mem::size_of::<CpuShareDesc>() == 256);
     assert!(std::mem::size_of::<LayerHotDescV9>() == 128);
     assert!(std::mem::size_of::<StageBufDescV9>() == 128);
+    assert!(std::mem::size_of::<ElasticCtrlLine>() == 64);
+    assert!(std::mem::size_of::<StageRingDescV9>() == 448);
     assert!(std::mem::offset_of!(XFlareMailbox, routes_ext) == 5_327_872);
+    assert!(std::mem::offset_of!(XFlareMailbox, elastic_ctrl) == 5_368_960);
     assert!(std::mem::size_of::<XFlareMailbox>() <= MAILBOX_ALLOC_BYTES);
 };

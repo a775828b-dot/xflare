@@ -41,8 +41,179 @@ from hyperflare_recipes.recipes.deepseek41.engram import PreparedTableRequests
 from ignition.components.engram import PreparedEngramLookup
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.tuning import register_finalizer
+import triton
+import triton.language as tl
 
 SUB_CHUNK_TOKENS = 4096
+
+
+@triton.jit
+def _lm_add2_bf16_kernel(
+    Dst,
+    A,
+    B,
+    n_elems,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n_elems
+    a = tl.load(A + offs, m, 0.0).to(tl.float32)
+    b = tl.load(B + offs, m, 0.0).to(tl.float32)
+    tl.store(Dst + offs, (a + b).to(tl.bfloat16), m)
+
+
+@triton.jit
+def _lm_add3_bf16_inplace_kernel(
+    P,
+    A,
+    B,
+    n_elems,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n_elems
+    p = tl.load(P + offs, m, 0.0).to(tl.float32)
+    a = tl.load(A + offs, m, 0.0).to(tl.float32)
+    b = tl.load(B + offs, m, 0.0).to(tl.float32)
+    tl.store(P + offs, ((p + a) + b).to(tl.bfloat16), m)
+
+
+@triton.jit
+def _lm_accum_global_mix1_kernel(
+    Src,
+    Dst0,
+    AlphaPtr,
+    alpha_idx0,
+    n_elems,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n_elems
+    s = tl.load(Src + offs, m, 0.0).to(tl.float32)
+    a0 = tl.load(AlphaPtr + alpha_idx0).to(tl.float32)
+    d0 = tl.load(Dst0 + offs, m, 0.0)
+    tl.store(Dst0 + offs, d0 + s * a0, m)
+
+
+@triton.jit
+def _lm_accum_global_mix2_kernel(
+    Src,
+    Dst0,
+    Dst1,
+    AlphaPtr,
+    alpha_idx0,
+    alpha_idx1,
+    n_elems,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n_elems
+    s = tl.load(Src + offs, m, 0.0).to(tl.float32)
+    a0 = tl.load(AlphaPtr + alpha_idx0).to(tl.float32)
+    a1 = tl.load(AlphaPtr + alpha_idx1).to(tl.float32)
+    d0 = tl.load(Dst0 + offs, m, 0.0)
+    d1 = tl.load(Dst1 + offs, m, 0.0)
+    tl.store(Dst0 + offs, d0 + s * a0, m)
+    tl.store(Dst1 + offs, d1 + s * a1, m)
+
+
+class PreparedFusedLayerMajorOps:
+    """Ignition-prepared bit-exact fused FP32->BF16 residual & draft global-mix kernels (`6.5x` less GDDR7 traffic)."""
+
+    BLOCK = 1024
+
+    def __init__(self, *, alpha_dtype: torch.dtype = torch.float32) -> None:
+        from torch.fx.experimental.proxy_tensor import get_proxy_mode
+        from triton.runtime.jit import MockTensor
+        from ignition.preparation.triton import launch_triton, prepare_triton
+
+        self._get_proxy_mode = get_proxy_mode
+        self._prepare_triton = prepare_triton
+        self._launch_triton = launch_triton
+        self.programs: dict[str, Any] = {}
+        mock = lambda dt: MockTensor(dt, (1,))
+        mb = mock(torch.bfloat16)
+        mf = mock(torch.float32)
+        ma = mock(alpha_dtype)
+        # Pass non-1, non-multiple-of-16 scalar indices (`3, 5`) during MockTensor pre-compilation so Triton
+        # compiles `alpha_idx0` / `alpha_idx1` as general runtime `i32` kernel parameters (working for 0, 1, 16, etc.)!
+        self._call("add2", _lm_add2_bf16_kernel, (mb, mb, mb, 1024), (1,), BLOCK=self.BLOCK, num_warps=4, enable_fp_fusion=False)
+        self._call("add3", _lm_add3_bf16_inplace_kernel, (mb, mb, mb, 1024), (1,), BLOCK=self.BLOCK, num_warps=4, enable_fp_fusion=False)
+        self._call("mix1", _lm_accum_global_mix1_kernel, (mb, mf, ma, 3, 1024), (1,), BLOCK=self.BLOCK, num_warps=4, enable_fp_fusion=False)
+        self._call("mix2", _lm_accum_global_mix2_kernel, (mb, mf, mf, ma, 3, 5, 1024), (1,), BLOCK=self.BLOCK, num_warps=4, enable_fp_fusion=False)
+
+    def _call(self, name: str, kernel: Any, args: tuple[Any, ...], grid: tuple[int, ...], **options: Any) -> None:
+        grid3 = (*grid, *((1,) * (3 - len(grid))))
+        if torch.compiler.is_compiling() or self._get_proxy_mode() is not None:
+            self._launch_triton(kernel, None, args, grid3, **options)
+        elif name not in self.programs:
+            self.programs[name] = self._prepare_triton(kernel, args, grid3, **options).compiled
+        else:
+            self._launch_triton(kernel, self.programs[name], args, grid3, **options)
+
+    def add2_bf16(self, dst: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> None:
+        n = int(dst.numel())
+        self._call(
+            "add2",
+            _lm_add2_bf16_kernel,
+            (dst, a, b, n),
+            (triton.cdiv(n, self.BLOCK),),
+            BLOCK=self.BLOCK,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+
+    def add3_bf16_inplace(self, p: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> None:
+        n = int(p.numel())
+        self._call(
+            "add3",
+            _lm_add3_bf16_inplace_kernel,
+            (p, a, b, n),
+            (triton.cdiv(n, self.BLOCK),),
+            BLOCK=self.BLOCK,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+
+    def accum_global_mix(
+        self,
+        src_bf16: torch.Tensor,
+        global_mix_f32: torch.Tensor,
+        alpha: torch.Tensor,
+        global_stage_ids: tuple[int, ...],
+        slot_idx: int,
+    ) -> None:
+        n = int(src_bf16.numel())
+        n_taps = int(alpha.shape[1])
+        col = slot_idx if slot_idx >= 0 else (n_taps + slot_idx)
+        alpha_flat = alpha.contiguous().view(-1)
+        g = len(global_stage_ids)
+        idx = 0
+        while idx + 2 <= g:
+            i0 = int(global_stage_ids[idx]) * n_taps + col
+            i1 = int(global_stage_ids[idx + 1]) * n_taps + col
+            self._call(
+                "mix2",
+                _lm_accum_global_mix2_kernel,
+                (src_bf16, global_mix_f32[idx], global_mix_f32[idx + 1], alpha_flat, i0, i1, n),
+                (triton.cdiv(n, self.BLOCK),),
+                BLOCK=self.BLOCK,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+            idx += 2
+        while idx < g:
+            i0 = int(global_stage_ids[idx]) * n_taps + col
+            self._call(
+                "mix1",
+                _lm_accum_global_mix1_kernel,
+                (src_bf16, global_mix_f32[idx], alpha_flat, i0, n),
+                (triton.cdiv(n, self.BLOCK),),
+                BLOCK=self.BLOCK,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+            idx += 1
 
 
 def _run_mhc_into(
@@ -852,6 +1023,41 @@ class FullStackBlockLayerMajorDecoder:
       6-layer `attn_res` block checkpoints, Vision feature injection, and DSpark target-layer taps.
     """
 
+    @staticmethod
+    def estimate_workspace_bytes(
+        max_tokens: int,
+        hidden: int,
+        top_k: int,
+        num_layers: int,
+        residual_block: int,
+        sub_chunk: int,
+        num_taps: int = 0,
+        num_global_draft: int = 0,
+        include_moe_acc: bool = True,
+    ) -> int:
+        def _add(cur: int, nbytes: int) -> int:
+            return ((cur + 255) & ~255) + nbytes
+
+        T = int(max_tokens)
+        H = int(hidden)
+        K = int(top_k)
+        B = int(sub_chunk)
+        num_blocks = (int(num_layers) + int(residual_block) - 1) // int(residual_block)
+        cur = 0
+        cur = _add(cur, T * H * 2)  # partial_all bf16
+        cur = _add(cur, num_blocks * T * H * 2)  # blocks_buf bf16
+        if num_global_draft > 0:
+            cur = _add(cur, int(num_global_draft) * T * H * 4)  # global_mix fp32
+        if num_taps > 0:
+            cur = _add(cur, B * int(num_taps) * H * 2)  # tail_aux bf16
+        cur = _add(cur, T * H * 2)  # attn_all bf16
+        cur = _add(cur, T * H * 2)  # mlp_in_all bf16
+        cur = _add(cur, T * K * 4)  # ids_all int32
+        cur = _add(cur, T * K * 4)  # weights_all fp32
+        if include_moe_acc:
+            cur = _add(cur, T * H * 4)  # moe_acc_f32 fp32
+        return (cur + 4095) & ~4095
+
     def __init__(
         self,
         weights: Any,
@@ -891,6 +1097,9 @@ class FullStackBlockLayerMajorDecoder:
         self.total_tokens = total_tokens
         self.num_sub_chunks = total_tokens // self.sub_chunk
         self._embedding_rows_fn = embedding_rows_fn
+        self._hybrid_runtime = (
+            getattr(weights.layers[0].experts, "runtime", None) if len(weights.layers) > 0 else None
+        )
 
         text = weights.config.text
         hidden_size = int(text.hidden)
@@ -1009,6 +1218,18 @@ class FullStackBlockLayerMajorDecoder:
             self.full_experts = full_experts
             examples[cap_bundle_key] = full_experts
 
+        alpha_dt = (
+            weights.draft.alpha.dtype
+            if (weights.draft is not None and hasattr(weights.draft, "alpha"))
+            else torch.float32
+        )
+        fused_ops_key = ("fslm.fused_ops", alpha_dt)
+        if fused_ops_key in examples:
+            self.fused_ops = examples[fused_ops_key]
+        else:
+            self.fused_ops = PreparedFusedLayerMajorOps(alpha_dtype=alpha_dt)
+            examples[fused_ops_key] = self.fused_ops
+
         if self.sample:
             self.logits = logits_cls(
                 weights.head,
@@ -1038,6 +1259,71 @@ class FullStackBlockLayerMajorDecoder:
         K = int(t.experts_per_token)
         res_blk = int(t.residual_block)
         device = metadata.positions.device
+        rt = self._hybrid_runtime
+        ws_u8 = getattr(rt, "lm_workspace_u8", None) if rt is not None else None
+        if (
+            rt is not None
+            and rt.config.host_mode == "mailbox"
+            and len(getattr(rt, "layer_elastic_weights", ())) > 0
+        ):
+            from .hybrid_moe import PREFILL_TIMEOUT_NS
+
+            sh_arena = getattr(rt, "shared_arena_u8", None)
+            if sh_arena is not None:
+                n_g_draft = (
+                    sum(1 for i in range(int(w.config.draft.layers)) if i not in w.config.draft.local_layers)
+                    if (
+                        w.draft is not None
+                        and self.need_output
+                        and hasattr(w.draft, "alpha")
+                        and hasattr(w.config.draft, "local_layers")
+                    )
+                    else 0
+                )
+                ws_need = self.estimate_workspace_bytes(
+                    max_tokens=T,
+                    hidden=H,
+                    top_k=K,
+                    num_layers=len(self.sub_layers),
+                    residual_block=res_blk,
+                    sub_chunk=B,
+                    num_taps=len(self.taps_cfg) if (w.draft is not None and self.need_output) else 0,
+                    num_global_draft=n_g_draft,
+                    include_moe_acc=(ws_u8 is not None),
+                )
+                used_arena_b = int(getattr(rt, "stage_ring_bytes", 0)) + ws_need
+                torch.ops.xflare.hybrid_elastic_invalidate_range_sync(
+                    rt.mailbox.device_view,
+                    rt.dev_seq_state,
+                    sh_arena,
+                    used_arena_b,
+                    PREFILL_TIMEOUT_NS,
+                )
+            else:
+                torch.ops.xflare.hybrid_elastic_invalidate_sync(
+                    rt.mailbox.device_view, rt.dev_seq_state, PREFILL_TIMEOUT_NS
+                )
+
+        ws_cursor = 0
+
+        def _carve(shape: tuple[int, ...], dtype: torch.dtype, *, zero: bool = False) -> torch.Tensor:
+            nonlocal ws_cursor
+            elem_b = torch.empty((), dtype=dtype).element_size()
+            nbytes = elem_b
+            for dim_sz in shape:
+                nbytes *= int(dim_sz)
+            aligned_cur = (ws_cursor + 255) & ~255
+            if ws_u8 is not None and aligned_cur + nbytes <= int(ws_u8.numel()):
+                view = ws_u8[aligned_cur : aligned_cur + nbytes].view(dtype).view(shape)
+                ws_cursor = aligned_cur + nbytes
+                if zero:
+                    view.zero_()
+                return view
+            return (
+                torch.zeros(shape, dtype=dtype, device=device)
+                if zero
+                else torch.empty(shape, dtype=dtype, device=device)
+            )
 
         # Pre-slice per-subchunk `Metadata` views once per forward (~20 us)
         sub_metas: list[Metadata] = []
@@ -1065,7 +1351,7 @@ class FullStackBlockLayerMajorDecoder:
             )
 
         # 1. Sub-chunked Embedding + RMSNorm + optional Vision Feature Injection
-        partial_all = torch.empty((T, H), dtype=torch.bfloat16, device=device)
+        partial_all = _carve((T, H), torch.bfloat16)
         for s in range(M):
             s0, s1 = s * B, (s + 1) * B
             emb_s = self._embedding_rows_fn(w.embedding, metadata.token_ids[s0:s1], self.first_token)
@@ -1076,7 +1362,7 @@ class FullStackBlockLayerMajorDecoder:
         partial_all.masked_fill_((metadata.positions < 0)[:, None], 0)
 
         num_blocks = (len(self.sub_layers) + res_blk - 1) // res_blk
-        blocks_buf = torch.empty((num_blocks, T, H), dtype=torch.bfloat16, device=device)
+        blocks_buf = _carve((num_blocks, T, H), torch.bfloat16)
         blocks_all: list[torch.Tensor] = []
         tap_map: dict[int, int] = {
             layer_idx: slot
@@ -1100,18 +1386,19 @@ class FullStackBlockLayerMajorDecoder:
             global_stage_ids = tuple(
                 i for i in range(int(w.config.draft.layers)) if i not in w.config.draft.local_layers
             )
-            global_mix = torch.zeros((len(global_stage_ids), T, H), dtype=torch.float32, device=device)
-            tail_aux = torch.empty((B, len(self.taps_cfg), H), dtype=torch.bfloat16, device=device)
+            global_mix = _carve((len(global_stage_ids), T, H), torch.float32, zero=True)
+            tail_aux = _carve((B, len(self.taps_cfg), H), torch.bfloat16)
             tail_start = (metadata.lengths[0].long() - B).clamp(min=0)
             tail_idx = (tail_start + torch.arange(B, device=device, dtype=torch.long)).clamp(0, T - 1)
         elif want_aux:
             aux_buf = torch.empty((T, len(self.taps_cfg), H), dtype=torch.bfloat16, device=device)
 
         # Reusable per-layer full-token buffers (shared across all 48 layers!)
-        attn_all = torch.empty((T, H), dtype=torch.bfloat16, device=device)
-        mlp_in_all = torch.empty((T, H), dtype=torch.bfloat16, device=device)
-        ids_all = torch.empty((T, K), dtype=torch.int32, device=device)
-        weights_all = torch.empty((T, K), dtype=torch.float32, device=device)
+        attn_all = _carve((T, H), torch.bfloat16)
+        mlp_in_all = _carve((T, H), torch.bfloat16)
+        ids_all = _carve((T, K), torch.int32)
+        weights_all = _carve((T, K), torch.float32)
+        moe_acc_f32 = _carve((T, H), torch.float32) if ws_u8 is not None else None
 
         # 2. Layer-Major loop across all 48 layers
         for idx, sub_layer in enumerate(self.sub_layers):
@@ -1121,12 +1408,17 @@ class FullStackBlockLayerMajorDecoder:
                 if compact_aux and tail_aux is not None and tail_idx is not None and global_mix is not None:
                     tail_aux[:, slot].copy_(partial_all.index_select(0, tail_idx))
                     if global_stage_ids:
-                        p_f32 = partial_all.float()
-                        for g_pos, stg_idx in enumerate(global_stage_ids):
-                            global_mix[g_pos].add_(p_f32 * w.draft.alpha[stg_idx, slot].float())
-                        del p_f32
+                        self.fused_ops.accum_global_mix(
+                            partial_all, global_mix, w.draft.alpha, global_stage_ids, slot
+                        )
                 elif aux_buf is not None:
                     aux_buf[:, slot].copy_(partial_all)
+
+            # Overlap Phase-A Attention (~225 ms) with PCIe 5.0 H2D Stage-DMA Ring prefetch (`Tiles 0..4` / `0..2`)
+            # + background 8-NUMA CPU repacking & NVMe cold-tail lookahead for remaining tiles!
+            fe_layer = self.full_experts[idx]
+            has_ring_pref = hasattr(fe_layer, "launch_stage_ring_prefetch")
+            prefetched_n = fe_layer.launch_stage_ring_prefetch() if has_ring_pref else 0
 
             # Phase A (4K sub-chunks): ResidualMix -> Attention -> CausalConv(+commit) -> MLPMix -> Router
             for s in range(M):
@@ -1140,33 +1432,53 @@ class FullStackBlockLayerMajorDecoder:
                 _, attn_part, _ = sub_layer.attention.attend(streams, sm)
                 attn_raw = attn_part.to(torch.bfloat16)
                 del streams, attn_part
-                attn_s, attn_prev = sub_layer.attention_convolution(attn_raw, sm)
+                attn_s, attn_prev = sub_layer.attention_convolution(attn_raw, sm, out=attn_all[s0:s1])
                 sub_layer.attention_convolution.commit(attn_prev, attn_raw, sm)
                 del attn_prev, attn_raw
-                attn_all[s0:s1].copy_(attn_s)
 
-                base_srcs = tuple(b[s0:s1].contiguous() for b in blocks_all) + (partial_all[s0:s1],)
+                base_srcs = tuple(b[s0:s1] for b in blocks_all) + (partial_all[s0:s1],)
                 if is_blk_start:
                     mlp_in_s = sub_layer.mlp_mix((*base_srcs, attn_s))[0]
                 else:
                     mlp_in_s = sub_layer.mlp_mix(base_srcs, addend=attn_s)[0]
                 del attn_s, base_srcs
                 mlp_in_all[s0:s1].copy_(mlp_in_s)
+                rtr_w = getattr(getattr(sub_layer, "weights", None), "router", None)
+                if rtr_w is not None and rtr_w.dtype == torch.float32:
+                    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+                    torch.backends.cuda.matmul.allow_tf32 = False
+                    try:
+                        rtr_logits = torch.nn.functional.linear(mlp_in_s.float(), rtr_w)
+                    finally:
+                        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+                else:
+                    rtr_logits = sub_layer.router_projection(mlp_in_s.float())
                 routes_s = sub_layer.router(
-                    sub_layer.router_projection(mlp_in_s.float()),
+                    rtr_logits,
                     num_valid_tokens=sm.live_counts[:1],
                 )
                 ids_all[s0:s1].copy_(routes_s.ids)
                 weights_all[s0:s1].copy_(routes_s.weights)
-                del mlp_in_s, routes_s
+                del mlp_in_s, rtr_logits, routes_s
 
-            # Phase B (FULL T tokens): ONE single PCIe 5.0 Stage-DMA v9 pass across all T tokens!
+            # Phase B (FULL T tokens): ONE single PCIe 5.0 Stage-DMA Ring pass across all T tokens!
             # Reuse `mlp_in_all` in-place for the MoE output after `first_quant(mlp_in_all)` finishes (saves 1.0 GiB at 64K!).
-            expert_full = self.full_experts[idx](
-                mlp_in_all, ids_all, weights_all, out_chunks=[mlp_in_all], accumulate_into_chunks=False
-            )
+            if has_ring_pref:
+                expert_full = fe_layer(
+                    mlp_in_all,
+                    ids_all,
+                    weights_all,
+                    out_chunks=[mlp_in_all],
+                    accumulate_into_chunks=False,
+                    prefetched_tiles=prefetched_n,
+                    acc_f32_buf=moe_acc_f32,
+                )
+            else:
+                expert_full = fe_layer(
+                    mlp_in_all, ids_all, weights_all, out_chunks=[mlp_in_all], accumulate_into_chunks=False
+                )
 
-            # Phase C (4K sub-chunks): MLP CausalConv(+commit) + exact FP32->BF16 ResidualState update
+            # Phase C (4K sub-chunks): MLP CausalConv(+commit) + fused bit-exact FP32->BF16 ResidualState update
             if is_blk_start:
                 blk_slot = len(blocks_all)
                 blocks_buf[blk_slot].copy_(partial_all)
@@ -1177,7 +1489,7 @@ class FullStackBlockLayerMajorDecoder:
                     mlp_raw = expert_full[s0:s1]
                     mlp_s, mlp_prev = sub_layer.mlp_convolution(mlp_raw, sm)
                     sub_layer.mlp_convolution.commit(mlp_prev, mlp_raw, sm)
-                    partial_all[s0:s1].copy_((attn_all[s0:s1].float() + mlp_s.float()).to(torch.bfloat16))
+                    self.fused_ops.add2_bf16(partial_all[s0:s1], attn_all[s0:s1], mlp_s.contiguous())
                     del mlp_s, mlp_prev
             else:
                 for s in range(M):
@@ -1186,13 +1498,11 @@ class FullStackBlockLayerMajorDecoder:
                     mlp_raw = expert_full[s0:s1]
                     mlp_s, mlp_prev = sub_layer.mlp_convolution(mlp_raw, sm)
                     sub_layer.mlp_convolution.commit(mlp_prev, mlp_raw, sm)
-                    partial_all[s0:s1].copy_(
-                        (partial_all[s0:s1].float() + attn_all[s0:s1].float() + mlp_s.float()).to(torch.bfloat16)
-                    )
+                    self.fused_ops.add3_bf16_inplace(partial_all[s0:s1], attn_all[s0:s1], mlp_s.contiguous())
                     del mlp_s, mlp_prev
             del expert_full
 
-        del attn_all, ids_all, weights_all
+        del attn_all, ids_all, weights_all, moe_acc_f32
         if not self.need_output:
             del mlp_in_all, blocks_all, blocks_buf, partial_all, sub_metas, aux_buf, global_mix, tail_aux, tail_idx
             return None, None, None, ()
@@ -1207,10 +1517,9 @@ class FullStackBlockLayerMajorDecoder:
             del blocks_all, blocks_buf, partial_all, sub_metas
             tail_aux[:, -1].copy_(norm_all.index_select(0, tail_idx))
             if global_stage_ids:
-                n_f32 = norm_all.float()
-                for g_pos, stg_idx in enumerate(global_stage_ids):
-                    global_mix[g_pos].add_(n_f32 * w.draft.alpha[stg_idx, -1].float())
-                del n_f32
+                self.fused_ops.accum_global_mix(
+                    norm_all, global_mix, w.draft.alpha, global_stage_ids, -1
+                )
             compact_ret = (tail_aux, tail_idx, global_mix, global_stage_ids)
             if not self.sample:
                 del norm_all

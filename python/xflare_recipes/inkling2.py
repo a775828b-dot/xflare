@@ -343,23 +343,9 @@ class XFlareNativeInklingWeightLoader(SelectiveExpertLoaderMixin, ink_mw.MiniWei
         fmt_code, hot_weights = self._load_sliced_hot_mini_experts(index, hot_eids)
         self.hybrid_runtime.register_layer_weights(index, hot_weights)
 
+        # Stage-DMA Ring buffers (`5`-way NVFP4 / `3`-way MXFP8) are provided via `allocate_and_bind_shared_arena`
+        # inside `"Allocate model state"` when `host_mode == "mailbox"`, saving 3.17 GiB persistent VRAM & disk!
         stage_0 = stage_1 = None
-        if (
-            self.hybrid_runtime.config.stage_prefill
-            and self.hybrid_runtime.config.stage_dma
-            and self.hybrid_runtime.config.host_mode == "mailbox"
-            and fmt_code not in self._allocated_stage_fmts
-        ):
-            tile_n = self.hybrid_runtime.config.stage_tile_experts
-            is_nvfp4 = fmt_code == EXPERT_FMT_ROW_NVFP4
-            stage_0 = _alloc_stage_mini_experts(
-                num_slots=tile_n, hidden=c.hidden, inter=c.intermediate, is_nvfp4=is_nvfp4, device=self.device
-            )
-            stage_1 = _alloc_stage_mini_experts(
-                num_slots=tile_n, hidden=c.hidden, inter=c.intermediate, is_nvfp4=is_nvfp4, device=self.device
-            )
-            self.hybrid_runtime.register_stage_experts_for_format(fmt_code, stage_0, stage_1)
-            self._allocated_stage_fmts.add(fmt_code)
 
         cold_order = (
             self.cold_order_per_layer[index]
@@ -854,6 +840,7 @@ class XFlareInklingTP1Config(BasePreparationConfig):
     kv_pages: int | None = None
     decoder_layers: int | None = None
     hot_slots: int = 48
+    elastic_hot_slots: int = 12
     hot_profile_path: str | None = None
     weighted_knapsack: bool = False
     host_mode: str = "mailbox"
@@ -923,16 +910,14 @@ class XFlareInklingTP1Config(BasePreparationConfig):
 
     @property
     def speculative_round_shapes(self):
-        return (
-            parallel_speculative_shapes(
-                self.max_active,
-                self.speculative_widths,
-                self.speculative_token_capacity,
-                self.speculative_graph_budget or 64,
-                fixed_width=self.speculative_fixed_width,
-            )
-            if self.drafting
-            else ()
+        if not self.drafting:
+            return ()
+        return parallel_speculative_shapes(
+            self.max_active,
+            self.speculative_widths,
+            self.speculative_token_capacity,
+            self.speculative_graph_budget or 64,
+            fixed_width=self.speculative_fixed_width,
         )
 
     @property
@@ -987,6 +972,11 @@ def prepare_inkling2_tp1(
     layer_fmt_names = [ink_me.expert_format(model_cfg.quantization, l) for l in range(num_layers)]
     layer_fmt_codes = tuple(EXPERT_FMT_CODE_BY_NAME[f] for f in layer_fmt_names)
 
+    effective_elastic_slots = (
+        max(0, int(config.elastic_hot_slots))
+        if (config.hot_slots > 0 and config.dynamic_hot_swap and config.host_mode == "mailbox")
+        else 0
+    )
     hybrid_cfg = HybridMoeConfig(
         num_layers=num_layers,
         num_experts=text.experts,
@@ -994,12 +984,13 @@ def prepare_inkling2_tp1(
         intermediate_size=text.intermediate,
         top_k=text.experts_per_token,
         hot_slots=config.hot_slots,
+        elastic_hot_slots=effective_elastic_slots,
         host_mode=config.host_mode,
         stage_prefill=config.stage_prefill,
         stage_dma=config.stage_dma,
         stage_tile_experts=STAGE_TILE_EXPERTS,
         stage_layer_end=num_layers,
-        max_moe_chunk_tokens=config.lm_sub_chunk,
+        max_moe_chunk_tokens=max(8448, 2 * config.lm_sub_chunk),
         layer_formats=layer_fmt_codes,
         dynamic_hot_swap=config.dynamic_hot_swap,
         cpushare_prefill=False,
@@ -1103,6 +1094,7 @@ def prepare_inkling2_tp1(
             **tuning_payload,
             "contract": "xflare.inkling2.tp1.v1",
             "hot_slots": config.hot_slots,
+            "elastic_hot_slots": effective_elastic_slots,
             "host_mode": config.host_mode,
             "stage_prefill": config.stage_prefill,
             "stage_dma": config.stage_dma,
@@ -1193,6 +1185,34 @@ def prepare_inkling2_tp1(
             submission_sequence=sequence,
             **completion.buffers(),
         )
+        lm_ws_bytes = 0
+        if config.layer_major_prefill and config.prefill_chunk_size > config.lm_sub_chunk:
+            num_taps = len(draft_cfg.taps) if draft_cfg is not None else 0
+            num_global_draft = (
+                sum(1 for i in range(int(draft_cfg.layers)) if i not in draft_cfg.local_layers)
+                if draft_cfg is not None
+                else 0
+            )
+            lm_ws_bytes = FullStackBlockLayerMajorDecoder.estimate_workspace_bytes(
+                max_tokens=config.prefill_chunk_size,
+                hidden=text.hidden,
+                top_k=text.experts_per_token,
+                num_layers=num_layers,
+                residual_block=model_cfg.text.residual_block,
+                sub_chunk=config.lm_sub_chunk,
+                num_taps=num_taps,
+                num_global_draft=num_global_draft,
+                include_moe_acc=True,
+            )
+        shared_arena = hybrid_rt.allocate_and_bind_shared_arena(
+            mini_cls=ink_me.MiniExperts,
+            lm_workspace_bytes=lm_ws_bytes,
+        )
+        if progress is not None and shared_arena is not None:
+            progress(
+                f"Allocated unified Stage-Ring / LM-Workspace / +{effective_elastic_slots} Elastic-Hot arena: "
+                f"{shared_arena.nbytes / (1 << 30):.3f} GiB"
+            )
         hybrid_rt.register_buffers(buffers)
 
     scoring = PromptScoring.allocate(
@@ -1506,6 +1526,7 @@ def prepare_inkling2_tp1(
 
     session.freeze()
     pool.clear_for_preparation()
+    hybrid_rt.reset_for_export()
     if recall_state is not None:
         recall_state.reset_for_export()
     torch.cuda.synchronize(device)
@@ -1561,6 +1582,7 @@ def prepare_inkling2_tp1(
         device=config.devices[0],
         decoder_layers=num_layers,
         hot_slots=config.hot_slots,
+        elastic_hot_slots=effective_elastic_slots,
         host_mode=config.host_mode,
         layer_major_prefill=config.layer_major_prefill,
         stage_prefill=config.stage_prefill,
@@ -1607,6 +1629,7 @@ def prepare_inkling2_tp1(
         export_zero_ranges=(
             *(() if scoring is None else scoring.zero_ranges()),
             *completion.zero_ranges(),
+            *hybrid_rt.zero_ranges(),
         ),
         resources=(
             scoring,

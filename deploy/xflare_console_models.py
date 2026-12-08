@@ -37,10 +37,15 @@ UNCENSORED_CORES = {
 }
 
 INKLING2_CORES = {
+    "inkling2-s32-lm67k-vl-dspark": (
+        ENV_ROOT / "cores" / "inkling2-s32-lm67k-vl-dspark",
+        "32",
+        "v2.5 高速弹性旗舰版（594B/17B · L0–39 NVFP4 [32+9 热槽] + L40–47 MXFP8 [32+23 热槽] · 541K 显存 KV · 67K cuBLAS 单趟 LM 预填 · 23L ViT 视觉并发=2 · 5L DSpark NVFP4 + Recall v3 · 4×9100 PRO io_uring 冷尾 1.04%）",
+    ),
     "inkling2-s31-lm67k-vl-dspark": (
         ENV_ROOT / "cores" / "inkling2-s31-lm67k-vl-dspark",
         "31",
-        "v2.5 泛化多精度终极版（594B/17B · L0–39 NVFP4 + L40–47 MXFP8 · S=31 热槽 · 546K 显存 KV · 67K 单趟 LM 预填 · 23L ViT 视觉并发=2 · 5L DSpark NVFP4 + Recall v3 · 4×9100 PRO io_uring 冷尾 1.04%）",
+        "v2.5 泛化多精度基础回滚版（S=31 热槽 · 561K 显存 KV · 67K 单趟 LM 预填 · 23L ViT 视觉并发=2 · 5L DSpark NVFP4 + Recall v3）",
     ),
 }
 
@@ -260,10 +265,10 @@ def _build_xflare_inkling2(o: dict, port: int, core_map: dict, pool_name: str = 
         "XFLARE_COLD_TAIL_PCT": str(o.get("coldtail", "1.04")),
         "XFLARE_VRAM_EXCLUSIVE": "1",
         "XFLARE_LANES_PER_NODE": str(o.get("lanes", "12")),
-        "XFLARE_PRESTASH_K": str(o.get("prestash", "2")),
+        "XFLARE_PRESTASH_K": str(o.get("prestash", "4")),
         "XFLARE_DYN_SWAPS": str(o.get("dynswaps", "16")),
         "XFLARE_SPEC_FIXED_WIDTH": str(o.get("specwidth", "0")),
-        "XFLARE_ADAPTIVE_ALPHA": str(o.get("alpha", "0.50")),
+        "XFLARE_ADAPTIVE_ALPHA": str(o.get("alpha", "0.55")),
         "XFLARE_HOST_KV_GIB": str(o.get("hostkv", "6")),
         "XFLARE_HOST_NUMA_MASK": "0xEE",
         "XFLARE_ENV_ROOT": str(ENV_ROOT),
@@ -327,44 +332,44 @@ def _inkling2_options(core_map: dict):
         {
             "key": "dynswaps",
             "label": "双向动态换槽",
-            "default": "8",
+            "default": "16",
             "choices": [
-                ["8", "8 专家/步 · 4 阶段零同步 D2H+H2D 稳态无抖动（推荐）"],
-                ["16", "16 专家/步 · 激进换槽"],
+                ["16", "16 专家/步 · 4 阶段零同步 D2H+H2D + 弹性热槽快速收敛（推荐）"],
+                ["8", "8 专家/步 · 保守换槽"],
                 ["0", "关 · 纯静态热槽"],
             ],
-            "hint": "Scheme A 显存独占下 4 阶段无阻塞 D2H 驱逐回写 + H2D 晋升流水线，零 cuStreamSynchronize。",
+            "hint": "Scheme A 显存独占下 4 阶段无阻塞 D2H 驱逐回写 + H2D 晋升 + 非对称 MXFP8 弹性热槽流水线，零 cuStreamSynchronize。",
         },
         {
             "key": "prestash",
             "label": "闲窗 L3 预取 (K)",
-            "default": "2",
+            "default": "4",
             "choices": [
-                ["2", "K=2 · 注意力闲窗低争用 L3 预取（推荐）"],
-                ["4", "K=4 · 宽预取"],
+                ["4", "K=4 · 注意力闲窗 288us 全命中 L3 优先调度（推荐）"],
+                ["2", "K=2 · 窄预取"],
                 ["0", "关"],
             ],
-            "hint": "在 GPU 注意力闲窗将高频未命中专家预读入 8×32 MiB CCD L3。",
+            "hint": "在 GPU 注意力闲窗将高频未命中专家预读入 8×32 MiB CCD L3 并优先执行。",
         },
         {
             "key": "lanes",
             "label": "CPU 专家线程",
             "default": "12",
             "choices": [
-                ["12", "96 线程（12/NUMA · 动态工作窃取 + L1D 栈累加 · 推荐）"],
-                ["8", "64 物理核（8/NUMA · 零 SMT 静态分区）"],
+                ["12", "96 线程（12/NUMA · 动态引导工作窃取抗抢占 · 推荐）"],
+                ["8", "64 物理核（8/NUMA · 单趟静态分区）"],
                 ["14", "112 线程（14/NUMA）"],
             ],
-            "hint": "动态引导分块（零 OS 抢占屏障尾延迟）+ Phase B L1D 栈累加 AVX-512 VBMI 双块 NVFP4/MXFP8 内核。",
+            "hint": "96 线程动态引导工作窃取消除宿主异步 DMA 抢占屏障抖动 + 9 指令 AVX-512 VBMI 双块 NVFP4/MXFP8 内核。",
         },
         {
             "key": "alpha",
             "label": "DSpark 自适应阈值",
-            "default": "0.50",
+            "default": "0.55",
             "choices": [
-                ["0.50", "alpha=0.50 · L2 碰撞纯度开方对齐（实测最优 · 推荐）"],
+                ["0.55", "alpha=0.55 · L2 碰撞纯度开方对齐（实测最优 · 推荐）"],
+                ["0.50", "alpha=0.50 · 标准开方对齐"],
                 ["1.0", "alpha=1.0 · 保守自适应"],
-                ["0.25", "alpha=0.25 · 激进宽验证"],
             ],
             "hint": "Helios DSpark 变长投机验证阈值调节系数。",
         },
@@ -386,16 +391,15 @@ def _make_inkling2_card(model_id: str, name: str, code: str, order: int, core_ma
         "guard_gib": 8,
         "bench": {
             "kind": "agent",
-            "dec": "54.1 / 59.4",
-            "pre": "2562 / 1834",
+            "dec": "62.2 / 63.2 (R1 74.5)",
+            "pre": "3788 / 2324 / 1616",
             "title": (
-                "2026-12-08 XFlare v2.5 100% 模型无关多精度泛化架构 · Inkling-2-Small (594B/17B, L0–39 NVFP4 + L40–47 MXFP8 + SiTU) 同机实测："
-                "生产 Core `inkling2-s31-lm67k-vl-dspark`（S=31 · 546K 纯显存 KV + 6G DDR5 二级 KV · 67K 单趟 LM 预填 · 23L ViT 视觉并发=2 · 5L DSpark NVFP4 + Recall v3 · 4×9100 PRO O_DIRECT io_uring 冷尾 1.04%）："
-                "冷启就绪 33.08s（较 XTier 127.53s 快 3.86×）；6×4096 PPL ΔNLL=-0.00342 (PASS)，Copy c=1/c=2 0/8 差异，64K/262K NIAH 100%；"
-                "多模态 Vision 4/4 24.46s（较 XTier 32.23s 快 1.32×）+ 分色短图 + 16K 图文 + 双图并发全 PASS；"
-                "64K/262K/500K 续轮缓存 TTFT 仅 0.202s / 0.326s / 0.471s（500K 全量命中）；"
-                "Decode c=1 54.1（稳态 57.3）/ c=2 59.4 tok/s，speed4 pair 68.0–75.6 tok/s；"
-                "Scheme A+B 保障全 8 NUMA 节点 MemFree >= 2.41 GiB（Node0 4.14 GiB），27,990 次换槽 + 192 次 NVMe 冷尾拉取 0 驱逐 0 超时，四盘 59% 严格均衡。"
+                "2026-12-08 XFlare v0.2.0 (v2.5) 100% 模型无关多精度泛化架构 & 4×NVMe io_uring 冷专家引擎验证 · Inkling-2-Small (594B/17B, L0–39 NVFP4 + L40–47 MXFP8 + SiTU)："
+                "生产 Core `inkling2-s32-lm67k-vl-dspark`（S=32 基础热槽 + 非对称弹性热槽 9 NVFP4 / 23 MXFP8 · 541K 纯显存 KV + 6G DDR5 二级 KV · 67K cuBLAS 单趟 LM 预填 · 23L ViT 视觉并发=2 · 5L DSpark NVFP4 + Recall v3 · 4×9100 PRO O_DIRECT io_uring 冷尾 1.04%）："
+                "冷启就绪 30.3–34.1s（较 XTier 127.53s 快 3.7–4.2×）；6×4096 PPL ΔNLL=-0.00342 (PASS)，Copy c=1/c=2 0/8 差异，64K/262K NIAH 100%，Vision 4/4 + 分色 + 16K + 双图并发全 PASS；"
+                "64K NIAH 3,788.1 tok/s 与 500K 冷预填 1,615.8 tok/s 反超 XTier，64K/262K/500K 续轮缓存 TTFT 仅 0.183s / 0.335s / 0.517s（500K 全显存命中）；"
+                "9 指令 VBMI MXFP8 达 529.5 GB/s，CPU p50 层延迟压至 556.3 µs（-54.2%），GPU 热槽命中率 47.9%–50.7%，Decode c=1 57.4–62.2（R2 稳态 61.2–64.4）/ c=2 63.2（R1 满载 74.5 tok/s），speed4 48.4–58.9 / 69.1–73.9 tok/s；"
+                "Scheme A+B 保障全 8 NUMA 节点 MemFree >= 2.81 GiB，192 次 NVMe 冷尾直读 0 驱逐 0 超时，四盘 59% 严格均衡。"
             ),
         },
         "options": _inkling2_options(core_map),
