@@ -986,17 +986,17 @@ def build_xtier_comparison(results: dict) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--core", default=str(ENV_ROOT / "cores" / "inkling2-s31-lm67k-vl-dspark"))
+    ap.add_argument("--core", default=str(ENV_ROOT / "cores" / "inkling2-s32-lm67k-vl-dspark"))
     ap.add_argument("--port", type=int, default=18087)
-    ap.add_argument("--hot-slots", type=int, default=31)
+    ap.add_argument("--hot-slots", type=int, default=32)
     ap.add_argument("--cold-tail-pct", default="1.04")
     ap.add_argument("--vram-exclusive", type=int, default=1)
     ap.add_argument("--lanes", type=int, default=12)
-    ap.add_argument("--prestash-k", type=int, default=2)
+    ap.add_argument("--prestash-k", type=int, default=4)
     ap.add_argument("--dyn-swaps", type=int, default=16)
     ap.add_argument("--spec-fixed-width", default="0")
     ap.add_argument("--host-kv-gib", default="6")
-    ap.add_argument("--adaptive-alpha", default="0.50")
+    ap.add_argument("--adaptive-alpha", default="0.55")
     ap.add_argument("--send-chat-template-kwargs", action="store_true", help="Also include chat_template_kwargs in direct HTTP calls")
     ap.add_argument(
         "--only",

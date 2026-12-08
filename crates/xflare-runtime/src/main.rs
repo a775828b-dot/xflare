@@ -93,12 +93,12 @@ fn send_warmup_chat(addr: &str, model: &str, api_key: Option<&str>, prompt: &str
 /// Engram pages, and CPU worker caches are hot and calibrated before READY.
 fn run_boot_warmup(addr: &str, model: &str, api_key: Option<&str>) -> Option<f64> {
     let t0 = Instant::now();
-    if !send_warmup_chat(addr, model, api_key, "Hi", 12) {
+    if !send_warmup_chat(addr, model, api_key, "Count from 1 to 40 clearly.", 48) {
         return None;
     }
     let _ = thread::scope(|s| {
-        let h1 = s.spawn(|| send_warmup_chat(addr, model, api_key, "Count 1 to 9", 12));
-        let h2 = s.spawn(|| send_warmup_chat(addr, model, api_key, "List A to G", 12));
+        let h1 = s.spawn(|| send_warmup_chat(addr, model, api_key, "Count 1 to 35", 36));
+        let h2 = s.spawn(|| send_warmup_chat(addr, model, api_key, "List A to Z and 1 to 25", 56));
         h1.join().unwrap_or(false) && h2.join().unwrap_or(false)
     });
     Some(t0.elapsed().as_secs_f64())
@@ -260,6 +260,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cuda_ready_flag = Arc::new(AtomicBool::new(false));
     let pool_ready = Arc::new(AtomicBool::new(false));
     let pool_failed = Arc::new(AtomicBool::new(false));
+    let prior_fixed_ns_slot = Arc::new(AtomicUsize::new(14_000_000));
+    let prior_ezeff_slot = Arc::new(AtomicUsize::new(65));
+    let prior_kmiss_x100_slot = Arc::new(AtomicUsize::new(336));
+    let prior_exp_layer_ns_slot = Arc::new(AtomicUsize::new(1_800_000));
     let mut cpu_thread: Option<thread::JoinHandle<()>> = None;
 
     if !inspect_only {
@@ -272,31 +276,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ctx_ready = Arc::clone(&cuda_ready_flag);
             let ready_flag = Arc::clone(&pool_ready);
             let fail_flag = Arc::clone(&pool_failed);
+            let p_fixed_slot = Arc::clone(&prior_fixed_ns_slot);
+            let p_ezeff_slot = Arc::clone(&prior_ezeff_slot);
+            let p_kmiss_slot = Arc::clone(&prior_kmiss_x100_slot);
+            let p_explayer_slot = Arc::clone(&prior_exp_layer_ns_slot);
             let dump_p = dump_profile.clone();
             let seed_p = seed_profile.clone();
             let core_for_tier = core_path.clone();
             cpu_thread = Some(thread::spawn(move || {
                 let t_pool = Instant::now();
                 let mut explicit_hot: Option<Vec<Vec<u16>>> = None;
+                let mut elastic_slots_meta: usize = 0;
                 let hot_init_path = core_for_tier.join("xflare_hot_init.json");
-                if vram_exclusive && hot_init_path.is_file() {
+                if hot_init_path.is_file() {
                     if let Ok(txt) = std::fs::read_to_string(&hot_init_path) {
                         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                            if let Some(rows) = val.get("hot_eids").and_then(|v| v.as_array()) {
-                                let parsed: Vec<Vec<u16>> = rows
-                                    .iter()
-                                    .map(|r| {
-                                        r.as_array()
-                                            .map(|a| {
-                                                a.iter()
-                                                    .filter_map(|x| x.as_u64().map(|u| u as u16))
-                                                    .collect()
-                                            })
-                                            .unwrap_or_default()
-                                    })
-                                    .collect();
-                                if !parsed.is_empty() {
-                                    explicit_hot = Some(parsed);
+                            elastic_slots_meta = val
+                                .get("elastic_hot_slots")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as usize;
+                            if vram_exclusive {
+                                if let Some(rows) = val.get("hot_eids").and_then(|v| v.as_array()) {
+                                    let parsed: Vec<Vec<u16>> = rows
+                                        .iter()
+                                        .map(|r| {
+                                            r.as_array()
+                                                .map(|a| {
+                                                    a.iter()
+                                                        .filter_map(|x| x.as_u64().map(|u| u as u16))
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default()
+                                        })
+                                        .collect();
+                                    if !parsed.is_empty() {
+                                        explicit_hot = Some(parsed);
+                                    }
                                 }
                             }
                         }
@@ -329,14 +344,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .as_ref()
                             .and_then(|p| p.layer_ram_slots.first().copied())
                             .unwrap_or(xfw_manifest.num_experts as u16);
+                        let nl = (xfw_manifest.num_layers.max(1)) as f64;
+                        let ne = (xfw_manifest.num_experts.max(1)) as f64;
+                        let eff_hot = ((hot_slots + elastic_slots_meta) as f64).min(ne);
+                        let miss_frac = ((ne - eff_hot) / ne).clamp(0.05, 1.0);
+                        let hi_prod = (xfw_manifest.hidden * xfw_manifest.inter) as f64;
+                        let avg_exp_bytes = if !xfw_manifest.layer_formats.is_empty() {
+                            let sum_b: f64 = xfw_manifest
+                                .layer_formats
+                                .iter()
+                                .map(|f| if f.contains("fp8") { 3.10 * hi_prod } else { 1.68 * hi_prod })
+                                .sum();
+                            sum_b / (xfw_manifest.layer_formats.len() as f64)
+                        } else {
+                            (xfw_manifest.expert_stride * xfw_manifest.num_nodes.max(1)) as f64
+                        };
+                        // Zipf-concentrated Coupon-Collector hybrid duration model (`U(P) = E_eff * (1 - (1 - k_miss / E_eff)^P)`)
+                        // calibrated to 8-NUMA AVX-512 VBMI DDR5-4800 effective streaming bandwidth (~500 GB/s = 500 B/ns).
+                        let t_exp_ns = 3_000.0 + avg_exp_bytes / 500.0;
+                        let fixed_ns = (nl * 290_000.0) as usize;
+                        let e_eff = ((ne - eff_hot) * 0.20).clamp(24.0, 96.0) as usize;
+                        let k_miss_x100 = ((3.8 * miss_frac) * 100.0).clamp(50.0, 800.0) as usize;
+                        let exp_layer_ns = (nl * t_exp_ns) as usize;
+                        p_fixed_slot.store(fixed_ns.max(6_000_000), Ordering::Relaxed);
+                        p_ezeff_slot.store(e_eff.max(16), Ordering::Relaxed);
+                        p_kmiss_slot.store(k_miss_x100.max(50), Ordering::Relaxed);
+                        p_explayer_slot.store(exp_layer_ns.max(200_000), Ordering::Relaxed);
+
                         eprintln!(
-                            "[xflare-serve] Loaded 8-NUMA {} pool '{}' ({}L x {}E, ram_slots/L={}, vram_excl={}, cold_tail={}E, lanes={}/node, nta={}, prestash_k={}) in {:.2}s",
+                            "[xflare-serve] Loaded 8-NUMA {} pool '{}' ({}L x {}E, ram_slots/L={}, vram_excl={}, elastic_slots={}, cold_tail={}E, lanes={}/node, nta={}, prestash_k={}) in {:.2}s",
                             xfw_manifest.format,
                             xfw_manifest.model_name,
                             xfw_manifest.num_layers,
                             xfw_manifest.num_experts,
                             ram_slots_l0,
                             vram_exclusive,
+                            elastic_slots_meta,
                             cold_k,
                             lanes_per_node,
                             use_nta,
@@ -402,7 +445,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let progress = StartupProgress::stderr();
     let owner = unsafe { NativeModel::load(authorized, &[0], &load_options, &progress)? };
     if console_telemetry {
-        eprintln!("[{}] Load weight begin (DSpark draft + CUDA graphs ready)", local_timestamp());
+        eprintln!("[{}] Load weight begin (MTP draft + CUDA graphs ready)", local_timestamp());
         eprintln!("[{}] KV Cache is allocated (native paged KV)", local_timestamp());
         eprintln!("[{}] CUDA graph begin (static Ignition Core mapped)", local_timestamp());
     }
@@ -479,17 +522,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             thread::sleep(Duration::from_millis(5));
         }
         // Replace export-time GPU-stub durations (~3 ms without CPU MoE) on speculative/decode graphs
-        // with monotonic hybrid priors so Helios never starves c=2 lanes on uncalibrated stub shapes;
-        // Helios automatically overwrites each shape with live hardware measurements once executed.
-        for g in &mut manifest.graphs {
-            if (g.name.starts_with("speculative") || g.name.starts_with("decode"))
-                && g.estimated_duration_ns < 20_000_000
-            {
-                let packed = g.packed_tokens().max(1) as u64;
-                let draft_ns = if g.draft_tokens > 0 { 4_600_000u64 } else { 0u64 };
-                g.estimated_duration_ns = 33_000_000u64 + draft_ns + 4_500_000u64 * packed;
+        // with physics-derived monotonic hybrid priors so Helios never starves c=2 lanes on uncalibrated
+        // stub shapes; Helios automatically overwrites each shape with live hardware measurements once executed.
+        let p_fixed_ns = prior_fixed_ns_slot.load(Ordering::Acquire) as f64;
+        let p_e_eff = prior_ezeff_slot.load(Ordering::Acquire) as f64;
+        let p_k_miss = (prior_kmiss_x100_slot.load(Ordering::Acquire) as f64) / 100.0;
+        let p_exp_layer_ns = prior_exp_layer_ns_slot.load(Ordering::Acquire) as f64;
+        let miss_p = (p_k_miss / p_e_eff).clamp(0.005, 0.40);
+        let mut wide_spec_batches = [false; 65];
+        let max_b2_packed: usize = std::env::var("XFLARE_MAX_BATCH2_PACKED")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let max_b1_packed: usize = std::env::var("XFLARE_MAX_BATCH1_PACKED")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        for g in manifest.graphs.iter() {
+            if g.name.starts_with("speculative") && g.draft_tokens > 0 && g.batch_capacity <= 64 {
+                wide_spec_batches[g.batch_capacity] = true;
             }
         }
+        let mut calibrated_cnt = 0usize;
+        let mut fallback_penalized_cnt = 0usize;
+        let mut pruned_starvation_cnt = 0usize;
+        for g in &mut manifest.graphs {
+            if g.name.starts_with("speculative") || g.name.starts_with("decode") {
+                let b = g.batch_capacity;
+                let p_usz = g.packed_tokens().max(1);
+                let packed = p_usz as i32;
+                let uniq_cold = p_e_eff * (1.0 - (1.0 - miss_p).powi(packed));
+                let cpu_moe_ns = (uniq_cold * p_exp_layer_ns) as u64;
+                let has_wide_peer = b <= 64 && wide_spec_batches[b];
+                let demote_sub_cap = g.name.starts_with("speculative")
+                    && g.draft_tokens > 0
+                    && ((b == 1 && max_b1_packed >= 2 && p_usz > max_b1_packed)
+                        || (b == 2 && max_b2_packed >= 4 && p_usz > max_b2_packed));
+                if demote_sub_cap {
+                    let penalty_ns = (p_fixed_ns * 24.0) as u64 + cpu_moe_ns.saturating_mul(8);
+                    g.estimated_duration_ns = g.estimated_duration_ns.max(p_fixed_ns as u64).saturating_add(penalty_ns);
+                    pruned_starvation_cnt += 1;
+                } else if g.name.starts_with("speculative") && g.draft_tokens == 0 && has_wide_peer {
+                    // Prevent width-1 zero-draft fallback (`speculative{B}x1`) from outpricing uncalibrated
+                    // multi-token speculative rounds at cold start (which offers 0 drafts and deadlocks
+                    // per-request acceptance learning at c>=2); remains 100% legal for grammar/1-tok steps.
+                    let penalty_ns = (p_fixed_ns * 12.0) as u64 + cpu_moe_ns.saturating_mul(4);
+                    g.estimated_duration_ns = g.estimated_duration_ns.max(p_fixed_ns as u64).saturating_add(penalty_ns);
+                    fallback_penalized_cnt += 1;
+                } else if (g.estimated_duration_ns as f64) < (p_fixed_ns * 0.85) {
+                    let draft_ns = if g.draft_tokens > 0 { 4_800_000.0 } else { 0.0 };
+                    g.estimated_duration_ns = (p_fixed_ns + draft_ns) as u64 + cpu_moe_ns;
+                } else {
+                    g.estimated_duration_ns = g.estimated_duration_ns.saturating_add(cpu_moe_ns);
+                }
+                calibrated_cnt += 1;
+            }
+        }
+        eprintln!(
+            "[xflare-serve] Calibrated hybrid CPU+GPU priors on {} decode/speculative graphs ({} width-1 fallbacks demoted, {} asymmetric/tail shapes demoted)",
+            calibrated_cnt, fallback_penalized_cnt, pruned_starvation_cnt
+        );
     } else {
         eprintln!("[xflare-serve] WARNING: no --pool specified; running GPU-hot-only (dry-run mode)");
     }

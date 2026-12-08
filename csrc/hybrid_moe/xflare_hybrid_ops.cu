@@ -39,6 +39,7 @@ constexpr uint32_t MAILBOX_FLAG_HOT_HITS = 1u << 0;
 constexpr uint32_t MAILBOX_FLAG_ACTIVE_TOK_MASK = 1u << 1;
 constexpr uint32_t MAILBOX_FLAG_ROUTES_EXT = 1u << 2;
 constexpr uint32_t MAILBOX_FLAG_STAGE_V9 = 1u << 3;
+constexpr uint32_t MAILBOX_FLAG_STAGE_RING_V9 = 1u << 4;
 constexpr uint32_t EXPERT_FMT_B12X_MXFP4 = 0u;
 constexpr uint32_t EXPERT_FMT_ROW_NVFP4 = 1u;
 constexpr uint32_t EXPERT_FMT_ROW_MXFP8 = 2u;
@@ -47,8 +48,11 @@ constexpr uint32_t MAILBOX_CMD_STAGE_B12X_TILE = 4u;
 constexpr uint32_t MAILBOX_CMD_STAGE_DMA_TILE = 5u;
 constexpr uint32_t MAILBOX_CMD_CPUSHARE_START = 6u;
 constexpr uint32_t MAILBOX_CMD_CPUSHARE_COLLECT = 7u;
+constexpr uint32_t MAILBOX_CMD_STAGE_PREFETCH_RING = 8u;
+constexpr uint32_t MAILBOX_CMD_ELASTIC_INVALIDATE = 9u;
 constexpr uint32_t MAX_CPUSHARE_EXPERTS = 64u;
 constexpr uint32_t MAX_CPUSHARE_BATCH_ROWS = 16384u;
+constexpr uint32_t MAX_STAGE_RING_BUFS = 8u;
 constexpr uint64_t DEFAULT_TIMEOUT_NS = 50000000ULL;    // 50 ms decode timeout
 constexpr uint64_t PREFILL_TIMEOUT_NS = 4000000000ULL;  // 4 s per 256-tok prefill chunk guard
 
@@ -159,6 +163,28 @@ struct alignas(64) StageBufDescV9 {
     uint32_t _pad[4];
 };
 
+struct alignas(64) ElasticCtrlLine {
+    uint64_t elastic_epoch;
+    uint32_t active_elastic_count;
+    uint32_t _pad[13];
+};
+
+struct alignas(64) StageRingDescV9 {
+    uint64_t w1_ptr[MAX_STAGE_RING_BUFS];
+    uint64_t s1_ptr[MAX_STAGE_RING_BUFS];
+    uint64_t g1_ptr[MAX_STAGE_RING_BUFS];
+    uint64_t w2_ptr[MAX_STAGE_RING_BUFS];
+    uint64_t s2_ptr[MAX_STAGE_RING_BUFS];
+    uint64_t g2_ptr[MAX_STAGE_RING_BUFS];
+    uint32_t num_bufs;
+    uint32_t expert_format;
+    uint32_t initialized;
+    uint32_t total_tiles;
+    uint32_t cpu_ready_tiles;
+    uint32_t gpu_consumed_tiles;
+    uint32_t _pad[10];
+};
+
 struct alignas(64) XFlareMailbox {
     DoorbellLine door;
     DoneLine done;
@@ -176,6 +202,10 @@ struct alignas(64) XFlareMailbox {
     CpuRoute routes_ext[MAX_MAILBOX_ROUTES_V9];
     LayerHotDescV9 layer_hot_v9[MAX_HOT_LAYERS];
     StageBufDescV9 stage_bufs_v9;
+    // ABI v9.1 elastic hot-slot + multi-buffer Stage-DMA ring tail
+    ElasticCtrlLine elastic_ctrl;
+    LayerHotDescV9 layer_elastic_v9[MAX_HOT_LAYERS];
+    StageRingDescV9 stage_ring_v9;
 };
 
 static_assert(sizeof(DoorbellLine) == 64, "DoorbellLine must be 64B");
@@ -187,7 +217,10 @@ static_assert(sizeof(StageBufDesc) == 64, "StageBufDesc must be 64B");
 static_assert(sizeof(CpuShareDesc) == 256, "CpuShareDesc must be 256B");
 static_assert(sizeof(LayerHotDescV9) == 128, "LayerHotDescV9 must be 128B");
 static_assert(sizeof(StageBufDescV9) == 128, "StageBufDescV9 must be 128B");
+static_assert(sizeof(ElasticCtrlLine) == 64, "ElasticCtrlLine must be 64B");
+static_assert(sizeof(StageRingDescV9) == 448, "StageRingDescV9 must be 448B");
 static_assert(offsetof(XFlareMailbox, routes_ext) == 5327872u, "ABI v4..v8 offsets must not shift");
+static_assert(offsetof(XFlareMailbox, elastic_ctrl) == 5368960u, "ABI v9.1 elastic_ctrl offset mismatch");
 static_assert(sizeof(XFlareMailbox) <= 8 * 1024 * 1024, "XFlareMailbox must fit 8 MiB");
 
 __device__ __forceinline__ uint64_t read_globaltimer_ns() {
@@ -1806,8 +1839,8 @@ constexpr uint32_t RECALL_RING_SIZE = 1u << 20;      // 1,048,576 tokens total (
 //   - Zero extra VRAM (16.01 MiB total): 768K prefill ring + 4x64K per-slot decode sub-rings
 //   - True 8-way context-diversified hash tables (ways 0..6 keyed by preceding tokens, way 7 latest)
 //   - 16-token slot_tail with exact Longest Common Suffix (LCS) scoring up to 16 tokens
-//   - Chain Suffix Grafting (d_start = 0..D-2) onto DSpark's own proposed draft prefix
-//   - T>0 stochastic-optimal merge: preserves DSpark's smooth probabilities on consensus prefix
+//   - Chain Suffix Grafting (d_start = 0..D-2) onto the MTP proposer's own proposed draft prefix
+//   - T>0 stochastic-optimal merge: preserves the MTP proposer's smooth probabilities on consensus prefix
 //     (strictly higher min(1, p_target/p_draft) acceptance!) and stamps exact one-hot 1.0 strictly
 //     from the first divergent token onward -> 100% mathematically lossless at both T=0 and T>0!
 // ============================================================================
@@ -2035,15 +2068,15 @@ void hybrid_recall_ingest_prefill(
 // Propose override inside PreparedPackedSpeculativeRound (1 block per active row b in 0..B-1).
 // v2.4.2 Context Recall v3 (Chain Suffix Grafting + 8-Way Context-Diversified LCS + T>0 Optimal Merge):
 //   1. Slides `d_start = 0 .. D-2` along `[slot_tail..., pending, draft[0..d_start-1]]` so Recall
-//      grafts seamlessly onto DSpark's own proposed chain even when the match starts mid-draft!
+//      grafts seamlessly onto the MTP proposer's own proposed chain even when the match starts mid-draft!
 //   2. Scans all 8 ways of `ht_5gram` (unconditional 5..16-gram LCS) and `ht_3gram` (consensus-gated
 //      4..16-gram LCS agreeing with `draft[d_start]`), selecting the LONGEST backward suffix match
 //      (exact LCS like a suffix array) with recency tie-break (decode sub-ring > prefill > newest).
 //   3. Stochastic-optimal lossless merge: on any unbroken consensus prefix where Recall agrees with
-//      DSpark (`recalled == draft[d]`), preserves DSpark's smooth `probabilities[b, d, :]` (strictly
+//      the MTP draft (`recalled == draft[d]`), preserves the proposer's smooth `probabilities[b, d, :]` (strictly
 //      higher `min(1, p_target/p_draft)` acceptance at T>0!) and boosts `confidence` only; stamps
 //      exact one-hot `probabilities[b, d, r_tok] = 1.0` strictly from the first divergent position
-//      onward, and preserves DSpark's remaining tail whenever Recall never diverged!
+//      onward, and preserves the proposer's remaining tail whenever Recall never diverged!
 __global__ void hybrid_recall_propose_override_kernel(
     const int32_t* __restrict__ ring_tokens,
     uint32_t* __restrict__ ring_meta,
@@ -2151,12 +2184,12 @@ __global__ void hybrid_recall_propose_override_kernel(
                 for (int32_t d_start = 0; d_start <= max_d_start; ++d_start) {
                     if (d_start > 0) {
                         min_prefix_conf = fminf(min_prefix_conf, confidence[b * D + (d_start - 1)]);
-                        // Only graft onto reasonably confident DSpark prefixes (avoids wasting verify slots on bad prefixes)
-                        if (min_prefix_conf < 0.35f) break;
+                        // 0.12f handles both top-1 probability and collision-purity sum(p^2) (~0.35^2) confidences!
+                        if (min_prefix_conf < 0.12f) break;
                     }
                     const int32_t end_idx = tail_len + d_start;
-                    const int32_t dspark_tok = (d_start < d_chain_ok) ? ctx[tail_len + 1 + d_start] : -1;
-                    const float dspark_conf = (d_start < D) ? confidence[b * D + d_start] : 0.0f;
+                    const int32_t draft_tok = (d_start < d_chain_ok) ? ctx[tail_len + 1 + d_start] : -1;
+                    const float draft_conf = (d_start < D) ? confidence[b * D + d_start] : 0.0f;
                     uint32_t chosen_ent = 0u;
                     int32_t chosen_lcs = 0;
 
@@ -2196,21 +2229,25 @@ __global__ void hybrid_recall_propose_override_kernel(
                         }
                     }
 
-                    // Tier 2: 8-way consensus-gated 4..16-gram LCS in `ht_3gram` (agrees with DSpark's token!)
-                    if (chosen_ent == 0u && d_start <= 2 && end_idx >= 3 && dspark_tok >= 0 && dspark_tok < V) {
+                    // Tier 2: 8-way 4..16-gram LCS in `ht_3gram` (consensus-gated OR unambiguous unique 4-gram continuation!)
+                    if (chosen_ent == 0u && d_start <= 2 && end_idx >= 3) {
                         const uint32_t b4 = recall_hash4(
                             ctx[end_idx - 3], ctx[end_idx - 2], ctx[end_idx - 1], ctx[end_idx]
                         ) & RECALL_HT3_MASK;
                         uint32_t best_ent = 0u, best_rk = 0u;
                         int32_t best_lcs = 0;
+                        uint32_t uniq_ent = 0u, uniq_rk = 0u;
+                        int32_t uniq_lcs = 0, uniq_next_tok = -2;
+                        bool uniq_conflict = false;
                         for (uint32_t w = 0u; w < 8u; ++w) {
                             const uint32_t ent = ht_3gram[(b4 << 3) | w];
                             if (ent_valid(ent, 20u, 2u) &&
                                 ent_read(ent, -3) == ctx[end_idx - 3] &&
                                 ent_read(ent, -2) == ctx[end_idx - 2] &&
                                 ent_read(ent, -1) == ctx[end_idx - 1] &&
-                                ent_read(ent,  0) == ctx[end_idx] &&
-                                ent_read(ent,  1) == dspark_tok) {
+                                ent_read(ent,  0) == ctx[end_idx]) {
+                                const int32_t nxt = ent_read(ent, 1);
+                                if (nxt < 0 || nxt >= V) continue;
                                 int32_t lcs = 4;
                                 const int32_t lim = min(end_idx, ent_max_back(ent));
                                 while (lcs <= lim && lcs < 16) {
@@ -2219,24 +2256,40 @@ __global__ void hybrid_recall_propose_override_kernel(
                                     ++lcs;
                                 }
                                 const uint32_t rk = ent_rank(ent);
-                                if (lcs > best_lcs || (lcs == best_lcs && rk > best_rk)) {
-                                    best_lcs = lcs;
-                                    best_rk = rk;
-                                    best_ent = ent;
+                                if (draft_tok >= 0 && nxt == draft_tok) {
+                                    if (lcs > best_lcs || (lcs == best_lcs && rk > best_rk)) {
+                                        best_lcs = lcs;
+                                        best_rk = rk;
+                                        best_ent = ent;
+                                    }
+                                }
+                                if (uniq_next_tok == -2) {
+                                    uniq_next_tok = nxt;
+                                } else if (uniq_next_tok != nxt) {
+                                    uniq_conflict = true;
+                                }
+                                if (lcs > uniq_lcs || (lcs == uniq_lcs && rk > uniq_rk)) {
+                                    uniq_lcs = lcs;
+                                    uniq_rk = rk;
+                                    uniq_ent = ent;
                                 }
                             }
                         }
                         if (best_ent != 0u) {
                             chosen_ent = best_ent;
                             chosen_lcs = best_lcs;
+                        } else if (d_start == 0 && !uniq_conflict && uniq_ent != 0u &&
+                                   ent_rem(uniq_ent) >= 3u && draft_conf < 0.65f) {
+                            chosen_ent = uniq_ent;
+                            chosen_lcs = uniq_lcs;
                         }
                     }
 
                     if (chosen_ent != 0u) {
                         const int32_t first_rec = ent_read(chosen_ent, 1);
-                        const bool agrees0 = (first_rec >= 0 && first_rec == dspark_tok);
+                        const bool agrees0 = (first_rec >= 0 && first_rec == draft_tok);
                         const float conf_gate = (d_start == 0) ? 0.85f : 0.75f;
-                        const bool allow = (chosen_lcs >= 6) || (chosen_lcs == 4) || agrees0 || (dspark_conf < conf_gate);
+                        const bool allow = (chosen_lcs >= 4) || agrees0 || (draft_conf < conf_gate);
                         if (allow && first_rec >= 0 && first_rec < V) {
                             const uint32_t rem = ent_rem(chosen_ent);
                             const int32_t max_k = D - d_start;
@@ -2249,7 +2302,7 @@ __global__ void hybrid_recall_propose_override_kernel(
                             }
                             const int32_t min_k = (d_start == 0 && chosen_lcs >= 6) ? 1 : 2;
                             if (valid_k >= min_k) {
-                                // Find first divergent position relative to DSpark's existing drafts
+                                // Find first divergent position relative to proposer's existing drafts
                                 int32_t first_div = d_start + valid_k;
                                 for (int32_t j = 0; j < valid_k; ++j) {
                                     const int32_t d = d_start + j;
@@ -2281,7 +2334,7 @@ __global__ void hybrid_recall_propose_override_kernel(
     const int32_t first_div = s_first_div;
 
     // Zero probabilities ONLY for positions [first_div .. graft_end) where the grafted chain diverged
-    // from DSpark's trajectory! Consensus prefix [d_start .. first_div) keeps DSpark's smooth distribution!
+    // from the proposer's trajectory! Consensus prefix [d_start .. first_div) keeps smooth distribution!
     const int32_t v4 = V >> 2;
     const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (int32_t d = first_div; d < graft_end; ++d) {
@@ -2307,8 +2360,8 @@ __global__ void hybrid_recall_propose_override_kernel(
             }
             confidence[b * D + d] = fmaxf(confidence[b * D + d], s_conf);
         }
-        // Only suppress remaining tail [graft_end..D) if Recall actually diverged from DSpark!
-        // If Recall confirmed DSpark's exact tokens with zero divergence, keep DSpark's tail intact!
+        // Only suppress remaining tail [graft_end..D) if Recall actually diverged from proposer!
+        // If Recall confirmed proposer's exact tokens with zero divergence, keep proposer's tail intact!
         if (first_div < graft_end) {
             for (int32_t d = graft_end; d < D; ++d) {
                 confidence[b * D + d] = 0.0f;
@@ -3009,6 +3062,702 @@ void hybrid_stage_dma_request_v9(
     );
 }
 
+// ============================================================================
+// ABI v9.1 Elastic Read-Only GPU Hot-Slot Dispatch + Invalidation + Multi-Buffer Stage-DMA Ring
+// ============================================================================
+__global__ void hybrid_moe_dispatch_v9_elastic_kernel(
+    XFlareMailbox* __restrict__ mb,
+    uint64_t* __restrict__ dev_seq_state,
+    const uint16_t* __restrict__ x_bf16,
+    const int32_t* __restrict__ route_ids,
+    const float* __restrict__ route_weights,
+    const int32_t* __restrict__ hot_slot_map,
+    const void* __restrict__ w1_ptr,
+    const void* __restrict__ s1_ptr,
+    const void* __restrict__ g1_ptr,
+    const void* __restrict__ w2_ptr,
+    const void* __restrict__ s2_ptr,
+    const void* __restrict__ g2_ptr,
+    const void* __restrict__ ew1_ptr,
+    const void* __restrict__ es1_ptr,
+    const void* __restrict__ eg1_ptr,
+    const void* __restrict__ ew2_ptr,
+    const void* __restrict__ es2_ptr,
+    const void* __restrict__ eg2_ptr,
+    const int32_t* __restrict__ tile_eids_2d,
+    const int32_t* __restrict__ tile_maps_2d,
+    int32_t num_tiles,
+    int32_t tile_size,
+    int32_t* __restrict__ local_ids,
+    float* __restrict__ local_weights,
+    int32_t layer_id,
+    int32_t base_hot_slots,
+    int32_t elastic_slots,
+    uint32_t expert_format,
+    int32_t T,
+    int32_t K,
+    int32_t H,
+    int32_t E
+) {
+    const int tid = threadIdx.x;
+    const int total_hot_slots = base_hot_slots + elastic_slots;
+    __shared__ uint32_t s_cpu_count;
+    __shared__ uint32_t s_hot_hits[MAX_HOT_SLOTS_TRACKED];
+    __shared__ uint32_t s_tok_mask[8];
+    if (tid < 8) {
+        s_tok_mask[tid] = 0u;
+    }
+    if (tid == 0) {
+        s_cpu_count = 0;
+        if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)) {
+            const bool need_hot = (mb->layer_hot_v9[layer_id].initialized == 0u);
+            const bool need_elas = (elastic_slots > 0 && mb->layer_elastic_v9[layer_id].initialized == 0u);
+            const bool need_tiles = (num_tiles > 0 && mb->layer_tiles[layer_id].initialized == 0u);
+            if ((need_hot || need_elas || need_tiles) && ld_acq_sys_u32(&mb->abort.magic) == MAILBOX_MAGIC) {
+                if (need_tiles) {
+                    mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
+                    mb->layer_tiles[layer_id].tile_maps_ptr = reinterpret_cast<uint64_t>(tile_maps_2d);
+                    mb->layer_tiles[layer_id].num_tiles = static_cast<uint32_t>(num_tiles);
+                    mb->layer_tiles[layer_id].tile_size = static_cast<uint32_t>(tile_size);
+                }
+                if (need_hot) {
+                    mb->layer_hot_v9[layer_id].hot_slot_map_ptr = reinterpret_cast<uint64_t>(hot_slot_map);
+                    mb->layer_hot_v9[layer_id].w1_ptr = reinterpret_cast<uint64_t>(w1_ptr);
+                    mb->layer_hot_v9[layer_id].s1_ptr = reinterpret_cast<uint64_t>(s1_ptr);
+                    mb->layer_hot_v9[layer_id].g1_ptr = reinterpret_cast<uint64_t>(g1_ptr);
+                    mb->layer_hot_v9[layer_id].w2_ptr = reinterpret_cast<uint64_t>(w2_ptr);
+                    mb->layer_hot_v9[layer_id].s2_ptr = reinterpret_cast<uint64_t>(s2_ptr);
+                    mb->layer_hot_v9[layer_id].g2_ptr = reinterpret_cast<uint64_t>(g2_ptr);
+                    mb->layer_hot_v9[layer_id].aux_ptr = 0ULL;
+                    mb->layer_hot_v9[layer_id].hot_slots = static_cast<uint32_t>(base_hot_slots);
+                    mb->layer_hot_v9[layer_id].num_experts = static_cast<uint32_t>(E);
+                    mb->layer_hot_v9[layer_id].expert_format = expert_format;
+                }
+                if (need_elas) {
+                    mb->layer_elastic_v9[layer_id].hot_slot_map_ptr = reinterpret_cast<uint64_t>(hot_slot_map);
+                    mb->layer_elastic_v9[layer_id].w1_ptr = reinterpret_cast<uint64_t>(ew1_ptr);
+                    mb->layer_elastic_v9[layer_id].s1_ptr = reinterpret_cast<uint64_t>(es1_ptr);
+                    mb->layer_elastic_v9[layer_id].g1_ptr = reinterpret_cast<uint64_t>(eg1_ptr);
+                    mb->layer_elastic_v9[layer_id].w2_ptr = reinterpret_cast<uint64_t>(ew2_ptr);
+                    mb->layer_elastic_v9[layer_id].s2_ptr = reinterpret_cast<uint64_t>(es2_ptr);
+                    mb->layer_elastic_v9[layer_id].g2_ptr = reinterpret_cast<uint64_t>(eg2_ptr);
+                    mb->layer_elastic_v9[layer_id].aux_ptr = 0ULL;
+                    mb->layer_elastic_v9[layer_id].hot_slots = static_cast<uint32_t>(elastic_slots);
+                    mb->layer_elastic_v9[layer_id].num_experts = static_cast<uint32_t>(E);
+                    mb->layer_elastic_v9[layer_id].expert_format = expert_format;
+                }
+                __threadfence_system();
+                if (need_tiles) st_rel_sys_u32(&mb->layer_tiles[layer_id].initialized, 1u);
+                if (need_hot) st_rel_sys_u32(&mb->layer_hot_v9[layer_id].initialized, 1u);
+                if (need_elas) st_rel_sys_u32(&mb->layer_elastic_v9[layer_id].initialized, 1u);
+            }
+        }
+    }
+    const int tracked = min(total_hot_slots, static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
+    for (int s = tid; s < tracked; s += blockDim.x) {
+        s_hot_hits[s] = 0u;
+    }
+    __syncthreads();
+
+    const int total_routes = T * K;
+    for (int idx = tid; idx < total_routes; idx += blockDim.x) {
+        const int32_t eid = route_ids[idx];
+        const float wt = route_weights[idx];
+        int32_t slot = -1;
+        if (eid >= 0 && eid < E && total_hot_slots > 0) {
+            slot = __ldcg(&hot_slot_map[eid]);
+        }
+        if (slot >= 0 && slot < total_hot_slots) {
+            local_ids[idx] = slot;
+            local_weights[idx] = wt;
+            if (slot < tracked && wt != 0.0f) {
+                atomicAdd(&s_hot_hits[slot], 1u);
+            }
+        } else {
+            local_ids[idx] = -1;
+            local_weights[idx] = 0.0f;
+            if (eid >= 0 && eid < E && wt != 0.0f) {
+                uint32_t pos = atomicAdd(&s_cpu_count, 1u);
+                if (pos < MAX_MAILBOX_ROUTES_V9) {
+                    const uint32_t tok = static_cast<uint32_t>(idx / K);
+                    CpuRoute r;
+                    r.expert_id = static_cast<uint16_t>(eid);
+                    r.token_id = static_cast<uint8_t>(tok);
+                    r.flags = 0u;
+                    r.weight = wt;
+                    mb->routes_ext[pos] = r;
+                    if (tok < MAX_MAILBOX_TOKENS) {
+                        atomicOr(&s_tok_mask[tok >> 5], 1u << (tok & 31u));
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES_V9);
+    if (n_cpu == 0 || ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) {
+        if (tid == 0) dev_seq_state[1] = 0ULL;
+        return;
+    }
+
+    for (int s = tid; s < tracked; s += blockDim.x) {
+        mb->hot_hits[s] = s_hot_hits[s];
+    }
+
+    const int row_vec16 = H >> 3;
+    for (int t = 0; t < T; ++t) {
+        if ((s_tok_mask[t >> 5] & (1u << (t & 31))) == 0u) continue;
+        const uint4* src_v = reinterpret_cast<const uint4*>(x_bf16 + static_cast<size_t>(t) * H);
+        uint4* dst_v = reinterpret_cast<uint4*>(mb->x_bf16 + static_cast<size_t>(t) * H);
+        for (int i = tid; i < row_vec16; i += blockDim.x) {
+            dst_v[i] = src_v[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t next_seq = dev_seq_state[0] + 1ULL;
+        dev_seq_state[0] = next_seq;
+        dev_seq_state[1] = next_seq;
+
+        mb->door.cmd = MAILBOX_CMD_MOE_FORWARD;
+        mb->door.layer_id = static_cast<uint32_t>(layer_id);
+        mb->door.num_tokens = static_cast<uint32_t>(T);
+        mb->door.num_routes = n_cpu;
+        mb->door.hidden_size = static_cast<uint32_t>(H);
+        mb->door.flags = MAILBOX_FLAG_HOT_HITS | MAILBOX_FLAG_ACTIVE_TOK_MASK | MAILBOX_FLAG_ROUTES_EXT;
+        for (int w = 0; w < 4; ++w) {
+            mb->door.active_tok_mask[w] =
+                static_cast<uint64_t>(s_tok_mask[2 * w]) |
+                (static_cast<uint64_t>(s_tok_mask[2 * w + 1]) << 32);
+        }
+
+        __threadfence_system();
+        st_rel_sys_u64(&mb->door.doorbell_seq, next_seq);
+    }
+}
+
+__global__ void hybrid_elastic_clear_maps_kernel(
+    XFlareMailbox* __restrict__ mb,
+    const uint8_t* __restrict__ arena_base_ptr,
+    uint64_t used_bytes
+) {
+    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) return;
+    if (ld_acq_sys_u32(&mb->elastic_ctrl.active_elastic_count) == 0u) return;
+    const uint32_t l = blockIdx.x;
+    if (l >= MAX_HOT_LAYERS) return;
+    if (mb->layer_hot_v9[l].initialized == 0u || mb->layer_elastic_v9[l].initialized == 0u) return;
+    if (arena_base_ptr != nullptr && used_bytes > 0ULL) {
+        const uint64_t used_end_ptr = reinterpret_cast<uint64_t>(arena_base_ptr) + used_bytes;
+        const uint64_t layer_w1 = mb->layer_elastic_v9[l].w1_ptr;
+        if (layer_w1 != 0ULL && layer_w1 >= used_end_ptr) {
+            return;
+        }
+    }
+    const int32_t s_base = static_cast<int32_t>(mb->layer_hot_v9[l].hot_slots);
+    const int32_t E = static_cast<int32_t>(mb->layer_hot_v9[l].num_experts);
+    int32_t* map_ptr = reinterpret_cast<int32_t*>(mb->layer_hot_v9[l].hot_slot_map_ptr);
+    if (map_ptr == nullptr) return;
+    for (int32_t e = threadIdx.x; e < E; e += blockDim.x) {
+        if (__ldcg(&map_ptr[e]) >= s_base) {
+            map_ptr[e] = -1;
+        }
+    }
+}
+
+__global__ void hybrid_elastic_invalidate_handshake_kernel(
+    XFlareMailbox* __restrict__ mb,
+    uint64_t* __restrict__ dev_seq_state,
+    const uint8_t* __restrict__ arena_base_ptr,
+    uint64_t used_bytes,
+    uint64_t timeout_ns
+) {
+    if (threadIdx.x != 0) return;
+    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) return;
+    if (ld_acq_sys_u32(&mb->elastic_ctrl.active_elastic_count) == 0u) return;
+
+    const uint64_t used_end_ptr =
+        (arena_base_ptr != nullptr && used_bytes > 0ULL)
+            ? (reinterpret_cast<uint64_t>(arena_base_ptr) + used_bytes)
+            : 0ULL;
+
+    const uint64_t cur_ep = ld_acq_sys_u64(&mb->elastic_ctrl.elastic_epoch);
+    st_rel_sys_u64(&mb->elastic_ctrl.elastic_epoch, cur_ep + 1ULL);
+
+    uint64_t next_seq = dev_seq_state[0] + 1ULL;
+    dev_seq_state[0] = next_seq;
+    dev_seq_state[1] = 0ULL;
+
+    mb->door.cmd = MAILBOX_CMD_ELASTIC_INVALIDATE;
+    mb->door.layer_id = 0u;
+    mb->door.num_tokens = 0u;
+    mb->door.num_routes = 0u;
+    mb->door.hidden_size = 0u;
+    mb->door.flags = 0u;
+    mb->door.active_tok_mask[0] = used_end_ptr;
+    __threadfence_system();
+    st_rel_sys_u64(&mb->door.doorbell_seq, next_seq);
+
+    const uint64_t t0 = read_globaltimer_ns();
+    while (ld_acq_sys_u64(&mb->done.done_seq) < next_seq) {
+        if ((read_globaltimer_ns() - t0) > timeout_ns) {
+            st_rel_sys_u32(&mb->abort.abort_flag, 1u);
+            break;
+        }
+    }
+    __threadfence_system();
+}
+
+__device__ __forceinline__ void populate_stage_ring_desc_v9(
+    XFlareMailbox* __restrict__ mb,
+    const uint8_t* stage_arena_ptr,
+    uint64_t buf_stride,
+    uint64_t s1_off,
+    uint64_t g1_off,
+    uint64_t w2_off,
+    uint64_t s2_off,
+    uint64_t g2_off,
+    uint32_t num_bufs,
+    uint32_t expert_format
+) {
+    const uint32_t nb = min(num_bufs, MAX_STAGE_RING_BUFS);
+    const uint64_t base0 = reinterpret_cast<uint64_t>(stage_arena_ptr);
+    const bool has_gain = (expert_format == EXPERT_FMT_ROW_NVFP4);
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const uint64_t base = base0 + static_cast<uint64_t>(b) * buf_stride;
+        mb->stage_ring_v9.w1_ptr[b] = base;
+        mb->stage_ring_v9.s1_ptr[b] = base + s1_off;
+        mb->stage_ring_v9.g1_ptr[b] = has_gain ? (base + g1_off) : 0ULL;
+        mb->stage_ring_v9.w2_ptr[b] = base + w2_off;
+        mb->stage_ring_v9.s2_ptr[b] = base + s2_off;
+        mb->stage_ring_v9.g2_ptr[b] = has_gain ? (base + g2_off) : 0ULL;
+    }
+    mb->stage_ring_v9.num_bufs = nb;
+    mb->stage_ring_v9.expert_format = expert_format;
+    mb->stage_ring_v9.initialized = 1u;
+}
+
+__global__ void hybrid_stage_ring_prefetch_v9_kernel(
+    XFlareMailbox* __restrict__ mb,
+    uint64_t* __restrict__ dev_seq_state,
+    const int32_t* __restrict__ tile_eids_2d,
+    const uint8_t* __restrict__ stage_arena_ptr,
+    uint64_t buf_stride,
+    uint64_t s1_off,
+    uint64_t g1_off,
+    uint64_t w2_off,
+    uint64_t s2_off,
+    uint64_t g2_off,
+    uint32_t num_bufs,
+    uint32_t num_prefetch,
+    uint32_t num_tiles,
+    uint32_t tile_size,
+    uint32_t expert_format,
+    int32_t layer_id,
+    uint32_t stream_all_tiles
+) {
+    if (threadIdx.x != 0) return;
+    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC || num_prefetch == 0u || stage_arena_ptr == nullptr) {
+        dev_seq_state[1] = 0ULL;
+        return;
+    }
+    if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS) &&
+        num_tiles > 0u && tile_eids_2d != nullptr &&
+        mb->layer_tiles[layer_id].initialized == 0u) {
+        mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
+        mb->layer_tiles[layer_id].num_tiles = num_tiles;
+        mb->layer_tiles[layer_id].tile_size = tile_size;
+        mb->layer_tiles[layer_id].initialized = 1u;
+    }
+    populate_stage_ring_desc_v9(
+        mb, stage_arena_ptr, buf_stride, s1_off, g1_off, w2_off, s2_off, g2_off, num_bufs, expert_format
+    );
+    st_rel_sys_u32(&mb->stage_ring_v9.cpu_ready_tiles, 0u);
+    st_rel_sys_u32(&mb->stage_ring_v9.gpu_consumed_tiles, 0u);
+    mb->stage_ring_v9.total_tiles = (stream_all_tiles != 0u) ? num_tiles : 0u;
+
+    const uint32_t np = min(num_prefetch, min(num_bufs, MAX_STAGE_RING_BUFS));
+    const uint32_t ts = min(tile_size, 32u);
+    uint32_t valid = 0u;
+    for (uint32_t b = 0u; b < np; ++b) {
+        for (uint32_t i = 0u; i < ts; ++i) {
+            const int32_t eid = __ldcg(&tile_eids_2d[b * tile_size + i]);
+            if (eid >= 0 && valid < MAX_MAILBOX_ROUTES_V9) {
+                CpuRoute r;
+                r.expert_id = static_cast<uint16_t>(eid);
+                r.token_id = static_cast<uint8_t>(i);
+                r.flags = static_cast<uint8_t>(b);
+                r.weight = 1.0f;
+                mb->routes_ext[valid++] = r;
+            }
+        }
+    }
+    uint64_t next_seq = dev_seq_state[0] + 1ULL;
+    dev_seq_state[0] = next_seq;
+    dev_seq_state[1] = next_seq;
+
+    mb->door.cmd = MAILBOX_CMD_STAGE_PREFETCH_RING;
+    mb->door.layer_id = static_cast<uint32_t>(layer_id);
+    mb->door.num_tokens = np;
+    mb->door.num_routes = valid;
+    mb->door.hidden_size = 0u;
+    mb->door.flags = MAILBOX_FLAG_ROUTES_EXT | MAILBOX_FLAG_STAGE_RING_V9;
+    __threadfence_system();
+    st_rel_sys_u64(&mb->door.doorbell_seq, next_seq);
+}
+
+__global__ void hybrid_stage_ring_wait_tile_v9_kernel(
+    XFlareMailbox* __restrict__ mb,
+    uint32_t target_ready_tiles,
+    uint64_t timeout_ns
+) {
+    if (threadIdx.x != 0) return;
+    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) return;
+    const uint64_t t0 = read_globaltimer_ns();
+    while (ld_acq_sys_u32(&mb->stage_ring_v9.cpu_ready_tiles) < target_ready_tiles) {
+        if ((read_globaltimer_ns() - t0) > timeout_ns) {
+            st_rel_sys_u32(&mb->abort.abort_flag, 1u);
+            break;
+        }
+    }
+    __threadfence_system();
+}
+
+__global__ void hybrid_stage_ring_mark_consumed_v9_kernel(
+    XFlareMailbox* __restrict__ mb,
+    uint32_t consumed_tiles
+) {
+    if (threadIdx.x != 0) return;
+    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) return;
+    __threadfence_system();
+    st_rel_sys_u32(&mb->stage_ring_v9.gpu_consumed_tiles, consumed_tiles);
+}
+
+__global__ void hybrid_stage_ring_tile_v9_kernel(
+    XFlareMailbox* __restrict__ mb,
+    uint64_t* __restrict__ dev_seq_state,
+    const int32_t* __restrict__ tile_expert_ids,
+    const int32_t* __restrict__ next_tile_expert_ids,
+    const uint8_t* __restrict__ stage_arena_ptr,
+    uint64_t buf_stride,
+    uint64_t s1_off,
+    uint64_t g1_off,
+    uint64_t w2_off,
+    uint64_t s2_off,
+    uint64_t g2_off,
+    uint32_t num_bufs,
+    uint32_t expert_format,
+    int32_t n_experts,
+    int32_t has_next,
+    int32_t layer_id,
+    int32_t ring_buf_id
+) {
+    if (threadIdx.x != 0) return;
+    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC || n_experts <= 0 || stage_arena_ptr == nullptr) {
+        dev_seq_state[1] = 0ULL;
+        return;
+    }
+    populate_stage_ring_desc_v9(
+        mb, stage_arena_ptr, buf_stride, s1_off, g1_off, w2_off, s2_off, g2_off, num_bufs, expert_format
+    );
+    const int32_t cnt = min(n_experts, 32);
+    int32_t valid = 0;
+    for (int i = 0; i < cnt; ++i) {
+        int32_t eid = __ldcg(&tile_expert_ids[i]);
+        if (eid >= 0) {
+            CpuRoute r;
+            r.expert_id = static_cast<uint16_t>(eid);
+            r.token_id = static_cast<uint8_t>(i);
+            r.flags = 0u;
+            r.weight = 1.0f;
+            mb->routes[valid++] = r;
+        }
+    }
+    if (has_next) {
+        const uint8_t next_flag = (has_next == 2) ? 3u : ((has_next == 3) ? 5u : 1u);
+        for (int i = 0; i < cnt; ++i) {
+            int32_t eid = __ldcg(&next_tile_expert_ids[i]);
+            if (eid >= 0) {
+                CpuRoute r;
+                r.expert_id = static_cast<uint16_t>(eid);
+                r.token_id = static_cast<uint8_t>(i);
+                r.flags = next_flag;
+                r.weight = 1.0f;
+                mb->routes[valid++] = r;
+            }
+        }
+    }
+    uint64_t next_seq = dev_seq_state[0] + 1ULL;
+    dev_seq_state[0] = next_seq;
+    dev_seq_state[1] = next_seq;
+
+    mb->door.cmd = MAILBOX_CMD_STAGE_DMA_TILE;
+    mb->door.layer_id = static_cast<uint32_t>(layer_id);
+    mb->door.num_tokens = has_next ? 1u : 0u;
+    mb->door.num_routes = static_cast<uint32_t>(valid);
+    mb->door.hidden_size = 0u;
+    mb->door.flags = (static_cast<uint32_t>(ring_buf_id) & 7u) | MAILBOX_FLAG_STAGE_RING_V9;
+    __threadfence_system();
+    st_rel_sys_u64(&mb->door.doorbell_seq, next_seq);
+}
+
+void hybrid_moe_dispatch_v9_elastic(
+    torch::Tensor mailbox_u8,
+    torch::Tensor dev_seq_state,
+    torch::Tensor x_bf16,
+    torch::Tensor route_ids,
+    torch::Tensor route_weights,
+    torch::Tensor hot_slot_map,
+    torch::Tensor w1,
+    torch::Tensor s1,
+    torch::Tensor g1,
+    torch::Tensor w2,
+    torch::Tensor s2,
+    torch::Tensor g2,
+    torch::Tensor ew1,
+    torch::Tensor es1,
+    torch::Tensor eg1,
+    torch::Tensor ew2,
+    torch::Tensor es2,
+    torch::Tensor eg2,
+    torch::Tensor tile_eids_2d,
+    torch::Tensor tile_maps_2d,
+    torch::Tensor local_ids,
+    torch::Tensor local_weights,
+    int64_t layer_id,
+    int64_t base_hot_slots,
+    int64_t elastic_slots,
+    int64_t expert_format
+) {
+    const int32_t T = static_cast<int32_t>(route_ids.size(0));
+    const int32_t K = static_cast<int32_t>(route_ids.size(1));
+    const int32_t H = static_cast<int32_t>(x_bf16.size(1));
+    const int32_t E = static_cast<int32_t>(hot_slot_map.size(0));
+    const int32_t num_tiles = (tile_eids_2d.dim() == 2) ? static_cast<int32_t>(tile_eids_2d.size(0)) : 0;
+    const int32_t tile_size = (tile_eids_2d.dim() == 2) ? static_cast<int32_t>(tile_eids_2d.size(1)) : 0;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_moe_dispatch_v9_elastic_kernel<<<1, 512, 0, stream>>>(
+        reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
+        reinterpret_cast<uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
+        reinterpret_cast<const uint16_t*>(x_bf16.data_ptr<at::BFloat16>()),
+        route_ids.data_ptr<int32_t>(),
+        route_weights.data_ptr<float>(),
+        hot_slot_map.data_ptr<int32_t>(),
+        (base_hot_slots > 0 && w1.numel() > 1) ? w1.data_ptr() : nullptr,
+        (base_hot_slots > 0 && s1.numel() > 1) ? s1.data_ptr() : nullptr,
+        (base_hot_slots > 0 && expert_format == 1 && g1.numel() > 1) ? g1.data_ptr() : nullptr,
+        (base_hot_slots > 0 && w2.numel() > 1) ? w2.data_ptr() : nullptr,
+        (base_hot_slots > 0 && s2.numel() > 1) ? s2.data_ptr() : nullptr,
+        (base_hot_slots > 0 && expert_format == 1 && g2.numel() > 1) ? g2.data_ptr() : nullptr,
+        (elastic_slots > 0 && ew1.numel() > 1) ? ew1.data_ptr() : nullptr,
+        (elastic_slots > 0 && es1.numel() > 1) ? es1.data_ptr() : nullptr,
+        (elastic_slots > 0 && expert_format == 1 && eg1.numel() > 1) ? eg1.data_ptr() : nullptr,
+        (elastic_slots > 0 && ew2.numel() > 1) ? ew2.data_ptr() : nullptr,
+        (elastic_slots > 0 && es2.numel() > 1) ? es2.data_ptr() : nullptr,
+        (elastic_slots > 0 && expert_format == 1 && eg2.numel() > 1) ? eg2.data_ptr() : nullptr,
+        num_tiles > 0 ? tile_eids_2d.data_ptr<int32_t>() : nullptr,
+        num_tiles > 0 ? tile_maps_2d.data_ptr<int32_t>() : nullptr,
+        num_tiles,
+        tile_size,
+        local_ids.data_ptr<int32_t>(),
+        local_weights.data_ptr<float>(),
+        static_cast<int32_t>(layer_id),
+        static_cast<int32_t>(base_hot_slots),
+        static_cast<int32_t>(elastic_slots),
+        static_cast<uint32_t>(expert_format),
+        T, K, H, E
+    );
+}
+
+void hybrid_elastic_invalidate_sync(
+    torch::Tensor mailbox_u8,
+    torch::Tensor dev_seq_state,
+    int64_t timeout_ns
+) {
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    auto* mb = reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>());
+    hybrid_elastic_clear_maps_kernel<<<MAX_HOT_LAYERS, 256, 0, stream>>>(mb, nullptr, 0ULL);
+    hybrid_elastic_invalidate_handshake_kernel<<<1, 32, 0, stream>>>(
+        mb,
+        reinterpret_cast<uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
+        nullptr,
+        0ULL,
+        timeout_ns > 0 ? static_cast<uint64_t>(timeout_ns) : PREFILL_TIMEOUT_NS
+    );
+}
+
+void hybrid_elastic_invalidate_range_sync(
+    torch::Tensor mailbox_u8,
+    torch::Tensor dev_seq_state,
+    torch::Tensor stage_arena_u8,
+    int64_t used_bytes,
+    int64_t timeout_ns
+) {
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    auto* mb = reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>());
+    const uint8_t* arena_ptr = (used_bytes > 0) ? stage_arena_u8.data_ptr<uint8_t>() : nullptr;
+    const uint64_t ub = (used_bytes > 0) ? static_cast<uint64_t>(used_bytes) : 0ULL;
+    hybrid_elastic_clear_maps_kernel<<<MAX_HOT_LAYERS, 256, 0, stream>>>(mb, arena_ptr, ub);
+    hybrid_elastic_invalidate_handshake_kernel<<<1, 32, 0, stream>>>(
+        mb,
+        reinterpret_cast<uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
+        arena_ptr,
+        ub,
+        timeout_ns > 0 ? static_cast<uint64_t>(timeout_ns) : PREFILL_TIMEOUT_NS
+    );
+}
+
+void hybrid_stage_ring_prefetch_v9(
+    torch::Tensor mailbox_u8,
+    torch::Tensor dev_seq_state,
+    torch::Tensor tile_eids_2d,
+    torch::Tensor stage_arena_u8,
+    int64_t buf_stride,
+    int64_t s1_off,
+    int64_t g1_off,
+    int64_t w2_off,
+    int64_t s2_off,
+    int64_t g2_off,
+    int64_t num_bufs,
+    int64_t num_prefetch,
+    int64_t expert_format,
+    int64_t layer_id
+) {
+    const uint32_t n_tiles = (tile_eids_2d.dim() == 2) ? static_cast<uint32_t>(tile_eids_2d.size(0)) : 0u;
+    const uint32_t tile_sz = (tile_eids_2d.dim() == 2) ? static_cast<uint32_t>(tile_eids_2d.size(1)) : 0u;
+    const uint32_t np = std::min<uint32_t>(
+        static_cast<uint32_t>(num_prefetch > 0 ? num_prefetch : 0), n_tiles
+    );
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_stage_ring_prefetch_v9_kernel<<<1, 32, 0, stream>>>(
+        reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
+        reinterpret_cast<uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
+        tile_eids_2d.data_ptr<int32_t>(),
+        stage_arena_u8.data_ptr<uint8_t>(),
+        static_cast<uint64_t>(buf_stride),
+        static_cast<uint64_t>(s1_off),
+        static_cast<uint64_t>(g1_off),
+        static_cast<uint64_t>(w2_off),
+        static_cast<uint64_t>(s2_off),
+        static_cast<uint64_t>(g2_off),
+        static_cast<uint32_t>(num_bufs),
+        np,
+        n_tiles,
+        tile_sz,
+        static_cast<uint32_t>(expert_format),
+        static_cast<int32_t>(layer_id),
+        0u
+    );
+}
+
+void hybrid_stage_ring_stream_start_v9(
+    torch::Tensor mailbox_u8,
+    torch::Tensor dev_seq_state,
+    torch::Tensor tile_eids_2d,
+    torch::Tensor stage_arena_u8,
+    int64_t buf_stride,
+    int64_t s1_off,
+    int64_t g1_off,
+    int64_t w2_off,
+    int64_t s2_off,
+    int64_t g2_off,
+    int64_t num_bufs,
+    int64_t num_prefetch,
+    int64_t expert_format,
+    int64_t layer_id
+) {
+    const uint32_t n_tiles = (tile_eids_2d.dim() == 2) ? static_cast<uint32_t>(tile_eids_2d.size(0)) : 0u;
+    const uint32_t tile_sz = (tile_eids_2d.dim() == 2) ? static_cast<uint32_t>(tile_eids_2d.size(1)) : 0u;
+    const uint32_t np = std::min<uint32_t>(
+        static_cast<uint32_t>(num_prefetch > 0 ? num_prefetch : 0), n_tiles
+    );
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_stage_ring_prefetch_v9_kernel<<<1, 32, 0, stream>>>(
+        reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
+        reinterpret_cast<uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
+        tile_eids_2d.data_ptr<int32_t>(),
+        stage_arena_u8.data_ptr<uint8_t>(),
+        static_cast<uint64_t>(buf_stride),
+        static_cast<uint64_t>(s1_off),
+        static_cast<uint64_t>(g1_off),
+        static_cast<uint64_t>(w2_off),
+        static_cast<uint64_t>(s2_off),
+        static_cast<uint64_t>(g2_off),
+        static_cast<uint32_t>(num_bufs),
+        np,
+        n_tiles,
+        tile_sz,
+        static_cast<uint32_t>(expert_format),
+        static_cast<int32_t>(layer_id),
+        1u
+    );
+}
+
+void hybrid_stage_ring_wait_tile_v9(
+    torch::Tensor mailbox_u8,
+    int64_t target_ready_tiles,
+    int64_t timeout_ns
+) {
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_stage_ring_wait_tile_v9_kernel<<<1, 32, 0, stream>>>(
+        reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
+        static_cast<uint32_t>(target_ready_tiles),
+        timeout_ns > 0 ? static_cast<uint64_t>(timeout_ns) : PREFILL_TIMEOUT_NS
+    );
+}
+
+void hybrid_stage_ring_mark_consumed_v9(
+    torch::Tensor mailbox_u8,
+    int64_t consumed_tiles
+) {
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_stage_ring_mark_consumed_v9_kernel<<<1, 32, 0, stream>>>(
+        reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
+        static_cast<uint32_t>(consumed_tiles)
+    );
+}
+
+void hybrid_stage_ring_tile_v9(
+    torch::Tensor mailbox_u8,
+    torch::Tensor dev_seq_state,
+    torch::Tensor tile_expert_ids,
+    torch::Tensor next_tile_expert_ids,
+    torch::Tensor stage_arena_u8,
+    int64_t buf_stride,
+    int64_t s1_off,
+    int64_t g1_off,
+    int64_t w2_off,
+    int64_t s2_off,
+    int64_t g2_off,
+    int64_t num_bufs,
+    int64_t expert_format,
+    int64_t has_next,
+    int64_t layer_id,
+    int64_t ring_buf_id
+) {
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_stage_ring_tile_v9_kernel<<<1, 32, 0, stream>>>(
+        reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
+        reinterpret_cast<uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
+        tile_expert_ids.data_ptr<int32_t>(),
+        next_tile_expert_ids.data_ptr<int32_t>(),
+        stage_arena_u8.data_ptr<uint8_t>(),
+        static_cast<uint64_t>(buf_stride),
+        static_cast<uint64_t>(s1_off),
+        static_cast<uint64_t>(g1_off),
+        static_cast<uint64_t>(w2_off),
+        static_cast<uint64_t>(s2_off),
+        static_cast<uint64_t>(g2_off),
+        static_cast<uint32_t>(num_bufs),
+        static_cast<uint32_t>(expert_format),
+        static_cast<int32_t>(tile_expert_ids.numel()),
+        static_cast<int32_t>(has_next),
+        static_cast<int32_t>(layer_id),
+        static_cast<int32_t>(ring_buf_id)
+    );
+}
+
 } // namespace xflare
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -3016,12 +3765,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("hybrid_moe_dispatch_v4", &xflare::hybrid_moe_dispatch_v4, "XFlare SM120 Hybrid MoE Dispatch v4 (Dynamic Hot-Slot Pointers + Hit Telemetry)");
     m.def("hybrid_moe_dispatch_v5", &xflare::hybrid_moe_dispatch_v5, "XFlare SM120 Hybrid MoE Dispatch v5 (Unified 16K Stage Prefill + Dynamic Hot-Slot Swap)");
     m.def("hybrid_moe_dispatch_v9", &xflare::hybrid_moe_dispatch_v9, "XFlare SM120 Hybrid MoE Dispatch v9 (4096 Routes + 8-Plane Multi-Format Hot Slots)");
+    m.def("hybrid_moe_dispatch_v9_elastic", &xflare::hybrid_moe_dispatch_v9_elastic, "XFlare SM120 Hybrid MoE Dispatch v9 Elastic (Base + Elastic Read-Only Hot Slots)");
+    m.def("hybrid_elastic_invalidate_sync", &xflare::hybrid_elastic_invalidate_sync, "XFlare SM120 Elastic Hot-Slot Invalidation Handshake");
+    m.def("hybrid_elastic_invalidate_range_sync", &xflare::hybrid_elastic_invalidate_range_sync, "XFlare SM120 Partial Byte-Range Elastic Hot-Slot Invalidation Handshake");
     m.def("hybrid_moe_combine", &xflare::hybrid_moe_combine, "XFlare SM120 Hybrid MoE Timeout-Guarded Combine (T<=256)");
     m.def("hybrid_moe_chunked_cpu", &xflare::hybrid_moe_chunked_cpu, "XFlare SM120 Hybrid MoE Chunked Prefill CPU Misses (T>256)");
     m.def("hybrid_moe_chunked_cpu_v9", &xflare::hybrid_moe_chunked_cpu_v9, "XFlare SM120 Hybrid MoE Chunked Prefill CPU Misses v9 (4096 Routes/Chunk)");
     m.def("hybrid_stage_request", &xflare::hybrid_stage_request, "XFlare Phase 3 Async CPU Stage Tile Request");
     m.def("hybrid_stage_dma_request", &xflare::hybrid_stage_dma_request, "XFlare Phase 3.6 Direct Hardware Copy Engine Stage DMA Request");
     m.def("hybrid_stage_dma_request_v9", &xflare::hybrid_stage_dma_request_v9, "XFlare ABI v9 Multi-Format 6-Plane Stage DMA Request");
+    m.def("hybrid_stage_ring_prefetch_v9", &xflare::hybrid_stage_ring_prefetch_v9, "XFlare ABI v9.1 Phase-A Multi-Tile Stage-DMA Ring Prefetch");
+    m.def("hybrid_stage_ring_stream_start_v9", &xflare::hybrid_stage_ring_stream_start_v9, "XFlare ABI v9.2 Autonomous Full-Layer Streaming Stage-DMA Ring Start");
+    m.def("hybrid_stage_ring_wait_tile_v9", &xflare::hybrid_stage_ring_wait_tile_v9, "XFlare ABI v9.2 Wait for Streamed Stage-DMA Ring Tile Ready");
+    m.def("hybrid_stage_ring_mark_consumed_v9", &xflare::hybrid_stage_ring_mark_consumed_v9, "XFlare ABI v9.2 Mark Stage-DMA Ring Tile Consumed");
+    m.def("hybrid_stage_ring_tile_v9", &xflare::hybrid_stage_ring_tile_v9, "XFlare ABI v9.1 Single-Tile Stage-DMA Ring Request");
     m.def("hybrid_stage_wait", &xflare::hybrid_stage_wait, "XFlare Phase 3 Wait for Staged Tile Ready");
     m.def("hybrid_stage_copy_to_gpu", &xflare::hybrid_stage_copy_to_gpu, "XFlare Phase 3 PCIe 5.0 Mapped-Host -> GPU b12x Copy");
     m.def("hybrid_stage_remap", &xflare::hybrid_stage_remap, "XFlare Phase 3 Multi-Block Cold Tile Route Remap");

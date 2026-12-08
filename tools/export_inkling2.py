@@ -41,12 +41,13 @@ from xflare_recipes.storage import XFlareCoreStorage
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="/data/fast/cold1/models/Inkling-2-Small")
-    ap.add_argument("--hot-slots", type=int, default=48)
+    ap.add_argument("--hot-slots", type=int, default=32)
+    ap.add_argument("--elastic-hot-slots", type=int, default=13)
     ap.add_argument("--hot-profile", default="/data/fast/cold1/models/Inkling-2-Small/xtier-seed.json")
     ap.add_argument("--weighted-knapsack", action="store_true")
     ap.add_argument("--host-mode", choices=("stub", "mailbox"), default="mailbox")
     ap.add_argument("--context", type=int, default=546816)
-    ap.add_argument("--prefill-chunk", type=int, default=65536)
+    ap.add_argument("--prefill-chunk", type=int, default=67584)
     ap.add_argument("--kv-pages", type=int, default=1024, help="Initial GPU KV pages (1024 x 128 = 131,072 tok = 2.50 GiB)")
     ap.add_argument("--max-active", type=int, default=4)
     ap.add_argument("--decoder-layers", type=int, default=None)
@@ -54,7 +55,8 @@ def main() -> int:
     ap.add_argument("--draft-tokens", type=int, default=7)
     ap.add_argument("--spec-token-capacity", type=int, default=64)
     ap.add_argument("--spec-graph-budget", type=int, default=32)
-    ap.add_argument("--mtp-only", action="store_true", default=False)
+    ap.add_argument("--mtp-only", action="store_true", default=True)
+    ap.add_argument("--include-no-mtp", dest="mtp_only", action="store_false")
     ap.add_argument("--draft-head-quant", choices=("none", "nvfp4", "mxfp8"), default="none")
     ap.add_argument("--markov-head-quant", choices=("none", "nvfp4", "mxfp8"), default="none")
     ap.add_argument("--draft-mlp-quant", choices=("none", "nvfp4", "mxfp8"), default="none")
@@ -132,6 +134,7 @@ def main() -> int:
         kernel_cache=kernel_cache,
         retain_graphs=not args.skip_export,
         hot_slots=args.hot_slots,
+        elastic_hot_slots=args.elastic_hot_slots,
         hot_profile_path=args.hot_profile if Path(args.hot_profile).is_file() else None,
         weighted_knapsack=args.weighted_knapsack,
         host_mode=args.host_mode,
@@ -148,7 +151,8 @@ def main() -> int:
 
     t0 = time.monotonic()
     print(
-        f"[Inkling2-TP1] Starting prepare: hot_slots={args.hot_slots}, context={args.context}, "
+        f"[Inkling2-TP1] Starting prepare: hot_slots={args.hot_slots} (+{args.elastic_hot_slots} elastic), "
+        f"context={args.context}, "
         f"prefill_chunk={args.prefill_chunk}, kv_pages={args.kv_pages}, max_active={args.max_active}, "
         f"dspark={args.dspark}, vision={args.vision} (img_conc={args.image_concurrency}), "
         f"stage={args.stage_prefill}, layer_major={args.layer_major_prefill}, recall={args.context_recall}, "
@@ -224,11 +228,17 @@ def main() -> int:
                     staging=staging_dir,
                     form="directory",
                 )
+        eff_elas = (
+            max(0, int(args.elastic_hot_slots))
+            if (args.hot_slots > 0 and args.dynamic_hot_swap and args.host_mode == "mailbox")
+            else 0
+        )
         hot_manifest_p = write_hot_init_manifest(
             export_path,
             hot_ids,
             model_name="Inkling-2-Small",
             layer_formats=layer_fmts,
+            elastic_hot_slots=eff_elas,
         )
         exp_s = round(time.monotonic() - t_exp, 2)
         export_info = {

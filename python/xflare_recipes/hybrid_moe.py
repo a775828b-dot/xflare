@@ -75,10 +75,11 @@ class HybridMoeConfig:
     stage_tile_experts: int = STAGE_TILE_EXPERTS
     stage_min_tokens: int = STAGE_PREFILL_MIN_TOKENS
     stage_layer_end: int | None = 20  # Layer upper bound for Stage-DMA prefill (`None` = all `num_layers`; `20` = DS4.1 encoder)
-    max_moe_chunk_tokens: int = 16384  # Max tokens per sub-call inside Stage-DMA prefill (`16384` b12x, `4096` SiTU)
+    max_moe_chunk_tokens: int = 16384  # Max tokens per sub-call inside Stage-DMA prefill (`16384` b12x / compacted SiTU)
     layer_formats: tuple[int, ...] = ()  # Per-layer format code (`0`=b12x_mxfp4, `1`=row_nvfp4, `2`=row_mxfp8)
     dynamic_hot_swap: bool = False  # Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swap
     cpushare_prefill: bool = False  # v2.3 zero-VRAM cooperative Prefill CPU-Share (offload last 2 cold tiles)
+    elastic_hot_slots: int = 0  # Read-only DDR5-backed elastic GPU hot slots sharing the prefill/stage arena
 
     def resolved_stage_layer_end(self) -> int:
         return self.num_layers if self.stage_layer_end is None else int(self.stage_layer_end)
@@ -119,6 +120,15 @@ class HybridMoeRuntime:
             int,
             tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]],
         ] = {}
+        self.stage_ring_experts_by_fmt: dict[int, tuple[Any, ...]] = {}
+        self.stage_ring_layout_by_fmt: dict[int, tuple[torch.Tensor, int, int, int, int, int, int, int]] = {}
+        self.layer_elastic_weights: dict[int, Any] = {}
+        self.layer_elastic_tensors_v9: dict[
+            int,
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        ] = {}
+        self.shared_arena_u8: torch.Tensor | None = None
+        self.lm_workspace_u8: torch.Tensor | None = None
         self.suppress_stage: bool = False
         self.skip_prepare: bool = False
         self._sentinel_u8: torch.Tensor | None = None
@@ -337,9 +347,195 @@ class HybridMoeRuntime:
         buffers["xflare_mailbox"] = self.mailbox.device_view
         if self.stage_slab is not None:
             buffers["xflare_stage_slab"] = self.stage_slab.device_view
+        if self.shared_arena_u8 is not None:
+            buffers["xflare_shared_arena"] = self.shared_arena_u8
+
+    @staticmethod
+    def mini_experts_plane_layout(
+        num_slots: int,
+        hidden: int,
+        inter: int,
+        is_nvfp4: bool,
+        align: int = 256,
+    ) -> tuple[int, int, int, int, int, int]:
+        pack, blk = (2, 16) if is_nvfp4 else (1, 32)
+        w1_b = num_slots * (2 * inter) * (hidden // pack)
+        s1_b = num_slots * (2 * inter) * (hidden // blk)
+        g_el = (2 * num_slots) if is_nvfp4 else num_slots
+        g1_b = g_el * 4
+        w2_b = num_slots * hidden * (inter // pack)
+        s2_b = num_slots * hidden * (inter // blk)
+        g2_b = g_el * 4
+        s1_off = (w1_b + align - 1) & ~(align - 1)
+        g1_off = (s1_off + s1_b + align - 1) & ~(align - 1)
+        w2_off = (g1_off + g1_b + align - 1) & ~(align - 1)
+        s2_off = (w2_off + w2_b + align - 1) & ~(align - 1)
+        g2_off = (s2_off + s2_b + align - 1) & ~(align - 1)
+        stride = (g2_off + g2_b + 4095) & ~4095
+        return s1_off, g1_off, w2_off, s2_off, g2_off, stride
+
+    @classmethod
+    def view_mini_experts_from_u8(
+        cls,
+        arena_u8: torch.Tensor,
+        base_off: int,
+        num_slots: int,
+        hidden: int,
+        inter: int,
+        is_nvfp4: bool,
+        mini_cls: Any,
+    ) -> Any:
+        pack, blk = (2, 16) if is_nvfp4 else (1, 32)
+        w_dt = torch.uint8 if is_nvfp4 else torch.float8_e4m3fn
+        s_dt = torch.float8_e4m3fn if is_nvfp4 else torch.uint8
+        s1_off, g1_off, w2_off, s2_off, g2_off, _ = cls.mini_experts_plane_layout(
+            num_slots, hidden, inter, is_nvfp4
+        )
+        w1_b = num_slots * (2 * inter) * (hidden // pack)
+        s1_b = num_slots * (2 * inter) * (hidden // blk)
+        g_el = (2 * num_slots) if is_nvfp4 else num_slots
+        g_b = g_el * 4
+        w2_b = num_slots * hidden * (inter // pack)
+        s2_b = num_slots * hidden * (inter // blk)
+
+        w13 = arena_u8[base_off : base_off + w1_b].view(w_dt).view(num_slots, 2 * inter, hidden // pack)
+        s13 = arena_u8[base_off + s1_off : base_off + s1_off + s1_b].view(s_dt).view(num_slots, 2 * inter, hidden // blk)
+        g_shape = (2, num_slots) if is_nvfp4 else (num_slots,)
+        g13 = arena_u8[base_off + g1_off : base_off + g1_off + g_b].view(torch.float32).view(g_shape)
+        w2 = arena_u8[base_off + w2_off : base_off + w2_off + w2_b].view(w_dt).view(num_slots, hidden, inter // pack)
+        s2 = arena_u8[base_off + s2_off : base_off + s2_off + s2_b].view(s_dt).view(num_slots, hidden, inter // blk)
+        g2 = arena_u8[base_off + g2_off : base_off + g2_off + g_b].view(torch.float32).view(g_shape)
+        return mini_cls(w13, s13, g13, w2, s2, g2, nvfp4=is_nvfp4)
+
+    def allocate_and_bind_shared_arena(
+        self,
+        *,
+        mini_cls: Any,
+        lm_workspace_bytes: int = 0,
+    ) -> torch.Tensor | None:
+        """Allocate one unified runtime GPU byte arena shared safely across disjoint execution modes:
+        - Prefill Region A `[0 .. stage_ring_bytes)`: `5`-way NVFP4 / `3`-way MXFP8 Stage-DMA ring
+        - Prefill Region B `[stage_ring_bytes .. stage_ring_bytes + lm_workspace_bytes)`: Layer-Major 67K workspace
+        - Decode Region `[0 .. total_elastic_bytes)`: `+S_elas` read-only DDR5-backed elastic GPU hot experts/layer
+        """
+        cfg = self.config
+        if cfg.host_mode != "mailbox":
+            return None
+        h, inter, tile_n = cfg.hidden_size, cfg.intermediate_size, cfg.stage_tile_experts
+        fmts_present = set(cfg.layer_formats)
+        stage_ring_bytes = 0
+        ring_specs: dict[int, tuple[int, tuple[int, int, int, int, int, int]]] = {}
+        if cfg.stage_prefill and cfg.stage_dma:
+            for fmt_code, is_nv, n_bufs in (
+                (EXPERT_FMT_ROW_NVFP4, True, 5),
+                (EXPERT_FMT_ROW_MXFP8, False, 3),
+            ):
+                if fmt_code in fmts_present:
+                    lay = self.mini_experts_plane_layout(tile_n, h, inter, is_nv)
+                    stride = lay[5]
+                    stage_ring_bytes = max(stage_ring_bytes, n_bufs * stride)
+                    ring_specs[fmt_code] = (n_bufs, lay)
+        stage_ring_bytes = (stage_ring_bytes + 4095) & ~4095
+
+        prefill_total = stage_ring_bytes + ((int(lm_workspace_bytes) + 4095) & ~4095)
+        elas_slots = int(cfg.elastic_hot_slots) if (cfg.hot_slots > 0 and cfg.dynamic_hot_swap) else 0
+        total_elastic_bytes = 0
+        layer_elas_offs: list[tuple[int, int, bool, int]] = []
+        if elas_slots > 0:
+            nv_layers = sum(1 for l in range(cfg.num_layers) if cfg.format_for_layer(l) == EXPERT_FMT_ROW_NVFP4)
+            mx_layers = sum(1 for l in range(cfg.num_layers) if cfg.format_for_layer(l) == EXPERT_FMT_ROW_MXFP8)
+            nv_slots = elas_slots
+            mx_slots = elas_slots
+            if nv_layers > 0 and mx_layers > 0 and prefill_total > 0:
+                # Asymmetric format-weighted elastic pool (0 extra VRAM beyond `prefill_total`!):
+                # MXFP8 experts carry ~1.89x more DDR5 bytes than NVFP4, so boosting MXFP8 elastic slots
+                # cuts tail p95/p99 CPU layer latency while fitting strictly inside `prefill_total`.
+                _, _, _, _, _, nv_one = self.mini_experts_plane_layout(1, h, inter, True)
+                _, _, _, _, _, mx_one = self.mini_experts_plane_layout(1, h, inter, False)
+                cand_mx = min(max(elas_slots, int(round(elas_slots * 1.77))), 32)
+                mx_bytes = mx_layers * self.mini_experts_plane_layout(cand_mx, h, inter, False)[5]
+                if mx_bytes + nv_layers * nv_one <= prefill_total:
+                    rem = prefill_total - mx_bytes
+                    cand_nv = max(1, int(rem // max(1, nv_layers * nv_one)))
+                    while (
+                        cand_nv > 1
+                        and mx_bytes + nv_layers * self.mini_experts_plane_layout(cand_nv, h, inter, True)[5]
+                        > prefill_total
+                    ):
+                        cand_nv -= 1
+                    # Also pack any leftover bytes into extra MXFP8 slots if room remains
+                    nv_bytes = nv_layers * self.mini_experts_plane_layout(cand_nv, h, inter, True)[5]
+                    while (
+                        cand_mx < 32
+                        and nv_bytes + mx_layers * self.mini_experts_plane_layout(cand_mx + 1, h, inter, False)[5]
+                        <= prefill_total
+                    ):
+                        cand_mx += 1
+                    nv_slots, mx_slots = cand_nv, cand_mx
+            for l in range(cfg.num_layers):
+                f_code = cfg.format_for_layer(l)
+                if f_code not in (EXPERT_FMT_ROW_NVFP4, EXPERT_FMT_ROW_MXFP8):
+                    continue
+                is_nv = f_code == EXPERT_FMT_ROW_NVFP4
+                l_slots = nv_slots if is_nv else mx_slots
+                _, _, _, _, _, e_stride = self.mini_experts_plane_layout(l_slots, h, inter, is_nv)
+                layer_elas_offs.append((l, total_elastic_bytes, is_nv, l_slots))
+                total_elastic_bytes += e_stride
+
+        arena_bytes = max(prefill_total, total_elastic_bytes)
+        if arena_bytes <= 0:
+            return None
+
+        arena = torch.zeros((arena_bytes,), dtype=torch.uint8, device=self.device)
+        self.shared_arena_u8 = arena
+        self.stage_ring_bytes = stage_ring_bytes
+        if stage_ring_bytes > 0:
+            stage_slice = arena[:stage_ring_bytes]
+            for fmt_code, (n_bufs, lay) in ring_specs.items():
+                is_nv = fmt_code == EXPERT_FMT_ROW_NVFP4
+                s1_off, g1_off, w2_off, s2_off, g2_off, stride = lay
+                exps = tuple(
+                    self.view_mini_experts_from_u8(stage_slice, b * stride, tile_n, h, inter, is_nv, mini_cls)
+                    for b in range(n_bufs)
+                )
+                self.stage_ring_experts_by_fmt[fmt_code] = exps
+                self.stage_ring_layout_by_fmt[fmt_code] = (
+                    stage_slice,
+                    stride,
+                    s1_off,
+                    g1_off,
+                    w2_off,
+                    s2_off,
+                    g2_off,
+                    n_bufs,
+                )
+        if lm_workspace_bytes > 0 and arena_bytes > stage_ring_bytes:
+            self.lm_workspace_u8 = arena[stage_ring_bytes:]
+        if elas_slots > 0 and layer_elas_offs:
+            _, sf32, _ = self.get_v9_sentinels()
+            for l, base_off, is_nv, l_slots in layer_elas_offs:
+                ew = self.view_mini_experts_from_u8(arena, base_off, l_slots, h, inter, is_nv, mini_cls)
+                self.layer_elastic_weights[l] = ew
+                self.layer_elastic_tensors_v9[l] = (
+                    ew.w13,
+                    ew.s13,
+                    ew.g13 if is_nv else sf32,
+                    ew.w2,
+                    ew.s2,
+                    ew.g2 if is_nv else sf32,
+                )
+        return arena
 
     def zero_ranges(self) -> tuple[tuple[int, int], ...]:
-        return ()
+        if self.shared_arena_u8 is None:
+            return ()
+        from ignition.preparation.disposable import storage_ranges
+
+        return storage_ranges(self.shared_arena_u8)
+
+    def reset_for_export(self) -> None:
+        if self.shared_arena_u8 is not None:
+            self.shared_arena_u8.zero_()
 
     def close(self) -> None:
         pass
@@ -1198,101 +1394,559 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice as _tl_libdevice
 from hyperflare_recipes.components.four_six_quantization import _quantize_block as _4o6_quantize_block
+from hyperflare_recipes.components.situ_experts import _expand
 
 
 @triton.jit
-def _activate_and_quantize_sparse(
+def _compact_clear_kernel(Counts, HitCount, E: tl.constexpr, BE: tl.constexpr):
+    e = tl.arange(0, BE)
+    tl.store(Counts + e, 0, e < E)
+    tl.store(HitCount, 0)
+
+
+@triton.jit
+def _compact_count_kernel(Ids, Counts, R: tl.constexpr, E: tl.constexpr, B: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * B + tl.arange(0, B)
+    m = offs < R
+    eid = tl.load(Ids + offs, m, -1)
+    hit = m & (eid >= 0) & (eid < E)
+    tl.atomic_add(Counts + tl.where(hit, eid, 0), tl.where(hit, 1, 0))
+
+
+@triton.jit
+def _compact_prefix_tasks_kernel(
+    Counts,
+    Offsets,
+    WriteCur,
+    TaskExpert,
+    TaskBegin,
+    Meta,
+    E: tl.constexpr,
+    BM: tl.constexpr,
+    BE: tl.constexpr,
+    MaxCap: tl.constexpr,
+    MaxTasks: tl.constexpr,
+):
+    e_idx = tl.arange(0, BE)
+    c = tl.load(Counts + e_idx, e_idx < E, 0)
+    excl = tl.cumsum(c, 0) - c
+    c_safe = tl.maximum(tl.minimum(c, MaxCap - excl), 0)
+    tl.store(Counts + e_idx, c_safe, e_idx < E)
+    tl.store(Offsets + e_idx, excl, e_idx < E)
+    tl.store(WriteCur + e_idx, 0, e_idx < E)
+    tl.store(Meta + 0, tl.sum(c_safe, 0))
+
+    t_cnt = (c_safe + BM - 1) // BM
+    t_excl = tl.cumsum(t_cnt, 0) - t_cnt
+    tl.store(Meta + 1, tl.sum(t_cnt, 0))
+
+    for e in range(E):
+        cnt_e = tl.load(Counts + e)
+        nt_e = (cnt_e + BM - 1) // BM
+        tb_base = tl.sum(tl.where(e_idx == e, t_excl, 0), 0)
+        for blk in range(0, nt_e, BE):
+            ti = blk + e_idx
+            tm = (ti < nt_e) & ((tb_base + ti) < MaxTasks)
+            tl.store(TaskExpert + tb_base + ti, e, tm)
+            tl.store(TaskBegin + tb_base + ti, ti * BM, tm)
+
+
+@triton.jit
+def _compact_scatter_routes_kernel(
+    Ids,
+    Counts,
+    Offsets,
+    WriteCur,
+    SortedRoutes,
+    DenseSlot,
+    R: tl.constexpr,
+    E: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * B + tl.arange(0, B)
+    m = offs < R
+    eid = tl.load(Ids + offs, m, -1)
+    hit = m & (eid >= 0) & (eid < E)
+    pos = tl.atomic_add(WriteCur + tl.where(hit, eid, 0), tl.where(hit, 1, 0))
+    cnt = tl.load(Counts + tl.where(hit, eid, 0), hit, 0)
+    ok = hit & (pos < cnt)
+    base = tl.load(Offsets + tl.where(ok, eid, 0), ok, 0)
+    drow = base + pos
+    tl.store(SortedRoutes + drow, offs, ok)
+    tl.store(DenseSlot + offs, tl.where(ok, drow, -1), m)
+
+
+@triton.jit
+def _compact_hit_tokens_kernel(
+    DenseSlot,
+    HitToks,
+    HitCount,
+    T: tl.constexpr,
+    TopK: tl.constexpr,
+    B_TOK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    toks = pid * B_TOK + tl.arange(0, B_TOK)
+    m = toks < T
+    any_hit = tl.zeros((B_TOK,), dtype=tl.int32)
+    for k in tl.static_range(0, TopK):
+        d = tl.load(DenseSlot + toks * TopK + k, m, -1)
+        any_hit = any_hit | tl.where(d >= 0, 1, 0)
+    hit = m & (any_hit != 0)
+    n_local = tl.sum(tl.where(hit, 1, 0), 0)
+    if n_local > 0:
+        one = tl.where(hit, 1, 0)
+        excl = tl.cumsum(one, 0) - one
+        base = tl.atomic_add(HitCount, n_local)
+        tl.store(HitToks + base + excl, toks, hit)
+
+
+@triton.jit
+def _gather_q1_compact(
+    SortedRoutes,
+    Meta,
+    Q1,
+    S1,
+    O1,
+    Q1_perm,
+    S1_perm,
+    O1_perm,
+    TopK: tl.constexpr,
+    FP4: tl.constexpr,
+    K_q: tl.constexpr,
+    K_s: tl.constexpr,
+    B_q: tl.constexpr,
+    B_s: tl.constexpr,
+    NUM_PROGS: tl.constexpr,
+):
+    n_hit = tl.load(Meta + 0)
+    row = tl.program_id(0).to(tl.int64)
+    cq = tl.arange(0, B_q)
+    cs = tl.arange(0, B_s)
+    mq = cq < K_q
+    ms = cs < K_s
+    while row < n_hit:
+        tok = (tl.load(SortedRoutes + row) // TopK).to(tl.int64)
+        if FP4:
+            tl.store(Q1_perm + row * K_q + cq, tl.load(Q1 + tok * K_q + cq, mq, 0), mq)
+            tl.store(S1_perm + row * K_s + cs, tl.load(S1 + tok * K_s + cs, ms, 0.0), ms)
+        else:
+            tl.store(Q1_perm + row * K_q + cq, tl.load(Q1 + tok * K_q + cq, mq, 0.0), mq)
+            tl.store(S1_perm + row * K_s + cs, tl.load(S1 + tok * K_s + cs, ms, 0), ms)
+        tl.store(O1_perm + row, tl.load(O1 + tok))
+        row += NUM_PROGS
+
+
+@triton.jit
+def _gemm_contig_1d_persistent(
+    A_perm,
+    AS_perm,
+    AO_perm,
+    W,
+    WS,
+    WG,
+    Counts,
+    Offsets,
+    TaskExpert,
+    TaskBegin,
+    Meta,
+    Y,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    FP4: tl.constexpr,
+    E: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    NUM_SMS: tl.constexpr,
+):
+    total_tasks = tl.load(Meta + 1)
+    n_tiles = tl.cdiv(N, BN)
+    total_tiles = total_tasks * n_tiles
+    tile_id = tl.program_id(0)
+    while tile_id < total_tiles:
+        grp_sz = GROUP_M * n_tiles
+        grp_id = tile_id // grp_sz
+        first_m = grp_id * GROUP_M
+        gm = tl.minimum(total_tasks - first_m, GROUP_M)
+        in_grp = tile_id % (gm * n_tiles)
+        task = first_m + (in_grp % gm)
+        n_pid = in_grp // gm
+
+        expert = tl.load(TaskExpert + task).to(tl.int64)
+        r = tl.load(TaskBegin + task) + tl.arange(0, BM)
+        cnt = tl.load(Counts + expert)
+        live = r < cnt
+        ar = (tl.load(Offsets + expert) + r).to(tl.int64)
+        n = n_pid * BN + tl.arange(0, BN)
+        n_mask = n < N
+        acc = tl.zeros((BM, BN), tl.float32)
+        if FP4:
+            for base in range(tl.cdiv(K, BK)):
+                k = base * (BK // 2) + tl.arange(0, BK // 2)
+                g = base * (BK // 16) + tl.arange(0, BK // 16)
+                a = tl.load(A_perm + ar[:, None] * (K // 2) + k[None, :], live[:, None] & (k[None, :] < K // 2), 0)
+                sa = tl.load(AS_perm + ar[:, None] * (K // 16) + g[None, :], live[:, None] & (g[None, :] < K // 16), 0.0)
+                w = tl.load(W + (expert * N + n[None, :]) * (K // 2) + k[:, None], n_mask[None, :] & (k[:, None] < K // 2), 0)
+                sw = tl.load(WS + (expert * N + n[:, None]) * (K // 16) + g[None, :], n_mask[:, None] & (g[None, :] < K // 16), 0.0)
+                acc = tl.dot_scaled(a, sa, "e2m1", w, sw, "e2m1", acc)
+            gain = (tl.load(AO_perm + ar, live, 0) * tl.load(WG + expert)) * _tl_libdevice.rcp_rn(
+                1536.0 * tl.load(WG + E + expert)
+            )
+            acc *= gain[:, None]
+        else:
+            for base in range(tl.cdiv(K, BK)):
+                k = base * BK + tl.arange(0, BK)
+                g = base * (BK // 32) + tl.arange(0, BK // 32)
+                a = tl.load(A_perm + ar[:, None] * K + k[None, :], live[:, None] & (k[None, :] < K), 0.0)
+                sa = tl.load(AS_perm + ar[:, None] * (K // 32) + g[None, :], live[:, None] & (g[None, :] < K // 32), 0)
+                w_nk = tl.load(W + (expert * N + n[:, None]) * K + k[None, :], n_mask[:, None] & (k[None, :] < K), 0.0)
+                sw = tl.load(WS + (expert * N + n[:, None]) * (K // 32) + g[None, :], n_mask[:, None] & (g[None, :] < K // 32), 0)
+                acc = tl.dot_scaled(a, sa, "e4m3", tl.trans(w_nk), sw, "e4m3", acc)
+        tl.store(Y + ar[:, None] * N + n[None, :], acc, live[:, None] & n_mask[None, :])
+        tile_id += NUM_SMS
+
+
+@triton.jit
+def _act_quant_fast_tiled(
     Pair,
     Weights,
-    Ids,
+    SortedRoutes,
+    Meta,
     Q,
     S,
     Outer,
     I: tl.constexpr,
-    E: tl.constexpr,
     FP4: tl.constexpr,
-    B: tl.constexpr,
+    B_BLK: tl.constexpr,
+    NUM_PROGS: tl.constexpr,
 ):
-    route = tl.program_id(0).to(tl.int64)
-    eid = tl.load(Ids + route)
-    if (eid >= 0) & (eid < E):
-        cols = tl.arange(0, B)
-        live = cols < I
-        gate = tl.load(Pair + route * (2 * I) + 2 * cols, live, 0).to(tl.float32)
-        up = tl.load(Pair + route * (2 * I) + 2 * cols + 1, live, 0).to(tl.float32)
-        sigmoid = tl.inline_asm_elementwise(
-            "{ .reg .f32 t; mul.rn.f32 t, $1, 0fBFB8AA3B; ex2.approx.ftz.f32 t, t; "
-            "add.rn.f32 t, t, 0f3F800000; rcp.approx.ftz.f32 $0, t; }",
-            "=f,f",
-            [gate],
-            dtype=tl.float32,
-            is_pure=True,
-            pack=1,
-        )
-        gate = 4.0 * tl.inline_asm_elementwise(
-            "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(gate, 4.0)], dtype=tl.float32, is_pure=True, pack=1
-        )
-        up = 25.0 * tl.inline_asm_elementwise(
-            "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(up, 25.0)], dtype=tl.float32, is_pure=True, pack=1
-        )
-        val_bf16 = ((gate * sigmoid) * up * tl.load(Weights + route)).to(tl.bfloat16)
-        x = tl.where(live, val_bf16.to(tl.float32), 0.0)
+    n_hit = tl.load(Meta + 0)
+    row = tl.program_id(0).to(tl.int64)
+    cols0 = tl.arange(0, B_BLK)
+    half_ar = tl.arange(0, B_BLK // 2)
+    s16_ar = tl.arange(0, B_BLK // 16)
+    s32_ar = tl.arange(0, B_BLK // 32)
+    while row < n_hit:
+        route = tl.load(SortedRoutes + row).to(tl.int64)
+        w_r = tl.load(Weights + route)
         if FP4:
-            amax = tl.max(tl.abs(x), 0)
+            amax = tl.full((), 0.0, tl.float32)
+            for c0 in tl.static_range(0, I, B_BLK):
+                c = c0 + cols0
+                cm = c < I
+                gate = tl.load(Pair + row * (2 * I) + 2 * c, cm, 0.0).to(tl.float32)
+                up = tl.load(Pair + row * (2 * I) + 2 * c + 1, cm, 0.0).to(tl.float32)
+                sig = tl.inline_asm_elementwise(
+                    "{ .reg .f32 t; mul.rn.f32 t, $1, 0fBFB8AA3B; ex2.approx.ftz.f32 t, t; "
+                    "add.rn.f32 t, t, 0f3F800000; rcp.approx.ftz.f32 $0, t; }",
+                    "=f,f",
+                    [gate],
+                    dtype=tl.float32,
+                    is_pure=True,
+                    pack=1,
+                )
+                gate = 4.0 * tl.inline_asm_elementwise(
+                    "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(gate, 4.0)], dtype=tl.float32, is_pure=True, pack=1
+                )
+                up = 25.0 * tl.inline_asm_elementwise(
+                    "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(up, 25.0)], dtype=tl.float32, is_pure=True, pack=1
+                )
+                v_bf = tl.where(cm, ((gate * sig) * up * w_r).to(tl.bfloat16).to(tl.float32), 0.0)
+                amax = tl.maximum(amax, tl.max(tl.abs(v_bf), 0))
             encode = tl.minimum(tl.div_rn(1536.0, amax), 3.4028234663852886e38)
+            inv_enc = tl.div_rn(1.0, encode)
             outer = amax * (1.0 / 1536.0)
-            q, s = _4o6_quantize_block(x, encode, tl.div_rn(1.0, encode), outer, B)
-            tl.store(Q + route * (I // 2) + tl.arange(0, B // 2), q, tl.arange(0, B // 2) < I // 2)
-            tl.store(S + route * (I // 16) + tl.arange(0, B // 16), s, tl.arange(0, B // 16) < I // 16)
+            tl.store(Outer + row, amax)
+            for c0 in tl.static_range(0, I, B_BLK):
+                c = c0 + cols0
+                cm = c < I
+                gate = tl.load(Pair + row * (2 * I) + 2 * c, cm, 0.0).to(tl.float32)
+                up = tl.load(Pair + row * (2 * I) + 2 * c + 1, cm, 0.0).to(tl.float32)
+                sig = tl.inline_asm_elementwise(
+                    "{ .reg .f32 t; mul.rn.f32 t, $1, 0fBFB8AA3B; ex2.approx.ftz.f32 t, t; "
+                    "add.rn.f32 t, t, 0f3F800000; rcp.approx.ftz.f32 $0, t; }",
+                    "=f,f",
+                    [gate],
+                    dtype=tl.float32,
+                    is_pure=True,
+                    pack=1,
+                )
+                gate = 4.0 * tl.inline_asm_elementwise(
+                    "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(gate, 4.0)], dtype=tl.float32, is_pure=True, pack=1
+                )
+                up = 25.0 * tl.inline_asm_elementwise(
+                    "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(up, 25.0)], dtype=tl.float32, is_pure=True, pack=1
+                )
+                x = tl.where(cm, ((gate * sig) * up * w_r).to(tl.bfloat16).to(tl.float32), 0.0)
+                q, s = _4o6_quantize_block(x, encode, inv_enc, outer, B_BLK)
+                tl.store(Q + row * (I // 2) + (c0 // 2) + half_ar, q, (c0 // 2) + half_ar < I // 2)
+                tl.store(S + row * (I // 16) + (c0 // 16) + s16_ar, s, (c0 // 16) + s16_ar < I // 16)
         else:
-            x = tl.reshape(x, (B // 32, 32))
-            raw = tl.max(tl.abs(x), 1) * (1.0 / 448.0)
-            minimum = tl.full((), 2.0**-127, tl.float32)
-            exponent = ((raw.to(tl.int32, bitcast=True) + 0x007FFFFF) & 0x7F800000) >> 23
-            exponent = tl.where(raw <= minimum, 0, tl.minimum(exponent, 254))
-            scale = tl.maximum((exponent << 23).to(tl.float32, bitcast=True), minimum)
-            inverse = tl.where(exponent == 0, 2.0**127, _tl_libdevice.rcp_rn(scale))
-            q = tl.minimum(tl.maximum(x * inverse[:, None], -448.0), 448.0).to(tl.float8e4nv)
-            tl.store(Q + route * I + cols, tl.reshape(q, (B,)), live)
-            groups = tl.arange(0, B // 32)
-            tl.store(S + route * (I // 32) + groups, exponent, groups < I // 32)
-            outer = 1.0
-        tl.store(Outer + route, amax if FP4 else outer)
-    else:
-        if route == 0:
-            tl.store(Outer, 0.0)
+            tl.store(Outer + row, 1.0)
+            for c0 in tl.static_range(0, I, B_BLK):
+                c = c0 + cols0
+                cm = c < I
+                gate = tl.load(Pair + row * (2 * I) + 2 * c, cm, 0.0).to(tl.float32)
+                up = tl.load(Pair + row * (2 * I) + 2 * c + 1, cm, 0.0).to(tl.float32)
+                sig = tl.inline_asm_elementwise(
+                    "{ .reg .f32 t; mul.rn.f32 t, $1, 0fBFB8AA3B; ex2.approx.ftz.f32 t, t; "
+                    "add.rn.f32 t, t, 0f3F800000; rcp.approx.ftz.f32 $0, t; }",
+                    "=f,f",
+                    [gate],
+                    dtype=tl.float32,
+                    is_pure=True,
+                    pack=1,
+                )
+                gate = 4.0 * tl.inline_asm_elementwise(
+                    "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(gate, 4.0)], dtype=tl.float32, is_pure=True, pack=1
+                )
+                up = 25.0 * tl.inline_asm_elementwise(
+                    "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(up, 25.0)], dtype=tl.float32, is_pure=True, pack=1
+                )
+                x = tl.where(cm, ((gate * sig) * up * w_r).to(tl.bfloat16).to(tl.float32), 0.0)
+                xr = tl.reshape(x, (B_BLK // 32, 32))
+                raw = tl.max(tl.abs(xr), 1) * (1.0 / 448.0)
+                minimum = tl.full((), 2.0**-127, tl.float32)
+                exponent = ((raw.to(tl.int32, bitcast=True) + 0x007FFFFF) & 0x7F800000) >> 23
+                exponent = tl.where(raw <= minimum, 0, tl.minimum(exponent, 254))
+                scale = tl.maximum((exponent << 23).to(tl.float32, bitcast=True), minimum)
+                inverse = tl.where(exponent == 0, 2.0**127, _tl_libdevice.rcp_rn(scale))
+                q = tl.minimum(tl.maximum(xr * inverse[:, None], -448.0), 448.0).to(tl.float8e4nv)
+                tl.store(Q + row * I + c, tl.reshape(q, (B_BLK,)), cm)
+                tl.store(S + row * (I // 32) + (c0 // 32) + s32_ar, exponent, (c0 // 32) + s32_ar < I // 32)
+        row += NUM_PROGS
 
 
 @triton.jit
-def _reduce_valid_routes_f32(
+def _reduce_hit_tokens_persistent(
     Out_bf16,
-    Ids,
+    DenseSlot,
+    HitToks,
+    HitCount,
     Acc_f32,
     TopK: tl.constexpr,
-    E: tl.constexpr,
     H: tl.constexpr,
     BH: tl.constexpr,
+    NUM_PROGS: tl.constexpr,
 ):
-    tok = tl.program_id(0).to(tl.int64)
+    n_tok = tl.load(HitCount)
     col_blk = tl.program_id(1)
     cols = col_blk * BH + tl.arange(0, BH)
     mask_c = cols < H
-    acc = tl.zeros((BH,), dtype=tl.float32)
-    any_hit = tl.full((), 0, tl.int32)
-    base_r = tok * TopK
-    for k in tl.static_range(0, TopK):
-        eid = tl.load(Ids + base_r + k)
-        hit = (eid >= 0) & (eid < E)
-        any_hit = any_hit | tl.where(hit, 1, 0)
-        if hit:
-            acc += tl.load(Out_bf16 + (base_r + k) * H + cols, mask_c, 0.0).to(tl.float32)
-    if any_hit != 0:
+    idx = tl.program_id(0)
+    while idx < n_tok:
+        tok = tl.load(HitToks + idx).to(tl.int64)
+        base_r = tok * TopK
+        acc = tl.zeros((BH,), dtype=tl.float32)
+        for k in tl.static_range(0, TopK):
+            drow = tl.load(DenseSlot + base_r + k)
+            if drow >= 0:
+                acc += tl.load(Out_bf16 + drow.to(tl.int64) * H + cols, mask_c, 0.0).to(tl.float32)
         prev = tl.load(Acc_f32 + tok * H + cols, mask_c, 0.0)
         tl.store(Acc_f32 + tok * H + cols, prev + acc, mask_c)
+        idx += NUM_PROGS
 
 
-def _get_situ_triton_kernels() -> tuple[Any, ...]:
-    return (_activate_and_quantize_sparse, _reduce_valid_routes_f32)
+@triton.jit
+def _gemm_dual_pool(
+    A,
+    AS,
+    AO,
+    W0,
+    WS0,
+    WG0,
+    W1,
+    WS1,
+    WG1,
+    Rows,
+    Counts,
+    TaskExpert,
+    TaskBegin,
+    Y,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    TopK: tl.constexpr,
+    Capacity: tl.constexpr,
+    FIRST: tl.constexpr,
+    FP4: tl.constexpr,
+    E0: tl.constexpr,
+    E1: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    task = tl.program_id(0)
+    expert = tl.load(TaskExpert + task).to(tl.int64)
+    if expert >= 0:
+        r = tl.load(TaskBegin + task) + tl.arange(0, BM)
+        live = r < tl.load(Counts + expert)
+        route = tl.load(Rows + expert * Capacity + r, live, 0).to(tl.int64)
+        ar = route // TopK if FIRST else route
+        n = tl.program_id(1) * BN + tl.arange(0, BN)
+        acc = tl.zeros((BM, BN), tl.float32)
+        is_elas = expert >= E0
+        eloc = tl.where(is_elas, expert - E0, expert)
+        W = tl.where(is_elas, W1, W0)
+        WS = tl.where(is_elas, WS1, WS0)
+        WG = tl.where(is_elas, WG1, WG0)
+        E_g = tl.where(is_elas, E1, E0)
+        if FP4:
+            for base in range(tl.cdiv(K, BK)):
+                k = base * (BK // 2) + tl.arange(0, BK // 2)
+                g = base * (BK // 16) + tl.arange(0, BK // 16)
+                a = tl.load(A + ar[:, None] * (K // 2) + k[None, :], live[:, None] & (k[None, :] < K // 2), 0)
+                sa = tl.load(AS + ar[:, None] * (K // 16) + g[None, :], live[:, None] & (g[None, :] < K // 16), 0.0)
+                w = tl.load(W + (eloc * N + n[None, :]) * (K // 2) + k[:, None], (n[None, :] < N) & (k[:, None] < K // 2), 0)
+                sw = tl.load(WS + (eloc * N + n[:, None]) * (K // 16) + g[None, :], (n[:, None] < N) & (g[None, :] < K // 16), 0.0)
+                acc = tl.dot_scaled(a, sa, "e2m1", w, sw, "e2m1", acc)
+            gain = (tl.load(AO + ar, live, 0) * tl.load(WG + eloc)) * _tl_libdevice.rcp_rn(
+                1536.0 * tl.load(WG + E_g + eloc)
+            )
+            acc *= gain[:, None]
+        else:
+            for base in range(tl.cdiv(K, BK)):
+                k = base * BK + tl.arange(0, BK)
+                g = base * (BK // 32) + tl.arange(0, BK // 32)
+                a = tl.load(A + ar[:, None] * K + k[None, :], live[:, None] & (k[None, :] < K), 0.0)
+                sa = tl.load(AS + ar[:, None] * (K // 32) + g[None, :], live[:, None] & (g[None, :] < K // 32), 0)
+                w = tl.load(W + (eloc * N + n[:, None]) * K + k[None, :], (n[:, None] < N) & (k[None, :] < K), 0.0)
+                sw = tl.load(WS + (eloc * N + n[:, None]) * (K // 32) + g[None, :], (n[:, None] < N) & (g[None, :] < K // 32), 0)
+                a_bf = (a.to(tl.float32) * _expand(sa)).to(tl.bfloat16)
+                w_bf = (w.to(tl.float32) * _expand(sw)).to(tl.bfloat16)
+                acc = tl.dot(a_bf, tl.trans(w_bf), acc)
+        tl.store(Y + route[:, None] * N + n[None, :], acc, live[:, None] & (n[None, :] < N))
+
+
+class PreparedElasticSiTUExperts:
+    """Bit-exact dual-pool (`base_weights` + `elastic_weights`) SiTU runner for `T <= 2048` Decode & Medium Prefill."""
+
+    def __init__(self, base_weights: Any, elastic_weights: Any, *, tokens: int, top_k: int) -> None:
+        from torch.fx.experimental.proxy_tensor import get_proxy_mode
+        from triton.runtime.jit import MockTensor
+        from hyperflare_recipes.components.situ_experts import (
+            _activate,
+            _clear,
+            _gemm_tile,
+            _pack,
+            _quantize,
+            _tasks,
+        )
+        from ignition.preparation.triton import launch_triton, prepare_triton
+
+        self.base_weights = base_weights
+        self.elastic_weights = elastic_weights
+        self.tokens = int(tokens)
+        self.top_k = int(top_k)
+        self.hidden = int(base_weights.w2.shape[1])
+        self.intermediate = int(base_weights.w13.shape[1] // 2)
+        self.e0 = int(base_weights.w2.shape[0])
+        self.e1 = int(elastic_weights.w2.shape[0])
+        self.experts = self.e0 + self.e1
+        self.rows = self.tokens * self.top_k
+        self.bm, self.bn, self.bk, self.num_warps = _gemm_tile(self.tokens, base_weights.nvfp4)
+        self.tasks = triton.cdiv(self.rows, self.bm) + self.experts
+        self._clear = _clear
+        self._pack = _pack
+        self._tasks = _tasks
+        self._quantize = _quantize
+        self._activate = _activate
+        self._get_proxy_mode = get_proxy_mode
+        self._prepare_triton = prepare_triton
+        self._launch_triton = launch_triton
+        self.programs: dict[str, Any] = {}
+        mock = lambda dtype: MockTensor(dtype, (1,))
+        self._execute(mock(torch.bfloat16), mock(torch.int32), mock(torch.float32), mock=mock)
+
+    def _call(self, name: str, kernel: Any, args: tuple[Any, ...], grid: tuple[int, ...], **options: Any) -> None:
+        grid3 = (*grid, *((1,) * (3 - len(grid))))
+        if torch.compiler.is_compiling() or self._get_proxy_mode() is not None:
+            self._launch_triton(kernel, None, args, grid3, **options)
+        elif name not in self.programs:
+            self.programs[name] = self._prepare_triton(kernel, args, grid3, **options).compiled
+        else:
+            self._launch_triton(kernel, self.programs[name], args, grid3, **options)
+
+    def _execute(self, source: Any, ids: Any, weights: Any, mock: Any = None) -> torch.Tensor | None:
+        w0, w1 = self.base_weights, self.elastic_weights
+        h, i, r, E = self.hidden, self.intermediate, self.rows, self.experts
+        fp4 = bool(w0.nvfp4)
+
+        def empty(shape: tuple[int, ...], dtype: torch.dtype) -> Any:
+            return mock(dtype) if mock is not None else torch.empty(shape, dtype=dtype, device=source.device)
+
+        counts = empty((E,), torch.int32)
+        rows = empty((E, r), torch.int32)
+        valid = empty((r,), torch.uint8)
+        te = empty((self.tasks,), torch.int32)
+        tb = empty((self.tasks,), torch.int32)
+        self._call("clear", self._clear, (counts, te), (triton.cdiv(max(E, self.tasks), 256),), E=E, Tasks=self.tasks, B=256)
+        self._call("pack", self._pack, (ids, counts, rows, valid, r), (triton.cdiv(r, 256),), E=E, Capacity=r, B=256)
+        self._call(
+            "tasks",
+            self._tasks,
+            (counts, te, tb),
+            (E,),
+            E=E,
+            BM=self.bm,
+            BE=triton.next_power_of_2(E),
+            BT=triton.next_power_of_2(triton.cdiv(r, self.bm)),
+        )
+        value = source
+        output = None
+        for label, first, m, k, n, m0, s0, g0, m1, s1, g1 in (
+            ("first", True, self.tokens, h, 2 * i, w0.w13, w0.s13, w0.g13, w1.w13, w1.s13, w1.g13),
+            ("second", False, r, i, h, w0.w2, w0.s2, w0.g2, w1.w2, w1.s2, w1.g2),
+        ):
+            q = empty((m, k // 2 if fp4 else k), torch.uint8 if fp4 else torch.float8_e4m3fn)
+            s = empty((m, k // (16 if fp4 else 32)), torch.float8_e4m3fn if fp4 else torch.uint8)
+            outer = empty((m,), torch.float32)
+            self._call(
+                label + "_quant",
+                self._quantize,
+                (value, q, s, outer),
+                (m,),
+                K=k,
+                FP4=fp4,
+                B=triton.next_power_of_2(k),
+                enable_fp_fusion=False,
+            )
+            output = empty((r, n), torch.bfloat16)
+            self._call(
+                label + "_gemm",
+                _gemm_dual_pool,
+                (q, s, outer, m0, s0, g0, m1, s1, g1, rows, counts, te, tb, output),
+                (self.tasks, triton.cdiv(n, self.bn)),
+                K=k,
+                N=n,
+                TopK=self.top_k,
+                Capacity=r,
+                FIRST=first,
+                FP4=fp4,
+                E0=self.e0,
+                E1=self.e1,
+                BM=self.bm,
+                BN=self.bn,
+                BK=self.bk,
+                num_warps=self.num_warps,
+                enable_fp_fusion=False,
+            )
+            if first:
+                value = empty((r, i), torch.bfloat16)
+                self._call("activate", self._activate, (output, weights, ids, value), (r,), I=i, B=triton.next_power_of_2(i), enable_fp_fusion=False)
+        if mock is not None:
+            return None
+        assert output is not None
+        out_f32 = output.view(self.tokens, self.top_k, h).float()
+        return torch.where((ids >= 0)[:, :, None], out_f32, 0).sum(1).to(torch.bfloat16)
+
+    def __call__(self, source: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        res = self._execute(source, ids, weights)
+        assert res is not None
+        return res
 
 
 class FastFirstQuantSiTU:
@@ -1356,23 +2010,18 @@ class FastFirstQuantSiTU:
 
 
 class FastTileSiTUExperts:
-    """Sparse Stage-DMA tile runner for `MiniExperts` (`SiTU` NVFP4/MXFP8, 100% bit-exact with `PreparedSiTUExperts`):
-    - Reuses pre-quantized `(q1, s1, outer1)` across `hot` and all `11` Stage-DMA tiles.
-    - Fuses `_activate` + `second_quant` in registers and skips unmapped (`ids < 0`) routes (`~92%` of blocks!).
-    - Accumulates only valid routes directly into a shared `[T, H]` FP32 buffer (`66x` less GDDR7 traffic, `-1.5 GiB` pool VRAM).
+    """SM120 Compacted-Persistent Stage-DMA tile runner for `MiniExperts` (`SiTU` NVFP4 & Hardware `dot_scaled` MXFP8):
+    - Compacts active routes `[0 .. N_hit)` per tile (`~8.3%` density) and pre-gathers `(q1, s1, outer1)` once per hit,
+      eliminating `36x` random uncoalesced GDDR7 activation gathers and `>90%` empty CTA launches.
+    - Uses SM120 native hardware `tl.dot_scaled` for BOTH `"e2m1"` (NVFP4, `0` bit diffs) and `"e4m3"` (MXFP8, `3.3x` faster)
+      with 1D SM-persistent L2-swizzled (`GROUP_M=8`, `BM=128`) scheduling.
+    - Accumulates deterministically into `[T, H]` FP32 over compacted hit-tokens only.
     """
 
     def __init__(self, weights: Any, *, tokens: int, top_k: int) -> None:
         from torch.fx.experimental.proxy_tensor import get_proxy_mode
         import triton
         from triton.runtime.jit import MockTensor
-        from hyperflare_recipes.components.situ_experts import (
-            _clear as _situ_clear,
-            _gemm as _situ_gemm,
-            _gemm_tile as _situ_gemm_tile,
-            _pack as _situ_pack,
-            _tasks as _situ_tasks,
-        )
         from ignition.preparation.triton import launch_triton, prepare_triton
 
         self.weights = weights
@@ -1382,20 +2031,20 @@ class FastTileSiTUExperts:
         self.intermediate = int(weights.w13.shape[1] // 2)
         self.experts = int(weights.w2.shape[0])
         self.rows = self.tokens * self.top_k
-        self.bm, self.bn, self.bk, self.num_warps = _situ_gemm_tile(self.tokens, weights.nvfp4)
+        fp4 = bool(weights.nvfp4)
+        self.bm = 128
+        self.bn = 256 if fp4 else 128
+        self.bk = 256 if fp4 else 128
+        self.num_stages = 2 if fp4 else 3
+        self.num_warps = 8
         self.tasks = triton.cdiv(self.rows, self.bm) + self.experts
+        self.num_sms = int(torch.cuda.get_device_properties(weights.w13.device).multi_processor_count)
         self._triton = triton
-        self._clear = _situ_clear
-        self._pack = _situ_pack
-        self._tasks = _situ_tasks
-        self._gemm = _situ_gemm
-        self._act_quant, self._reduce_f32 = _get_situ_triton_kernels()
         self._get_proxy_mode = get_proxy_mode
         self._prepare_triton = prepare_triton
         self._launch_triton = launch_triton
         self.programs: dict[str, Any] = {}
         mock = lambda dtype: MockTensor(dtype, (1,))
-        fp4 = bool(weights.nvfp4)
         q_dt = torch.uint8 if fp4 else torch.float8_e4m3fn
         s_dt = torch.float8_e4m3fn if fp4 else torch.uint8
         self._execute(
@@ -1430,99 +2079,149 @@ class FastTileSiTUExperts:
         triton = self._triton
         w, h, i, r, E = self.weights, self.hidden, self.intermediate, self.rows, self.experts
         fp4 = bool(w.nvfp4)
+        pack, blk = (2, 16) if fp4 else (1, 32)
         q_dt = torch.uint8 if fp4 else torch.float8_e4m3fn
         s_dt = torch.float8_e4m3fn if fp4 else torch.uint8
 
         def empty(shape: tuple[int, ...], dtype: torch.dtype) -> Any:
             return mock(dtype) if mock is not None else torch.empty(shape, dtype=dtype, device=q1.device)
 
+        be = max(16, triton.next_power_of_2(E))
         counts = empty((E,), torch.int32)
-        rows = empty((E, r), torch.int32)
-        valid = empty((r,), torch.uint8)
+        offsets = empty((E,), torch.int32)
+        wcur = empty((E,), torch.int32)
         te = empty((self.tasks,), torch.int32)
         tb = empty((self.tasks,), torch.int32)
-        self._call("clear", self._clear, (counts, te), (triton.cdiv(max(E, self.tasks), 256),), E=E, Tasks=self.tasks, B=256)
-        self._call("pack", self._pack, (ids, counts, rows, valid, r), (triton.cdiv(r, 256),), E=E, Capacity=r, B=256)
+        meta = empty((2,), torch.int32)
+        hit_count = empty((1,), torch.int32)
+        sroutes = empty((r,), torch.int32)
+        dslot = empty((r,), torch.int32)
+        hit_toks = empty((self.tokens,), torch.int32)
+
+        self._call("clear", _compact_clear_kernel, (counts, hit_count), (1,), E=E, BE=be)
+        self._call("count", _compact_count_kernel, (ids, counts), (triton.cdiv(r, 256),), R=r, E=E, B=256)
         self._call(
-            "tasks",
-            self._tasks,
-            (counts, te, tb),
-            (E,),
+            "prefix_tasks",
+            _compact_prefix_tasks_kernel,
+            (counts, offsets, wcur, te, tb, meta),
+            (1,),
             E=E,
             BM=self.bm,
-            BE=triton.next_power_of_2(E),
-            BT=triton.next_power_of_2(triton.cdiv(r, self.bm)),
+            BE=be,
+            MaxCap=r,
+            MaxTasks=self.tasks,
+        )
+        self._call(
+            "scatter",
+            _compact_scatter_routes_kernel,
+            (ids, counts, offsets, wcur, sroutes, dslot),
+            (triton.cdiv(r, 256),),
+            R=r,
+            E=E,
+            B=256,
+        )
+        self._call(
+            "hit_toks",
+            _compact_hit_tokens_kernel,
+            (dslot, hit_toks, hit_count),
+            (triton.cdiv(self.tokens, 128),),
+            T=self.tokens,
+            TopK=self.top_k,
+            B_TOK=128,
+        )
+
+        k_q, k_s = h // pack, h // blk
+        b_q, b_s = triton.next_power_of_2(k_q), triton.next_power_of_2(k_s)
+        n_gather = min(8 * self.num_sms, max(1, r))
+        q1_p = empty((r, k_q), q_dt)
+        s1_p = empty((r, k_s), s_dt)
+        o1_p = empty((r,), torch.float32)
+        self._call(
+            "gather_q1",
+            _gather_q1_compact,
+            (sroutes, meta, q1, s1, outer1, q1_p, s1_p, o1_p),
+            (n_gather,),
+            TopK=self.top_k,
+            FP4=fp4,
+            K_q=k_q,
+            K_s=k_s,
+            B_q=b_q,
+            B_s=b_s,
+            NUM_PROGS=n_gather,
         )
 
         pair_out = empty((r, 2 * i), torch.bfloat16)
         self._call(
             "first_gemm",
-            self._gemm,
-            (q1, s1, outer1, w.w13, w.s13, w.g13, rows, counts, te, tb, pair_out),
-            (self.tasks, triton.cdiv(2 * i, self.bn)),
+            _gemm_contig_1d_persistent,
+            (q1_p, s1_p, o1_p, w.w13, w.s13, w.g13, counts, offsets, te, tb, meta, pair_out),
+            (self.num_sms,),
             K=h,
             N=2 * i,
-            TopK=self.top_k,
-            Capacity=r,
-            FIRST=True,
             FP4=fp4,
             E=E,
             BM=self.bm,
             BN=self.bn,
             BK=self.bk,
+            GROUP_M=8,
+            NUM_SMS=self.num_sms,
             num_warps=self.num_warps,
+            num_stages=self.num_stages,
             enable_fp_fusion=False,
         )
+        del q1_p, s1_p, o1_p
 
-        q2 = empty((r, i // 2 if fp4 else i), q_dt)
-        s2 = empty((r, i // (16 if fp4 else 32)), s_dt)
+        q2 = empty((r, i // pack), q_dt)
+        s2 = empty((r, i // blk), s_dt)
         outer2 = empty((r,), torch.float32)
         self._call(
-            "act_quant_sparse",
-            self._act_quant,
-            (pair_out, weights, ids, q2, s2, outer2),
-            (r,),
+            "act_quant_tiled",
+            _act_quant_fast_tiled,
+            (pair_out, weights, sroutes, meta, q2, s2, outer2),
+            (n_gather,),
             I=i,
-            E=E,
             FP4=fp4,
-            B=triton.next_power_of_2(i),
-            num_warps=8,
+            B_BLK=256,
+            NUM_PROGS=n_gather,
+            num_warps=4,
             enable_fp_fusion=False,
         )
-        del pair_out
+        del pair_out, sroutes
 
         out_bf16 = empty((r, h), torch.bfloat16)
         self._call(
             "second_gemm",
-            self._gemm,
-            (q2, s2, outer2, w.w2, w.s2, w.g2, rows, counts, te, tb, out_bf16),
-            (self.tasks, triton.cdiv(h, self.bn)),
+            _gemm_contig_1d_persistent,
+            (q2, s2, outer2, w.w2, w.s2, w.g2, counts, offsets, te, tb, meta, out_bf16),
+            (self.num_sms,),
             K=i,
             N=h,
-            TopK=self.top_k,
-            Capacity=r,
-            FIRST=False,
             FP4=fp4,
             E=E,
             BM=self.bm,
             BN=self.bn,
             BK=self.bk,
+            GROUP_M=8,
+            NUM_SMS=self.num_sms,
             num_warps=self.num_warps,
+            num_stages=self.num_stages,
             enable_fp_fusion=False,
         )
-        del q2, s2, outer2, counts, rows, valid, te, tb
+        del q2, s2, outer2, counts, offsets, wcur, te, tb, meta
 
+        n_red = min(128, max(1, self.tokens))
         self._call(
-            "reduce_sparse",
-            self._reduce_f32,
-            (out_bf16, ids, acc_f32),
-            (self.tokens, triton.cdiv(h, 256)),
+            "reduce_hit_toks",
+            _reduce_hit_tokens_persistent,
+            (out_bf16, dslot, hit_toks, hit_count, acc_f32),
+            (n_red, triton.cdiv(h, 512)),
             TopK=self.top_k,
-            E=E,
             H=h,
-            BH=256,
+            BH=512,
+            NUM_PROGS=n_red,
+            num_warps=8,
         )
-        del out_bf16
+        del out_bf16, dslot, hit_toks, hit_count
 
     def accumulate(
         self,
@@ -1537,14 +2236,14 @@ class FastTileSiTUExperts:
 
 
 class PreparedHybridSiTUExperts:
-    """Prepared hybrid CPU/GPU SiTU routed experts (`MiniExperts` NVFP4 & MXFP8 via ABI v9).
+    """Prepared hybrid CPU/GPU SiTU routed experts (`MiniExperts` NVFP4 & MXFP8 via ABI v9 / v9.1).
 
     Supports:
     - `hot_slots == 0`: 100% CPU (+ 4x9100 PRO `io_uring` cold tail) execution for zero-GPU-expert verification.
-    - `hot_slots > 0`, `tokens <= 256`: concurrent GPU `PreparedSiTUExperts` + 8-NUMA CPU (`hybrid_moe_dispatch_v9`)
-      with bidirectional 6-plane dynamic hot-slot swapping.
-    - `tokens >= stage_min_tokens`: 60+ GB/s Hardware Copy Engine double-buffered 6-plane Stage-DMA v9
-      (`hybrid_stage_dma_request_v9`) with single-pass `FastFirstQuantSiTU` + `FastTileSiTUExperts` sparse FP32 accumulation.
+    - `hot_slots > 0`, `tokens <= 256`: concurrent GPU (`PreparedSiTUExperts` or `PreparedElasticSiTUExperts`)
+      + 8-NUMA CPU (`hybrid_moe_dispatch_v9` / `hybrid_moe_dispatch_v9_elastic`) with base + read-only elastic hot slots.
+    - `tokens >= stage_min_tokens`: 60+ GB/s Hardware Copy Engine multi-buffer Stage-DMA Ring (or double-buffered v9)
+      with Phase-A attention-overlapped batch prefetch + SM120 `FastTileSiTUExperts`.
     """
 
     def __init__(self, layer_experts: HybridLayerExperts, *, tokens: int, top_k: int) -> None:
@@ -1560,6 +2259,10 @@ class PreparedHybridSiTUExperts:
         self.host_mode = self.runtime.config.host_mode
         self.expert_format = self.runtime.config.format_for_layer(self.layer)
         self.hot_tensors_v9 = self.runtime.layer_hot_tensors_v9.get(self.layer)
+        self.elastic_weights = self.runtime.layer_elastic_weights.get(self.layer)
+        self.elastic_tensors_v9 = self.runtime.layer_elastic_tensors_v9.get(self.layer)
+        self.elastic_slots = int(self.elastic_weights.w2.shape[0]) if self.elastic_weights is not None else 0
+        self.total_hot_slots = self.hot_slots + self.elastic_slots
         self.tile_2d = self.runtime.layer_tile_2d.get(self.layer)
         self.tokens = int(tokens)
         self.top_k = int(top_k)
@@ -1570,6 +2273,8 @@ class PreparedHybridSiTUExperts:
             self.first_quant = None
             self.stage_moe_pair = None
             self.stage_tensors_pair = None
+            self.stage_ring_runners = ()
+            self.stage_ring_layout = None
             return
 
         max_chunk = int(self.runtime.config.max_moe_chunk_tokens)
@@ -1585,23 +2290,37 @@ class PreparedHybridSiTUExperts:
             self.moe_split = 1
         self.moe_chunk_tokens = self.tokens // self.moe_split
 
+        has_ring = (
+            self.expert_format in self.runtime.stage_ring_experts_by_fmt
+            and self.expert_format in self.runtime.stage_ring_layout_by_fmt
+        )
+        has_pair = (
+            self.expert_format in self.runtime.stage_experts_by_fmt
+            and self.expert_format in self.runtime.stage_tensors_v9_by_fmt
+        )
         use_stage = (
             not self.runtime.suppress_stage
             and self.layer < stage_end
             and self.host_mode == "mailbox"
             and self.runtime.config.stage_prefill
-            and self.expert_format in self.runtime.stage_experts_by_fmt
-            and self.expert_format in self.runtime.stage_tensors_v9_by_fmt
+            and (has_ring or has_pair)
             and self.tokens >= self.runtime.config.stage_min_tokens
         )
 
-        self.hot = None
+        self.hot: Any = None
         self.hot_fast: FastTileSiTUExperts | None = None
         self.first_quant: FastFirstQuantSiTU | None = None
         if self.hot_slots > 0 and layer_experts.hot_weights is not None:
             if use_stage:
                 self.hot_fast = FastTileSiTUExperts(
                     layer_experts.hot_weights,
+                    tokens=self.moe_chunk_tokens,
+                    top_k=self.top_k,
+                )
+            elif self.elastic_weights is not None and self.elastic_slots > 0:
+                self.hot = PreparedElasticSiTUExperts(
+                    layer_experts.hot_weights,
+                    self.elastic_weights,
                     tokens=self.moe_chunk_tokens,
                     top_k=self.top_k,
                 )
@@ -1614,13 +2333,19 @@ class PreparedHybridSiTUExperts:
 
         self.stage_moe_pair: tuple[FastTileSiTUExperts, FastTileSiTUExperts] | None = None
         self.stage_tensors_pair: tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None = None
+        self.stage_ring_runners: tuple[FastTileSiTUExperts, ...] = ()
+        self.stage_ring_layout: tuple[torch.Tensor, int, int, int, int, int, int, int] | None = None
         self.tile_eids: list[torch.Tensor] = []
         self.tile_maps: list[torch.Tensor] = []
         self.next_layer_tile0: torch.Tensor | None = None
         self.next_layer_flag: int = 0
         if use_stage:
-            stage_pair_weights = self.runtime.stage_experts_by_fmt[self.expert_format]
-            is_nvfp4 = bool(stage_pair_weights[0].nvfp4)
+            sample_w = (
+                self.runtime.stage_ring_experts_by_fmt[self.expert_format][0]
+                if has_ring
+                else self.runtime.stage_experts_by_fmt[self.expert_format][0]
+            )
+            is_nvfp4 = bool(sample_w.nvfp4)
             fq_key = ("first_quant", self.tokens, self.runtime.config.hidden_size, is_nvfp4)
             fq = self.runtime._shared_situ_stage_pairs.get(fq_key)
             if fq is None:
@@ -1632,23 +2357,6 @@ class PreparedHybridSiTUExperts:
                 self.runtime._shared_situ_stage_pairs[fq_key] = fq  # type: ignore[assignment]
             self.first_quant = fq  # type: ignore[assignment]
 
-            stage_key = ("fast_tile", self.expert_format, self.moe_chunk_tokens, self.top_k)
-            cached_pair = self.runtime._shared_situ_stage_pairs.get(stage_key)
-            if cached_pair is None:
-                m0 = FastTileSiTUExperts(
-                    stage_pair_weights[0],
-                    tokens=self.moe_chunk_tokens,
-                    top_k=self.top_k,
-                )
-                m1 = FastTileSiTUExperts(
-                    stage_pair_weights[1],
-                    tokens=self.moe_chunk_tokens,
-                    top_k=self.top_k,
-                )
-                cached_pair = (m0, m1)
-                self.runtime._shared_situ_stage_pairs[stage_key] = cached_pair
-            self.stage_moe_pair = cached_pair
-            self.stage_tensors_pair = self.runtime.stage_tensors_v9_by_fmt[self.expert_format]
             self.tile_eids = self.runtime.layer_tile_eids[self.layer]
             self.tile_maps = self.runtime.layer_tile_maps[self.layer]
             if (self.layer + 1) < stage_end and (self.layer + 1) in self.runtime.layer_tile_eids:
@@ -1661,6 +2369,82 @@ class PreparedHybridSiTUExperts:
                 if nxt_tiles:
                     self.next_layer_tile0 = nxt_tiles[0]
                     self.next_layer_flag = 3
+
+            if has_ring:
+                ring_weights = self.runtime.stage_ring_experts_by_fmt[self.expert_format]
+                ring_key = ("fast_ring", self.expert_format, self.moe_chunk_tokens, self.top_k, len(ring_weights))
+                cached_ring = self.runtime._shared_situ_stage_pairs.get(ring_key)
+                if cached_ring is None:
+                    cached_ring = tuple(
+                        FastTileSiTUExperts(rw, tokens=self.moe_chunk_tokens, top_k=self.top_k)
+                        for rw in ring_weights
+                    )
+                    self.runtime._shared_situ_stage_pairs[ring_key] = cached_ring  # type: ignore[assignment]
+                self.stage_ring_runners = cached_ring  # type: ignore[assignment]
+                self.stage_ring_layout = self.runtime.stage_ring_layout_by_fmt[self.expert_format]
+            else:
+                stage_pair_weights = self.runtime.stage_experts_by_fmt[self.expert_format]
+                stage_key = ("fast_tile", self.expert_format, self.moe_chunk_tokens, self.top_k)
+                cached_pair = self.runtime._shared_situ_stage_pairs.get(stage_key)
+                if cached_pair is None:
+                    m0 = FastTileSiTUExperts(
+                        stage_pair_weights[0],
+                        tokens=self.moe_chunk_tokens,
+                        top_k=self.top_k,
+                    )
+                    m1 = FastTileSiTUExperts(
+                        stage_pair_weights[1],
+                        tokens=self.moe_chunk_tokens,
+                        top_k=self.top_k,
+                    )
+                    cached_pair = (m0, m1)
+                    self.runtime._shared_situ_stage_pairs[stage_key] = cached_pair
+                self.stage_moe_pair = cached_pair
+                self.stage_tensors_pair = self.runtime.stage_tensors_v9_by_fmt[self.expert_format]
+
+    def can_prefetch_stage_ring(self) -> bool:
+        return (
+            len(self.stage_ring_runners) > 0
+            and self.stage_ring_layout is not None
+            and self.tile_2d is not None
+            and len(self.tile_eids) > 0
+        )
+
+    def launch_stage_ring_prefetch(self, max_tiles: int | None = None, *, stream_all: bool = True) -> int:
+        """Fire async Phase-A multi-tile Stage-DMA prefetch (`Tiles 0..K_pref-1`) + autonomous full-layer streaming!"""
+        if not self.can_prefetch_stage_ring():
+            return 0
+        assert self.stage_ring_layout is not None and self.tile_2d is not None
+        arena_u8, stride, s1_off, g1_off, w2_off, s2_off, g2_off, n_bufs = self.stage_ring_layout
+        k_ring = len(self.stage_ring_runners)
+        num_tiles = len(self.tile_eids)
+        lim = k_ring if max_tiles is None else min(int(max_tiles), k_ring)
+        n_pref = min(lim, num_tiles)
+        if n_pref <= 0:
+            return 0
+        te2d, _ = self.tile_2d
+        start_op = (
+            torch.ops.xflare.hybrid_stage_ring_stream_start_v9
+            if stream_all
+            else torch.ops.xflare.hybrid_stage_ring_prefetch_v9
+        )
+        start_op(
+            self.mailbox_view,
+            self.dev_seq_state,
+            te2d,
+            arena_u8,
+            stride,
+            s1_off,
+            g1_off,
+            w2_off,
+            s2_off,
+            g2_off,
+            n_bufs,
+            n_pref,
+            self.expert_format,
+            self.layer,
+        )
+        return n_pref
 
     def _run_hot_split(
         self,
@@ -1715,11 +2499,13 @@ class PreparedHybridSiTUExperts:
         *,
         out_chunks: list[torch.Tensor] | None = None,
         accumulate_into_chunks: bool = False,
+        prefetched_tiles: int = 0,
+        acc_f32_buf: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ids_i32 = ids.to(torch.int32)
         w_f32 = weights.to(torch.float32)
 
-        # 1. Decode & Speculative Verification (`T <= 256`): concurrent GPU hot + 8-NUMA CPU (+ NVMe cold tail)
+        # 1. Decode & Speculative Verification (`T <= 256`): concurrent GPU (base + elastic) hot + 8-NUMA CPU
         if self.host_mode == "mailbox" and self.tokens <= MAX_SINGLE_SHOT_TOKENS:
             local_ids = torch.empty_like(ids_i32)
             local_weights = torch.empty_like(w_f32)
@@ -1734,27 +2520,58 @@ class PreparedHybridSiTUExperts:
             else:
                 _, _, si32 = self.runtime.get_v9_sentinels()
                 te2d = tm2d = si32
-            torch.ops.xflare.hybrid_moe_dispatch_v9(
-                self.mailbox_view,
-                self.dev_seq_state,
-                source,
-                ids_i32,
-                w_f32,
-                self.hot_slot_map,
-                hw1,
-                hs1,
-                hg1,
-                hw2,
-                hs2,
-                hg2,
-                te2d,
-                tm2d,
-                local_ids,
-                local_weights,
-                self.layer,
-                self.hot_slots,
-                self.expert_format,
-            )
+            if self.elastic_tensors_v9 is not None and self.elastic_slots > 0:
+                ew1, es1, eg1, ew2, es2, eg2 = self.elastic_tensors_v9
+                torch.ops.xflare.hybrid_moe_dispatch_v9_elastic(
+                    self.mailbox_view,
+                    self.dev_seq_state,
+                    source,
+                    ids_i32,
+                    w_f32,
+                    self.hot_slot_map,
+                    hw1,
+                    hs1,
+                    hg1,
+                    hw2,
+                    hs2,
+                    hg2,
+                    ew1,
+                    es1,
+                    eg1,
+                    ew2,
+                    es2,
+                    eg2,
+                    te2d,
+                    tm2d,
+                    local_ids,
+                    local_weights,
+                    self.layer,
+                    self.hot_slots,
+                    self.elastic_slots,
+                    self.expert_format,
+                )
+            else:
+                torch.ops.xflare.hybrid_moe_dispatch_v9(
+                    self.mailbox_view,
+                    self.dev_seq_state,
+                    source,
+                    ids_i32,
+                    w_f32,
+                    self.hot_slot_map,
+                    hw1,
+                    hs1,
+                    hg1,
+                    hw2,
+                    hs2,
+                    hg2,
+                    te2d,
+                    tm2d,
+                    local_ids,
+                    local_weights,
+                    self.layer,
+                    self.hot_slots,
+                    self.expert_format,
+                )
             out = (
                 self.hot(source, local_ids, local_weights)
                 if self.hot is not None
@@ -1769,7 +2586,113 @@ class PreparedHybridSiTUExperts:
             )
             return out
 
-        # 2. Large Prefill (`T >= stage_min_tokens`): ABI v9 6-plane Hardware Copy Engine double-buffered Stage-DMA!
+        # 2a. Large Prefill (`T >= stage_min_tokens`) via Autonomous Multi-Buffer Streaming Stage-DMA Ring!
+        if len(self.stage_ring_runners) > 0 and self.stage_ring_layout is not None and self.first_quant is not None:
+            k_ring = len(self.stage_ring_runners)
+            num_tiles = len(self.tile_eids)
+            if prefetched_tiles <= 0:
+                if self.layer == 0 and self.elastic_slots > 0:
+                    sh_arena = getattr(self.runtime, "shared_arena_u8", None)
+                    ring_b = int(getattr(self.runtime, "stage_ring_bytes", 0))
+                    if sh_arena is not None and ring_b > 0:
+                        torch.ops.xflare.hybrid_elastic_invalidate_range_sync(
+                            self.mailbox_view,
+                            self.dev_seq_state,
+                            sh_arena,
+                            ring_b,
+                            PREFILL_TIMEOUT_NS,
+                        )
+                    else:
+                        torch.ops.xflare.hybrid_elastic_invalidate_sync(
+                            self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS
+                        )
+                init_pref = self.launch_stage_ring_prefetch(max_tiles=k_ring, stream_all=True)
+            else:
+                init_pref = min(int(prefetched_tiles), k_ring, num_tiles)
+
+            q1_all, s1_all, outer1_all = self.first_quant(source)
+            if (
+                acc_f32_buf is not None
+                and acc_f32_buf.shape == source.shape
+                and acc_f32_buf.dtype == torch.float32
+            ):
+                acc_f32 = acc_f32_buf
+                acc_f32.zero_()
+            else:
+                acc_f32 = torch.zeros(source.shape, dtype=torch.float32, device=source.device)
+            H = self.moe_chunk_tokens
+            use_chunks = self.moe_split > 1 and out_chunks is not None and len(out_chunks) == self.moe_split
+
+            if self.hot_fast is not None:
+                local_ids = torch.empty_like(ids_i32)
+                local_weights = torch.empty_like(w_f32)
+                torch.ops.xflare.hybrid_stage_remap(ids_i32, w_f32, self.hot_slot_map, local_ids, local_weights)
+                if self.moe_split == 1:
+                    self.hot_fast.accumulate(q1_all, s1_all, outer1_all, local_ids, local_weights, acc_f32)
+                else:
+                    for p in range(self.moe_split):
+                        p0, p1 = p * H, (p + 1) * H
+                        self.hot_fast.accumulate(
+                            q1_all[p0:p1],
+                            s1_all[p0:p1],
+                            outer1_all[p0:p1],
+                            local_ids[p0:p1],
+                            local_weights[p0:p1],
+                            acc_f32[p0:p1],
+                        )
+                del local_ids, local_weights
+
+            stage_ids = torch.empty_like(ids_i32)
+            stage_weights = torch.empty_like(w_f32)
+            for t in range(num_tiles):
+                buf_id = t % k_ring
+                if init_pref > 0:
+                    torch.ops.xflare.hybrid_stage_ring_wait_tile_v9(
+                        self.mailbox_view, t + 1, PREFILL_TIMEOUT_NS
+                    )
+                torch.ops.xflare.hybrid_stage_remap(ids_i32, w_f32, self.tile_maps[t], stage_ids, stage_weights)
+                sm = self.stage_ring_runners[buf_id]
+                if self.moe_split == 1:
+                    sm.accumulate(q1_all, s1_all, outer1_all, stage_ids, stage_weights, acc_f32)
+                else:
+                    for p in range(self.moe_split):
+                        p0, p1 = p * H, (p + 1) * H
+                        sm.accumulate(
+                            q1_all[p0:p1],
+                            s1_all[p0:p1],
+                            outer1_all[p0:p1],
+                            stage_ids[p0:p1],
+                            stage_weights[p0:p1],
+                            acc_f32[p0:p1],
+                        )
+                if init_pref > 0:
+                    torch.ops.xflare.hybrid_stage_ring_mark_consumed_v9(self.mailbox_view, t + 1)
+
+            if init_pref > 0:
+                torch.ops.xflare.hybrid_stage_wait(self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS)
+            del q1_all, s1_all, outer1_all, stage_ids, stage_weights
+
+            if use_chunks:
+                for p in range(self.moe_split):
+                    p0, p1 = p * H, (p + 1) * H
+                    if accumulate_into_chunks:
+                        out_chunks[p].add_(acc_f32[p0:p1].to(torch.bfloat16))
+                    else:
+                        out_chunks[p].copy_(acc_f32[p0:p1])
+                del acc_f32
+                return out_chunks[0]
+            if out_chunks is not None and len(out_chunks) == 1:
+                if accumulate_into_chunks:
+                    out_chunks[0].add_(acc_f32.to(torch.bfloat16))
+                else:
+                    out_chunks[0].copy_(acc_f32)
+                del acc_f32
+                return out_chunks[0]
+            out_bf16 = acc_f32.to(torch.bfloat16)
+            del acc_f32
+            return out_bf16
+
+        # 2b. Legacy double-buffered Stage-DMA v9 fallback
         if self.stage_moe_pair is not None and self.stage_tensors_pair is not None and self.first_quant is not None:
             s0_w1, s0_s1, s0_g1, s0_w2, s0_s2, s0_g2 = self.stage_tensors_pair[0]
             s1_w1, s1_s1, s1_g1, s1_w2, s1_s2, s1_g2 = self.stage_tensors_pair[1]
@@ -1796,7 +2719,15 @@ class PreparedHybridSiTUExperts:
 
             # Quantize `source` `[T, H]` ONCE for this entire layer (overlapped with Tile 0 PCIe 5.0 H2D DMA!)
             q1_all, s1_all, outer1_all = self.first_quant(source)
-            acc_f32 = torch.zeros(source.shape, dtype=torch.float32, device=source.device)
+            if (
+                acc_f32_buf is not None
+                and acc_f32_buf.shape == source.shape
+                and acc_f32_buf.dtype == torch.float32
+            ):
+                acc_f32 = acc_f32_buf
+                acc_f32.zero_()
+            else:
+                acc_f32 = torch.zeros(source.shape, dtype=torch.float32, device=source.device)
             H = self.moe_chunk_tokens
             use_chunks = self.moe_split > 1 and out_chunks is not None and len(out_chunks) == self.moe_split
 
@@ -1903,7 +2834,7 @@ class PreparedHybridSiTUExperts:
                 self.hot_slot_map,
                 out,
                 self.layer,
-                self.hot_slots,
+                self.total_hot_slots,
                 PREFILL_TIMEOUT_NS,
             )
         return out

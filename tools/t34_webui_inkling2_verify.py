@@ -196,12 +196,13 @@ def main() -> int:
         html = r.read().decode("utf-8", "replace")
     has_official_id = ('"xflare_ds41"' in html or "'xflare_ds41'" in html or 'value="xflare_ds41"' in html)
     has_ds41_u = "XFLARE-DS41-U" in html
-    has_inkling2 = "XFLARE-INKLING2" in html and "inkling2-s31-lm67k-vl-dspark" in html
+    has_inkling2 = "XFLARE-INKLING2" in html and "inkling2-s32-lm67k-vl-dspark" in html
     report["tests"]["webui_html_cards"] = {
         "status": 200,
         "official_xflare_hidden": (not has_official_id),
         "has_ds41_uncensored": has_ds41_u,
         "has_inkling2_s31": has_inkling2,
+        "has_inkling2_s32": has_inkling2,
     }
     print("[S3.4 HTML]", report["tests"]["webui_html_cards"], flush=True)
 
@@ -209,13 +210,13 @@ def main() -> int:
     sw = switch_and_wait(
         {
             "model": "xflare_inkling2",
-            "core": "inkling2-s31-lm67k-vl-dspark",
+            "core": "inkling2-s32-lm67k-vl-dspark",
             "hostkv": "6",
             "coldtail": "1.04",
             "dynswaps": "16",
-            "prestash": "2",
+            "prestash": "4",
             "lanes": "12",
-            "alpha": "0.50",
+            "alpha": "0.55",
         },
         cookie_hdr,
     )

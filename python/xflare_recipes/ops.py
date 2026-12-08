@@ -938,6 +938,364 @@ def ensure_custom_ops_registered() -> None:
     ) -> None:
         return None
 
+    @torch.library.custom_op(
+        "xflare::hybrid_moe_dispatch_v9_elastic",
+        mutates_args=("mailbox_u8", "dev_seq_state", "local_ids", "local_weights"),
+    )
+    def _hybrid_moe_dispatch_v9_elastic(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        x_bf16: torch.Tensor,
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        w1: torch.Tensor,
+        s1: torch.Tensor,
+        g1: torch.Tensor,
+        w2: torch.Tensor,
+        s2: torch.Tensor,
+        g2: torch.Tensor,
+        ew1: torch.Tensor,
+        es1: torch.Tensor,
+        eg1: torch.Tensor,
+        ew2: torch.Tensor,
+        es2: torch.Tensor,
+        eg2: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        tile_maps_2d: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        layer_id: int,
+        base_hot_slots: int,
+        elastic_slots: int,
+        expert_format: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_moe_dispatch_v9_elastic(
+            mailbox_u8,
+            dev_seq_state,
+            x_bf16.contiguous(),
+            route_ids.contiguous(),
+            route_weights.contiguous(),
+            hot_slot_map,
+            w1,
+            s1,
+            g1,
+            w2,
+            s2,
+            g2,
+            ew1,
+            es1,
+            eg1,
+            ew2,
+            es2,
+            eg2,
+            tile_eids_2d,
+            tile_maps_2d,
+            local_ids,
+            local_weights,
+            int(layer_id),
+            int(base_hot_slots),
+            int(elastic_slots),
+            int(expert_format),
+        )
+
+    @_hybrid_moe_dispatch_v9_elastic.register_fake
+    def _hybrid_moe_dispatch_v9_elastic_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        x_bf16: torch.Tensor,
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        w1: torch.Tensor,
+        s1: torch.Tensor,
+        g1: torch.Tensor,
+        w2: torch.Tensor,
+        s2: torch.Tensor,
+        g2: torch.Tensor,
+        ew1: torch.Tensor,
+        es1: torch.Tensor,
+        eg1: torch.Tensor,
+        ew2: torch.Tensor,
+        es2: torch.Tensor,
+        eg2: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        tile_maps_2d: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        layer_id: int,
+        base_hot_slots: int,
+        elastic_slots: int,
+        expert_format: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_elastic_invalidate_sync",
+        mutates_args=("mailbox_u8", "dev_seq_state"),
+    )
+    def _hybrid_elastic_invalidate_sync(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        timeout_ns: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_elastic_invalidate_sync(mailbox_u8, dev_seq_state, int(timeout_ns))
+
+    @_hybrid_elastic_invalidate_sync.register_fake
+    def _hybrid_elastic_invalidate_sync_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        timeout_ns: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_stage_ring_prefetch_v9",
+        mutates_args=("mailbox_u8", "dev_seq_state"),
+    )
+    def _hybrid_stage_ring_prefetch_v9(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        stage_arena_u8: torch.Tensor,
+        buf_stride: int,
+        s1_off: int,
+        g1_off: int,
+        w2_off: int,
+        s2_off: int,
+        g2_off: int,
+        num_bufs: int,
+        num_prefetch: int,
+        expert_format: int,
+        layer_id: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_stage_ring_prefetch_v9(
+            mailbox_u8,
+            dev_seq_state,
+            tile_eids_2d,
+            stage_arena_u8,
+            int(buf_stride),
+            int(s1_off),
+            int(g1_off),
+            int(w2_off),
+            int(s2_off),
+            int(g2_off),
+            int(num_bufs),
+            int(num_prefetch),
+            int(expert_format),
+            int(layer_id),
+        )
+
+    @_hybrid_stage_ring_prefetch_v9.register_fake
+    def _hybrid_stage_ring_prefetch_v9_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        stage_arena_u8: torch.Tensor,
+        buf_stride: int,
+        s1_off: int,
+        g1_off: int,
+        w2_off: int,
+        s2_off: int,
+        g2_off: int,
+        num_bufs: int,
+        num_prefetch: int,
+        expert_format: int,
+        layer_id: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_stage_ring_tile_v9",
+        mutates_args=("mailbox_u8", "dev_seq_state"),
+    )
+    def _hybrid_stage_ring_tile_v9(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        tile_expert_ids: torch.Tensor,
+        next_tile_expert_ids: torch.Tensor,
+        stage_arena_u8: torch.Tensor,
+        buf_stride: int,
+        s1_off: int,
+        g1_off: int,
+        w2_off: int,
+        s2_off: int,
+        g2_off: int,
+        num_bufs: int,
+        expert_format: int,
+        has_next: int,
+        layer_id: int,
+        ring_buf_id: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_stage_ring_tile_v9(
+            mailbox_u8,
+            dev_seq_state,
+            tile_expert_ids.contiguous(),
+            next_tile_expert_ids.contiguous(),
+            stage_arena_u8,
+            int(buf_stride),
+            int(s1_off),
+            int(g1_off),
+            int(w2_off),
+            int(s2_off),
+            int(g2_off),
+            int(num_bufs),
+            int(expert_format),
+            int(has_next),
+            int(layer_id),
+            int(ring_buf_id),
+        )
+
+    @_hybrid_stage_ring_tile_v9.register_fake
+    def _hybrid_stage_ring_tile_v9_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        tile_expert_ids: torch.Tensor,
+        next_tile_expert_ids: torch.Tensor,
+        stage_arena_u8: torch.Tensor,
+        buf_stride: int,
+        s1_off: int,
+        g1_off: int,
+        w2_off: int,
+        s2_off: int,
+        g2_off: int,
+        num_bufs: int,
+        expert_format: int,
+        has_next: int,
+        layer_id: int,
+        ring_buf_id: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_elastic_invalidate_range_sync",
+        mutates_args=("mailbox_u8", "dev_seq_state"),
+    )
+    def _hybrid_elastic_invalidate_range_sync(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        stage_arena_u8: torch.Tensor,
+        used_bytes: int,
+        timeout_ns: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_elastic_invalidate_range_sync(
+            mailbox_u8,
+            dev_seq_state,
+            stage_arena_u8,
+            int(used_bytes),
+            int(timeout_ns),
+        )
+
+    @_hybrid_elastic_invalidate_range_sync.register_fake
+    def _hybrid_elastic_invalidate_range_sync_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        stage_arena_u8: torch.Tensor,
+        used_bytes: int,
+        timeout_ns: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_stage_ring_stream_start_v9",
+        mutates_args=("mailbox_u8", "dev_seq_state", "stage_arena_u8"),
+    )
+    def _hybrid_stage_ring_stream_start_v9(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        stage_arena_u8: torch.Tensor,
+        buf_stride: int,
+        s1_off: int,
+        g1_off: int,
+        w2_off: int,
+        s2_off: int,
+        g2_off: int,
+        num_bufs: int,
+        num_prefetch: int,
+        expert_format: int,
+        layer_id: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_stage_ring_stream_start_v9(
+            mailbox_u8,
+            dev_seq_state,
+            tile_eids_2d,
+            stage_arena_u8,
+            int(buf_stride),
+            int(s1_off),
+            int(g1_off),
+            int(w2_off),
+            int(s2_off),
+            int(g2_off),
+            int(num_bufs),
+            int(num_prefetch),
+            int(expert_format),
+            int(layer_id),
+        )
+
+    @_hybrid_stage_ring_stream_start_v9.register_fake
+    def _hybrid_stage_ring_stream_start_v9_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        stage_arena_u8: torch.Tensor,
+        buf_stride: int,
+        s1_off: int,
+        g1_off: int,
+        w2_off: int,
+        s2_off: int,
+        g2_off: int,
+        num_bufs: int,
+        num_prefetch: int,
+        expert_format: int,
+        layer_id: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_stage_ring_wait_tile_v9",
+        mutates_args=("mailbox_u8",),
+    )
+    def _hybrid_stage_ring_wait_tile_v9(
+        mailbox_u8: torch.Tensor,
+        target_ready_tiles: int,
+        timeout_ns: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_stage_ring_wait_tile_v9(mailbox_u8, int(target_ready_tiles), int(timeout_ns))
+
+    @_hybrid_stage_ring_wait_tile_v9.register_fake
+    def _hybrid_stage_ring_wait_tile_v9_fake(
+        mailbox_u8: torch.Tensor,
+        target_ready_tiles: int,
+        timeout_ns: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_stage_ring_mark_consumed_v9",
+        mutates_args=("mailbox_u8",),
+    )
+    def _hybrid_stage_ring_mark_consumed_v9(
+        mailbox_u8: torch.Tensor,
+        consumed_tiles: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_stage_ring_mark_consumed_v9(mailbox_u8, int(consumed_tiles))
+
+    @_hybrid_stage_ring_mark_consumed_v9.register_fake
+    def _hybrid_stage_ring_mark_consumed_v9_fake(
+        mailbox_u8: torch.Tensor,
+        consumed_tiles: int,
+    ) -> None:
+        return None
+
     _OPS_REGISTERED = True
 
 

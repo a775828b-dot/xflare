@@ -1,22 +1,22 @@
 {
-  "date": "2026-12-08 11:31:04 +0800",
+  "date": "2026-12-08 17:29:37 +0800",
   "engine": "xflare",
   "model": "Inkling-2-Small",
-  "xflare_commit": "076cd14fedac14a60a753fb096aa0c8a3d508eb3",
+  "xflare_commit": "3175b0d6a05fc1e6692f67b336d29150c646bf78",
   "hyperflare_inference_commit": "cb0386701d891ae83058424c77bca632d0fee200",
   "hyperflare_recipes_commit": "25492fac3a1d117f6a020e5335a6aa1123410da5",
   "config": {
-    "core": "/data/fast/nvme1/xflare-env/cores/inkling2-s31-lm67k-vl-dspark",
+    "core": "/data/fast/nvme1/xflare-env/cores/inkling2-s32-lm67k-vl-dspark",
     "port": 18087,
-    "hot_slots": 31,
+    "hot_slots": 32,
     "cold_tail_pct": 1.04,
     "vram_exclusive": true,
-    "lanes_per_node": 12,
-    "prestash_k": 2,
+    "lanes_per_node": 8,
+    "prestash_k": 5,
     "dyn_swaps": 16,
     "spec_fixed_width": "0",
     "host_kv_gib": 6.0,
-    "adaptive_alpha": "0.50"
+    "adaptive_alpha": "0.42"
   },
   "cold_drives_df": {
     "/data/fast/cold1": {
@@ -45,33 +45,33 @@
     }
   },
   "boot": {
-    "ready_s": 33.078,
-    "gpu_mem_mib": 72630,
-    "mem_available_gib": 29.69,
-    "mem_free_gib": 30.63,
-    "anon_hugepages_gib": 328.32,
+    "ready_s": 34.079,
+    "gpu_mem_mib": 72224,
+    "mem_available_gib": 29.85,
+    "mem_free_gib": 30.78,
+    "anon_hugepages_gib": 328.65,
     "static_hugepages_total": 0,
     "numa_mem_free_gib": {
-      "node0": 4.14,
-      "node1": 3.59,
-      "node2": 3.87,
-      "node3": 2.41,
-      "node4": 2.7,
-      "node5": 4.32,
-      "node6": 4.67,
-      "node7": 4.93
+      "node0": 3.35,
+      "node1": 4.13,
+      "node2": 4.45,
+      "node3": 2.91,
+      "node4": 2.83,
+      "node5": 3.84,
+      "node6": 4.43,
+      "node7": 4.85
     },
-    "min_numa_mem_free_gib": 2.41
+    "min_numa_mem_free_gib": 2.83
   },
   "copy_test": {
     "c1": {
       "rc": 0,
-      "elapsed_s": 249.439,
+      "elapsed_s": 270.886,
       "summary_line": "COPY 0/8 copies differ (concurrency 1)"
     },
     "c2": {
       "rc": 0,
-      "elapsed_s": 168.969,
+      "elapsed_s": 164.601,
       "summary_line": "COPY 0/8 copies differ (concurrency 2)"
     }
   },
@@ -79,53 +79,53 @@
     "mm_4of4": {
       "rc": 0,
       "passed": 4,
-      "elapsed_s": 24.46,
+      "elapsed_s": 30.76,
       "pass": true,
-      "raw": "MM red: 12.41s -> 'Red' ok=True\nMM blue: 12.40s -> 'Blue' ok=True\nMM green: 12.02s -> 'Green' ok=True\nMM yellow: 11.84s -> 'Yellow' ok=True\nMM-SUMMARY 4/4 in 24.46s"
+      "raw": "MM red: 18.85s -> 'Red' ok=True\nMM blue: 18.58s -> 'Blue' ok=True\nMM green: 11.87s -> 'Green' ok=True\nMM yellow: 11.88s -> 'Yellow' ok=True\nMM-SUMMARY 4/4 in 30.76s"
     },
     "vision_split_short": {
       "pass": true,
-      "ttft_s": 3.26,
-      "decode_tok_s": 64.92,
+      "ttft_s": 3.1198,
+      "decode_tok_s": 58.85,
       "prompt_tokens": 718,
       "text": "The user is asking about the colors in the image. The image shows a horizontal split: top half is red, bottom half is blue. Need answer concisely in English. We can answer directly. Ensure concise. Final: Top half is red; bottom half is blu"
     },
     "vision_long_16k": {
       "pass": true,
       "prompt_tokens": 12444,
-      "ttft_s": 10.0567,
-      "decode_tok_s": 74.08,
-      "text": "The user is asking about the attached image. The image shows a horizontal bicolor: top half green, bottom half yellow. Need answer concisely in English. Need ignore telemetry log. Final concise.Top half: green. Bottom half: yellow."
+      "ttft_s": 7.6401,
+      "decode_tok_s": 44.03,
+      "text": "The user is asking about the attached image. Need answer concisely. Need inspect image: It shows top half green, bottom half yellow. Need ignore telemetry log. Final concise English. Ensure no extra. Could say \"Top half: green; bottom half:"
     },
     "vision_concurrent_2img": {
       "pass": true,
       "img0_ok": true,
       "img1_ok": true,
       "ttft_s": [
-        4.189,
-        7.6673
+        4.0081,
+        6.8572
       ],
       "texts": [
         "The user is asking to name colors in image. Need answer concise. Image top half red, bottom half yellow. Need final only. Ensure English. Could say top half is ",
-        "The user is asking to name colors in image. Need answer concise. Image top half is blue (royal blue), bottom half green. Need respond in English. Ensure no extr"
+        "The user is asking to name colors in image. Need answer concise. Need identify top half blue, bottom half green. Specifically top is a royal/bright blue, bottom"
       ]
     },
-    "peak_gpu_mib": 72630
+    "peak_gpu_mib": 72224
   },
   "niah": {
     "64K": {
       "prompt_tokens": 65496,
       "cached_tokens": 12,
-      "ttft_s": 24.6212,
-      "prefill_tok_s": 2659.7,
+      "ttft_s": 17.2867,
+      "prefill_tok_s": 3788.1,
       "pass": true,
       "answer": "The user is asking for the 7-digit archive catalog ID for Observation-2026 from the catalog record. Looking at the text, I see: \"[CATALOG RECORD] The archive catalog ID for Observa"
     },
     "256K": {
       "prompt_tokens": 262084,
       "cached_tokens": 12,
-      "ttft_s": 140.1845,
-      "prefill_tok_s": 1869.5,
+      "ttft_s": 110.868,
+      "prefill_tok_s": 2363.8,
       "pass": true,
       "answer": "The user is asking for the 7-digit archive catalog ID for Observation-2026 from the catalog record. Looking at the text, I see: \"[CATALOG RECORD] The archive catalog ID for Observa"
     }
@@ -136,30 +136,30 @@
       "prompt_tokens": 65625,
       "cold_cached_tokens": 12,
       "output_tokens": 256,
-      "ttft_s": 25.61,
-      "prefill_tok_s": 2561.9,
-      "decode_tok_s": 45.1,
+      "ttft_s": 17.99,
+      "prefill_tok_s": 3647.0,
+      "decode_tok_s": 44.8,
       "decode_runs": [
-        43.59,
-        46.67
+        42.68,
+        46.82
       ],
       "repeat_ttft_s": [
-        0.202
+        0.183
       ],
       "repeat_cached_tokens": 65625,
       "cold_step_metrics": {
         "d_gen": 256,
-        "d_ver_rounds": 94,
-        "mean_accept": 2.723,
-        "est_step_ms": 62.265,
-        "gpu_step_ms": 333.728
+        "d_ver_rounds": 77,
+        "mean_accept": 3.325,
+        "est_step_ms": 77.624,
+        "gpu_step_ms": 310.26
       },
       "repeat_step_metrics": {
         "d_gen": 256,
-        "d_ver_rounds": 78,
-        "mean_accept": 3.282,
-        "est_step_ms": 70.055,
-        "gpu_step_ms": 71.832
+        "d_ver_rounds": 73,
+        "mean_accept": 3.507,
+        "est_step_ms": 74.61,
+        "gpu_step_ms": 76.43
       }
     },
     {
@@ -167,30 +167,30 @@
       "prompt_tokens": 262233,
       "cold_cached_tokens": 12,
       "output_tokens": 256,
-      "ttft_s": 142.98,
-      "prefill_tok_s": 1833.9,
-      "decode_tok_s": 39.1,
+      "ttft_s": 112.83,
+      "prefill_tok_s": 2323.9,
+      "decode_tok_s": 38.2,
       "decode_runs": [
-        43.64,
-        34.61
+        42.5,
+        33.93
       ],
       "repeat_ttft_s": [
-        0.326
+        0.335
       ],
       "repeat_cached_tokens": 262233,
       "cold_step_metrics": {
         "d_gen": 256,
-        "d_ver_rounds": 85,
-        "mean_accept": 3.012,
-        "est_step_ms": 68.826,
-        "gpu_step_ms": 1748.279
+        "d_ver_rounds": 79,
+        "mean_accept": 3.241,
+        "est_step_ms": 76.026,
+        "gpu_step_ms": 1501.642
       },
       "repeat_step_metrics": {
         "d_gen": 256,
-        "d_ver_rounds": 103,
-        "mean_accept": 2.485,
-        "est_step_ms": 71.538,
-        "gpu_step_ms": 72.776
+        "d_ver_rounds": 92,
+        "mean_accept": 2.783,
+        "est_step_ms": 81.683,
+        "gpu_step_ms": 83.093
       }
     },
     {
@@ -198,30 +198,30 @@
       "prompt_tokens": 500089,
       "cold_cached_tokens": 12,
       "output_tokens": 256,
-      "ttft_s": 372.0,
-      "prefill_tok_s": 1344.3,
-      "decode_tok_s": 40.7,
+      "ttft_s": 309.48,
+      "prefill_tok_s": 1615.8,
+      "decode_tok_s": 32.1,
       "decode_runs": [
-        44.07,
-        37.39
+        34.7,
+        29.55
       ],
       "repeat_ttft_s": [
-        0.471
+        0.517
       ],
       "repeat_cached_tokens": 500089,
       "cold_step_metrics": {
         "d_gen": 256,
-        "d_ver_rounds": 116,
-        "mean_accept": 2.207,
-        "est_step_ms": 49.99,
-        "gpu_step_ms": 3253.649
+        "d_ver_rounds": 87,
+        "mean_accept": 2.943,
+        "est_step_ms": 84.603,
+        "gpu_step_ms": 3637.896
       },
       "repeat_step_metrics": {
         "d_gen": 256,
-        "d_ver_rounds": 124,
-        "mean_accept": 2.065,
-        "est_step_ms": 54.998,
-        "gpu_step_ms": 56.056
+        "d_ver_rounds": 121,
+        "mean_accept": 2.116,
+        "est_step_ms": 71.313,
+        "gpu_step_ms": 72.66
       }
     }
   ],
@@ -230,98 +230,98 @@
       "summary": {
         "concurrency": 1,
         "tokens": 512,
-        "per_request": 54.0,
-        "aggregate": 54.1
+        "per_request": 43.7,
+        "aggregate": 43.8
       },
       "rounds": [
         {
-          "aggregate": 50.9908348055095,
+          "aggregate": 47.13987828752941,
           "requests": [
             {
               "tokens": 512,
-              "ttft": 0.4036083221435547,
-              "decode": 50.891243331279995,
-              "first": 1796701935.7645097,
-              "last": 1796701945.8055298
+              "ttft": 0.4464454650878906,
+              "decode": 47.04780821274908,
+              "first": 1796723333.1338623,
+              "last": 1796723343.9951546
             }
           ]
         },
         {
-          "aggregate": 57.25972590847013,
+          "aggregate": 40.50237831399207,
           "requests": [
             {
               "tokens": 512,
-              "ttft": 0.37164759635925293,
-              "decode": 57.14789050630515,
-              "first": 1796701946.186022,
-              "last": 1796701955.1277344
+              "ttft": 0.41672372817993164,
+              "decode": 40.423272106347554,
+              "first": 1796723344.4268818,
+              "last": 1796723357.0681148
             }
           ]
         }
       ],
-      "round2_steady_aggregate": 57.26,
+      "round2_steady_aggregate": 40.5,
       "helios_step_metrics": {
         "d_gen": 1024,
-        "d_ver_rounds": 306,
-        "mean_accept": 3.346,
-        "est_step_ms": 64.96,
-        "gpu_step_ms": 64.213
+        "d_ver_rounds": 352,
+        "mean_accept": 2.909,
+        "est_step_ms": 69.58,
+        "gpu_step_ms": 68.935
       }
     },
     "c2": {
       "summary": {
         "concurrency": 2,
         "tokens": 512,
-        "per_request": 31.9,
-        "aggregate": 59.4
+        "per_request": 29.7,
+        "aggregate": 53.5
       },
       "rounds": [
         {
-          "aggregate": 68.48047986128412,
+          "aggregate": 59.3523124541778,
           "requests": [
             {
               "tokens": 512,
-              "ttft": 0.14899826049804688,
-              "decode": 34.1735747840017,
-              "first": 1796701955.3921256,
-              "last": 1796701970.3451998
+              "ttft": 0.10625123977661133,
+              "decode": 30.461024042669123,
+              "first": 1796723357.2902474,
+              "last": 1796723374.0657833
             },
             {
               "tokens": 512,
-              "ttft": 0.1484968662261963,
-              "decode": 34.411400590784694,
-              "first": 1796701955.3920336,
-              "last": 1796701970.2417634
+              "ttft": 0.10589337348937988,
+              "decode": 29.618291987675313,
+              "first": 1796723357.290304,
+              "last": 1796723374.5431557
             }
           ]
         },
         {
-          "aggregate": 50.27849577395197,
+          "aggregate": 47.671504493614606,
           "requests": [
             {
               "tokens": 512,
-              "ttft": 0.759721040725708,
-              "decode": 25.090254118606822,
-              "first": 1796701971.1059477,
-              "last": 1796701991.4724214
+              "ttft": 0.807936429977417,
+              "decode": 23.78919804320026,
+              "first": 1796723375.3520858,
+              "last": 1796723396.8324232
             },
             {
               "tokens": 512,
-              "ttft": 0.7593226432800293,
-              "decode": 34.040888689997075,
-              "first": 1796701971.1058614,
-              "last": 1796701986.1172204
+              "ttft": 0.9330542087554932,
+              "decode": 35.113830764976946,
+              "first": 1796723375.4774814,
+              "last": 1796723390.0301516
             }
           ]
         }
       ],
-      "round2_steady_aggregate": 50.28,
+      "round2_steady_aggregate": 47.67,
       "helios_step_metrics": {
         "d_gen": 2048,
-        "d_ver_rounds": 762,
-        "mean_accept": 2.688,
-        "est_step_ms": 47.693,
-        "gpu_step_ms": 47.293
+        "d_ver_rounds": 875,
+        "mean_accept": 2.341,
+        "est_step_ms": 45.442,
+        "gpu_step_ms": 45.096
       }
     }
   },
@@ -330,120 +330,120 @@
       "summary": {
         "concurrency": 1,
         "tokens": 512,
-        "per_request": 54.12,
-        "aggregate": 54.23,
-        "round2_steady_aggregate": 54.15
+        "per_request": 43.85,
+        "aggregate": 43.94,
+        "round2_steady_aggregate": 33.98
       },
       "rounds": [
         {
-          "aggregate": 54.31,
+          "aggregate": 53.9,
           "per_request": [
-            54.2
+            53.79
           ],
           "tokens": [
             512
           ],
           "ttft_s": [
-            0.405
+            0.4587
           ]
         },
         {
-          "aggregate": 54.15,
+          "aggregate": 33.98,
           "per_request": [
-            54.04
+            33.91
           ],
           "tokens": [
             512
           ],
           "ttft_s": [
-            0.4685
+            0.471
           ]
         }
       ],
       "helios_step_metrics": {
         "d_gen": 1024,
-        "d_ver_rounds": 434,
-        "mean_accept": 2.359,
-        "est_step_ms": 45.528,
-        "gpu_step_ms": 45.285
+        "d_ver_rounds": 354,
+        "mean_accept": 2.893,
+        "est_step_ms": 72.046,
+        "gpu_step_ms": 71.707
       }
     },
     "c2": {
       "summary": {
         "concurrency": 2,
         "tokens": 512,
-        "per_request": 30.21,
-        "aggregate": 54.34,
-        "round2_steady_aggregate": 50.07
+        "per_request": 32.4,
+        "aggregate": 54.3,
+        "round2_steady_aggregate": 40.09
       },
       "rounds": [
         {
-          "aggregate": 58.6,
+          "aggregate": 68.51,
           "per_request": [
-            33.57,
-            29.24
+            44.23,
+            34.19
           ],
           "tokens": [
             512,
             512
           ],
           "ttft_s": [
-            0.1325,
-            0.1324
+            0.253,
+            0.2526
           ]
         },
         {
-          "aggregate": 50.07,
+          "aggregate": 40.09,
           "per_request": [
-            24.99,
-            33.06
+            20.0,
+            31.17
           ],
           "tokens": [
             512,
             512
           ],
           "ttft_s": [
-            0.7879,
-            0.9332
+            0.8674,
+            1.164
           ]
         }
       ],
       "helios_step_metrics": {
         "d_gen": 2048,
-        "d_ver_rounds": 819,
-        "mean_accept": 2.501,
-        "est_step_ms": 47.433,
-        "gpu_step_ms": 47.236
+        "d_ver_rounds": 668,
+        "mean_accept": 3.066,
+        "est_step_ms": 62.294,
+        "gpu_step_ms": 62.05
       }
     }
   },
   "speed4_16k": {
     "one": {
-      "wall_s": 75.829,
+      "wall_s": 64.524,
       "steps": {
         "requests": [
           {
             "name": "one",
             "prompt": 21250,
             "tokens": 3000,
-            "chunks": 2995,
-            "ms_step": 25.2,
+            "chunks": 2998,
+            "ms_step": 21.35,
             "tok_step": 1.0,
-            "tok_s": 39.8,
+            "tok_s": 46.9,
             "error": null
           }
         ]
       },
       "metrics_delta": {
         "d_gen": 3000,
-        "d_ver_rounds": 1157,
-        "mean_accept": 2.593,
-        "est_step_ms": 65.539,
-        "gpu_step_ms": 65.088
+        "d_ver_rounds": 813,
+        "mean_accept": 3.69,
+        "est_step_ms": 79.365,
+        "gpu_step_ms": 78.737
       }
     },
     "pair": {
-      "wall_s": 89.386,
+      "wall_s": 106.886,
       "steps": {
         "requests": [
           {
@@ -451,59 +451,59 @@
             "prompt": 18908,
             "tokens": 3000,
             "chunks": 2998,
-            "ms_step": 27.71,
+            "ms_step": 29.3,
             "tok_step": 1.0,
-            "tok_s": 36.1,
+            "tok_s": 34.2,
             "error": null
           },
           {
             "name": "t1",
             "prompt": 20926,
             "tokens": 3000,
-            "chunks": 2998,
-            "ms_step": 29.66,
+            "chunks": 2995,
+            "ms_step": 35.53,
             "tok_step": 1.0,
-            "tok_s": 33.7,
+            "tok_s": 28.2,
             "error": null
           }
         ],
-        "window_s": 83.04,
+        "window_s": 87.8,
         "window_ms_step": [
-          27.71,
-          31.34
+          29.3,
+          40.2
         ],
-        "window_tok_s": 68.0
+        "window_tok_s": 59.0
       },
       "metrics_delta": {
         "d_gen": 6000,
-        "d_ver_rounds": 1362,
-        "mean_accept": 4.405,
-        "est_step_ms": 65.628,
-        "gpu_step_ms": 65.198
+        "d_ver_rounds": 1548,
+        "mean_accept": 3.876,
+        "est_step_ms": 69.048,
+        "gpu_step_ms": 68.644
       }
     }
   },
   "helios_metrics_final": {
-    "prefill_tokens": 1282196,
-    "generated_tokens": 55011,
-    "draft_steps": 63056,
-    "verify_steps": 9026,
-    "verification_drafts": 66588,
-    "verification_rounds": 11375,
-    "accepted_drafts": 43582,
-    "draft_rounds": 11347,
+    "prefill_tokens": 1282210,
+    "generated_tokens": 54743,
+    "draft_steps": 60578,
+    "verify_steps": 8969,
+    "verification_drafts": 66418,
+    "verification_rounds": 11210,
+    "accepted_drafts": 43479,
+    "draft_rounds": 10863,
     "active": 0,
     "pending": 0,
     "completed": 54,
     "reasoning_budget_cuts": 0,
     "failed": 0,
-    "replay_gpu_ns": 1574044532100,
+    "replay_gpu_ns": 1466412421225,
     "replay_readiness_wait_ns": 0,
     "replay_readiness_samples": 0,
     "reused_tokens": 896247,
-    "cached_pages": 559,
-    "free_pages": 3121,
-    "total_pages": 4384,
+    "cached_pages": 575,
+    "free_pages": 2769,
+    "total_pages": 4208,
     "page_tokens": 128,
     "host_hits": 0,
     "host_reused_tokens": 0,
@@ -545,126 +545,102 @@
     "input_cache_disk_bytes": 0
   },
   "mid_run_snapshot": {
-    "gpu_mem_mib": 72630,
-    "mem_available_gib": 28.92,
+    "gpu_mem_mib": 72224,
+    "mem_available_gib": 28.96,
     "mem_free_gib": 29.65,
-    "anon_hugepages_gib": 328.32,
+    "anon_hugepages_gib": 328.65,
     "static_hugepages_total": 0,
     "numa_mem_free_gib": {
-      "node0": 3.96,
-      "node1": 3.7,
-      "node2": 3.95,
-      "node3": 2.49,
-      "node4": 2.68,
-      "node5": 4.36,
-      "node6": 4.73,
-      "node7": 3.77
+      "node0": 2.51,
+      "node1": 3.68,
+      "node2": 4.43,
+      "node3": 2.95,
+      "node4": 2.81,
+      "node5": 3.91,
+      "node6": 4.49,
+      "node7": 4.87
     },
-    "min_numa_mem_free_gib": 2.49
+    "min_numa_mem_free_gib": 2.51
   },
   "post_exit": {
     "gpu_mem_mib": 2,
-    "mem_available_gib": 369.6,
-    "mem_free_gib": 365.57,
+    "mem_available_gib": 369.26,
+    "mem_free_gib": 365.2,
     "anon_hugepages_gib": 0.0,
     "static_hugepages_total": 0,
     "numa_mem_free_gib": {
-      "node0": 40.81,
-      "node1": 46.59,
-      "node2": 46.86,
-      "node3": 45.33,
-      "node4": 46.94,
-      "node5": 46.76,
-      "node6": 46.8,
-      "node7": 45.49
+      "node0": 40.13,
+      "node1": 45.98,
+      "node2": 46.73,
+      "node3": 45.26,
+      "node4": 46.95,
+      "node5": 46.71,
+      "node6": 46.78,
+      "node7": 46.66
     },
-    "min_numa_mem_free_gib": 40.81
+    "min_numa_mem_free_gib": 40.13
   },
   "telemetry": {
     "cpu": {
-      "raw": "[xflare-cpu SUMMARY] total_calls=436463 decode_calls=432191 avg_tok=8.67 avg_routes=38.25 avg_uniq=27.06 | avg_cpu=1247.9us (p50=1214.5 p95=2077.1 p99=2715.3 prep=1.0 pack=0.1 max=10379.3us) | gpu_inter_layer=301.1us gpu_inter_step=5445.2us | est_step=79.50ms | prestash=432144(aborts=220,hits=488395) | dyn_swaps=27990(gpu_hit=44.8%,aborts=2,evict=19us,repack=709us,dma=24us,pub=30us) | timeouts=0",
-      "total_calls": 436463,
-      "decode_calls": 432191,
-      "avg_tok": 8.67,
-      "avg_routes": 38.25,
-      "avg_uniq": 27.06,
-      "avg_cpu_us": 1247.9,
-      "p50_cpu_us": 1214.5,
-      "p95_cpu_us": 2077.1,
-      "p99_cpu_us": 2715.3,
-      "gpu_inter_layer_us": 301.1,
-      "gpu_inter_step_us": 5445.2,
-      "est_step_ms": 79.5,
-      "dyn_swaps": 27990,
-      "gpu_hit_pct": 44.8,
+      "raw": "[xflare-cpu SUMMARY] total_calls=431755 decode_calls=428155 avg_tok=8.70 avg_routes=34.29 avg_uniq=24.87 | avg_cpu=1353.1us (p50=751.2 p95=1761.2 p99=2566.1 prep=0.7 pack=0.1 max=9611.5us) | gpu_inter_layer=303.7us gpu_inter_step=6578.0us | est_step=85.80ms | prestash=428155(aborts=42113,hits=978714) | dyn_swaps=46959(gpu_hit=50.7%,aborts=59,evict=17us,repack=446us,dma=22us,pub=22us) | timeouts=0",
+      "total_calls": 431755,
+      "decode_calls": 428155,
+      "avg_tok": 8.7,
+      "avg_routes": 34.29,
+      "avg_uniq": 24.87,
+      "avg_cpu_us": 1353.1,
+      "p50_cpu_us": 751.2,
+      "p95_cpu_us": 1761.2,
+      "p99_cpu_us": 2566.1,
+      "gpu_inter_layer_us": 303.7,
+      "gpu_inter_step_us": 6578.0,
+      "est_step_ms": 85.8,
+      "dyn_swaps": 46959,
+      "gpu_hit_pct": 50.7,
       "timeouts": 0
     },
     "cold_tier": {
-      "raw": "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
+      "raw": "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=3036.4us overlap_calls=29 lookahead=0",
       "direct_io": true,
       "fetches": 192,
       "evictions": 0,
       "read_mib": 3738.6,
-      "avg_wait_us": 1794.5,
-      "overlap_calls": 121,
+      "avg_wait_us": 3036.4,
+      "overlap_calls": 29,
       "lookahead": 0
     },
     "stage_dma": {
-      "raw": "[xflare-stage-dma SUMMARY] total_tiles=15552 lookahead_hits=15521 (99.8%) early_signals=0 trimmed_slots=33801",
-      "total_tiles": 15552,
-      "lookahead_hits": 15521,
-      "early_signals": 0,
-      "trimmed_slots": 33801
+      "raw": "[xflare-stage-dma SUMMARY] total_tiles=15012 lookahead_hits=13141 (87.5%) early_signals=4928 trimmed_slots=99 | bytes=9792.76GB dma=188.06s (52.1GB/s) repack=55.26s",
+      "total_tiles": 15012,
+      "lookahead_hits": 13141,
+      "early_signals": 4928,
+      "trimmed_slots": 99
     }
   },
   "server_summary_lines": [
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
+    "[xflare-serve] Opening Core \"/data/fast/nvme1/xflare-env/cores/inkling2-s32-lm67k-vl-dspark\" (1 publisher profiles loaded)",
+    "[xflare-serve] Verified Core publisher=local-development (fingerprint=fcd047f9377399f8fecad71040d9d5b2bfe72d50e7e52d8440f152438d513715, ranks=1)",
+    "[xflare-serve] Set Helios host-alloc NUMA policy: MPOL_INTERLEAVE mask=0xee (6 nodes)",
+    "[xflare-serve] Enabled Helios native Host-RAM KV Offload: 6.00 GiB (6442450944 B)",
+    "[xflare-serve] Loaded 8-NUMA XFW2 pool 'Inkling-2-Small' (48L x 384E, ram_slots/L=354, vram_excl=true, elastic_slots=13, cold_tail=4E, lanes=8/node, nta=false, prestash_k=5) in 21.50s",
+    "[ PENDING  ] Allocate cache.  0.0s",
+    "[    OK    ] Allocate cache.  10.5 GiB · 538624 KV tokens · 94 shared snapshot slots · limited by memory  0.2s",
+    "[xflare-serve] Mapped `xflare_mailbox` at UVA=0xc0000000000 (8388608 B, ABI v9, struct=5377664 B) · 53 graphs loaded in 31.50s",
+    "[xflare-serve] Calibrated hybrid CPU+GPU priors on 22 decode/speculative graphs (2 width-1 fallbacks demoted, 0 asymmetric/tail shapes demoted)",
+    "[xflare-serve] Boot self-warmup complete in 8.24s (first-request TTFT primed)",
+    "[xflare-serve] READY on http://127.0.0.1:18087 (max_ctx=538624 tok, total_boot=42.05s)",
     "[xflare-serve] Shutting down...",
-    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=1794.5us overlap_calls=121 lookahead=0",
-    "[xflare-stage-dma SUMMARY] total_tiles=15552 lookahead_hits=15521 (99.8%) early_signals=0 trimmed_slots=33801",
-    "[xflare-cpu SUMMARY] total_calls=436463 decode_calls=432191 avg_tok=8.67 avg_routes=38.25 avg_uniq=27.06 | avg_cpu=1247.9us (p50=1214.5 p95=2077.1 p99=2715.3 prep=1.0 pack=0.1 max=10379.3us) | gpu_inter_layer=301.1us gpu_inter_step=5445.2us | est_step=79.50ms | prestash=432144(aborts=220,hits=488395) | dyn_swaps=27990(gpu_hit=44.8%,aborts=2,evict=19us,repack=709us,dma=24us,pub=30us) | timeouts=0",
+    "[xflare-cold-tier SUMMARY] O_DIRECT=true fetches=192 evictions=0 read=3738.6MiB avg_wait=3036.4us overlap_calls=29 lookahead=0",
+    "[xflare-stage-dma SUMMARY] total_tiles=15012 lookahead_hits=13141 (87.5%) early_signals=4928 trimmed_slots=99 | bytes=9792.76GB dma=188.06s (52.1GB/s) repack=55.26s",
+    "[xflare-cpu SUMMARY] total_calls=431755 decode_calls=428155 avg_tok=8.70 avg_routes=34.29 avg_uniq=24.87 | avg_cpu=1353.1us (p50=751.2 p95=1761.2 p99=2566.1 prep=0.7 pack=0.1 max=9611.5us) | gpu_inter_layer=303.7us gpu_inter_step=6578.0us | est_step=85.80ms | prestash=428155(aborts=42113,hits=978714) | dyn_swaps=46959(gpu_hit=50.7%,aborts=59,evict=17us,repack=446us,dma=22us,pub=22us) | timeouts=0",
     "[xflare-serve] Clean exit."
   ],
   "vs_xtier": {
     "boot": {
-      "xflare_ready_s": 33.078,
+      "xflare_ready_s": 34.079,
       "xtier_ready_s": 127.529,
-      "speedup_x": 3.86,
-      "min_numa_mem_free_gib": 2.41,
+      "speedup_x": 3.74,
+      "min_numa_mem_free_gib": 2.83,
       "static_hugepages_total": 0
     },
     "ppl_6x4096": {
@@ -683,12 +659,12 @@
     },
     "vision": {
       "mm_4of4_pass": true,
-      "mm_4of4_elapsed_s": 24.46,
+      "mm_4of4_elapsed_s": 30.76,
       "xtier_mm_4of4_elapsed_s": 32.23,
       "split_short_pass": true,
       "long_16k_pass": true,
       "concurrent_2img_pass": true,
-      "xflare_peak_gpu_mib": 72630,
+      "xflare_peak_gpu_mib": 72224,
       "xtier_peak_gpu_mib": 71714
     },
     "niah": {
@@ -697,32 +673,32 @@
     },
     "prefill": {
       "65536": {
-        "xflare_prefill_tok_s": 2561.9,
+        "xflare_prefill_tok_s": 3647.0,
         "xtier_prefill_tok_s": 3983.3,
-        "ratio_x": 0.6432,
-        "xflare_ttft_s": 25.61,
+        "ratio_x": 0.9156,
+        "xflare_ttft_s": 17.99,
         "xtier_ttft_s": 16.47,
-        "xflare_repeat_ttft_s": 0.202,
+        "xflare_repeat_ttft_s": 0.183,
         "xtier_repeat_ttft_s": 1.15,
         "pass_1_5x_gate": false
       },
       "262144": {
-        "xflare_prefill_tok_s": 1833.9,
+        "xflare_prefill_tok_s": 2323.9,
         "xtier_prefill_tok_s": 2459.0,
-        "ratio_x": 0.7458,
-        "xflare_ttft_s": 142.98,
+        "ratio_x": 0.9451,
+        "xflare_ttft_s": 112.83,
         "xtier_ttft_s": 106.61,
-        "xflare_repeat_ttft_s": 0.326,
+        "xflare_repeat_ttft_s": 0.335,
         "xtier_repeat_ttft_s": 0.75,
         "pass_1_5x_gate": false
       },
       "500000": {
-        "xflare_prefill_tok_s": 1344.3,
+        "xflare_prefill_tok_s": 1615.8,
         "xtier_prefill_tok_s": 1607.9,
-        "ratio_x": 0.8361,
-        "xflare_ttft_s": 372.0,
+        "ratio_x": 1.0049,
+        "xflare_ttft_s": 309.48,
         "xtier_ttft_s": 310.94,
-        "xflare_repeat_ttft_s": 0.471,
+        "xflare_repeat_ttft_s": 0.517,
         "xtier_repeat_ttft_s": 2.04,
         "pass_1_5x_gate": false
       }
@@ -730,91 +706,91 @@
     "decode": {
       "decode_speed": {
         "c1": {
-          "xflare_tok_s": 54.1,
+          "xflare_tok_s": 43.8,
           "xtier_tok_s": 70.0,
-          "ratio_x": 0.7729,
+          "ratio_x": 0.6257,
           "beat_xtier": false,
           "hit_1_1x_target": false,
           "xflare_step_metrics": {
             "d_gen": 1024,
-            "d_ver_rounds": 306,
-            "mean_accept": 3.346,
-            "est_step_ms": 64.96,
-            "gpu_step_ms": 64.213
+            "d_ver_rounds": 352,
+            "mean_accept": 2.909,
+            "est_step_ms": 69.58,
+            "gpu_step_ms": 68.935
           }
         },
         "c2": {
-          "xflare_tok_s": 59.4,
+          "xflare_tok_s": 53.5,
           "xtier_tok_s": 75.0,
-          "ratio_x": 0.792,
+          "ratio_x": 0.7133,
           "beat_xtier": false,
           "hit_1_1x_target": false,
           "xflare_step_metrics": {
             "d_gen": 2048,
-            "d_ver_rounds": 762,
-            "mean_accept": 2.688,
-            "est_step_ms": 47.693,
-            "gpu_step_ms": 47.293
+            "d_ver_rounds": 875,
+            "mean_accept": 2.341,
+            "est_step_ms": 45.442,
+            "gpu_step_ms": 45.096
           }
         }
       },
       "decode_speed_reasoning_low": {
         "c1": {
-          "xflare_tok_s": 54.23,
+          "xflare_tok_s": 43.94,
           "xtier_tok_s": 68.13,
-          "ratio_x": 0.796,
+          "ratio_x": 0.6449,
           "beat_xtier": false,
           "hit_1_1x_target": false,
           "xflare_step_metrics": {
             "d_gen": 1024,
-            "d_ver_rounds": 434,
-            "mean_accept": 2.359,
-            "est_step_ms": 45.528,
-            "gpu_step_ms": 45.285
+            "d_ver_rounds": 354,
+            "mean_accept": 2.893,
+            "est_step_ms": 72.046,
+            "gpu_step_ms": 71.707
           }
         },
         "c2": {
-          "xflare_tok_s": 54.34,
+          "xflare_tok_s": 54.3,
           "xtier_tok_s": 76.5,
-          "ratio_x": 0.7103,
+          "ratio_x": 0.7098,
           "beat_xtier": false,
           "hit_1_1x_target": false,
           "xflare_step_metrics": {
             "d_gen": 2048,
-            "d_ver_rounds": 819,
-            "mean_accept": 2.501,
-            "est_step_ms": 47.433,
-            "gpu_step_ms": 47.236
+            "d_ver_rounds": 668,
+            "mean_accept": 3.066,
+            "est_step_ms": 62.294,
+            "gpu_step_ms": 62.05
           }
         }
       },
       "speed4_16k": {
         "bs1_one": {
-          "xflare_tok_s": 39.8,
+          "xflare_tok_s": 46.9,
           "xtier_tok_s": 78.4,
-          "ratio_x": 0.5077,
+          "ratio_x": 0.5982,
           "beat_xtier": false,
           "hit_1_1x_target": false,
           "xflare_metrics": {
             "d_gen": 3000,
-            "d_ver_rounds": 1157,
-            "mean_accept": 2.593,
-            "est_step_ms": 65.539,
-            "gpu_step_ms": 65.088
+            "d_ver_rounds": 813,
+            "mean_accept": 3.69,
+            "est_step_ms": 79.365,
+            "gpu_step_ms": 78.737
           }
         },
         "bs2_pair": {
-          "xflare_tok_s": 68.0,
+          "xflare_tok_s": 59.0,
           "xtier_tok_s": 108.3,
-          "ratio_x": 0.6279,
+          "ratio_x": 0.5448,
           "beat_xtier": false,
           "hit_1_1x_target": false,
           "xflare_metrics": {
             "d_gen": 6000,
-            "d_ver_rounds": 1362,
-            "mean_accept": 4.405,
-            "est_step_ms": 65.628,
-            "gpu_step_ms": 65.198
+            "d_ver_rounds": 1548,
+            "mean_accept": 3.876,
+            "est_step_ms": 69.048,
+            "gpu_step_ms": 68.644
           }
         }
       }

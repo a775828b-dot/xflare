@@ -340,32 +340,68 @@ unsafe fn unpack_nvfp4_32_vbmi(
     }
 }
 
-/// Branch-free, opmask-free 9-instruction AVX-512 block-32 MXFP8 (`E4M3FN + UE8M0`) -> `__m512bh` unpacker.
-/// Avoids Zen 4 single-port `k`-mask bottlenecks and hoists all vector constants outside the inner `K` loop.
+/// Ultra-fast 9-instruction AVX-512 VBMI block-32 MXFP8 (`E4M3FN + UE8M0`) -> `__m512bh` unpacker:
+/// Collapses 5 cross-lane shuffle uops (`9` shuffle cycles/block on Zen 4) down to 2 (`vpmovsxbw` + `vpermt2b`),
+/// using sign-extended `i8 -> i16` so high bytes (`0x00` or `0xFF`) naturally index `0` or `127` (`-> 0`) in `vpermt2b`!
+#[repr(C, align(64))]
+struct Aligned128Bytes([u8; 128]);
+
+const fn build_mxfp8_vbmi_adj() -> Aligned128Bytes {
+    const SUB_ADJ: [u8; 9] = [24, 23, 22, 21, 20, 17, 14, 7, 0];
+    let mut t = [0u8; 128];
+    let mut m = 1usize;
+    while m < 127 {
+        let idx = if m < 8 { 8 - m } else { 0 };
+        t[m] = (m as u8).wrapping_add(SUB_ADJ[idx]);
+        m += 1;
+    }
+    Aligned128Bytes(t)
+}
+
+#[repr(C, align(64))]
+struct Mxfp8BiasLut([[i16; 32]; 256]);
+
+const fn build_mxfp8_bias_lut() -> Mxfp8BiasLut {
+    let mut tbl = [[0i16; 32]; 256];
+    let mut s = 0usize;
+    while s < 256 {
+        let v = if s == 255 { -32768i16 } else { (((s as i32) - 10) << 7) as i16 };
+        let mut k = 0usize;
+        while k < 32 {
+            tbl[s][k] = v;
+            k += 1;
+        }
+        s += 1;
+    }
+    Mxfp8BiasLut(tbl)
+}
+
+static MXFP8_VBMI_ADJ: Aligned128Bytes = build_mxfp8_vbmi_adj();
+static MXFP8_BIAS_LUT: Mxfp8BiasLut = build_mxfp8_bias_lut();
+
 #[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
 unsafe fn unpack_mxfp8_32_fast(
     p: *const u8,
     scale: u8,
-    x7f: __m256i,
-    x08: __m256i,
-    adj_tbl: __m256i,
-    zero256: __m256i,
+    t_lo: __m512i,
+    t_hi: __m512i,
+    one512: __m512i,
     zero512: __m512i,
     sign_8000: __m512i,
 ) -> __m512bh {
     unsafe {
-        let raw = _mm256_loadu_si256(p as *const __m256i);
-        let mag = _mm256_and_si256(raw, x7f);
-        let mag_clean = _mm256_andnot_si256(_mm256_cmpeq_epi8(mag, x7f), mag);
-        let idx = _mm256_subs_epu8(x08, mag_clean);
-        let adj8 = _mm256_add_epi8(mag_clean, _mm256_shuffle_epi8(adj_tbl, idx));
-        let nz16 = _mm512_cvtepi8_epi16(_mm256_cmpgt_epi8(mag_clean, zero256));
-        let shifted = _mm512_slli_epi16(_mm512_cvtepu8_epi16(adj8), 4);
-        let bias = _mm512_set1_epi16((((scale as i32) - 10) << 7) as i16);
-        let exp_mant = _mm512_and_si512(_mm512_max_epi16(_mm512_add_epi16(shifted, bias), zero512), nz16);
-        let sign16 = _mm512_and_si512(_mm512_slli_epi16(_mm512_cvtepu8_epi16(raw), 8), sign_8000);
-        std::mem::transmute::<__m512i, __m512bh>(_mm512_or_si512(exp_mant, _mm512_and_si512(sign16, nz16)))
+        let r16 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(p as *const __m256i));
+        let adj16 = _mm512_permutex2var_epi8(t_lo, r16, t_hi);
+        let nz16 = _mm512_sub_epi16(zero512, _mm512_min_epu16(adj16, one512));
+        let bias = _mm512_load_si512(MXFP8_BIAS_LUT.0[scale as usize].as_ptr() as *const __m512i);
+        let clamped = _mm512_min_epi16(
+            _mm512_max_epi16(_mm512_adds_epi16(_mm512_slli_epi16(adj16, 4), bias), zero512),
+            _mm512_set1_epi16(0x7F80),
+        );
+        let exp_mant = _mm512_and_si512(clamped, nz16);
+        let out = _mm512_ternarylogic_epi32(exp_mant, r16, _mm512_and_si512(nz16, sign_8000), 0xF8);
+        std::mem::transmute::<__m512i, __m512bh>(out)
     }
 }
 
@@ -1162,6 +1198,43 @@ unsafe fn apply_gated_act4_store_bf16(act: GatedAct, mut g: __m128, mut u: __m12
     }
 }
 
+#[inline]
+#[target_feature(enable = "avx512f,avx512vl,avx512bf16")]
+unsafe fn apply_gated_act2_store_bf16(act: GatedAct, gu: __m128, dst: *mut u16) {
+    unsafe {
+        let mut g = gu;
+        let mut u = _mm_movehl_ps(gu, gu);
+        let one = _mm_set1_ps(1.0f32);
+        let neg_zero = _mm_set1_ps(-0.0f32);
+        let out = match act {
+            GatedAct::SwiGlu => {
+                let sig = _mm_div_ps(one, _mm_add_ps(one, fast_exp4_ps(_mm_xor_ps(g, neg_zero))));
+                _mm_mul_ps(_mm_mul_ps(g, sig), u)
+            }
+            GatedAct::ClampedSwiGlu { limit } => {
+                if limit > 0.0 {
+                    let lim = _mm_set1_ps(limit);
+                    let nlim = _mm_set1_ps(-limit);
+                    u = _mm_max_ps(_mm_min_ps(u, lim), nlim);
+                    g = _mm_min_ps(g, lim);
+                }
+                let sig = _mm_div_ps(one, _mm_add_ps(one, fast_exp4_ps(_mm_xor_ps(g, neg_zero))));
+                _mm_mul_ps(_mm_mul_ps(g, sig), u)
+            }
+            GatedAct::SiTU { gate_cap, up_cap } => {
+                let gc_v = _mm_set1_ps(gate_cap);
+                let uc_v = _mm_set1_ps(up_cap);
+                let gc = _mm_mul_ps(gc_v, fast_tanh4_ps(_mm_mul_ps(g, _mm_set1_ps(1.0f32 / gate_cap))));
+                let uc = _mm_mul_ps(uc_v, fast_tanh4_ps(_mm_mul_ps(u, _mm_set1_ps(1.0f32 / up_cap))));
+                let sig = _mm_div_ps(one, _mm_add_ps(one, fast_exp4_ps(_mm_xor_ps(g, neg_zero))));
+                _mm_mul_ps(_mm_mul_ps(gc, sig), uc)
+            }
+        };
+        let bf = std::mem::transmute::<__m128bh, __m128i>(_mm_cvtneps_pbh(out));
+        ptr::write_unaligned(dst as *mut u32, _mm_cvtsi128_si32(bf) as u32);
+    }
+}
+
 /// 4-way SIMD horizontal reduction: reduces four `__m512` accumulators `[a0, a1, a2, a3]`
 /// into one `__m128` `[sum(a0), sum(a1), sum(a2), sum(a3)]` (~4x fewer shuffle ops than 4x reduce_add!).
 #[inline]
@@ -1442,13 +1515,9 @@ unsafe fn run_gate_up_tile<const M: usize>(
 
                 let col0 = node_col_off + r;
                 for t in 0..M {
-                    let g0 = _mm512_reduce_add_ps(ag0[t]);
-                    let u0 = _mm512_reduce_add_ps(au0[t]);
-                    let g1 = _mm512_reduce_add_ps(ag1[t]);
-                    let u1 = _mm512_reduce_add_ps(au1[t]);
+                    let gu = hsum4_ps(ag0[t], ag1[t], au0[t], au1[t]);
                     let row_off = (grp.row_base as usize + t) * i_total + col0;
-                    *exec.mid_bf16.add(row_off) = f32_to_bf16(apply_gated_act(act, g0, u0));
-                    *exec.mid_bf16.add(row_off + 1) = f32_to_bf16(apply_gated_act(act, g1, u1));
+                    apply_gated_act2_store_bf16(act, gu, exec.mid_bf16.add(row_off));
                 }
                 r += 2;
             }
@@ -1663,7 +1732,7 @@ unsafe fn run_gate_up_tile_nvfp4<const M: usize>(
         }
 
         let mut r = r0;
-        if M <= 2 {
+        if M <= 3 {
             while r + 4 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let row1 = row0.add(row_bytes);
@@ -1757,14 +1826,11 @@ unsafe fn run_gate_up_tile_nvfp4<const M: usize>(
                 }
 
                 let col0 = node_col_off + r;
+                let s_vec = _mm_set1_ps(scale_gu);
                 for t in 0..M {
-                    let g0 = _mm512_reduce_add_ps(ag0[t]) * scale_gu;
-                    let u0 = _mm512_reduce_add_ps(au0[t]) * scale_gu;
-                    let g1 = _mm512_reduce_add_ps(ag1[t]) * scale_gu;
-                    let u1 = _mm512_reduce_add_ps(au1[t]) * scale_gu;
+                    let gu = _mm_mul_ps(hsum4_ps(ag0[t], ag1[t], au0[t], au1[t]), s_vec);
                     let row_off = (grp.row_base as usize + t) * i_total + col0;
-                    *exec.mid_bf16.add(row_off) = f32_to_bf16(apply_gated_act(act, g0, u0));
-                    *exec.mid_bf16.add(row_off + 1) = f32_to_bf16(apply_gated_act(act, g1, u1));
+                    apply_gated_act2_store_bf16(act, gu, exec.mid_bf16.add(row_off));
                 }
                 r += 2;
             }
@@ -1945,9 +2011,9 @@ unsafe fn run_down_tile_nvfp4<const M: usize>(
     }
 }
 
-/// Phase A kernel for `ExpertFormat::Mxfp8Block32` (9-instruction register-only E4M3FN+UE8M0 unpack + `vdpbf16ps`).
+/// Phase A kernel for `ExpertFormat::Mxfp8Block32` (9-instruction VBMI E4M3FN+UE8M0 unpack + `vdpbf16ps`).
 #[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
 unsafe fn run_gate_up_tile_mxfp8<const M: usize>(
     exec: &SharedExec,
     node: usize,
@@ -1972,18 +2038,14 @@ unsafe fn run_gate_up_tile_mxfp8<const M: usize>(
             xs[t] = x_base.add((grp.tokens[t] as usize) * h);
         }
 
-        let x7f = _mm256_set1_epi8(0x7F);
-        let x08 = _mm256_set1_epi8(8);
-        let adj_tbl = _mm256_setr_epi8(
-            24, 23, 22, 21, 20, 17, 14, 7, 0, 0, 0, 0, 0, 0, 0, 0,
-            24, 23, 22, 21, 20, 17, 14, 7, 0, 0, 0, 0, 0, 0, 0, 0,
-        );
-        let zero256 = _mm256_setzero_si256();
+        let t_lo = _mm512_load_si512(MXFP8_VBMI_ADJ.0.as_ptr() as *const __m512i);
+        let t_hi = _mm512_load_si512(MXFP8_VBMI_ADJ.0.as_ptr().add(64) as *const __m512i);
+        let one512 = _mm512_set1_epi16(1);
         let zero512 = _mm512_setzero_si512();
         let sign_8000 = _mm512_set1_epi16(-32768i16);
 
         let mut r = r0;
-        if M <= 2 {
+        if M <= 3 {
             while r + 4 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let row1 = row0.add(row_bytes);
@@ -2010,14 +2072,14 @@ unsafe fn run_gate_up_tile_mxfp8<const M: usize>(
                     for t in 0..M {
                         xv[t] = _mm512_loadu_si512(xs[t].add(c) as *const __m512i);
                     }
-                    let wg0 = unpack_mxfp8_32_fast(w0.add(wb), *row0.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                    let wu0 = unpack_mxfp8_32_fast(w0.add(wb + 32), *row0.add(n_blocks + b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                    let wg1 = unpack_mxfp8_32_fast(w1.add(wb), *row1.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                    let wu1 = unpack_mxfp8_32_fast(w1.add(wb + 32), *row1.add(n_blocks + b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                    let wg2 = unpack_mxfp8_32_fast(w2.add(wb), *row2.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                    let wu2 = unpack_mxfp8_32_fast(w2.add(wb + 32), *row2.add(n_blocks + b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                    let wg3 = unpack_mxfp8_32_fast(w3.add(wb), *row3.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                    let wu3 = unpack_mxfp8_32_fast(w3.add(wb + 32), *row3.add(n_blocks + b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
+                    let wg0 = unpack_mxfp8_32_fast(w0.add(wb), *row0.add(b), t_lo, t_hi, one512, zero512, sign_8000);
+                    let wu0 = unpack_mxfp8_32_fast(w0.add(wb + 32), *row0.add(n_blocks + b), t_lo, t_hi, one512, zero512, sign_8000);
+                    let wg1 = unpack_mxfp8_32_fast(w1.add(wb), *row1.add(b), t_lo, t_hi, one512, zero512, sign_8000);
+                    let wu1 = unpack_mxfp8_32_fast(w1.add(wb + 32), *row1.add(n_blocks + b), t_lo, t_hi, one512, zero512, sign_8000);
+                    let wg2 = unpack_mxfp8_32_fast(w2.add(wb), *row2.add(b), t_lo, t_hi, one512, zero512, sign_8000);
+                    let wu2 = unpack_mxfp8_32_fast(w2.add(wb + 32), *row2.add(n_blocks + b), t_lo, t_hi, one512, zero512, sign_8000);
+                    let wg3 = unpack_mxfp8_32_fast(w3.add(wb), *row3.add(b), t_lo, t_hi, one512, zero512, sign_8000);
+                    let wu3 = unpack_mxfp8_32_fast(w3.add(wb + 32), *row3.add(n_blocks + b), t_lo, t_hi, one512, zero512, sign_8000);
                     for t in 0..M {
                         let xb = std::mem::transmute::<__m512i, __m512bh>(xv[t]);
                         ag0[t] = _mm512_dpbf16_ps(ag0[t], wg0, xb);
@@ -2059,15 +2121,15 @@ unsafe fn run_gate_up_tile_mxfp8<const M: usize>(
                     for t in 0..M {
                         xv[t] = _mm512_loadu_si512(xs[t].add(c) as *const __m512i);
                     }
-                    let wg0 = unpack_mxfp8_32_fast(w0.add(wb), *row0.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                    let wu0 = unpack_mxfp8_32_fast(w0.add(wb + 32), *row0.add(n_blocks + b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
+                    let wg0 = unpack_mxfp8_32_fast(w0.add(wb), *row0.add(b), t_lo, t_hi, one512, zero512, sign_8000);
+                    let wu0 = unpack_mxfp8_32_fast(w0.add(wb + 32), *row0.add(n_blocks + b), t_lo, t_hi, one512, zero512, sign_8000);
                     for t in 0..M {
                         let xb = std::mem::transmute::<__m512i, __m512bh>(xv[t]);
                         ag0[t] = _mm512_dpbf16_ps(ag0[t], wg0, xb);
                         au0[t] = _mm512_dpbf16_ps(au0[t], wu0, xb);
                     }
-                    let wg1 = unpack_mxfp8_32_fast(w1.add(wb), *row1.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                    let wu1 = unpack_mxfp8_32_fast(w1.add(wb + 32), *row1.add(n_blocks + b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
+                    let wg1 = unpack_mxfp8_32_fast(w1.add(wb), *row1.add(b), t_lo, t_hi, one512, zero512, sign_8000);
+                    let wu1 = unpack_mxfp8_32_fast(w1.add(wb + 32), *row1.add(n_blocks + b), t_lo, t_hi, one512, zero512, sign_8000);
                     for t in 0..M {
                         let xb = std::mem::transmute::<__m512i, __m512bh>(xv[t]);
                         ag1[t] = _mm512_dpbf16_ps(ag1[t], wg1, xb);
@@ -2077,13 +2139,9 @@ unsafe fn run_gate_up_tile_mxfp8<const M: usize>(
 
                 let col0 = node_col_off + r;
                 for t in 0..M {
-                    let g0 = _mm512_reduce_add_ps(ag0[t]);
-                    let u0 = _mm512_reduce_add_ps(au0[t]);
-                    let g1 = _mm512_reduce_add_ps(ag1[t]);
-                    let u1 = _mm512_reduce_add_ps(au1[t]);
+                    let gu = hsum4_ps(ag0[t], ag1[t], au0[t], au1[t]);
                     let row_off = (grp.row_base as usize + t) * i_total + col0;
-                    *exec.mid_bf16.add(row_off) = f32_to_bf16(apply_gated_act(act, g0, u0));
-                    *exec.mid_bf16.add(row_off + 1) = f32_to_bf16(apply_gated_act(act, g1, u1));
+                    apply_gated_act2_store_bf16(act, gu, exec.mid_bf16.add(row_off));
                 }
                 r += 2;
             }
@@ -2098,8 +2156,8 @@ unsafe fn run_gate_up_tile_mxfp8<const M: usize>(
             for b in 0..n_blocks {
                 let c = b * 32;
                 let wb = b * 64;
-                let wg = unpack_mxfp8_32_fast(w_ptr.add(wb), *row_ptr.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                let wu = unpack_mxfp8_32_fast(w_ptr.add(wb + 32), *su_ptr.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
+                let wg = unpack_mxfp8_32_fast(w_ptr.add(wb), *row_ptr.add(b), t_lo, t_hi, one512, zero512, sign_8000);
+                let wu = unpack_mxfp8_32_fast(w_ptr.add(wb + 32), *su_ptr.add(b), t_lo, t_hi, one512, zero512, sign_8000);
                 for t in 0..M {
                     let xb = std::mem::transmute::<__m512i, __m512bh>(
                         _mm512_loadu_si512(xs[t].add(c) as *const __m512i),
@@ -2122,7 +2180,7 @@ unsafe fn run_gate_up_tile_mxfp8<const M: usize>(
 
 /// Phase B kernel for `ExpertFormat::Mxfp8Block32`.
 #[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
 unsafe fn run_down_tile_mxfp8<const M: usize>(
     exec: &SharedExec,
     node: usize,
@@ -2145,13 +2203,9 @@ unsafe fn run_down_tile_mxfp8<const M: usize>(
             mids[t] = exec.mid_bf16.add((grp.row_base as usize + t) * i_total);
         }
 
-        let x7f = _mm256_set1_epi8(0x7F);
-        let x08 = _mm256_set1_epi8(8);
-        let adj_tbl = _mm256_setr_epi8(
-            24, 23, 22, 21, 20, 17, 14, 7, 0, 0, 0, 0, 0, 0, 0, 0,
-            24, 23, 22, 21, 20, 17, 14, 7, 0, 0, 0, 0, 0, 0, 0, 0,
-        );
-        let zero256 = _mm256_setzero_si256();
+        let t_lo = _mm512_load_si512(MXFP8_VBMI_ADJ.0.as_ptr() as *const __m512i);
+        let t_hi = _mm512_load_si512(MXFP8_VBMI_ADJ.0.as_ptr().add(64) as *const __m512i);
+        let one512 = _mm512_set1_epi16(1);
         let zero512 = _mm512_setzero_si512();
         let sign_8000 = _mm512_set1_epi16(-32768i16);
 
@@ -2178,10 +2232,10 @@ unsafe fn run_down_tile_mxfp8<const M: usize>(
                     for t in 0..M {
                         mv[t] = _mm512_loadu_si512(mids[t].add(c) as *const __m512i);
                     }
-                    let wd0 = unpack_mxfp8_32_fast(w0.add(c), *row0.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                    let wd1 = unpack_mxfp8_32_fast(w1.add(c), *row1.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                    let wd2 = unpack_mxfp8_32_fast(w2.add(c), *row2.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                    let wd3 = unpack_mxfp8_32_fast(w3.add(c), *row3.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
+                    let wd0 = unpack_mxfp8_32_fast(w0.add(c), *row0.add(b), t_lo, t_hi, one512, zero512, sign_8000);
+                    let wd1 = unpack_mxfp8_32_fast(w1.add(c), *row1.add(b), t_lo, t_hi, one512, zero512, sign_8000);
+                    let wd2 = unpack_mxfp8_32_fast(w2.add(c), *row2.add(b), t_lo, t_hi, one512, zero512, sign_8000);
+                    let wd3 = unpack_mxfp8_32_fast(w3.add(c), *row3.add(b), t_lo, t_hi, one512, zero512, sign_8000);
                     for t in 0..M {
                         let mb = std::mem::transmute::<__m512i, __m512bh>(mv[t]);
                         a0[t] = _mm512_dpbf16_ps(a0[t], wd0, mb);
@@ -2213,8 +2267,8 @@ unsafe fn run_down_tile_mxfp8<const M: usize>(
 
                 for b in 0..n_blocks {
                     let c = b * 32;
-                    let wd0 = unpack_mxfp8_32_fast(w0.add(c), *row0.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
-                    let wd1 = unpack_mxfp8_32_fast(w1.add(c), *row1.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
+                    let wd0 = unpack_mxfp8_32_fast(w0.add(c), *row0.add(b), t_lo, t_hi, one512, zero512, sign_8000);
+                    let wd1 = unpack_mxfp8_32_fast(w1.add(c), *row1.add(b), t_lo, t_hi, one512, zero512, sign_8000);
                     for t in 0..M {
                         let mb = std::mem::transmute::<__m512i, __m512bh>(
                             _mm512_loadu_si512(mids[t].add(c) as *const __m512i),
@@ -2241,7 +2295,7 @@ unsafe fn run_down_tile_mxfp8<const M: usize>(
             let mut acc = [_mm512_setzero_ps(); M];
             for b in 0..n_blocks {
                 let c = b * 32;
-                let wd = unpack_mxfp8_32_fast(w_ptr.add(c), *row_ptr.add(b), x7f, x08, adj_tbl, zero256, zero512, sign_8000);
+                let wd = unpack_mxfp8_32_fast(w_ptr.add(c), *row_ptr.add(b), t_lo, t_hi, one512, zero512, sign_8000);
                 for t in 0..M {
                     let mb = std::mem::transmute::<__m512i, __m512bh>(
                         _mm512_loadu_si512(mids[t].add(c) as *const __m512i),
@@ -2558,7 +2612,7 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
             }
         } else {
             while let Some((mut q, q_end)) =
-                claim_guided(&exec.node_phase_a_next[node].0, total_gu_rows, 8, 4, lanes_usize)
+                claim_guided(&exec.node_phase_a_next[node].0, total_gu_rows, 16, 4, lanes_usize)
             {
                 while q < q_end {
                     let g = q / i_n;
@@ -2694,7 +2748,7 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
             }
         } else {
             while let Some((r0, r1)) =
-                claim_guided(&exec.node_phase_b_next[node].0, h_n, 16, 4, lanes_usize)
+                claim_guided(&exec.node_phase_b_next[node].0, h_n, 32, 4, lanes_usize)
             {
                 let mut r = r0;
                 while r < r1 {
@@ -3759,7 +3813,9 @@ impl HostExpertEngine {
             self.slot_lut[k as usize] = u16::MAX;
         }
         if n_groups > 1 {
-            groups_mut[..n_groups].sort_unstable_by_key(|g| g.expert_id);
+            // Execute L3-prestashed hot experts (`is_l3_hot != 0`) FIRST so Zen 4's 32 MiB CCD L3 cache
+            // delivers ~350 GB/s/CCD before un-prestashed DDR5 cold experts evict them!
+            groups_mut[..n_groups].sort_unstable_by_key(|g| (g.is_l3_hot == 0, g.expert_id));
         }
         for g in groups_mut[..n_groups].iter_mut() {
             g.row_base = row_cursor as u16;
@@ -3789,9 +3845,15 @@ impl HostExpertEngine {
             }
             let w_tot = w_cum[lanes].max(1);
 
+            let sh0 = &self.exec.shards[0];
             let mut base_weight_sum = 0usize;
             for g in &groups_mut[..n_groups] {
-                base_weight_sum += 2 + g.m as usize;
+                let fmt_mult = if sh0.expert_format(g.expert_id as usize) == ExpertFormat::Mxfp8Block32 {
+                    2usize
+                } else {
+                    1usize
+                };
+                base_weight_sum += (2 + g.m as usize) * fmt_mult;
             }
             for n in 0..self.exec.num_nodes {
                 let i_n = self.exec.shards[n].inter_per_node;
@@ -3823,7 +3885,14 @@ impl HostExpertEngine {
                     for l in 1..lanes {
                         let target = (w_cum[l] * total_cost + w_tot / 2) / w_tot;
                         while cur_g < n_groups {
-                            let w = 2 + groups_mut[cur_g].m as usize;
+                            let fmt_mult = if sh0.expert_format(groups_mut[cur_g].expert_id as usize)
+                                == ExpertFormat::Mxfp8Block32
+                            {
+                                2usize
+                            } else {
+                                1usize
+                            };
+                            let w = (2 + groups_mut[cur_g].m as usize) * fmt_mult;
                             let rem_r = i_n - cur_r;
                             let rem_c = rem_r * w;
                             if acc_cost + rem_c <= target {
@@ -3899,9 +3968,10 @@ impl HostExpertEngine {
 
         // Rolling exponentially-decayed miss score table `[L][E]` for attention-window L3 pre-stash
         let mut miss_scores = vec![vec![0.0f32; num_experts]; num_layers];
+        let mut seed_ema_priors = vec![vec![0.0f32; num_experts]; num_layers];
         let mut miss_counts = vec![vec![0u64; num_experts]; num_layers];
 
-        // Optional cold-tail warm-start from `seed_profile_path` (ranks S..S+24 -> L3 pre-stash hits from Step 1!)
+        // Optional cold-tail & elastic hot-swap warm-start from `seed_profile_path`
         if let Some(ref seed_path) = cfg.seed_profile_path {
             if let Ok(text) = std::fs::read_to_string(seed_path) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -3919,6 +3989,11 @@ impl HostExpertEngine {
                                 .filter_map(|(e, c)| if e < num_experts { Some((e, c.as_f64().unwrap_or(0.0))) } else { None })
                                 .collect();
                             pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                            for (rank, &(e, cnt)) in pairs.iter().enumerate() {
+                                if cnt > 0.0 && rank < 160 {
+                                    seed_ema_priors[lid][e] = 1.05 * (-(rank as f32) / 48.0).exp();
+                                }
+                            }
                             let start = cfg.hot_slots.min(pairs.len());
                             let end = (start + 24).min(pairs.len());
                             let top_cold = pairs.get(start).map(|x| x.1).unwrap_or(1.0).max(1e-9);
@@ -3933,7 +4008,7 @@ impl HostExpertEngine {
                     }
                     if seeded_layers > 0 {
                         eprintln!(
-                            "[xflare-cpu] Cold-tail L3 warm-start loaded from {:?} ({} layers, skipping top {} GPU hot slots)",
+                            "[xflare-cpu] Cold-tail L3 & elastic hot-swap priors loaded from {:?} ({} layers, skipping top {} GPU hot slots)",
                             seed_path, seeded_layers, cfg.hot_slots
                         );
                     }
@@ -3989,6 +4064,7 @@ impl HostExpertEngine {
         if self.tier_plan.as_ref().is_some_and(|p| p.vram_exclusive) {
             swapper.set_vram_exclusive(true);
         }
+        swapper.set_seed_priors(&seed_ema_priors);
         let mut stage_dma: Option<swap::StageDmaEngine> = None;
         let mut stage_dma_failed = false;
         let mut cpushare: Option<swap::CpuShareEngine> = None;
@@ -4118,11 +4194,108 @@ impl HostExpertEngine {
                     }
                     mb.done.done_seq.store(seq, Ordering::Release);
                 }
+                mailbox::MAILBOX_CMD_ELASTIC_INVALIDATE => {
+                    let used_end_ptr = mb.door.active_tok_mask[0];
+                    swapper.invalidate_elastic_slots_below(&mb.elastic_ctrl, used_end_ptr);
+                    self.complete_cold_lookahead_if_any();
+                    mb.done.status.store(0, Ordering::Relaxed);
+                    mb.done.done_seq.store(seq, Ordering::Release);
+                }
+                mailbox::MAILBOX_CMD_STAGE_PREFETCH_RING => {
+                    if layer_id == 0 {
+                        if mb.elastic_ctrl.active_elastic_count.load(Ordering::Acquire) != 0 {
+                            let ring_base = mb.stage_ring_v9.w1_ptr[0];
+                            let ring_span = if ring_base != 0 {
+                                let nv_ring = 5usize * stage::StageSlabLayout::for_format(
+                                    self.exec.geom,
+                                    ExpertFormat::Nvfp4Block16,
+                                    stage::STAGE_TILE_EXPERTS,
+                                ).slab_bytes;
+                                let mx_ring = 3usize * max_tile_slab_bytes;
+                                ring_base.saturating_add(nv_ring.max(mx_ring) as u64)
+                            } else {
+                                0
+                            };
+                            swapper.invalidate_elastic_slots_below(&mb.elastic_ctrl, ring_span);
+                        } else {
+                            swapper.try_flush_pending(true, None);
+                        }
+                        self.complete_cold_lookahead_if_any();
+                    }
+                    if stage_dma.is_none() && !stage_dma_failed {
+                        let hint_ptr = mb.stage_ring_v9.w1_ptr[0];
+                        match swap::StageDmaEngine::init_with_max_slab(
+                            self.exec.geom,
+                            max_tile_slab_bytes,
+                            cfg.cuda_context,
+                            hint_ptr,
+                        ) {
+                            Ok(eng) => stage_dma = Some(eng),
+                            Err(e) => {
+                                eprintln!("[xflare-stage-dma] FATAL: {e}");
+                                stage_dma_failed = true;
+                            }
+                        }
+                    }
+                    if let Some(ref mut eng) = stage_dma {
+                        let n_pref = num_tokens.clamp(1, mailbox::MAX_STAGE_RING_BUFS);
+                        let layer_off = (layer_id * num_experts) as u16;
+                        let mut pref_tiles = [[u16::MAX; stage::STAGE_TILE_EXPERTS]; mailbox::MAX_STAGE_RING_BUFS];
+                        for i in 0..num_routes.min(mailbox::MAX_MAILBOX_ROUTES_V9) {
+                            let r = mb.routes_ext[i];
+                            let b = (r.flags as usize).min(n_pref - 1);
+                            let pos = (r.token_id as usize).min(stage::STAGE_TILE_EXPERTS - 1);
+                            pref_tiles[b][pos] = layer_off + r.expert_id;
+                        }
+                        let next_l = (layer_id + 1) % num_layers.max(1);
+                        let next_fmt = self.exec.shards[0].expert_format(next_l * num_experts);
+                        let eng_ptr: *mut HostExpertEngine = self;
+                        let mut signaled = false;
+                        let ok = eng.execute_prefetch_ring_v9(
+                            layer_id,
+                            num_layers,
+                            next_fmt,
+                            &pref_tiles[..n_pref],
+                            &mb.stage_ring_v9,
+                            &mb.layer_tiles,
+                            num_experts,
+                            &mb.door.doorbell_seq,
+                            &mb.abort.abort_flag,
+                            last_seq,
+                            |ids, s0, s1, slab_ptr| unsafe {
+                                (*eng_ptr).stage_b12x_tile_range(ids, s0, s1, slab_ptr)
+                            },
+                            || {
+                                if !signaled {
+                                    signaled = true;
+                                    mb.done.status.store(0, Ordering::Relaxed);
+                                    mb.done.done_seq.store(seq, Ordering::Release);
+                                }
+                            },
+                        );
+                        if !signaled {
+                            mb.done.status.store(if ok { 0 } else { 2 }, Ordering::Relaxed);
+                            mb.done.done_seq.store(seq, Ordering::Release);
+                        }
+                    } else {
+                        mb.done.status.store(2, Ordering::Relaxed);
+                        mb.done.done_seq.store(seq, Ordering::Release);
+                    }
+                }
                 mailbox::MAILBOX_CMD_STAGE_DMA_TILE => {
-                    let buf_id = (door_flags as usize) & 1;
+                    let use_stage_ring_v9 = (door_flags & mailbox::MAILBOX_FLAG_STAGE_RING_V9) != 0;
                     let use_stage_v9 = (door_flags & mailbox::MAILBOX_FLAG_STAGE_V9) != 0;
+                    let buf_id = if use_stage_ring_v9 {
+                        (door_flags as usize) & 7
+                    } else {
+                        (door_flags as usize) & 1
+                    };
                     if layer_id == 0 && buf_id == 0 {
-                        swapper.try_flush_pending(true, None);
+                        if mb.elastic_ctrl.active_elastic_count.load(Ordering::Acquire) != 0 {
+                            swapper.invalidate_elastic_slots(&mb.elastic_ctrl);
+                        } else {
+                            swapper.try_flush_pending(true, None);
+                        }
             self.complete_cold_lookahead_if_any();
             if let Some(ref ct) = self.cold_tier {
                 let mb_read = ct.total_bytes_read as f64 / (1024.0 * 1024.0);
@@ -4144,7 +4317,9 @@ impl HostExpertEngine {
             }
                     }
                     if stage_dma.is_none() && !stage_dma_failed {
-                        let hint_ptr = if use_stage_v9 {
+                        let hint_ptr = if use_stage_ring_v9 {
+                            mb.stage_ring_v9.w1_ptr[buf_id]
+                        } else if use_stage_v9 {
                             mb.stage_bufs_v9.w1_ptr[buf_id]
                         } else {
                             mb.stage_bufs.w1_fp4_ptr[0]
@@ -4190,7 +4365,9 @@ impl HostExpertEngine {
                                 has_next = true;
                             }
                         }
-                        let planes = if use_stage_v9 {
+                        let planes = if use_stage_ring_v9 {
+                            swap::StagePlanes::from_ring_v9(&mb.stage_ring_v9, buf_id)
+                        } else if use_stage_v9 {
                             swap::StagePlanes::from_v9(&mb.stage_bufs_v9, buf_id)
                         } else {
                             swap::StagePlanes::from_v8(&mb.stage_bufs, buf_id)
@@ -4410,10 +4587,11 @@ impl HostExpertEngine {
                         }
                         // Phase 3.5: Observe GPU hot hits + CPU misses (post-done_seq -> 0 us latency penalty!)
                         if swapper.is_enabled() && layer_id < mailbox::MAX_HOT_LAYERS {
-                            swapper.observe_layer_auto(
+                            swapper.observe_layer_auto_elastic(
                                 layer_id,
                                 &mb.layer_hot[layer_id],
                                 &mb.layer_hot_v9[layer_id],
+                                Some(&mb.layer_elastic_v9[layer_id]),
                                 &mb.layer_tiles[layer_id],
                                 (door_flags & 1) != 0,
                                 &hot_hits_snap,
@@ -4421,12 +4599,13 @@ impl HostExpertEngine {
                             );
                             if layer_id == num_layers - 1 {
                                 self.complete_cold_lookahead_if_any();
-                                // Run pipelined async DMA swaps strictly inside the ~3.4-3.9 ms DSpark draft window!
+                                // Run pipelined async DMA swaps strictly inside the inter-step draft window!
                                 // Split borrow via raw pointer (only one closure runs at any instant on this single thread!).
                                 let eng_ptr: *mut HostExpertEngine = self;
-                                swapper.run_inter_step_swaps_tiered(
+                                swapper.run_inter_step_swaps_tiered_with_elastic(
                                     &mb.door.doorbell_seq,
                                     last_seq,
+                                    Some(&mb.elastic_ctrl.active_elastic_count),
                                     &mut miss_scores,
                                     |global_eid, slab_ptr| unsafe {
                                         (*eng_ptr).repack_single_expert_b12x(global_eid, slab_ptr);
@@ -4583,13 +4762,20 @@ impl HostExpertEngine {
                 );
             }
             if let Some(ref eng) = stage_dma {
+                let dma_s = (eng.total_dma_ns as f64 / 1e9).max(1e-9);
+                let gb = eng.total_dma_bytes as f64 / 1e9;
+                let rep_s = eng.total_repack_ns as f64 / 1e9;
                 eprintln!(
-                    "[xflare-stage-dma SUMMARY] total_tiles={} lookahead_hits={} ({:.1}%) early_signals={} trimmed_slots={}",
+                    "[xflare-stage-dma SUMMARY] total_tiles={} lookahead_hits={} ({:.1}%) early_signals={} trimmed_slots={} | bytes={:.2}GB dma={:.2}s ({:.1}GB/s) repack={:.2}s",
                     eng.total_tiles,
                     eng.lookahead_hits,
                     if eng.total_tiles > 0 { 100.0 * eng.lookahead_hits as f64 / eng.total_tiles as f64 } else { 0.0 },
                     eng.early_signals,
                     eng.trimmed_slots,
+                    gb,
+                    eng.total_dma_ns as f64 / 1e9,
+                    gb / dma_s,
+                    rep_s,
                 );
             }
             if let Some(ref cs) = cpushare {
@@ -5623,6 +5809,47 @@ mod p64_tests {
             rel_l2_l1,
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_mxfp8_vbmi_exhaustive_65536() {
+        let mut raw = [0u8; 32];
+        let mut ref_bf16 = [0u16; 32];
+        let mut got_bf16 = [0u16; 32];
+        unsafe {
+            let t_lo = _mm512_load_si512(MXFP8_VBMI_ADJ.0.as_ptr() as *const __m512i);
+            let t_hi = _mm512_load_si512(MXFP8_VBMI_ADJ.0.as_ptr().add(64) as *const __m512i);
+            let one512 = _mm512_set1_epi16(1);
+            let zero512 = _mm512_setzero_si512();
+            let sign_8000 = _mm512_set1_epi16(-32768i16);
+            for s in 0..=254u8 {
+                for chunk in 0..8usize {
+                    for k in 0..32usize {
+                        raw[k] = (chunk * 32 + k) as u8;
+                    }
+                    unpack_mxfp8_32_to_bf16(raw.as_ptr(), s, ref_bf16.as_mut_ptr());
+                    let v = unpack_mxfp8_32_fast(raw.as_ptr(), s, t_lo, t_hi, one512, zero512, sign_8000);
+                    _mm512_storeu_si512(got_bf16.as_mut_ptr() as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(v));
+                    for k in 0..32usize {
+                        let a = f32::from_bits((ref_bf16[k] as u32) << 16);
+                        let b = f32::from_bits((got_bf16[k] as u32) << 16);
+                        // Both FTZ subnormals < 2^-126 to 0; check exact equality for normal BF16 & 0/NaN
+                        if ref_bf16[k] != got_bf16[k] {
+                            assert!(
+                                a.abs() < 2.0f32.powi(-125) && b.abs() < 2.0f32.powi(-125),
+                                "Mismatch at scale={} raw=0x{:02x}: ref=0x{:04x} ({}) got=0x{:04x} ({})",
+                                s,
+                                raw[k],
+                                ref_bf16[k],
+                                a,
+                                got_bf16[k],
+                                b
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

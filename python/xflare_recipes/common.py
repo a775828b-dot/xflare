@@ -107,6 +107,7 @@ def write_hot_init_manifest(
     *,
     model_name: str = "",
     layer_formats: list[str] | None = None,
+    elastic_hot_slots: int = 0,
 ) -> Path:
     """Persist exact initial GPU hot-slot `[layer][slot]` expert IDs to `<export_dir>/xflare_hot_init.json`
     so `xflare-serve --vram-exclusive` excludes the exact same experts from Host RAM."""
@@ -116,6 +117,7 @@ def write_hot_init_manifest(
     payload: dict[str, object] = {
         "num_layers": len(hot_ids_per_layer),
         "hot_slots": len(hot_ids_per_layer[0]) if hot_ids_per_layer else 0,
+        "elastic_hot_slots": max(0, int(elastic_hot_slots)),
         "hot_eids": [[int(e) for e in row] for row in hot_ids_per_layer],
     }
     if model_name:
