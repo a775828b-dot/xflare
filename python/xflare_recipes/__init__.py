@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """XFlare model-agnostic Ignition recipe extensions for single-GPU SM120 Hybrid CPU/GPU MoE."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .common import (
     EXPERT_FMT_B12X_MXFP4,

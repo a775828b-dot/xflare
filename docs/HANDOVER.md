@@ -131,14 +131,15 @@ systemctl --user restart qwen-webui.service
 
 ---
 
-## 六、v2.5 100% 模型无关多精度泛化架构与 `Inkling-2-Small` 交付记录（`feat/generalize` · 审核点 3）
+## 六、v0.2.0（v2.5）100% 模型无关多精度泛化架构与 4×NVMe `io_uring` 冷专家引擎交付记录
 
-- **零模型特化核心引擎**：`crates/xflare-cpu`、`crates/xflare-runtime` 与 `csrc/hybrid_moe` 源码已通过递归审计（`0` 模型特化字符串），统一升级至 **Mailbox ABI v9（6 平面 + 4096 扩展路由）**，原生支持单模型层间混合精度（如 L0–39 `NVFP4` + L40–47 `MXFP8`）与 `SiTU` 软截断 / `SwiGLU` 激活。
+- **零模型特化核心引擎**：`crates/xflare-cpu`、`crates/xflare-runtime` 与 `csrc/hybrid_moe` 源码已通过递归审计（`0` 模型特化字符串），统一升级至 **Mailbox ABI v9（6/8 平面 + 4096 扩展路由）**，原生支持单模型层间混合精度（如 L0–39 `NVFP4` + L40–47 `MXFP8`）、9 指令 VBMI `MXFP8` 解包核（`65,280` 组全量字节对单测 100% 比特精确，`529.5 GB/s` 实测带宽）与 `SiTU` 软截断 / `SwiGLU` 激活。
 - **三级专家存储与 8-NUMA 内存安全**：
-  1. **L1 GPU 热槽（Scheme A `--vram-exclusive`）**：4 阶段零同步 D2H 驱逐回写 + H2D 晋升流水线，DDR5 池不重复保留 GPU 热专家；
-  2. **L2 8-NUMA `2 MiB` THP 池（Scheme B）**：支持非 256 整除维度的非均匀 32 行对齐切分，全程 `MPOL_INTERLEAVE` 保障满载下全 8 个 NUMA 节点 `MemFree >= 2.41 GiB`（`Node 0 = 4.14 GiB`），`HugePages_Total == 0`；
-  3. **L3 4×9100 PRO `O_DIRECT + io_uring` 冷尾（Stage 1.5）**：`XFW v2` 4 KiB 扇区对齐四盘条带池（`/data/fast/cold{1..4}/xflare-pools/Inkling-2-Small/`，四盘严格 `59% / 59% / 59% / 59%` 均衡），最冷 `1.04%`（`4` 专家/层）驻留 NVMe 按需异步直读（`0` 驱逐抖动、`0` 超时）。
-- **`Inkling-2-Small` 生产路径与启动命令**：
-  - 现役生产 Core：`/data/fast/nvme1/xflare-env/cores/inkling2-s31-lm67k-vl-dspark`（`S=31` · `45` 张静态图 · `546K` 纯显存 KV + `6 GiB` DDR5 二级 KV · `67,584` 单趟流式紧凑辅助缓冲 LM 预填 · 23L ViT 视觉并发=2 · 5L DSpark NVFP4 + Recall v3）；
-  - 启动封装脚本：`scripts/run-xflare-inkling2.sh`（端口 `:18087`，WebUI 卡片 `XFLARE-INKLING2`，`order=39`）；
-  - 原始验收存档：`bench/results/stage3.3-core.json`、`bench/results/stage3.4-inkling2-ab.json`、`bench/results/stage3.4-webui-inkling2-e2e.json`。
+  1. **L1 GPU 热槽（Scheme A `--vram-exclusive` + 非对称弹性热槽）**：4 阶段零同步 D2H 驱逐回写 + H2D 晋升流水线，DDR5 池不重复保留 GPU 热专家；Decode 零额外显存复用 `11.93 GiB` 预填竞技场扩展只读弹性热槽（`L0–39 NVFP4` `32+9=41` 槽 / `L40–47 MXFP8` `32+23=55` 槽，`gpu_hit` 达 `47.9%–50.7%`）；
+  2. **L2 8-NUMA `2 MiB` THP 池（Scheme B）**：支持非 256 整除维度的非均匀 32 行对齐切分，全程 `MPOL_INTERLEAVE` 保障满载下全 8 个 NUMA 节点 `MemFree >= 2.81 GiB`，`HugePages_Total == 0`；
+  3. **L3 4×9100 PRO `O_DIRECT + io_uring` 冷尾（Stage 1.5）**：`XFW v2` 4 KiB 扇区对齐四盘条带池（`/data/fast/cold{1..4}/xflare-pools/Inkling-2-Small/`，四盘严格 `59% / 59% / 59% / 59%` 均衡），最冷 `1.04%`（`4` 专家/层）驻留 NVMe 按需异步双趟直读（`192` 次拉取 `0` 驱逐 `0` 超时）。
+- **`Inkling-2-Small` 通用架构验证生产路径与实测要点**：
+  - 现役生产 Core：`/data/fast/nvme1/xflare-env/cores/inkling2-s32-lm67k-vl-dspark`（`S=32` + 非对称弹性 `+9/+23` 槽 · `53` 张静态图 · **`540,672` 纯显存 KV** + `6 GiB` DDR5 二级 KV · `67,584` `cuBLAS` FP32 路由单趟 LM 预填 · 23L ViT 视觉并发=2 · 5L DSpark NVFP4 + Recall v3；旧核 `inkling2-s31-lm67k-vl-dspark` 保留为回滚备份）；
+  - 启动封装脚本：`scripts/run-xflare-inkling2.sh`（默认 `HOT_SLOTS=32, LANES=12, PRESTASH_K=4, DYN_SWAPS=16, ADAPTIVE_ALPHA=0.55`，端口 `:18087`，WebUI 卡片 `XFLARE-INKLING2`，`order=39`）；
+  - 核心实测：`64K NIAH 3,788.1 tok/s` 与 `500K` 冷预填 `1,615.8 tok/s` 均反超 XTier `v0.1.16`，`64K/262K` `context_speed` 提速 `+42.4%/+26.7%` 至 `3,647.0 / 2,323.9 tok/s`，CPU `p50` 层延迟 `-54.2%` 至 `556.3 µs`，Decode `c=1` 稳态 `61.23–64.39` / `c=2` 满载 `74.14–74.55 tok/s`，`DS4.1` 零回退；
+  - 原始验收存档：`bench/results/stage3.3-core-s32.json`、`bench/results/stage3.4-inkling2-ab.json`、`bench/results/stage3.4-webui-inkling2-e2e.json`。
