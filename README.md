@@ -18,18 +18,19 @@
 
 ```mermaid
 flowchart LR
-    subgraph L1["L1 · GPU VRAM (RTX PRO 5000 72 GiB)"]
-        HOT["Base Hot Slots (Scheme A 显存独占)<br/>+ 非对称只读弹性热槽 (复用 Prefill 竞技场)"]
-        STAGE["Stage-DMA Ring (52–57.5 GB/s PCIe 5.0)<br/>CUevent 逐块提前放行 · Layer-Major 单趟预填"]
+    subgraph L1["L1 GPU VRAM · RTX PRO 5000 72 GiB"]
+        HOT["Base Hot Slots + 非对称只读弹性热槽"]
+        STAGE["Stage-DMA 52-57.5 GB/s · Layer-Major 单趟预填"]
     end
-    subgraph L2["L2 · 8-NUMA DDR5 (384 GiB, 2 MiB THP, 0 静态大页)"]
-        RAM["Warm Experts (Scheme B 非均匀 32 行切分)<br/>纯 Rust AVX-512 VBMI+BF16 (455–530 GB/s)<br/>MXFP4 / NVFP4 / MXFP8 · SwiGLU / SiTU"]
+    subgraph L2["L2 8-NUMA DDR5 · 384 GiB 2 MiB THP"]
+        RAM["Scheme B 非均匀 32 行切分 · AVX-512 VBMI 455-530 GB/s"]
     end
-    subgraph L3["L3 · 4× PCIe 5.0 NVMe 条带池 (XFW v2 4KiB 对齐)"]
-        NVME["Cold-Tail Experts (超出内存容量的尾层专家)<br/>纯 Rust O_DIRECT + io_uring 异步双趟重叠直读"]
+    subgraph L3["L3 4x PCIe 5.0 NVMe · XFW v2 4KiB 条带"]
+        NVME["纯 Rust O_DIRECT + io_uring 异步冷专家尾"]
     end
-    L1 <-->|"4 阶段零同步 D2H/H2D 双向换槽"| L2
-    L2 <-->|"O_DIRECT + io_uring 异步预取/直读"| L3
+    HOT <-->|Scheme A 零同步双向换槽| RAM
+    RAM -->|PCIe 5.0 H2D 预填流| STAGE
+    RAM <-->|O_DIRECT io_uring 异步直读| NVME
 ```
 
 ---
