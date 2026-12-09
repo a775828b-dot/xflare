@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""XFlare v2.4.2 Ultimate Multimodal Recall v3 End-to-End WebUI Launchpad (:8090) & Usage Proxy (:8000) Live Verification Gate.
+"""XFlare v2.6 Dual-Card (Official + Uncensored) End-to-End WebUI Launchpad (:8090) & Usage Proxy (:8000) Live Verification Gate.
 
 Tests:
-  1. WebUI HTML renders ONLY `XFLARE-DS41-U` (Uncensored, `v242-r5-s59-lm64k-vl`) and does NOT render official `XFLARE-DS41` (which stays on XTier).
-  2. `POST /xtier-switch` launches `xflare_ds41_uncensored` (`core=v242-r5-s59-lm64k-vl`, `hostkv=8`, `dynswaps=8`, `prestash=6`) -> `:8000` `/v1/models` + streaming math (`17*23+89==480`, verifying boot self-warmup 1st-req TTFT) + verbatim echo + real multimodal Red/Blue PNG `image_url` probe through `:8000` + live `/api/xtier-status`.
-  3. `POST /xtier-stop` clean teardown (`GPU <= 10 MiB`, `HugePages_Total == 0`, `MemAvailable >= 350 GiB`, `xtier-dev.scope != active`, `/data/fast/workspaces/xtier` git status clean).
+  1. WebUI HTML renders BOTH `XFLARE-DS41` (Official, `v25-ds41-official-s61-lm2k-t32-d7-nvfp4-vl`) and `XFLARE-DS41-U` (Uncensored, `v26-ds41-s61-lm2k-t32-d7-nvfp4-vl`), while keeping archived `xflare_inkling2` hidden.
+  2. `POST /xtier-switch` launches `xflare_ds41` (Official) -> `:8000` `/v1/models` + math (`480`) + echo + Red/Blue PNG Vision + `/api/xtier-status`.
+  3. Hot-switch via `POST /xtier-switch` to `xflare_ds41_uncensored` (Uncensored) -> `:8000` math (`480`) + echo + Red/Blue PNG Vision + `/api/xtier-status`.
+  4. `POST /xtier-stop` clean teardown (`GPU <= 10 MiB`, `HugePages_Total == 0`, `MemAvailable >= 350 GiB`, `xtier-dev.scope != active`, `/data/fast/workspaces/xtier` git status clean).
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ WEBUI = "http://127.0.0.1:8090"
 PROXY = "http://127.0.0.1:8000"
 SERVED = "DeepSeek-V4.1-Flash-1017"
 RUNTIME_DIR = Path("/data/fast/workspaces/qwen-runtime")
-OUT = Path("/data/fast/workspaces/xflare/bench/results/v26-ds41-webui-proxy-e2e-20261209.json")
+OUT = Path("/data/fast/workspaces/xflare/bench/results/v26-ds41-dual-webui-proxy-e2e-20261209.json")
 
 
 def load_webui_cookie() -> dict[str, str]:
@@ -169,20 +170,64 @@ def main() -> int:
     api_key = load_gateway_key()
     report: dict = {"date": time.strftime("%Y-%m-%d %H:%M:%S %z"), "tests": {}}
 
-    # 1. Check WebUI HTML card rendering: ONLY XFLARE-DS41-U (official XFLARE-DS41 hidden!)
+    # 1. Check WebUI HTML card rendering: BOTH XFLARE-DS41 (Official) and XFLARE-DS41-U (Uncensored), archived Inkling hidden
     req_home = urllib.request.Request(f"{WEBUI}/", headers=cookie_hdr)
     with urllib.request.urlopen(req_home, timeout=15.0) as r:
         html = r.read().decode("utf-8", "replace")
-    has_official_id = ('"xflare_ds41"' in html or "'xflare_ds41'" in html or 'value="xflare_ds41"' in html)
+    has_official = ("XFLARE-DS41" in html and "v25-ds41-official-s61-lm2k-t32-d7-nvfp4-vl" in html)
     has_uncensored = ("XFLARE-DS41-U" in html and "v26-ds41-s61-lm2k-t32-d7-nvfp4-vl" in html)
+    has_inkling = ('"xflare_inkling2"' in html or "'xflare_inkling2'" in html or 'value="xflare_inkling2"' in html)
     report["tests"]["webui_html_cards"] = {
         "status": 200,
-        "official_xflare_hidden": (not has_official_id),
+        "has_official_xflare": has_official,
         "has_uncensored_v26": has_uncensored,
+        "inkling_hidden": (not has_inkling),
     }
-    print("[V2.6 HTML]", report["tests"]["webui_html_cards"], flush=True)
+    print("[V2.6 DUAL HTML]", report["tests"]["webui_html_cards"], flush=True)
 
-    # 2. Launch XFLARE-DS41-U (v26-ds41-s61-lm2k-t32-d7-nvfp4-vl, hostkv=8, dynswaps=4, prestash=6, engram=16, smt_lanes=14) via WebUI -> :8000
+    # 2. Launch XFLARE-DS41 (Official S=61 on v2.6 runtime) via WebUI -> :8000
+    sw_off = switch_and_wait(
+        {
+            "model": "xflare_ds41",
+            "core": "v25-ds41-official-s61-lm2k-t32-d7-nvfp4-vl",
+            "hostkv": "8",
+            "dynswaps": "4",
+            "prestash": "6",
+            "engram": "16",
+            "smt_lanes": "14",
+        },
+        cookie_hdr,
+    )
+    off_math = probe_proxy_8000(api_key, "Compute 17*23+89. Reply with only the integer.", "480", max_tokens=160)
+    off_echo = probe_proxy_8000(api_key, "Reply verbatim with this exact token and nothing else: XFLARE-V26-OFFICIAL-8000-OK", "XFLARE-V26-OFFICIAL-8000-OK", max_tokens=128)
+    off_vision = probe_proxy_8000(
+        api_key,
+        [
+            {"type": "image_url", "image_url": {"url": make_red_blue_png_uri()}},
+            {"type": "text", "text": "What color is the top half and what color is the bottom half of this image? Reply concisely."},
+        ],
+        ("red", "blue"),
+        max_tokens=256,
+    )
+    st_off = http_json(f"{WEBUI}/api/xtier-status", headers=cookie_hdr, timeout=10.0)
+    report["tests"]["launch_xflare_ds41_official"] = {
+        **sw_off,
+        "proxy_8000_math": off_math,
+        "proxy_8000_echo": off_echo,
+        "proxy_8000_vision": off_vision,
+        "xtier_status": st_off,
+    }
+    print(
+        "[V2.6 XFLARE-DS41 OFFICIAL]",
+        sw_off["switch_s"], "s", sw_off["switch_state"],
+        "math_ok=", off_math["ok"], f"(1st_ttft={off_math['ttft_ms']}ms)",
+        "echo_ok=", off_echo["ok"],
+        "vision_ok=", off_vision["ok"], f"(vis_ttft={off_vision['ttft_ms']}ms)",
+        "ver=", st_off.get("version"),
+        flush=True,
+    )
+
+    # 3. Hot-switch to XFLARE-DS41-U (Uncensored v2.6 S=61) via WebUI -> :8000
     sw = switch_and_wait(
         {
             "model": "xflare_ds41_uncensored",
@@ -196,7 +241,7 @@ def main() -> int:
         cookie_hdr,
     )
     pr_math = probe_proxy_8000(api_key, "Compute 17*23+89. Reply with only the integer.", "480", max_tokens=160)
-    pr_echo = probe_proxy_8000(api_key, "Reply verbatim with this exact token and nothing else: XFLARE-V26-S61-8000-OK", "XFLARE-V26-S61-8000-OK", max_tokens=128)
+    pr_echo = probe_proxy_8000(api_key, "Reply verbatim with this exact token and nothing else: XFLARE-V26-UNCENSORED-8000-OK", "XFLARE-V26-UNCENSORED-8000-OK", max_tokens=128)
     pr_vision = probe_proxy_8000(
         api_key,
         [
@@ -215,7 +260,7 @@ def main() -> int:
         "xtier_status": st,
     }
     print(
-        "[V2.6 XFLARE-DS41-U]",
+        "[V2.6 XFLARE-DS41-U UNCENSORED]",
         sw["switch_s"], "s", sw["switch_state"],
         "math_ok=", pr_math["ok"], f"(1st_ttft={pr_math['ttft_ms']}ms)",
         "echo_ok=", pr_echo["ok"],
@@ -250,8 +295,13 @@ def main() -> int:
     }
     report["tests"]["stop_and_teardown"] = teardown
     all_pass = (
-        report["tests"]["webui_html_cards"]["official_xflare_hidden"]
+        report["tests"]["webui_html_cards"]["has_official_xflare"]
         and report["tests"]["webui_html_cards"]["has_uncensored_v26"]
+        and report["tests"]["webui_html_cards"]["inkling_hidden"]
+        and sw_off["switch_state"] == "done"
+        and off_math["ok"]
+        and off_echo["ok"]
+        and off_vision["ok"]
         and sw["switch_state"] == "done"
         and pr_math["ok"]
         and pr_echo["ok"]

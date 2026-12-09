@@ -141,7 +141,7 @@ python tools/export_inkling2.py \
   --prestash-k 4 --dyn-swaps 16 --adaptive-alpha 0.55 --host-kv-gib 6 --no-nta
 ```
 
-> 本机部署通过 [deploy/xflare_console_models.py](deploy/xflare_console_models.py) 接入 WebUI 启动台单卡 **`XFLARE-DS41-U`**（`:39504`），共享 `xtier-dev.scope` 与 `:8000` Usage Proxy 多模态图文直通（`Inkling-2-Small` 验证结项后已归档并下线启动卡）。
+> 本机部署通过 [deploy/xflare_console_models.py](deploy/xflare_console_models.py) 接入 WebUI 启动台双卡 **`XFLARE-DS41`**（官方版）与 **`XFLARE-DS41-U`**（无限制版，同享 `:39504`、`xtier-dev.scope`、四盘 `XFW1` 专家池、双傲腾 Engram 与 `:8000` Usage Proxy 多模态图文直通；`Inkling-2-Small` 验证结项后已归档并下线启动卡）。
 
 ---
 
@@ -150,7 +150,7 @@ python tools/export_inkling2.py \
 | 模型 | 配方 | 精度 / 激活 / 多模态 | 上下文 / 并发 | 显存 + 宿主 KV | 定位与实测验证状态 |
 |---|---|---|---|---:|---|
 | **DeepSeek-V4.1-Flash-1017-Uncensored**<br>（40 层 MoE，384 专家，Engram + DSpark） | `deepseek41` | `MXFP4` · `ClampedSwiGLU`<br>✅ 原生 Vision (`c=2`) | `512K` / `4` | `1.53M` 显存<br>`+ 8 GiB` DDR5<br>（`~8.6M` 总池） | **现役主力旗舰（`v26-ds41-s61-lm2k-t32-d7-nvfp4-vl`）**：`S=61`、38L 无限制 `wo_b` 位精确叠加、`64↔112` 弹性 SMT + 宽 `M=1..12`、W-TinyLFU 换槽、Recall v3.5、`agent_bench` `112.5/111.3`、`speed4` `112.2 / 151.7 / 199.4 tok/s`、53K `ΔNLL=+0.00455` PASS |
-| **DeepSeek-V4.1-Flash-1017（官方版）**<br>（40 层 MoE，384 专家） | `deepseek41` | `MXFP4` · `ClampedSwiGLU`<br>✅ 同构支持 | `512K` / `4` | `1.53–3.16M`<br>`+ 8 GiB` DDR5 | **完整验证通过**：三语料 53K `bf16 NLL=1.19944`、`auto ΔNLL=+0.00038` PASS；与无限制版 100% 共享 `268.95 GiB` `XFW1` 专家池与双傲腾 Engram 表 |
+| **DeepSeek-V4.1-Flash-1017（官方版）**<br>（40 层 MoE，384 专家） | `deepseek41` | `MXFP4` · `ClampedSwiGLU`<br>✅ 原生 Vision (`c=2`) | `512K` / `4` | `1.53M` 显存<br>`+ 8 GiB` DDR5 | **现役官方旗舰（`v25-ds41-official-s61-lm2k-t32-d7-nvfp4-vl`）**：`S=61`、运行于 `v2.6` 弹性多核运行时，`agent_bench` `114.0/112.3`、`speed4 c=2/4` `160.4 / 207.2 tok/s`、53K `ΔNLL=+0.00038` PASS；与无限制版 100% 共享 `268.95 GiB` `XFW1` 与双傲腾 Engram |
 | **Inkling-2-Small**<br>（594B 总参 / 17B 激活，48 层 MoE，384 专家，5L DSpark） | `inkling2` | **L0–39 `NVFP4` + L40–47 `MXFP8`**<br>`SiTU` 软截断<br>✅ 原生 23L ViT (`c=2`) | `546K` / `2` | `541K` 显存<br>`+ 6 GiB` DDR5 | **通用多精度 & NVMe 冷专家验证标杆（已归档）**：`S=32` + 非对称弹性热槽（`+9 NVFP4 / +23 MXFP8`）、4×9100 PRO `O_DIRECT + io_uring` 冷尾 `1.04%`、冷启 `30.3–34.1 s`、`6×4096 ΔNLL=-0.00342`、Copy `0/8`、Vision 全过、`64K NIAH 3,788` / `500K 1,616 tok/s` |
 | **未来新 MoE 模型**<br>（如 Qwen3.8 / GLM-5 等） | `python/xflare_recipes/` 新增配方 | 随模型自动支持 `MXFP4 / NVFP4 / MXFP8` + `SwiGLU / SiTU` | 按显存定容 | 按显存定容 | 运行期 `crates/` 与 `csrc/` **零模型硬编码**，新模型直接复用三级存储、NVMe `io_uring` 冷专家引擎、Stage-DMA 与 Recall v3 |
 
@@ -230,7 +230,7 @@ python tools/export_inkling2.py \
 
 ## 更新记录
 
-- **2026-12-09（`main` · `v2.6-ds41` 弹性多核无损提速）**：落地宽 `M=1..12` 零溢出微核、`64↔112` 动态弹性 SMT、W-TinyLFU 抗噪换槽 + GPU 慢腿保护与 Recall v3.5，无限制版 `agent_bench` R2 升至 `111.3`、`speed4 c=4` 达 `199.4`（官方 `207.2 tok/s`），具体见 [交接报告](docs/HANDOVER.md)。
+- **2026-12-09（`main` · `v2.6-ds41` 弹性多核与双卡上线）**：落地宽 `M=1..12`、`64↔112` 弹性 SMT、W-TinyLFU 换槽与 Recall v3.5，无限制 `speed4 c=4` 达 `199.4`（官方 `207.2`），WebUI 上线官方+无限制双卡并清理旧 Core，具体见 [交接报告](docs/HANDOVER.md)。
 - **2026-12-09（`main` · `v2.5-ds41` 无损提速）**：DS4.1 默认 Core 升至 `S=61`（38L 无限制叠加、`1.53M` 显存 + `8G` DDR5 KV），落地核内 `gpu_wait_cpu` 遥测、`0xEF` `127 µs` 重排、`ds=4` 影子窗（`4.07 ms`）与 `agent_bench`/`speed4` 实测；沉淀 [混合推理方法论](docs/HYBRID_MOE_METHODOLOGY.md)，具体见 [交接报告](docs/HANDOVER.md)。
 - **2026-12-08（`main` · 启动台精简与存储整理）**：DS4.1 无限制版归口单卡 `XFLARE-DS41-U`，`Inkling-2-Small` 验证结项归档并下线启动卡；收紧 WebUI 卡片高度并去底部裁切，具体见 [交接报告](docs/HANDOVER.md)。
 - **2026-12-08（`v0.2.0` · 通用多精度与 NVMe 冷专家）**：核心引擎 100% 模型无关重构，升级 ABI v9，新增 AVX-512 VBMI `NVFP4`/`MXFP8` 核与 4×NVMe `io_uring` 冷尾引擎，完成 594B `Inkling-2-Small` 验证与上游守卫，具体见 [架构设计](docs/architecture.md) 与 [总表](docs/PLAN.md)。
