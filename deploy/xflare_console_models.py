@@ -24,15 +24,20 @@ INKLING2_POOL = "Inkling-2-Small"
 SHARED_POOL = "DeepSeek-V4.1-Flash-1017"
 
 UNCENSORED_CORES = {
+    "v25-ds41-s61-lm2k-t32-d7-nvfp4-vl": (
+        ENV_ROOT / "cores" / "v25-ds41-s61-lm2k-t32-d7-nvfp4-vl",
+        "61",
+        "v2.5 极限无损提速旗舰（推荐）· S=61 (+80 常驻热槽) · 38L 精确无限制叠加 · lm2k/tile32/d7/NVFP4 草稿头 · 1.53M 显存 + 8G DDR5 KV (~8.6M) · 64K/256K/480K 预填 10,268/10,214/9,348 · 代码改写 120.7 · c=1 峰 116.2 / c=2 132.5 / c=4 175–189 tok/s",
+    ),
     "v242-r5-s59-lm64k-vl-up2549": (
         ENV_ROOT / "cores" / "v242-r5-s59-lm64k-vl-up2549",
         "59",
-        "v2.4.3 周度上游对齐版（hyperflare-inference@cb03867 + recipes@25492fa · 每周按 5 步 SOP 同步 + check_upstream --strict 零漂移守卫）· S=59 · 冷启 27.6s · 5×1024 c=1/4 升至 95.2/185.5 tok/s · 2.22M 显存 KV",
+        "v2.4.3 周度上游对齐版（回滚备份）· S=59 · 冷启 27.6s · 2.22M 显存 KV",
     ),
     "v242-r5-s59-lm64k-vl": (
         ENV_ROOT / "cores" / "v242-r5-s59-lm64k-vl",
         "59",
-        "v2.4.2 终极无限制多模态旗舰（回滚备份版）· S=59 · Recall v3 · 原生 Vision + 静默热身 · 64K/256K 预填 >10.1K · 2.18M 显存/8G DDR5 KV",
+        "v2.4.2 多模态 Recall v3 版（回滚备份）· S=59 · 2.18M 显存/8G DDR5 KV",
     ),
 }
 
@@ -93,9 +98,9 @@ def _build_xflare(o: dict, port: int, core_map: dict, pool_name: str = SHARED_PO
         "XFLARE_HOT_SLOTS": hot_slots,
         "XFLARE_LANES_PER_NODE": str(o.get("lanes", "8")),
         "XFLARE_PRESTASH_K": str(o.get("prestash", "6")),
-        "XFLARE_DYN_SWAPS": str(o.get("dynswaps", "8")),
+        "XFLARE_DYN_SWAPS": str(o.get("dynswaps", "4")),
         "XFLARE_HOST_KV_GIB": str(o.get("hostkv", "8")),
-        "XFLARE_ENGRAM_CACHE_GIB": str(o.get("engram", "4")),
+        "XFLARE_ENGRAM_CACHE_GIB": str(o.get("engram", "16")),
         "XFLARE_ENGRAM_WORKERS": "0",
         "XFLARE_ENV_ROOT": str(ENV_ROOT),
     }
@@ -104,18 +109,18 @@ def _build_xflare(o: dict, port: int, core_map: dict, pool_name: str = SHARED_PO
 
 def _tags_xflare(o: dict) -> list[str]:
     tags = [
-        "纯 Rust Helios v2.4.2",
+        "纯 Rust Helios v2.5",
+        "S=61 单核热槽",
         "Recall v3 后缀嫁接",
         "原生多模态视觉 Vision",
-        "启动静默热身 0.22s",
-        "64K/256K 预填 >10.1K",
-        "2.18M 显存 KV",
+        "64K/256K 预填 >10.2K",
+        "1.53M 显存 KV",
         "双傲腾 Engram",
     ]
     hkv = o.get("hostkv", "8")
     if hkv != "0":
-        tags.append(f"+{hkv}G DDR5 KV (~9.3M)")
-    ds = o.get("dynswaps", "8")
+        tags.append(f"+{hkv}G DDR5 KV (~8.6M)")
+    ds = o.get("dynswaps", "4")
     tags.append(f"动态热槽 v2 {ds}/步" if ds != "0" else "静态热槽")
     pk = o.get("prestash", "6")
     tags.append(f"L3 预取 K={pk}" if pk != "0" else "L3 预取关")
@@ -135,13 +140,11 @@ def _common_options(core_map: dict):
             "choices": choices,
             "unavailable": _core_unavailable(core_map),
             "hint": (
-                "v2.4.2 终极无限制多模态旗舰（S=59 · Recall v3 + 原生 Vision + 启动静默热身 · 64K LM · 512K 上下文 · 4 并发）："
-                "在 v2.4.1 全套成果上升级无损 GPU Context Recall v3（零额外显存：8 路组相联上下文哈希 + 16-token 精确 LCS + 4×64K 解码子环 + 链式后缀嫁接 + T>0 随机采样最优保留），"
-                "并通过五点实机 A/B 锁定 Helios 原生变长验证 adaptive_alpha=1.00 最优解："
-                "实测 64K/256K 冷预填 10,115 / 10,216 tok/s（5.99s / 25.07s），480K 8,892 tok/s（53.59s），256K 续轮缓存 TTFT 0.277s，3/3 NIAH 100% 召回；"
-                "短图（0.53s / 105.7 tok/s）与 15.5K 长上下文图文均 100% 准确识别；"
-                "Decode 全面跃升：c=1 5×1024 均 99.2（峰 115.8，+4.5%）/ c=4 多域 179.2（标准差缩 3× 至 1.70）/ 同域编码 211.9 tok/s（历史新高）/ 真实 SVG 代码改写 106.2（T=0.6 103.5）/ 原样复述 147.4–232.3 tok/s；"
-                "显存 2.18M（517 共享快照槽）+ 8 GiB DDR5 二级 KV（~9.3M 总池），56,536 次热槽切换 0 中断 0 超时。"
+                "v2.5 极限无损提速旗舰（S=61 · 38 层位精确无限制 wo_b 叠加 · lm2k/tile32/d7/NVFP4 草稿头 · 共享图池去孤立 arena · 硬件 gpu_wait_cpu 闭环遥测 · Recall v3 + 原生 Vision + 静默热身）："
+                "单卡常驻热槽由 59 扩至 61（+80 个热专家，单次 b12x 零双启动开销），保留 1.53M 显存 KV（>1M 底线）+ 8 GiB DDR5 二级 KV（~8.6M 总池）；"
+                "7-NUMA 0xEF 换槽重排降至 127 µs（-42%）、ds=4 精确落入 DSpark 步间影子窗（gpu_inter_step 5.35 → 4.07 ms，-24%）、CPU p50/p95 压至 244–271 / 586–633 µs；"
+                "实测 64K/256K/480K 冷预填 10,268 / 10,214 / 9,348 tok/s（+1.5% / -0.02% / +5.1%，3/3 NIAH 100% 召回），256K 缓存 TTFT 0.278 s，短图（0.516 s / 107.5 tok/s）与 16.8K 长上下文图文（3.62 s）100% PASS；"
+                "Decode：c=1 稳态均 101–107（峰 116.2 历史新高）/ c=2 132.5（峰 140.8，+11.4%）/ c=4 多域 175.1–176.9（同域 189.3）/ Recall v3 代码改写 120.7（+13.7%，T=0.6 113.8）/ 原样复述 197.5–230.7 tok/s。"
             ),
         },
         {
@@ -149,22 +152,22 @@ def _common_options(core_map: dict):
             "label": "DDR5 二级 KV 池",
             "default": "8",
             "choices": [
-                ["8", "8 GiB · ~7.1M 宿主 KV + 2.18M 显存 = ~9.3M 总池（Node-0 安全 · 推荐）"],
-                ["0", "关 · 仅使用显存 2.18M KV 池"],
+                ["8", "8 GiB · ~7.1M 宿主 KV + 1.53M 显存 = ~8.6M 总池（Node-0 安全 · 推荐）"],
+                ["0", "关 · 仅使用显存 1.53M KV 池"],
             ],
-            "hint": "Helios 原生 PrefixCacheOffload 二级 KV 池；8 GiB 为本机 Node-0 48 GiB 精确标定值（保留 4.6 GiB 余量，零 kswapd0 抖动）。",
+            "hint": "Helios 原生 PrefixCacheOffload 二级 KV 池；8 GiB 为本机 Node-0 48 GiB 精确标定值（零 kswapd0 抖动，MPOL_INTERLEAVE 0xFE 7 节点交织）。",
         },
         {
             "key": "dynswaps",
             "label": "动态热槽 v2（多槽同层）",
-            "default": "8",
+            "default": "4",
             "choices": [
-                ["8", "8 专家/步 · 滞回稳态最优（多域/同域双优 · 0 中断 · 推荐）"],
-                ["20", "20 专家/步 · 激进收敛（单域高复用峰值 207.8 tok/s）"],
-                ["6", "6 专家/步 · 极致低抖动"],
+                ["4", "4 专家/步 · 零步间溢流最优（4.07ms 影子窗 · 0 中断 · 推荐）"],
+                ["6", "6 专家/步 · 较快域切换"],
+                ["8", "8 专家/步 · 高频换槽（+1.3ms 步间溢流）"],
                 ["0", "关 · 纯静态热槽"],
             ],
-            "hint": "DynamicHotSwapper v2 复用 Tile-10 全部 28 个备用槽实现同层多专家并发无锁换入（PCIe 5.0 硬件 Copy Engine 0 阻塞），8/步兼顾快速收敛与 0 层间溢流。",
+            "hint": "DynamicHotSwapper v2 经 0xEF 7-NUMA 向量化重排将单次重排压至 127 µs；ds=4 完整落入 ~4.0ms DSpark 步间影子窗内，避免 ds=8 引发的 +1.3–1.6 ms 步间溢流。",
         },
         {
             "key": "prestash",
@@ -174,25 +177,26 @@ def _common_options(core_map: dict):
                 ["6", "K=6 · 快速 EMA 降序预取（推荐）"],
                 ["0", "关 · 纯按需 DDR5 读"],
             ],
-            "hint": "利用 GPU 注意力闲窗按快速 EMA（alpha=0.65）提前将未命中专家预读入 256 MiB L3。",
+            "hint": "利用 GPU 注意力闲窗按快速 EMA（alpha=0.65）提前将未命中专家预读入 256 MiB L3（886 GB/s）。",
         },
         {
             "key": "lanes",
             "label": "CPU 专家线程",
             "default": "8",
             "choices": [
-                ["8", "64 物理核（8/NUMA · 零 SMT 竞争 · 实测最优）"],
+                ["8", "64 物理核（8/NUMA · 零 SMT 竞争 · 514 GB/s 实测最优）"],
                 ["12", "96 线程（12/NUMA）"],
             ],
-            "hint": "8-NUMA 每节点 8 物理核 + Phase B L1 栈累加纯 Rust AVX-512 VBMI 内核（单测 0/61,440 比特差异，p50 层延迟 183 µs）。",
+            "hint": "8-NUMA 每节点 8 物理核 + R=4 零溢出 AVX-512 VBMI 内核（实测低 M=1..2 物理核 514 GB/s 严格碾压 SMT 327–355 GB/s）。",
         },
         {
             "key": "engram",
             "label": "Engram 行缓存",
-            "default": "4",
+            "default": "16",
             "choices": [
-                ["4", "4 GiB · 双傲腾 P5800X 只读直挂（推荐）"],
-                ["6", "6 GiB"],
+                ["16", "16 GiB · 双傲腾 P5800X 大热行缓存（0xFE 7 节点交织 · 推荐）"],
+                ["8", "8 GiB"],
+                ["4", "4 GiB · 保守内存占用"],
             ],
             "hint": "双傲腾 P5800X（p5800x1/2）原位只读绑定 188.8 GiB Engram 表的宿主 DRAM 缓存（节点 1..7 交织，不占 Node 0）。",
         },
@@ -208,22 +212,21 @@ def _make_card(model_id: str, name: str, code: str, order: int, core_map: dict) 
         "port": 39504,
         "served": SERVED_MODEL,
         "spec": "DSpark",
-        "arch": "40 层 · 384 专家 · 纯 Rust Helios v2.4.2 + Recall v3 + 原生 Vision + 静默热身 + 64K LM 57.5 GB/s 单上下文 DMA + 双傲腾 Engram + 9.3M 分级 KV",
-        "hardware": "RTX PRO 5000 · 2×EPYC 9334 NPS4 · :39504",
+        "arch": "40 层 · 384 专家 · 纯 Rust Helios v2.5 (S=61) + Recall v3 + 原生 Vision + 64K LM 55.8–57.5 GB/s 单上下文 DMA + 双傲腾 Engram + 8.6M 分级 KV",
+        "hardware": "RTX PRO 5000 · 2×EPYC 9554 NPS4 · :39504",
         "ready_timeout": 180,
         "guard_gib": 20,
         "bench": {
             "kind": "agent",
-            "dec": "179.2 / 211.9",
-            "pre": "10115 / 10216",
+            "dec": "107 / 176.9 / 189.3",
+            "pre": "10268 / 10214 / 9348",
             "title": (
-                "2026-12-06 XFlare v2.4.2 终极无限制多模态 Recall v3 版同机实测（零运行期 Python，官方模型继续由 XTier 承载；"
-                "三语料 53,235 token 全量精度门禁 NLL=1.20398 / PPL=3.3334，ΔNLL=+0.00455 ≤ 0.005 PASS）："
-                "单卡终极 Core `v242-r5-s59-lm64k-vl`（S=59 · 无损 Recall v3 8 路 LCS 后缀嫁接 + 64K 子环 · 原生 Vision · 静默热身 · 64K LM · 512K 上下文 · 4 并发 · 2.18M 显存 + 8 GiB DDR5 二级 KV）："
-                "冷启 30.5s（含 0.20s 静默热身），首条冷启短请求 TTFT 0.216s；短图（0.53s / 105.7 tok/s）与 15.5K 长上下文图文 100% 准确识别；"
-                "冷预填 64K 10,115 tok/s（5.99s）、256K 10,216 tok/s（25.07s）、480K 8,892 tok/s（53.59s），256K 续轮缓存 TTFT 0.277s，3/3 NIAH 100% 召回；"
-                "Decode 全面跃升：c=1 5×1024 均 99.2（峰 115.8）/ c=4 多域 179.2（峰 181.6，std 1.70）/ 同域编码 211.9 tok/s（历史新高）/ SVG 代码改写 106.2（T=0.6 103.5）/ 原样复述 147.4–232.3 tok/s；"
-                "GPU 热槽命中 72.1%（56,536 次换槽 0 中断 0 超时）；五点实测锁定 Helios 原生变长验证 adaptive_alpha=1.00 最优。"
+                "2026-12-09 XFlare v2.5 DS4.1 无损 8 小时极限提速版同机全量实测（零运行期 Python，38/38 层无限制 wo_b SHA-256 精确一致，官方模型继续由 XTier 承载）："
+                "单卡终极 Core `v25-ds41-s61-lm2k-t32-d7-nvfp4-vl`（S=61 常驻热槽 [+80 专家] · lm_sub_chunk=2048 · tile=32 · d=7 NVFP4 草稿头 · 共享图池去孤立 arena · 硬件 gpu_wait_cpu 闭环遥测 · Recall v3 · 原生 Vision · 1.53M 显存 + 8 GiB DDR5 二级 KV ≈ 8.6M 总池）："
+                "首条冷启短请求 TTFT 0.192 s；短图（0.516 s / 107.5 tok/s）与 16.8K 长上下文图文（3.62 s）100% 准确识别；"
+                "冷预填 64K 均值 10,268 tok/s（+1.52%）、256K 10,214 tok/s（-0.02%）、480K 9,348 tok/s（+5.13%），256K 续轮缓存 TTFT 0.278 s，3/3 NIAH 100% 召回；"
+                "Decode：c=1 稳态均 101–107（峰 116.2 历史新高，step 23.7–23.9 ms）/ c=2 132.5（峰 140.8，+11.4%）/ c=4 多域 175.1–176.9（同域 189.3）/ Recall v3 代码改写 120.7（+13.7%，T=0.6 113.8）/ 原样复述 197.5–230.7 tok/s；"
+                "7-NUMA 0xEF 重排压至 127 µs（-42%）、ds=4 步间耗时 5.35 → 4.07 ms（-24%）、CPU p50/p95 244–271 / 586–633 µs、GPU 命中 70.8%–72.7%（gpu_wait_cpu 235–241 µs / cpu_early 28–31%，0 中断 0 超时）。"
             ),
         },
         "options": _common_options(core_map),
@@ -417,7 +420,7 @@ def configure(models: dict) -> dict:
     if any(p.is_dir() for p, _, _ in UNCENSORED_CORES.values()):
         models["xflare_ds41_uncensored"] = _make_card(
             "xflare_ds41_uncensored",
-            "XFlare v2.4.2 · DeepSeek V4.1 Flash 1017（无限制多模态 Recall v3 终极版）",
+            "XFlare v2.5 · DeepSeek V4.1 Flash 1017（无限制 S=61 极限多模态版）",
             "XFLARE-DS41-U",
             29,
             UNCENSORED_CORES,

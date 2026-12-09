@@ -31,6 +31,7 @@ from ignition.preparation.core_snapshot import export_options
 from ignition.preparation.model_core import export_core
 from ignition.preparation.module_images import ModuleImages
 from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, RECIPE
+from xflare_recipes.common import write_hot_init_manifest
 from xflare_recipes.deepseek41 import XFlareTP1Config, prepare_rank_tp1
 from xflare_recipes.storage import XFlareCoreStorage
 
@@ -39,7 +40,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=("spike", "full"), default="spike")
     ap.add_argument("--model", default="/data/fast/cold1/models/DeepSeek-V4.1-Flash-1017")
+    ap.add_argument("--weight-overlay", default=None, help="Optional safetensors overlay file overriding matching checkpoint tensors (e.g. 38 Uncensored wo_b weights)")
     ap.add_argument("--hot-slots", type=int, default=None)
+    ap.add_argument("--elastic-hot-slots", type=int, default=0, help="Read-only DDR5-backed elastic GPU hot slots/layer aliasing Stage-DMA + Layer-Major workspace (0 extra VRAM)")
     ap.add_argument("--hot-profile", default="/data/fast/cold1/models/DeepSeek-V4.1-Flash-1017/xtier-seed.json")
     ap.add_argument("--weighted-knapsack", action="store_true", help="Allocate variable per-layer hot slots via knapsack.layer_weights")
     ap.add_argument("--host-mode", choices=("stub", "mailbox"), default="stub")
@@ -49,6 +52,8 @@ def main() -> int:
     ap.add_argument("--max-active", type=int, default=None)
     ap.add_argument("--dspark", action="store_true", default=None)
     ap.add_argument("--no-dspark", dest="dspark", action="store_false")
+    ap.add_argument("--draft-tokens", type=int, default=7, help="DSpark speculative draft tokens per round (default 7; A/B 5 vs 7)")
+    ap.add_argument("--served-name", default="DeepSeek-V4.1-Flash-1017")
     ap.add_argument("--export-dir", default="/data/fast/nvme1/xflare-env/cores/t06a-spike")
     ap.add_argument("--report-out", default="/data/fast/workspaces/xflare/bench/results/t06a-sm120-tp1-20261205.json")
     ap.add_argument("--autotune-effort", choices=("off", "default"), default="off")
@@ -58,8 +63,11 @@ def main() -> int:
     ap.add_argument("--native-dense", action="store_true", help="Enable SM120 native FP8/MXFP8 dense activations")
     ap.add_argument("--mla-compute-mode", choices=("bf16", "auto"), default="bf16")
     ap.add_argument("--stage-prefill", action="store_true", help="Enable Phase 3 double-buffered GPU PCIe 5.0 H2D cold-expert streaming for T>=1024 prefill")
+    ap.add_argument("--stage-tile-experts", type=int, default=32, help="Experts per double-buffered Stage-DMA tile (32=1.12 GiB arena; 16=0.56 GiB arena, saves 574 MiB VRAM)")
+    ap.add_argument("--max-moe-chunk", type=int, default=16384, help="Max tokens per Stage-DMA MoE sub-chunk (16384 default; 8192 saves ~144-416 MiB scratch VRAM)")
     ap.add_argument("--no-stage-dma", action="store_true", help="Disable ABI v6 direct Hardware Copy Engine DMA (fallback to legacy Mapped-Host slab)")
-    ap.add_argument("--layer-major-prefill", action="store_true", help="Enable Phase 3.6 Option C Layer-Major superblock prefill for T>16384 (24K..64K)")
+    ap.add_argument("--layer-major-prefill", action="store_true", help="Enable Phase 3.6 Option C Layer-Major superblock prefill for T>lm_sub_chunk (4K..64K)")
+    ap.add_argument("--lm-sub-chunk", type=int, default=4096, help="Layer-Major Attention/mHC sub-chunk size (default 4096; 2048 halves graph_pool by ~1 GiB)")
     ap.add_argument("--mtp-only", action="store_true", help="Skip duplicate -no-mtp graphs (saves ~1.5 GiB CUDA Graph driver VRAM + 2x faster capture)")
     ap.add_argument("--dynamic-hot-swap", action="store_true", help="Enable Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swapping")
     ap.add_argument("--cpushare-prefill", action="store_true", help="Enable v2.3 zero-VRAM cooperative Prefill CPU-Share (offload last 2 cold tiles to 64 EPYC cores)")
@@ -89,8 +97,8 @@ def main() -> int:
 
     spec = (
         SpeculationParameters(
-            draft_tokens=7,
-            max_draft_tokens=7,
+            draft_tokens=int(args.draft_tokens),
+            max_draft_tokens=int(args.draft_tokens),
             token_capacity=128,
             packed_verification=True,
             draft_prefix_selection="gpu",
@@ -131,12 +139,17 @@ def main() -> int:
         kernel_cache=kernel_cache,
         retain_graphs=not args.skip_export,
         hot_slots=hot_slots,
+        elastic_hot_slots=max(0, int(args.elastic_hot_slots)),
+        weight_overlay_path=args.weight_overlay,
         hot_profile_path=args.hot_profile if Path(args.hot_profile).is_file() else None,
         weighted_knapsack=args.weighted_knapsack,
         host_mode=args.host_mode,
         stage_prefill=args.stage_prefill,
         stage_dma=not args.no_stage_dma,
+        stage_tile_experts=int(args.stage_tile_experts),
+        max_moe_chunk_tokens=int(args.max_moe_chunk),
         layer_major_prefill=args.layer_major_prefill,
+        lm_sub_chunk=args.lm_sub_chunk,
         dynamic_hot_swap=args.dynamic_hot_swap,
         cpushare_prefill=args.cpushare_prefill,
         context_recall=args.context_recall,
@@ -147,8 +160,9 @@ def main() -> int:
 
     t0 = time.monotonic()
     print(
-        f"[T0.6a] Starting SM120 TP1 prepare: mode={args.mode}, hot_slots={hot_slots}, "
-        f"context={context}, prefill_chunk={prefill_chunk}, max_active={max_active}, dspark={use_dspark}",
+        f"[T0.6a] Starting SM120 TP1 prepare: mode={args.mode}, hot_slots={hot_slots} (+{args.elastic_hot_slots} elastic), "
+        f"context={context}, prefill_chunk={prefill_chunk}, max_active={max_active}, dspark={use_dspark}(d={args.draft_tokens}), "
+        f"draft_q={args.draft_head_quant}/{args.markov_head_quant}, overlay={args.weight_overlay}",
         flush=True,
     )
 
@@ -188,7 +202,7 @@ def main() -> int:
         pub = dev_publisher(configuration)
         options = {
             "model_id": Path(args.model).name,
-            "served_names": ["DeepSeek-V4.1-Flash-1017"],
+            "served_names": [args.served_name],
             "reserve_bytes": args.reserve_mib << 20,
             "queue_capacity": 4 * max_active,
             "frontend_workers": max_active,
@@ -196,6 +210,8 @@ def main() -> int:
             "context_hint": "XFlare SM120 TP1",
             "capacity_hint": "XFlare SM120 TP1",
         }
+        hot_ids_export = getattr(prepared, "xflare_hot_ids", None)
+        eff_elas_export = int(report.get("elastic_hot_slots", 0) or 0)
         with export_options(core_cache, kernel_cache=kernel_cache):
             with prepared:
                 res = export_core(
@@ -209,10 +225,20 @@ def main() -> int:
                     staging=staging_dir,
                     form="directory",
                 )
+        hot_manifest_p = None
+        if hot_ids_export is not None:
+            hot_manifest_p = write_hot_init_manifest(
+                export_path,
+                hot_ids_export,
+                model_name=args.served_name,
+                layer_formats=["mxfp4"] * len(hot_ids_export),
+                elastic_hot_slots=eff_elas_export,
+            )
         exp_s = round(time.monotonic() - t_exp, 2)
         export_info = {
             "path": str(export_path),
             "entry_path": str(getattr(res, "entry_path", export_path)),
+            "hot_init_manifest": str(hot_manifest_p) if hot_manifest_p is not None else None,
             "elapsed_s": exp_s,
             "result": str(res),
         }

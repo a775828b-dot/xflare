@@ -228,6 +228,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     const MPOL_INTERLEAVE: libc::c_int = 3;
     const SYS_SET_MEMPOLICY: libc::c_long = 238;
     if numa_nodes >= 2 {
+        // Interleave Helios heap, Host-RAM KV, and Engram cache across all non-Node-0 NUMA nodes
+        // (`0xFE` on 8-NUMA) to maximize aggregate DDR5 channel bandwidth while keeping Node 0
+        // clean for CUDA driver + mapped-host mailbox (empirically beats 3-node `0x0E` on c=1/c=4).
         let default_mask: u64 = ((1u64 << numa_nodes.min(64)) - 1) & !1u64;
         let mask: u64 = std::env::var("XFLARE_HOST_NUMA_MASK")
             .ok()
@@ -530,6 +533,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let p_exp_layer_ns = prior_exp_layer_ns_slot.load(Ordering::Acquire) as f64;
         let miss_p = (p_k_miss / p_e_eff).clamp(0.005, 0.40);
         let mut wide_spec_batches = [false; 65];
+        let max_b4_packed: usize = std::env::var("XFLARE_MAX_BATCH4_PACKED")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
         let max_b2_packed: usize = std::env::var("XFLARE_MAX_BATCH2_PACKED")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -538,8 +545,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0);
+        let log_graphs = std::env::var("XFLARE_LOG_GRAPHS")
+            .ok()
+            .map(|s| s != "0" && !s.is_empty())
+            .unwrap_or(false);
+        let calibrate_packed = std::env::var("XFLARE_CALIBRATE_PACKED")
+            .ok()
+            .map(|s| s != "0" && !s.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        // Always scan BOTH `speculative*` and `packed-speculative*` to detect wide peers so zero-draft
+        // width-1 fallbacks (`speculative{1,2,4}x1`) are ALWAYS demoted (preventing c=1/c=2/c=4 collapse),
+        // without artificially inflating `packed-speculative*` (draft_tokens > 0) duration priors!
         for g in manifest.graphs.iter() {
-            if g.name.starts_with("speculative") && g.draft_tokens > 0 && g.batch_capacity <= 64 {
+            let is_any_spec = g.name.starts_with("speculative") || g.name.starts_with("packed-speculative");
+            if is_any_spec && g.draft_tokens > 0 && g.batch_capacity <= 64 {
                 wide_spec_batches[g.batch_capacity] = true;
             }
         }
@@ -547,22 +566,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut fallback_penalized_cnt = 0usize;
         let mut pruned_starvation_cnt = 0usize;
         for g in &mut manifest.graphs {
-            if g.name.starts_with("speculative") || g.name.starts_with("decode") {
+            let is_spec = g.name.starts_with("speculative")
+                || (calibrate_packed && g.name.starts_with("packed-speculative"));
+            if is_spec || g.name.starts_with("decode") {
                 let b = g.batch_capacity;
                 let p_usz = g.packed_tokens().max(1);
                 let packed = p_usz as i32;
                 let uniq_cold = p_e_eff * (1.0 - (1.0 - miss_p).powi(packed));
                 let cpu_moe_ns = (uniq_cold * p_exp_layer_ns) as u64;
                 let has_wide_peer = b <= 64 && wide_spec_batches[b];
-                let demote_sub_cap = g.name.starts_with("speculative")
+                let demote_sub_cap = is_spec
                     && g.draft_tokens > 0
                     && ((b == 1 && max_b1_packed >= 2 && p_usz > max_b1_packed)
-                        || (b == 2 && max_b2_packed >= 4 && p_usz > max_b2_packed));
+                        || (b == 2 && max_b2_packed >= 4 && p_usz > max_b2_packed)
+                        || (b == 4 && max_b4_packed >= 8 && p_usz > max_b4_packed));
+                let orig_ns = g.estimated_duration_ns;
                 if demote_sub_cap {
                     let penalty_ns = (p_fixed_ns * 24.0) as u64 + cpu_moe_ns.saturating_mul(8);
                     g.estimated_duration_ns = g.estimated_duration_ns.max(p_fixed_ns as u64).saturating_add(penalty_ns);
                     pruned_starvation_cnt += 1;
-                } else if g.name.starts_with("speculative") && g.draft_tokens == 0 && has_wide_peer {
+                } else if is_spec && g.draft_tokens == 0 && has_wide_peer {
                     // Prevent width-1 zero-draft fallback (`speculative{B}x1`) from outpricing uncalibrated
                     // multi-token speculative rounds at cold start (which offers 0 drafts and deadlocks
                     // per-request acceptance learning at c>=2); remains 100% legal for grammar/1-tok steps.
@@ -574,6 +597,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     g.estimated_duration_ns = (p_fixed_ns + draft_ns) as u64 + cpu_moe_ns;
                 } else {
                     g.estimated_duration_ns = g.estimated_duration_ns.saturating_add(cpu_moe_ns);
+                }
+                if log_graphs {
+                    eprintln!(
+                        "[xflare-graph] {:28} b={} dt={} packed={} orig={:.2}ms -> cal={:.2}ms{}",
+                        g.name,
+                        b,
+                        g.draft_tokens,
+                        p_usz,
+                        orig_ns as f64 / 1e6,
+                        g.estimated_duration_ns as f64 / 1e6,
+                        if demote_sub_cap { " [DEMOTED]" } else { "" },
+                    );
                 }
                 calibrated_cnt += 1;
             }

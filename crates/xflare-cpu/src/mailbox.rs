@@ -74,7 +74,11 @@ pub struct AbortLine {
     pub magic: AtomicU32,
     pub abi_version: AtomicU32,
     pub timeout_count: AtomicU32,
-    pub _pad: [u32; 12],
+    /// Optional GPU hardware combine wait telemetry (written by GPU `combine_kernel` only, 0 on older Cores).
+    pub gpu_wait_ns: AtomicU64,
+    pub combine_calls: AtomicU32,
+    pub cpu_early_calls: AtomicU32,
+    pub _pad: [u32; 8],
 }
 
 /// Per-layer GPU hot-slot device descriptors published once on step 0 by `hybrid_moe_dispatch_v4`

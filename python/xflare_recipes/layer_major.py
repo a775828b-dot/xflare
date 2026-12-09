@@ -261,6 +261,45 @@ def _run_mhc_into(
 class LayerMajorPreparedDecoder:
     """Layer-Major superblock prefill decoder for capacities T > 16384 (T % 8192 == 0)."""
 
+    @staticmethod
+    def estimate_workspace_bytes(
+        max_tokens: int,
+        *,
+        hidden: int = 5120,
+        top_k: int = 6,
+        sub_chunk: int = SUB_CHUNK_TOKENS,
+        moe_chunk_tokens: int = 16384,
+        max_moe_ws_bytes: int = 832 * 1024 * 1024,
+        engram_enabled: bool = True,
+    ) -> int:
+        def _add(cur: int, nbytes: int) -> int:
+            return ((cur + 255) & ~255) + int(nbytes)
+
+        T = int(max_tokens)
+        H = int(hidden)
+        K = int(top_k)
+        B = int(sub_chunk)
+        mc = min(T, int(moe_chunk_tokens))
+        cur = 0
+        cur = _add(cur, T * H * 2)  # routed_flat bf16
+        cur = _add(cur, T * 4 * H * 2)  # res_all bf16
+        cur = _add(cur, T * K * 4)  # ids_all i32
+        cur = _add(cur, T * K * 4)  # weights_all f32
+        cur = _add(cur, T * 4 * 4)  # ffn_post_all f32
+        cur = _add(cur, T * 4 * 4 * 4)  # ffn_comb_all f32
+        cur = _add(cur, T * 4 * 4)  # pre_mix_all f32
+        cur = _add(cur, T * 4 * 4)  # next_mix_all f32
+        cur = _add(cur, T * H)  # a_fp8_all fp8
+        cur = _add(cur, T * (H // 32))  # a_sc_all u8
+        cur = _add(cur, B * H * 2)  # ffn_norm_tmp bf16
+        engram_b = (T * 6144 * 2) if engram_enabled else 0
+        work_b = max(engram_b, int(max_moe_ws_bytes))
+        if work_b > 0:
+            cur = _add(cur, work_b)  # shared_work_buf u8
+        if max_moe_ws_bytes > 0:
+            cur = _add(cur, mc * H * 2)  # moe_stage_tmp bf16
+        return (cur + 4095) & ~4095
+
     def __init__(
         self,
         weights: Any,
@@ -694,21 +733,96 @@ class LayerMajorPreparedDecoder:
                     int(getattr(smp[1], "workspace_nbytes", 0)),
                 )
         n_moe_chunks = T // moe_chunk_t
+        engram_bytes = (T * 6144 * 2) if self.full_engram_lookups else 0
+        work_bytes = max(engram_bytes, max_moe_ws)
+
+        rt = getattr(self.full_experts[0], "runtime", None) if self.full_experts else None
+        ws_u8 = getattr(rt, "lm_workspace_u8", None) if rt is not None else None
+        elastic_invalidated = False
+        if (
+            rt is not None
+            and rt.config.host_mode == "mailbox"
+            and len(getattr(rt, "layer_elastic_weights", ())) > 0
+        ):
+            from .hybrid_moe import PREFILL_TIMEOUT_NS
+
+            sh_arena = getattr(rt, "shared_arena_u8", None)
+            if sh_arena is not None:
+                ws_need = self.estimate_workspace_bytes(
+                    max_tokens=T,
+                    sub_chunk=B,
+                    moe_chunk_tokens=moe_chunk_t,
+                    max_moe_ws_bytes=max_moe_ws,
+                    engram_enabled=bool(self.full_engram_lookups),
+                )
+                enc_end = int(getattr(rt, "elastic_layer_end_bytes", {}).get(self.decoder_start - 1, 0))
+                used_arena_b = max(int(getattr(rt, "stage_ring_bytes", 0)) + ws_need, enc_end)
+                torch.ops.xflare.hybrid_elastic_invalidate_range_sync(
+                    rt.mailbox.device_view,
+                    rt.dev_seq_state,
+                    sh_arena,
+                    used_arena_b,
+                    PREFILL_TIMEOUT_NS,
+                )
+            else:
+                torch.ops.xflare.hybrid_elastic_invalidate_sync(
+                    rt.mailbox.device_view, rt.dev_seq_state, PREFILL_TIMEOUT_NS
+                )
+            elastic_invalidated = True
+
+        ws_cursor = 0
+
+        def _carve(shape: tuple[int, ...], dtype: torch.dtype, *, zero: bool = False) -> torch.Tensor:
+            nonlocal ws_cursor
+            elem_b = torch.empty((), dtype=dtype).element_size()
+            nbytes = elem_b
+            for dim_sz in shape:
+                nbytes *= int(dim_sz)
+            aligned_cur = (ws_cursor + 255) & ~255
+            if ws_u8 is not None and aligned_cur + nbytes <= int(ws_u8.numel()):
+                view = ws_u8[aligned_cur : aligned_cur + nbytes].view(dtype).view(shape)
+                ws_cursor = aligned_cur + nbytes
+                if zero:
+                    view.zero_()
+                return view
+            return (
+                torch.zeros(shape, dtype=dtype, device=device)
+                if zero
+                else torch.empty(shape, dtype=dtype, device=device)
+            )
 
         # Round 5 Zero-Churn `embedding -> routed_flat` Aliasing (-640 MiB graph_pool!):
         # Write `embedding` directly into `routed_flat` ([T, 5120] BF16), broadcast into `res_all`,
         # and then reuse `routed_flat` as `routed_chunks[0..n_moe_chunks-1]` across Layers 0..19
         # (100% disjoint lifetimes -> zero separate 640 MiB embedding buffer and zero allocator hole!).
-        routed_flat = torch.empty((T, 5120), dtype=torch.bfloat16, device=device)
+        routed_flat = _carve((T, 5120), torch.bfloat16)
         self.embedding.output = routed_flat
         try:
             embedding = self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
         finally:
             self.embedding.output = None
         if self.vision is not None:
-            self.vision.inject(metadata, embedding)
+            # Sub-chunk bit-exact vision feature injection in `B=4096` slices so peak temp VRAM
+            # stays 160 MiB instead of 2.56 GiB at T=65536 (unlocks +2.4 GiB graph_pool headroom!).
+            v = self.vision
+            slot = v.feature_slot.long().clamp(0, v.arena.shape[0] - 1)
+            tok_all = metadata.token_ids
+            idx_all = v.prefill.vision_token_indices[:T].long().clamp(0, v.arena.shape[1] - 1)
+            for m in range(M):
+                s0, s1 = m * B, (m + 1) * B
+                tok_m = tok_all[s0:s1]
+                idx_m = idx_all[s0:s1]
+                emb_m = embedding[s0:s1]
+                val_m = torch.where(
+                    (tok_m == v.feature_token)[:, None],
+                    v.arena[slot, idx_m],
+                    v.sentinels[(tok_m - v.token_base).clamp(0, v.sentinels.shape[0] - 1)],
+                )
+                emb_m.copy_(torch.where((tok_m >= v.token_base)[:, None], val_m, emb_m))
+                del val_m
 
-        res_all = embedding[:, None, :].expand(-1, 4, -1).contiguous()
+        res_all = _carve((T, 4, 5120), torch.bfloat16)
+        res_all.copy_(embedding[:, None, :].expand(-1, 4, -1))
         if prequant_stage_ok:
             norm_all = None
             routed_chunks = [
@@ -723,17 +837,17 @@ class LayerMajorPreparedDecoder:
             ]
         del embedding
 
-        ids_all = torch.empty((T, 6), dtype=torch.int32, device=device)
-        weights_all = torch.empty((T, 6), dtype=torch.float32, device=device)
-        ffn_post_all = torch.empty((T, 4), dtype=torch.float32, device=device)
-        ffn_comb_all = torch.empty((T, 4, 4), dtype=torch.float32, device=device)
-        pre_mix_all = torch.zeros((T, 4), dtype=torch.float32, device=device)
+        ids_all = _carve((T, 6), torch.int32)
+        weights_all = _carve((T, 6), torch.float32)
+        ffn_post_all = _carve((T, 4), torch.float32)
+        ffn_comb_all = _carve((T, 4, 4), torch.float32)
+        pre_mix_all = _carve((T, 4), torch.float32, zero=True)
         pre_mix_all[:, 0].fill_(1.0)
-        next_mix_all = torch.empty((T, 4), dtype=torch.float32, device=device)
+        next_mix_all = _carve((T, 4), torch.float32)
         if prequant_stage_ok:
-            a_fp8_all = torch.empty((T, 5120), dtype=torch.float8_e4m3fn, device=device)
-            a_sc_all = torch.empty((T, 160), dtype=torch.uint8, device=device)
-            ffn_norm_tmp = torch.empty((B, 5120), dtype=torch.bfloat16, device=device)
+            a_fp8_all = _carve((T, 5120), torch.float8_e4m3fn)
+            a_sc_all = _carve((T, 160), torch.uint8)
+            ffn_norm_tmp = _carve((B, 5120), torch.bfloat16)
         else:
             a_fp8_all = a_sc_all = ffn_norm_tmp = None
 
@@ -749,15 +863,8 @@ class LayerMajorPreparedDecoder:
         )
 
         # Pre-allocate `shared_work_buf` (max(768 MiB engram, 792 MiB moe_ws)) and `moe_stage_tmp`
-        # (160 MiB) ONCE before the 20-layer loop so CUDA Graph `graph_pool` has ZERO block-splitting
-        # fragmentation between `prefill65536` and `terminal_prefill65536`!
-        # Combined with `embedding -> routed_flat` aliasing above, this saves a clean -640 MiB with
-        # +0 MiB cross-graph growth (unlocking S=61 with ~750 MiB export margin & ~2.5M+ VRAM KV!).
-        engram_bytes = (T * 6144 * 2) if self.full_engram_lookups else 0
-        work_bytes = max(engram_bytes, max_moe_ws)
-        shared_work_buf = (
-            torch.empty(work_bytes, dtype=torch.uint8, device=device) if work_bytes > 0 else None
-        )
+        # (160 MiB) ONCE before the 20-layer loop (carved from `lm_workspace_u8` when shared arena is active!).
+        shared_work_buf = _carve((work_bytes,), torch.uint8) if work_bytes > 0 else None
         engram_step_view = (
             shared_work_buf[:engram_bytes].view(torch.bfloat16).view(T, 6144)
             if engram_bytes > 0 and shared_work_buf is not None
@@ -769,7 +876,7 @@ class LayerMajorPreparedDecoder:
             else None
         )
         moe_stage_tmp = (
-            torch.empty((moe_chunk_t, 5120), dtype=torch.bfloat16, device=device)
+            _carve((moe_chunk_t, 5120), torch.bfloat16)
             if max_moe_ws > 0
             else None
         )
@@ -854,6 +961,7 @@ class LayerMajorPreparedDecoder:
                     accumulate_into_chunks=True,
                     shared_scratch_buf=moe_shared_scratch,
                     stage_tmp_buf=moe_stage_tmp,
+                    elastic_invalidated=elastic_invalidated,
                 )
 
                 # Step D: Pure zero-copy IN-PLACE mHC Post (`bit_diffs=0` verified -> 0 D2D memcpy!)
@@ -915,6 +1023,7 @@ class LayerMajorPreparedDecoder:
                     out_chunks=routed_chunks,
                     shared_scratch_buf=moe_shared_scratch,
                     stage_tmp_buf=moe_stage_tmp,
+                    elastic_invalidated=elastic_invalidated,
                 )
 
                 for m in range(M):

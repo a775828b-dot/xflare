@@ -2550,7 +2550,7 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
     if kind == TaskKind::PrestashL3 as u32 {
         let cnt = exec.prestash_count.load(Ordering::Relaxed) as usize;
         let shard = &exec.shards[node];
-        const STRIPE: usize = 65536; // check abort every 64 KiB (~2-3 us)
+        const STRIPE: usize = 65536; // check abort every 64 KiB (~2-3 us) without breaking HW prefetcher
         'outer: for k in 0..cnt {
             if exec.abort_prestash.load(Ordering::Relaxed) {
                 break;
@@ -3347,16 +3347,16 @@ impl HostExpertEngine {
     }
 
     /// Interruptible L3 pre-stash: runs on all 8 NUMA nodes during the GPU attention window and
-    /// aborts within ~3 us if `doorbell_seq` advances above `last_seq`! Returns `true` if aborted early.
+    /// aborts within ~1 us if `doorbell_seq` advances above `last_seq`! Returns `(aborted, completed_cnt)`.
     pub fn prestash_l3_interruptible(
         &mut self,
         experts: &[u16],
         doorbell_seq: &AtomicU64,
         last_seq: u64,
-    ) -> bool {
+    ) -> (bool, usize) {
         let cnt = experts.len().min(32);
         if cnt == 0 {
-            return false;
+            return (false, 0);
         }
         self.exec.abort_prestash.store(false, Ordering::Relaxed);
         self.seq += 1;
@@ -3376,6 +3376,7 @@ impl HostExpertEngine {
         let shard = &self.exec.shards[0];
         const STRIPE: usize = 65536;
         let mut aborted = false;
+        let mut completed_cnt = 0usize;
 
         'disp: for k in 0..cnt {
             if doorbell_seq.load(Ordering::Acquire) != last_seq {
@@ -3405,6 +3406,7 @@ impl HostExpertEngine {
                 }
                 cur += step;
             }
+            completed_cnt = k + 1;
         }
         if self.exec.node_phase_b_done_lanes[0].0.fetch_add(1, Ordering::AcqRel) + 1 == lanes {
             self.exec.node_phase_b_done_lanes[0].0.store(0, Ordering::Relaxed);
@@ -3419,7 +3421,7 @@ impl HostExpertEngine {
                 std::hint::spin_loop();
             }
         }
-        aborted
+        (aborted, completed_cnt)
     }
 
     /// Execute full two-phase hybrid CPU MoE forward over `routes`.
@@ -3828,7 +3830,7 @@ impl HostExpertEngine {
         // Phase-B Wave-2 tail stalls, and redundant `mid_bf16` L2/L3 re-reads across all `lanes 1..=16`!
         let lanes = self.exec.lanes_per_node;
         let phys = self.exec.phys_cores_per_node;
-        let static_part = n_groups <= 128 && lanes <= phys;
+        let static_part = n_groups <= 128 && lanes <= 16;
         self.exec.use_static_partition.store(static_part, Ordering::Relaxed);
         if static_part {
             let mut w_cum = [0usize; 17];
@@ -3846,14 +3848,17 @@ impl HostExpertEngine {
             let w_tot = w_cum[lanes].max(1);
 
             let sh0 = &self.exec.shards[0];
-            let mut base_weight_sum = 0usize;
-            for g in &groups_mut[..n_groups] {
+            let group_cost = |g: &ExpertGroup| -> usize {
                 let fmt_mult = if sh0.expert_format(g.expert_id as usize) == ExpertFormat::Mxfp8Block32 {
                     2usize
                 } else {
                     1usize
                 };
-                base_weight_sum += (2 + g.m as usize) * fmt_mult;
+                (2 + g.m as usize) * fmt_mult
+            };
+            let mut base_weight_sum = 0usize;
+            for g in &groups_mut[..n_groups] {
+                base_weight_sum += group_cost(g);
             }
             for n in 0..self.exec.num_nodes {
                 let i_n = self.exec.shards[n].inter_per_node;
@@ -3885,14 +3890,7 @@ impl HostExpertEngine {
                     for l in 1..lanes {
                         let target = (w_cum[l] * total_cost + w_tot / 2) / w_tot;
                         while cur_g < n_groups {
-                            let fmt_mult = if sh0.expert_format(groups_mut[cur_g].expert_id as usize)
-                                == ExpertFormat::Mxfp8Block32
-                            {
-                                2usize
-                            } else {
-                                1usize
-                            };
-                            let w = (2 + groups_mut[cur_g].m as usize) * fmt_mult;
+                            let w = group_cost(&groups_mut[cur_g]);
                             let rem_r = i_n - cur_r;
                             let rem_c = rem_r * w;
                             if acc_cost + rem_c <= target {
@@ -4587,6 +4585,7 @@ impl HostExpertEngine {
                         }
                         // Phase 3.5: Observe GPU hot hits + CPU misses (post-done_seq -> 0 us latency penalty!)
                         if swapper.is_enabled() && layer_id < mailbox::MAX_HOT_LAYERS {
+                            swapper.observe_layer_cpu_us(layer_id, us as f32);
                             swapper.observe_layer_auto_elastic(
                                 layer_id,
                                 &mb.layer_hot[layer_id],
@@ -4684,10 +4683,18 @@ impl HostExpertEngine {
                                     global_ids[j] = next_off + top_idx[j];
                                 }
                                 last_prestashed_layer = next_l;
-                                last_prestashed_cnt = found;
                                 prestash_calls += 1;
-                                if self.prestash_l3_interruptible(&global_ids[..found], &mb.door.doorbell_seq, last_seq) {
+                                let (aborted, completed_cnt) = self.prestash_l3_interruptible(
+                                    &global_ids[..found],
+                                    &mb.door.doorbell_seq,
+                                    last_seq,
+                                );
+                                if aborted {
                                     prestash_aborts += 1;
+                                }
+                                last_prestashed_cnt = completed_cnt;
+                                if completed_cnt == 0 {
+                                    last_prestashed_layer = usize::MAX;
                                 }
                             } else {
                                 last_prestashed_layer = usize::MAX;
@@ -4805,13 +4812,27 @@ impl HostExpertEngine {
                 0.0
             };
             let sw_n = swapper.total_swaps.max(1) as f64;
+            let (elas_act, elas_tot) = swapper.elastic_active_counts();
+            let elas_str = if elas_tot > 0 {
+                format!(",elas={}/{}", elas_act, elas_tot)
+            } else {
+                String::new()
+            };
+            let comb_calls = mb.abort.combine_calls.load(Ordering::Relaxed);
+            let gpu_wait_str = if comb_calls > 0 {
+                let wait_us = (mb.abort.gpu_wait_ns.load(Ordering::Relaxed) as f64) / (comb_calls as f64 * 1000.0);
+                let early_pct = 100.0 * (mb.abort.cpu_early_calls.load(Ordering::Relaxed) as f64) / (comb_calls as f64);
+                format!(" | gpu_wait_cpu={:.1}us(cpu_early={:.1}%)", wait_us, early_pct)
+            } else {
+                String::new()
+            };
             eprintln!(
-                "[xflare-cpu SUMMARY] total_calls={} decode_calls={} avg_tok={:.2} avg_routes={:.2} avg_uniq={:.2} | avg_cpu={:.1}us (p50={:.1} p95={:.1} p99={:.1} prep={:.1} pack={:.1} max={:.1}us) | gpu_inter_layer={:.1}us gpu_inter_step={:.1}us | est_step={:.2}ms | prestash={}(aborts={},hits={}) | dyn_swaps={}(gpu_hit={:.1}%,aborts={},evict={:.0}us,repack={:.0}us,dma={:.0}us,pub={:.0}us) | timeouts={}",
+                "[xflare-cpu SUMMARY] total_calls={} decode_calls={} avg_tok={:.2} avg_routes={:.2} avg_uniq={:.2} | avg_cpu={:.1}us (p50={:.1} p95={:.1} p99={:.1} prep={:.1} pack={:.1} max={:.1}us) | gpu_inter_layer={:.1}us gpu_inter_step={:.1}us{} | est_step={:.2}ms | prestash={}(aborts={},hits={}) | dyn_swaps={}(gpu_hit={:.1}%{},aborts={},evict={:.0}us,repack={:.0}us,dma={:.0}us,pub={:.0}us) | timeouts={}",
                 total_calls, decode_calls, avg_tok, avg_r, avg_u,
                 avg_us, p50, p95, p99, avg_zero_us, avg_pack_us, decode_max_us,
-                avg_gap_us, avg_step_gap_us, est_step_ms,
+                avg_gap_us, avg_step_gap_us, gpu_wait_str, est_step_ms,
                 prestash_calls, prestash_aborts, prestash_hits,
-                swapper.total_swaps, hit_pct, swapper.total_aborts,
+                swapper.total_swaps, hit_pct, elas_str, swapper.total_aborts,
                 swapper.evict_ns as f64 / (sw_n * 1000.0),
                 swapper.repack_ns as f64 / (sw_n * 1000.0),
                 swapper.dma_enq_ns as f64 / (sw_n * 1000.0),
@@ -5925,6 +5946,74 @@ mod p64_tests {
                 (m8_bytes / 1e9) / (m8_p50 * 1e-6),
                 step_48l_ms
             );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_mxfp4_8numa_smt_sweep() {
+        let geom = MoeGeometry {
+            hidden: 5120,
+            inter: 2304,
+            num_experts: 256,
+            act: GatedAct::SwiGlu,
+        };
+        let fmts = [ExpertFormat::Mxfp4Block32];
+        let num_tokens = 16usize;
+        let mut x_bf16 = vec![0u16; num_tokens * geom.hidden];
+        for (i, w) in x_bf16.iter_mut().enumerate() {
+            *w = f32_to_bf16((((i * 17 + 11) % 41) as f32 - 20.0) * 0.03);
+        }
+        // Scenarios: (name, n_uniq, m_per_expert, cold_rotate)
+        let scenarios: [(&str, usize, usize, bool); 5] = [
+            ("c1_cold_8E_M1", 8, 1, true),
+            ("c1_l3hot_8E_M1", 8, 1, false),
+            ("c2_cold_10E_M2", 10, 2, true),
+            ("c4_cold_16E_M2", 16, 2, true),
+            ("c4_heavy_10E_M4", 10, 4, true),
+        ];
+        let expert_bytes = 2304.0 * (5120.0 + 320.0) + 5120.0 * (1152.0 + 72.0);
+        for lanes in [8usize, 10, 12, 14, 16] {
+            let mut eng = HostExpertEngine::new_synthetic_with_formats(geom, &fmts, 256, lanes, false, false).unwrap();
+            let mut out_f32 = vec![0.0f32; num_tokens * geom.hidden];
+            let mut out_bf16 = vec![0u16; num_tokens * geom.hidden];
+            let mut line = format!("[MXFP4 lanes={:2} ({:3} thr)]", lanes, lanes * eng.num_nodes());
+            for &(sname, n_uniq, m_each, rotate) in &scenarios {
+                let active_t = (n_uniq * m_each).min(num_tokens).max(m_each);
+                let active_mask = [(1u64 << active_t) - 1, 0, 0, 0];
+                let make_routes = |shift: usize| -> Vec<CpuRoute> {
+                    let mut v = Vec::with_capacity(n_uniq * m_each);
+                    for e in 0..n_uniq {
+                        let eid = ((e * 3 + shift) % 256) as u16;
+                        for k in 0..m_each {
+                            v.push(CpuRoute {
+                                expert_id: eid,
+                                token_id: ((e + k) % active_t) as u8,
+                                flags: if rotate { 0 } else { 1 },
+                                weight: 0.16,
+                            });
+                        }
+                    }
+                    v
+                };
+                for w in 0..10 {
+                    let r = make_routes(if rotate { w * 19 } else { 0 });
+                    eng.forward_bf16_direct(active_t, active_mask, &x_bf16, &r, &mut out_f32, out_bf16.as_mut_ptr());
+                }
+                let mut samples = Vec::with_capacity(80);
+                for it in 0..80 {
+                    let r = make_routes(if rotate { (it + 10) * 19 } else { 0 });
+                    let t0 = std::time::Instant::now();
+                    eng.forward_bf16_direct(active_t, active_mask, &x_bf16, &r, &mut out_f32, out_bf16.as_mut_ptr());
+                    samples.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                samples.sort_by(|a, b| a.total_cmp(b));
+                let p50 = samples[40];
+                let p95 = samples[76];
+                let bw = ((n_uniq as f64) * expert_bytes / 1e9) / (p50 * 1e-6);
+                line.push_str(&format!(" | {}={:5.1}us(p95={:5.1},{:3.0}GB/s)", sname, p50, p95, bw));
+            }
+            println!("{line}");
         }
     }
 }

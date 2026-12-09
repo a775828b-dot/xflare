@@ -130,10 +130,25 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
         progress=None,
         dspark: bool = False,
         include_vision: bool = True,
+        weight_overlay_path: str | None = None,
+        use_shared_arena: bool = False,
     ) -> None:
         self.hot_ids_per_layer = hot_ids_per_layer
         self.cold_order_per_layer = cold_order_per_layer
         self.hybrid_runtime = hybrid_runtime
+        self.weight_overlay_path = weight_overlay_path
+        self.use_shared_arena = bool(use_shared_arena)
+        self._overlay_file: Any = None
+        self._overlay_keys: set[str] = set()
+        self._overlay_applied: int = 0
+        if self.weight_overlay_path:
+            from safetensors import safe_open
+
+            ov_p = Path(self.weight_overlay_path)
+            if not ov_p.is_file():
+                raise FileNotFoundError(f"Weight overlay file not found: {ov_p}")
+            self._overlay_file = safe_open(str(ov_p), framework="pt", device="cpu")
+            self._overlay_keys = set(self._overlay_file.keys())
         self.init_selective_expert_filter(
             hot_ids_per_layer,
             include_vision=include_vision,
@@ -152,6 +167,44 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
             expert_scale_compression=None,
             engram_full_projection=False,
             tiered_packer=None,
+        )
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            if self._overlay_file is not None:
+                self._overlay_file = None
+
+    def load_attention_output(self, prefix, groups, *, pad=False):
+        wo_b_name = prefix + ".wo_b.weight"
+        if self._overlay_file is None or wo_b_name not in self._overlay_keys:
+            return super().load_attention_output(prefix, groups, pad=pad)
+        from b12x.gemm import wo_projection
+        from ignition.preparation.persistent import persistent_empty
+
+        a, sa = self._dense_blocks(prefix + ".wo_a", rows=groups, pad=pad, temporary=False)
+        b, sb = self._dense_blocks(prefix + ".wo_b", columns=groups, pad=pad, temporary=False)
+        self._session.flush()
+        ov = self._overlay_file.get_tensor(wo_b_name)
+        c0, c1 = groups
+        ov_slice = ov[:, c0:c1] if (c0 != 0 or c1 != ov.shape[1]) else ov
+        if b.shape[0] < ov_slice.shape[0] or b.shape[1] < ov_slice.shape[1]:
+            raise ValueError(f"Overlay tensor {wo_b_name} shape {tuple(ov_slice.shape)} exceeds {tuple(b.shape)}")
+        b[: ov_slice.shape[0], : ov_slice.shape[1]].copy_(ov_slice.to(device=b.device, dtype=b.dtype))
+        self._overlay_applied += 1
+        c = self.config.text
+        return wo_projection.pack_weights(
+            a,
+            sa.view(torch.float8_e8m0fnu),
+            b,
+            sb.view(torch.float8_e8m0fnu),
+            groups=(groups[1] - groups[0]) // c["o_lora_rank"],
+            group_width=c["num_attention_heads"] * c["head_dim"] // c["o_groups"],
+            rank=c["o_lora_rank"],
+            hidden=c["hidden_size"],
+            block_size=(self.block_size, self.block_size),
+            allocate=persistent_empty,
         )
 
     def _selected_names(self):
@@ -199,7 +252,12 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
         self.hybrid_runtime.register_layer_weights(layer, hot_weights)
         stage_weights = None
         stage_weights_1 = None
-        if layer == 0 and self.hybrid_runtime.config.stage_prefill and self.hybrid_runtime.config.host_mode == "mailbox":
+        if (
+            layer == 0
+            and not self.use_shared_arena
+            and self.hybrid_runtime.config.stage_prefill
+            and self.hybrid_runtime.config.host_mode == "mailbox"
+        ):
             tile_n = self.hybrid_runtime.config.stage_tile_experts
             stage_weights = self.load_experts(
                 [f"{ffn}.experts.{eid}" for eid in hot_eids[:tile_n]],
@@ -286,6 +344,8 @@ def load_tp1_model_weights(
     draft_head_quantization: str | None = None,
     markov_head_quantization: str | None = None,
     include_vision: bool = False,
+    weight_overlay_path: str | None = None,
+    use_shared_arena: bool = False,
 ) -> ModelWeights:
     config = ModelConfig.load(manifest.metadata_path)
     before = allocated_tensor_bytes(device)
@@ -299,10 +359,21 @@ def load_tp1_model_weights(
         progress=progress,
         dspark=dspark,
         include_vision=include_vision,
+        weight_overlay_path=weight_overlay_path,
+        use_shared_arena=use_shared_arena,
     ) as loader:
         embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
         head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
         layers = tuple(loader.load_layer(i) for i in range(config.layers))
+        if weight_overlay_path is not None:
+            if loader._overlay_applied != len(loader._overlay_keys):
+                raise RuntimeError(
+                    f"Weight overlay mismatch: applied {loader._overlay_applied} of {len(loader._overlay_keys)} tensors from {weight_overlay_path}"
+                )
+            if progress is not None:
+                progress(
+                    f"Applied bit-exact weight overlay: {loader._overlay_applied}/{len(loader._overlay_keys)} tensors from {Path(weight_overlay_path).name}"
+                )
         draft = (
             DSparkWeights.load(
                 loader,
@@ -351,12 +422,17 @@ class XFlareTP1Config(BasePreparationConfig):
     speculation_reference_graphs: bool = False
     sm103: Any = None
     hot_slots: int = 4
+    elastic_hot_slots: int = 0
+    weight_overlay_path: str | None = None
     hot_profile_path: str | None = None
     weighted_knapsack: bool = False
     host_mode: str = "stub"
     stage_prefill: bool = False
     stage_dma: bool = True
+    stage_tile_experts: int = 32
+    max_moe_chunk_tokens: int = 16384
     layer_major_prefill: bool = False
+    lm_sub_chunk: int = SUB_CHUNK_TOKENS
     dynamic_hot_swap: bool = False
     cpushare_prefill: bool = False
     context_recall: bool = False
@@ -440,8 +516,8 @@ class XFlareTP1Config(BasePreparationConfig):
             return tuple(caps)
         caps = prefill_capacities(self.prefill_chunk_size)
         if self.layer_major_prefill:
-            # LayerMajorPreparedDecoder requires T % SUB_CHUNK_TOKENS == 0 for T > SUB_CHUNK_TOKENS
-            caps = tuple(c for c in caps if c <= SUB_CHUNK_TOKENS or c % SUB_CHUNK_TOKENS == 0)
+            sub_c = int(self.lm_sub_chunk)
+            caps = tuple(c for c in caps if c <= sub_c or c % sub_c == 0)
         return caps
 
     @property
@@ -525,6 +601,20 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
     validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
 
     coordinator = None
+    eff_elastic_slots = (
+        max(0, int(config.elastic_hot_slots))
+        if (config.hot_slots > 0 and config.dynamic_hot_swap and config.host_mode == "mailbox")
+        else 0
+    )
+    # Only allocate an isolated persistent Stage-DMA + LM scratch arena when elastic hot slots
+    # actually alias it during decode (`eff_elastic_slots > 0`). When `eff_elastic_slots == 0`,
+    # keeping LayerMajor scratch inside Ignition's shared `graph_pool` saves ~1.76 GiB VRAM!
+    use_shared_arena = bool(
+        config.host_mode == "mailbox"
+        and config.stage_prefill
+        and config.stage_dma
+        and eff_elastic_slots > 0
+    )
     hybrid_cfg = HybridMoeConfig(
         num_layers=40,
         num_experts=384,
@@ -535,8 +625,11 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         host_mode=config.host_mode,
         stage_prefill=config.stage_prefill,
         stage_dma=config.stage_dma,
+        stage_tile_experts=int(config.stage_tile_experts),
+        max_moe_chunk_tokens=int(config.max_moe_chunk_tokens),
         dynamic_hot_swap=config.dynamic_hot_swap,
         cpushare_prefill=config.cpushare_prefill,
+        elastic_hot_slots=eff_elastic_slots,
     )
     hybrid_rt = HybridMoeRuntime(hybrid_cfg, device=device, core_storage=core_storage)
     recall_state = (
@@ -573,8 +666,44 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             draft_head_quantization=config.draft_head_quantization,
             markov_head_quantization=config.markov_head_quantization,
             include_vision=config.include_vision,
+            weight_overlay_path=config.weight_overlay_path,
+            use_shared_arena=use_shared_arena,
         )
         release_unused()
+
+    lm_sub_chunk = int(config.lm_sub_chunk)
+    lm_arena_pool = None
+    shared_arena_bytes = 0
+    if use_shared_arena:
+        lm_ws_bytes = 0
+        if config.layer_major_prefill and config.prefill_chunk_size > lm_sub_chunk:
+            eff_moe_chunk = min(config.prefill_chunk_size, int(config.max_moe_chunk_tokens))
+            est_moe_ws = int(832 * 1024 * 1024 * eff_moe_chunk // 16384)
+            lm_ws_bytes = LayerMajorPreparedDecoder.estimate_workspace_bytes(
+                max_tokens=config.prefill_chunk_size,
+                hidden=5120,
+                top_k=6,
+                sub_chunk=lm_sub_chunk,
+                moe_chunk_tokens=eff_moe_chunk,
+                max_moe_ws_bytes=est_moe_ws,
+                engram_enabled=True,
+            )
+        if core_storage is not None and lm_ws_bytes > 0:
+            lm_arena_pool = core_storage.scratch_pool()
+        shared_arena_bytes = hybrid_rt.allocate_and_bind_b12x_shared_arena(
+            lm_workspace_bytes=lm_ws_bytes,
+            swiglu_limit=weights.config.text["swiglu_limit"],
+            lm_pool=lm_arena_pool,
+        )
+        if lm_arena_pool is not None and hybrid_rt.lm_arena_u8 is None:
+            lm_arena_pool = None
+        if progress is not None and shared_arena_bytes > 0:
+            lm_b = hybrid_rt.lm_arena_u8.nbytes if hybrid_rt.lm_arena_u8 is not None else lm_ws_bytes
+            progress(
+                f"Allocated split Stage-DMA / LM-Workspace / +{eff_elastic_slots} Elastic-Hot arena: "
+                f"{shared_arena_bytes / (1 << 30):.3f} GiB (stage={hybrid_rt.stage_ring_bytes / (1 << 30):.3f} GiB, "
+                f"lm_scratch_pool={lm_b / (1 << 30):.3f} GiB, pooled={lm_arena_pool is not None})"
+            )
 
     transient = contextlib.ExitStack()
     transient.enter_context(core_storage.transient(allow_pinned=True))
@@ -635,25 +764,46 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         collective = prefill_collective = vocabulary_collective = result_collective = draft_vocabulary_collective = None
         tables = replace(tables, readiness_runtime=None)
 
+        overlay_sha256 = None
+        if config.weight_overlay_path:
+            ov_h = hashlib.sha256()
+            with open(config.weight_overlay_path, "rb") as ov_f:
+                while True:
+                    blk = ov_f.read(4 * 1024 * 1024)
+                    if not blk:
+                        break
+                    ov_h.update(blk)
+            overlay_sha256 = ov_h.hexdigest()
+
         identity_payload = {
             "config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards],
+            "weight_overlay_sha256": overlay_sha256,
             "world_size": 1,
             "contract": "xflare.deepseek41.tp1.v1",
             "hot_slots": config.hot_slots,
+            "elastic_hot_slots": eff_elastic_slots,
+            "use_shared_arena": use_shared_arena,
+            "draft_tokens": config.draft_tokens,
             "host_mode": config.host_mode,
             "stage_prefill": config.stage_prefill,
             "stage_dma": config.stage_dma,
-            "stage_tile_experts": 32,
+            "stage_tile_experts": int(config.stage_tile_experts),
+            "max_moe_chunk_tokens": int(config.max_moe_chunk_tokens),
             "layer_major_prefill": config.layer_major_prefill,
-            "xflare_r4_opt": 5,
+            "lm_sub_chunk": lm_sub_chunk,
+            "xflare_r4_opt": 6 if use_shared_arena else 5,
             "dynamic_hot_swap": config.dynamic_hot_swap,
             "cpushare_prefill": config.cpushare_prefill,
             "context_recall": config.context_recall,
             "xflare_dispatch_abi": (
-                7
-                if (config.stage_prefill and config.stage_dma) or config.cpushare_prefill or config.context_recall
-                else (5 if (config.dynamic_hot_swap and config.stage_prefill) else (4 if config.dynamic_hot_swap else 3))
+                9
+                if eff_elastic_slots > 0
+                else (
+                    7
+                    if (config.stage_prefill and config.stage_dma) or config.cpushare_prefill or config.context_recall
+                    else (5 if (config.dynamic_hot_swap and config.stage_prefill) else (4 if config.dynamic_hot_swap else 3))
+                )
             ),
             "draft_head_quantization": config.draft_head_quantization,
             "markov_head_quantization": config.markov_head_quantization,
@@ -688,7 +838,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         ):
             candidate_tokens = min(candidate_tokens, 128)
         standard_prefill_cap = (
-            min(config.prefill_chunk_size, SUB_CHUNK_TOKENS) if config.layer_major_prefill else config.prefill_chunk_size
+            min(config.prefill_chunk_size, lm_sub_chunk) if config.layer_major_prefill else config.prefill_chunk_size
         )
         prefill_storage = Scratch.allocate(
             standard_prefill_cap, 1, 1, device, candidate_tokens=min(candidate_tokens, standard_prefill_cap)
@@ -863,10 +1013,10 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                         if (
                             mode == "prefill"
                             and config.layer_major_prefill
-                            and capacity > SUB_CHUNK_TOKENS
+                            and capacity > lm_sub_chunk
                             and graph_kind != "scored_prefill"
                         ):
-                            sub_scratch = prefill_storage.rows(SUB_CHUNK_TOKENS, 1)
+                            sub_scratch = prefill_storage.rows(lm_sub_chunk, 1)
                             decoder = LayerMajorPreparedDecoder(
                                 mode_weights,
                                 tables,
@@ -881,7 +1031,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                                 encoder_only=encoder_only,
                                 lookahead_inputs=lookahead_inputs if use_lookahead else None,
                                 vision=vision_state,
-                                sub_chunk=SUB_CHUNK_TOKENS,
+                                sub_chunk=lm_sub_chunk,
                                 max_capacity=max(config.prefill_capacities),
                             )
                         else:
@@ -1009,10 +1159,14 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
     def materialize():
         if feature_pool is not None:
             feature_pool.materialize()
+        if lm_arena_pool is not None:
+            lm_arena_pool.materialize()
         pool.clear_for_preparation()
 
     if feature_pool is not None:
         feature_pool.release_backing()
+    if lm_arena_pool is not None:
+        lm_arena_pool.release_backing()
     try:
         with phase(progress, "Prepare and tune SM120 kernels") as stage, core_storage.transient(allow_pinned=True):
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
@@ -1065,9 +1219,12 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
     finally:
         if feature_pool is not None:
             feature_pool.materialize()
+        if lm_arena_pool is not None:
+            lm_arena_pool.materialize()
 
     session.freeze()
     pool.clear_for_preparation()
+    hybrid_rt.reset_for_export()
     if recall_state is not None:
         recall_state.reset_for_export()
     torch.cuda.synchronize(device)
@@ -1110,6 +1267,12 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         "device": config.devices[0],
         "sm_capability": list(cap),
         "hot_slots": config.hot_slots,
+        "elastic_hot_slots": eff_elastic_slots,
+        "shared_arena_bytes": int(shared_arena_bytes),
+        "weight_overlay": config.weight_overlay_path,
+        "draft_tokens": config.draft_tokens,
+        "draft_head_quantization": config.draft_head_quantization,
+        "markov_head_quantization": config.markov_head_quantization,
         "host_mode": config.host_mode,
         "catalog_operand_bytes": catalog_bytes,
         "weights_bytes": weights.allocated_bytes,
@@ -1176,7 +1339,12 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         session=session,
         server_config=server_config,
         memory_report=memory,
-        export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()), *storage_ranges(disposable), *completion.zero_ranges()),
+        export_zero_ranges=(
+            *(() if scoring is None else scoring.zero_ranges()),
+            *storage_ranges(disposable),
+            *completion.zero_ranges(),
+            *hybrid_rt.zero_ranges(),
+        ),
         export_events=tables.events(),
         embedding_catalog=tables.resident_catalog(),
         core_data=tables,
@@ -1189,4 +1357,5 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
     )
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
+    model.xflare_hot_ids = hot_ids
     return model
