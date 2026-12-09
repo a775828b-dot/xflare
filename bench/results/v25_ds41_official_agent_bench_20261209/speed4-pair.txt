@@ -1,0 +1,4 @@
+   t0: prompt 15330, 3000 tokens in 2965 steps, 11.84 ms/step, 1.01 tokens/step, 85.5 tok/s
+   t1: prompt 17068, 3000 tokens in 2975 steps, 13.51 ms/step, 1.01 tokens/step, 74.7 tok/s
+   all 2 decoding for 35.1 s: 11.84-14.45 ms/step, 155.3 tok/s in total
+STEPS {"requests": [{"name": "t0", "prompt": 15330, "tokens": 3000, "chunks": 2965, "ms_step": 11.84, "tok_step": 1.01, "tok_s": 85.5, "error": null}, {"name": "t1", "prompt": 17068, "tokens": 3000, "chunks": 2975, "ms_step": 13.51, "tok_step": 1.01, "tok_s": 74.7, "error": null}], "window_s": 35.09, "window_ms_step": [11.84, 14.45], "window_tok_s": 155.3}
