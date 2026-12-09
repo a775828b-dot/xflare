@@ -1,6 +1,6 @@
 # XFlare
 
-[架构设计](docs/architecture.md) · [计划与验收总表](docs/PLAN.md) · [工程开发交接](docs/HANDOVER.md)
+[架构设计](docs/architecture.md) · [混合推理优化方法论](docs/HYBRID_MOE_METHODOLOGY.md) · [计划与验收总表](docs/PLAN.md) · [工程开发交接](docs/HANDOVER.md)
 
 **XFlare** 是面向单卡大显存 Blackwell GPU + 多路 NUMA DDR5 CPU + 多盘高速 NVMe 的**模型无关通用多精度混合 MoE 推理引擎**。它基于 [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) 与 [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes)，采用「**编译期 Python `Ignition` 静态 CUDA Graph 导出 + 运行期 100% 纯 Rust `Helios` + `xflare-cpu`**」双阶段架构：
 
@@ -9,7 +9,7 @@
 - **运行期零 Python & 零侵入上游**：服务进程是单一纯 Rust 二进制 `xflare-serve`，冷启 `~30 s` 就绪，停机 `~4 s` 全清零；不修改上游 `hyperflare-inference`、`hyperflare-recipes` 或同机 `xtier` 源码，内置 `tools/check_upstream.py --strict` 上游契约零漂移守卫。
 
 **当前版本：`v0.2.0`（内部交付里程碑 v2.5 — 通用多精度架构与 NVMe 冷专家引擎发布版）**。已完成两大异构超大 MoE 模型端到端实机验证：
-1. **`DeepSeek-V4.1-Flash-1017`**（主力旗舰，`MXFP4 + Engram + DSpark + Vision`）：`64K/256K` 冷预填破万（`10,115 / 10,216 tok/s`）、`c=1/4` 解码 `99.2 / 179.2–211.9 tok/s`、`2.18M` 显存 + `8 GiB` DDR5 分级 KV，`v0.2.0` 架构重构经 `Stage 2a` 等价门禁验证零精度/性能回退。
+1. **`DeepSeek-V4.1-Flash-1017`（`v2.5-ds41` 主力旗舰，`S=61` + MXFP4 + Engram + DSpark + Vision）**：`64K/256K/480K` 冷预填 **`10,268 / 10,214 / 9,348 tok/s`**、`c=1` 稳态 `96.7–107.0`（峰 **`116.17`**）/ `c=2` **`132.52`**（峰 `140.76`）/ `c=4` `175.1–189.3 tok/s` / Recall v3 代码改写 **`120.74 tok/s`**、`1.529M` 显存 + `8 GiB` DDR5 分级 KV（`~8.6M` 总池），`7-NUMA 0xEF` 换槽重排 `127 µs`、`gpu_inter_step` `4.07 ms`，内置硬件 `gpu_wait_cpu / cpu_early%` 闭环遥测与系统性[混合推理优化方法论](docs/HYBRID_MOE_METHODOLOGY.md)。
 2. **`Inkling-2-Small`**（`594B` 总参 / `17B` 激活，跨 `384 GiB` 内存边界，混合 `L0–39 NVFP4 + L40–47 MXFP8 + SiTU + 23L ViT + 5L DSpark`）：作为**通用多精度架构与 4×NVMe `io_uring` 冷专家引擎验证标杆**，完整打通多精度 `XFW v2`、Scheme A 显存独占双向换槽、Scheme B 非均匀 NUMA 分片、非对称弹性热槽与 4×9100 PRO 冷专家直读，`500K` 冷预填（`1,615.8 tok/s`）与 `64K NIAH`（`3,788.1 tok/s`）均已反超同机 `XTier v0.1.16`。
 
 ---

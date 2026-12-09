@@ -9,13 +9,29 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import torch
 from torch.utils.cpp_extension import load as load_cpp_ext
 
 _EXT: Any = None
 _OPS_REGISTERED = False
+_ELASTIC_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def get_elastic_stream(device: torch.device | int = 0) -> torch.cuda.Stream:
+    """Return a pre-created per-device auxiliary CUDA stream (capture-safe, never created during graph capture)."""
+    if isinstance(device, int):
+        idx = device
+        dev = torch.device("cuda", idx)
+    else:
+        idx = int(device.index if device.index is not None else torch.cuda.current_device())
+        dev = device
+    st = _ELASTIC_STREAMS.get(idx)
+    if st is None:
+        st = torch.cuda.Stream(device=dev)
+        _ELASTIC_STREAMS[idx] = st
+    return st
 
 _DEFAULT_EXT_BUILD = Path(os.environ.get("XFLARE_EXT_BUILD_DIR", "/data/fast/nvme1/xflare-env/ext/hybrid_moe"))
 _CU_SOURCE = Path(__file__).resolve().parent.parent.parent / "csrc" / "hybrid_moe" / "xflare_hybrid_ops.cu"
@@ -40,6 +56,8 @@ def load_hybrid_ops() -> Any:
         verbose=False,
     )
     ensure_custom_ops_registered()
+    if torch.cuda.is_available():
+        get_elastic_stream(torch.cuda.current_device())
     return _EXT
 
 
@@ -1293,6 +1311,204 @@ def ensure_custom_ops_registered() -> None:
     def _hybrid_stage_ring_mark_consumed_v9_fake(
         mailbox_u8: torch.Tensor,
         consumed_tiles: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_moe_dispatch_v9_elastic_split",
+        mutates_args=("mailbox_u8", "dev_seq_state", "base_ids", "base_weights", "elas_ids", "elas_weights"),
+    )
+    def _hybrid_moe_dispatch_v9_elastic_split(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        x_bf16: torch.Tensor,
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        w1: torch.Tensor,
+        s1: torch.Tensor,
+        g1: torch.Tensor,
+        w2: torch.Tensor,
+        s2: torch.Tensor,
+        g2: torch.Tensor,
+        ew1: torch.Tensor,
+        es1: torch.Tensor,
+        eg1: torch.Tensor,
+        ew2: torch.Tensor,
+        es2: torch.Tensor,
+        eg2: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        tile_maps_2d: torch.Tensor,
+        base_ids: torch.Tensor,
+        base_weights: torch.Tensor,
+        elas_ids: torch.Tensor,
+        elas_weights: torch.Tensor,
+        layer_id: int,
+        base_hot_slots: int,
+        elastic_slots: int,
+        expert_format: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_moe_dispatch_v9_elastic_split(
+            mailbox_u8,
+            dev_seq_state,
+            x_bf16.contiguous(),
+            route_ids.contiguous(),
+            route_weights.contiguous(),
+            hot_slot_map,
+            w1, s1, g1, w2, s2, g2,
+            ew1, es1, eg1, ew2, es2, eg2,
+            tile_eids_2d,
+            tile_maps_2d,
+            base_ids,
+            base_weights,
+            elas_ids,
+            elas_weights,
+            int(layer_id),
+            int(base_hot_slots),
+            int(elastic_slots),
+            int(expert_format),
+        )
+
+    @_hybrid_moe_dispatch_v9_elastic_split.register_fake
+    def _hybrid_moe_dispatch_v9_elastic_split_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        x_bf16: torch.Tensor,
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        w1: torch.Tensor,
+        s1: torch.Tensor,
+        g1: torch.Tensor,
+        w2: torch.Tensor,
+        s2: torch.Tensor,
+        g2: torch.Tensor,
+        ew1: torch.Tensor,
+        es1: torch.Tensor,
+        eg1: torch.Tensor,
+        ew2: torch.Tensor,
+        es2: torch.Tensor,
+        eg2: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        tile_maps_2d: torch.Tensor,
+        base_ids: torch.Tensor,
+        base_weights: torch.Tensor,
+        elas_ids: torch.Tensor,
+        elas_weights: torch.Tensor,
+        layer_id: int,
+        base_hot_slots: int,
+        elastic_slots: int,
+        expert_format: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_moe_combine_elastic",
+        mutates_args=("mailbox_u8", "out_bf16"),
+    )
+    def _hybrid_moe_combine_elastic(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        out_bf16: torch.Tensor,
+        elas_out_bf16: torch.Tensor,
+        timeout_ns: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_moe_combine_elastic(mailbox_u8, dev_seq_state, out_bf16, elas_out_bf16, int(timeout_ns))
+
+    @_hybrid_moe_combine_elastic.register_fake
+    def _hybrid_moe_combine_elastic_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        out_bf16: torch.Tensor,
+        elas_out_bf16: torch.Tensor,
+        timeout_ns: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::start_elastic_moe",
+        mutates_args=("output", "scratch", "storage"),
+    )
+    def _start_elastic_moe(
+        source: torch.Tensor,
+        elas_weights: torch.Tensor,
+        elas_ids: torch.Tensor,
+        output: torch.Tensor,
+        scratch: torch.Tensor,
+        scale_inputs: list[torch.Tensor],
+        storage: list[torch.Tensor],
+        plan_handle: int,
+        a4_prefill: bool,
+        prequant_a_values: Optional[torch.Tensor],
+        prequant_a_scales: Optional[torch.Tensor],
+    ) -> None:
+        from b12x.moe.fused_moe import prepared_moe_out, prepared_moe_prequant_out
+
+        main = torch.cuda.current_stream(source.device)
+        aux = get_elastic_stream(source.device)
+        aux.wait_stream(main)
+        with torch.cuda.stream(aux):
+            if prequant_a_values is not None and prequant_a_scales is not None:
+                prepared_moe_prequant_out(
+                    source, prequant_a_values, prequant_a_scales, elas_weights, elas_ids, output,
+                    scratch, scale_inputs, storage, int(plan_handle), True, None, None, None, None, None,
+                    False, bool(a4_prefill),
+                )
+            else:
+                prepared_moe_out(
+                    source, elas_weights, elas_ids, output, scratch, scale_inputs, storage,
+                    int(plan_handle), True, None, None, None, None, None, False, bool(a4_prefill),
+                )
+
+    @_start_elastic_moe.register_fake
+    def _start_elastic_moe_fake(
+        source: torch.Tensor,
+        elas_weights: torch.Tensor,
+        elas_ids: torch.Tensor,
+        output: torch.Tensor,
+        scratch: torch.Tensor,
+        scale_inputs: list[torch.Tensor],
+        storage: list[torch.Tensor],
+        plan_handle: int,
+        a4_prefill: bool,
+        prequant_a_values: Optional[torch.Tensor],
+        prequant_a_scales: Optional[torch.Tensor],
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::join_elastic_moe",
+        mutates_args=("output", "scratch", "storage"),
+    )
+    def _join_elastic_moe(
+        source: torch.Tensor,
+        elas_weights: torch.Tensor,
+        elas_ids: torch.Tensor,
+        output: torch.Tensor,
+        scratch: torch.Tensor,
+        scale_inputs: list[torch.Tensor],
+        storage: list[torch.Tensor],
+        prequant_a_values: Optional[torch.Tensor],
+        prequant_a_scales: Optional[torch.Tensor],
+    ) -> None:
+        del source, elas_weights, elas_ids, scratch, scale_inputs, storage, prequant_a_values, prequant_a_scales
+        main = torch.cuda.current_stream(output.device)
+        aux = get_elastic_stream(output.device)
+        main.wait_stream(aux)
+
+    @_join_elastic_moe.register_fake
+    def _join_elastic_moe_fake(
+        source: torch.Tensor,
+        elas_weights: torch.Tensor,
+        elas_ids: torch.Tensor,
+        output: torch.Tensor,
+        scratch: torch.Tensor,
+        scale_inputs: list[torch.Tensor],
+        storage: list[torch.Tensor],
+        prequant_a_values: Optional[torch.Tensor],
+        prequant_a_scales: Optional[torch.Tensor],
     ) -> None:
         return None
 

@@ -1,0 +1,210 @@
+{
+  "date": "2026-12-09 08:09:34 +0800",
+  "core": "/data/fast/nvme1/xflare-env/cores/v25-ds41-s61-lm2k-t32-d7-nvfp4-vl",
+  "vram_kv_pages": 11946,
+  "vram_kv_tokens": 1529088,
+  "overlay_sha256": "1859fb476f05b7c6a49e7edf79179feced8e7bf56298d06600cfbd28c7cdaae5",
+  "first_short_req": {
+    "ttft_s": 0.1918,
+    "content": "pong",
+    "pass": true
+  },
+  "accuracy_greedy": {
+    "math_480_pass": true,
+    "python_fib_pass": true,
+    "zh_moe_pass": true,
+    "math_ans": "480"
+  },
+  "vision_short": {
+    "pass": true,
+    "ttft_s": 0.5162,
+    "decode_tok_s": 107.53,
+    "content": ""
+  },
+  "vision_long_15k": {
+    "pass": true,
+    "pt": 16763,
+    "ttft_s": 3.6175,
+    "content": "Top half: green. Bottom half: yellow."
+  },
+  "prefill": {
+    "64K": {
+      "pt": 60477,
+      "cached": 0,
+      "ttft_s": 7.9516,
+      "prefill_tok_s": 7605.6,
+      "niah_pass": true
+    },
+    "256K": {
+      "pt": 255978,
+      "cached": 0,
+      "ttft_s": 25.0611,
+      "prefill_tok_s": 10214.1,
+      "niah_pass": true
+    },
+    "256K_cached": {
+      "pt": 256002,
+      "cached": 255976,
+      "hit_pct": 99.99,
+      "ttft_s": 0.2777,
+      "niah_pass": true
+    },
+    "480K": {
+      "pt": 476378,
+      "cached": 1,
+      "ttft_s": 50.9613,
+      "prefill_tok_s": 9347.8,
+      "niah_pass": true
+    },
+    "niah_score": "3/3"
+  },
+  "same_domain_c4": [
+    {
+      "pass": 0,
+      "steady_tok_s": 189.25,
+      "wall_tok_s": 175.12,
+      "accept": 2.233
+    },
+    {
+      "pass": 1,
+      "steady_tok_s": 170.88,
+      "wall_tok_s": 163.34,
+      "accept": 2.362
+    }
+  ],
+  "recall_v3": {
+    "verbatim_c1_tok_s": 111.18,
+    "verbatim_c4_steady_tok_s": 197.52,
+    "verbatim_c4_sum_tok_s": 230.71,
+    "code_edit_t0_tok_s": 120.74,
+    "code_edit_t06_tok_s": 113.84
+  },
+  "decode_ci_5x1024": {
+    "c1": {
+      "agg_tok_s_steady": {
+        "n": 5,
+        "mean": 94.87,
+        "std": 5.74,
+        "ci95": 7.13,
+        "ci95_low": 87.73,
+        "ci95_high": 102.0,
+        "min": 88.2,
+        "max": 102.13
+      },
+      "agg_tok_s_wall": {
+        "n": 5,
+        "mean": 92.3,
+        "std": 5.62,
+        "ci95": 6.97,
+        "ci95_low": 85.33,
+        "ci95_high": 99.27,
+        "min": 85.99,
+        "max": 99.47
+      },
+      "mean_accept": {
+        "n": 5,
+        "mean": 2.39,
+        "std": 0.17,
+        "ci95": 0.21,
+        "ci95_low": 2.18,
+        "ci95_high": 2.59,
+        "min": 2.17,
+        "max": 2.61
+      },
+      "est_step_ms": {
+        "n": 5,
+        "mean": 25.19,
+        "std": 2.3,
+        "ci95": 2.86,
+        "ci95_low": 22.33,
+        "ci95_high": 28.05,
+        "min": 22.11,
+        "max": 28.22
+      }
+    },
+    "c4": {
+      "agg_tok_s_steady": {
+        "n": 5,
+        "mean": 175.53,
+        "std": 2.77,
+        "ci95": 3.44,
+        "ci95_low": 172.09,
+        "ci95_high": 178.98,
+        "min": 172.1,
+        "max": 178.75
+      },
+      "agg_tok_s_wall": {
+        "n": 5,
+        "mean": 168.03,
+        "std": 2.17,
+        "ci95": 2.69,
+        "ci95_low": 165.34,
+        "ci95_high": 170.72,
+        "min": 165.51,
+        "max": 170.32
+      },
+      "mean_accept": {
+        "n": 5,
+        "mean": 1.97,
+        "std": 0.25,
+        "ci95": 0.31,
+        "ci95_low": 1.67,
+        "ci95_high": 2.28,
+        "min": 1.71,
+        "max": 2.31
+      },
+      "est_step_ms": {
+        "n": 5,
+        "mean": 11.23,
+        "std": 1.49,
+        "ci95": 1.85,
+        "ci95_low": 9.38,
+        "ci95_high": 13.08,
+        "min": 9.87,
+        "max": 13.42
+      }
+    }
+  },
+  "decode_c2_3x1024": {
+    "agg_tok_s_steady": {
+      "n": 3,
+      "mean": 132.52,
+      "std": 7.19,
+      "ci95": 17.86,
+      "ci95_low": 114.66,
+      "ci95_high": 150.37,
+      "min": 127.56,
+      "max": 140.76
+    },
+    "agg_tok_s_wall": {
+      "n": 3,
+      "mean": 132.6,
+      "std": 7.19,
+      "ci95": 17.86,
+      "ci95_low": 114.74,
+      "ci95_high": 150.47,
+      "min": 127.65,
+      "max": 140.85
+    },
+    "mean_accept": {
+      "n": 3,
+      "mean": 2.27,
+      "std": 0.11,
+      "ci95": 0.27,
+      "ci95_low": 2.0,
+      "ci95_high": 2.54,
+      "min": 2.17,
+      "max": 2.38
+    },
+    "est_step_ms": {
+      "n": 3,
+      "mean": 17.15,
+      "std": 1.58,
+      "ci95": 3.92,
+      "ci95_low": 13.23,
+      "ci95_high": 21.07,
+      "min": 15.38,
+      "max": 18.41
+    }
+  }
+}

@@ -7,12 +7,12 @@
 #   XFLARE_CORE              Path to exported SM120 TP1 Ignition Core directory
 #   XFLARE_POOL              Path to 4x9100 PRO striped XFW1 pool manifest.json
 #   XFLARE_SEED_PROFILE      Path to 40-layer hot/cold-tail profile JSON
-#   XFLARE_HOT_SLOTS         GPU-resident hot slots/layer in the Core (default 59)
+#   XFLARE_HOT_SLOTS         GPU-resident hot slots/layer in the Core (default 61)
 #   XFLARE_LANES_PER_NODE    CPU worker threads per NUMA node (default 8 = 64 physical cores)
 #   XFLARE_PRESTASH_K        L3 attention-window pre-stash experts/layer (default 6)
-#   XFLARE_DYN_SWAPS         DynamicHotSwapper v2 async DMA swaps/step (default 8)
+#   XFLARE_DYN_SWAPS         DynamicHotSwapper v2 async DMA swaps/step (default 4, fits inside DSpark gap)
 #   XFLARE_ADAPTIVE_ALPHA    Optional Helios DSpark adaptive verification alpha (empty = Helios default 1.0)
-#   XFLARE_ENGRAM_CACHE_GIB  Host RAM Engram embedding cache in GiB (default 4)
+#   XFLARE_ENGRAM_CACHE_GIB  Host RAM Engram embedding cache in GiB (default 16)
 #   XFLARE_ENGRAM_WORKERS    Parallel Optane/NVMe Engram reader workers (default 0 = Helios auto)
 #   XFLARE_HOST_KV_GIB       Helios native DDR5 Host-RAM secondary KV offload pool in GiB (default 8, NUMA-0 safe)
 #   XFLARE_ENV_ROOT          Toolchain/runtime root on nvme1 (default /data/fast/nvme1/xflare-env)
@@ -22,15 +22,15 @@ set -euo pipefail
 ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
 PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1017}"
-CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v242-r5-s59-lm64k-vl}"
+CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v25-ds41-s61-lm2k-t32-d7-nvfp4-vl}"
 POOL="${XFLARE_POOL:-/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1017/manifest.json}"
 SEED="${XFLARE_SEED_PROFILE:-${ENV_ROOT}/xflare-seed-40l.json}"
-HOT_SLOTS="${XFLARE_HOT_SLOTS:-59}"
+HOT_SLOTS="${XFLARE_HOT_SLOTS:-61}"
 LANES="${XFLARE_LANES_PER_NODE:-8}"
 PRESTASH_K="${XFLARE_PRESTASH_K:-6}"
-DYN_SWAPS="${XFLARE_DYN_SWAPS:-8}"
+DYN_SWAPS="${XFLARE_DYN_SWAPS:-4}"
 ADAPTIVE_ALPHA="${XFLARE_ADAPTIVE_ALPHA:-}"
-ENGRAM_GIB="${XFLARE_ENGRAM_CACHE_GIB:-4}"
+ENGRAM_GIB="${XFLARE_ENGRAM_CACHE_GIB:-16}"
 ENGRAM_WORKERS="${XFLARE_ENGRAM_WORKERS:-0}"
 HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-8}"
 

@@ -191,7 +191,7 @@ pub unsafe fn repack_expert_node_to_b12x(
 /// Zero-RFO AVX-512 non-temporal `b12x` MXFP4 repacker operating on 32-row aligned blocks `[gu_r0..gu_r1)`
 /// and `[dn_r0..dn_r1)`. Uses `shard.inter_col_offset` and `shard.hidden_col_offset` for Scheme B compatibility.
 #[inline(never)]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,avx2")]
 unsafe fn repack_expert_node_range_mxfp4_b12x_avx512(
     shard: &NodeWeightShard,
     geom: MoeGeometry,
@@ -278,49 +278,26 @@ unsafe fn repack_expert_node_range_mxfp4_b12x_avx512(
                     for k32 in 0..4usize {
                         let bo = k32 * 32;
                         let k_off = (k32 << 10) + row_off;
-                        let b0 = p0.add(bo);
-                        let b1 = p1.add(bo);
-                        let b2 = p2.add(bo);
-                        let b3 = p3.add(bo);
-                        let g_line = [
-                            std::ptr::read_unaligned(b0 as *const u32),
-                            std::ptr::read_unaligned(b1 as *const u32),
-                            std::ptr::read_unaligned(b2 as *const u32),
-                            std::ptr::read_unaligned(b3 as *const u32),
-                            std::ptr::read_unaligned(b0.add(4) as *const u32),
-                            std::ptr::read_unaligned(b1.add(4) as *const u32),
-                            std::ptr::read_unaligned(b2.add(4) as *const u32),
-                            std::ptr::read_unaligned(b3.add(4) as *const u32),
-                            std::ptr::read_unaligned(b0.add(8) as *const u32),
-                            std::ptr::read_unaligned(b1.add(8) as *const u32),
-                            std::ptr::read_unaligned(b2.add(8) as *const u32),
-                            std::ptr::read_unaligned(b3.add(8) as *const u32),
-                            std::ptr::read_unaligned(b0.add(12) as *const u32),
-                            std::ptr::read_unaligned(b1.add(12) as *const u32),
-                            std::ptr::read_unaligned(b2.add(12) as *const u32),
-                            std::ptr::read_unaligned(b3.add(12) as *const u32),
-                        ];
-                        stream_u32x16(tile_g_kt.add(k_off), &g_line);
-
-                        let u_line = [
-                            std::ptr::read_unaligned(b0.add(16) as *const u32),
-                            std::ptr::read_unaligned(b1.add(16) as *const u32),
-                            std::ptr::read_unaligned(b2.add(16) as *const u32),
-                            std::ptr::read_unaligned(b3.add(16) as *const u32),
-                            std::ptr::read_unaligned(b0.add(20) as *const u32),
-                            std::ptr::read_unaligned(b1.add(20) as *const u32),
-                            std::ptr::read_unaligned(b2.add(20) as *const u32),
-                            std::ptr::read_unaligned(b3.add(20) as *const u32),
-                            std::ptr::read_unaligned(b0.add(24) as *const u32),
-                            std::ptr::read_unaligned(b1.add(24) as *const u32),
-                            std::ptr::read_unaligned(b2.add(24) as *const u32),
-                            std::ptr::read_unaligned(b3.add(24) as *const u32),
-                            std::ptr::read_unaligned(b0.add(28) as *const u32),
-                            std::ptr::read_unaligned(b1.add(28) as *const u32),
-                            std::ptr::read_unaligned(b2.add(28) as *const u32),
-                            std::ptr::read_unaligned(b3.add(28) as *const u32),
-                        ];
-                        stream_u32x16(tile_u_kt.add(k_off), &u_line);
+                        let v0 = _mm256_loadu_si256(p0.add(bo) as *const __m256i);
+                        let v1 = _mm256_loadu_si256(p1.add(bo) as *const __m256i);
+                        let v2 = _mm256_loadu_si256(p2.add(bo) as *const __m256i);
+                        let v3 = _mm256_loadu_si256(p3.add(bo) as *const __m256i);
+                        let t0 = _mm256_unpacklo_epi32(v0, v1);
+                        let t1 = _mm256_unpacklo_epi32(v2, v3);
+                        let t2 = _mm256_unpackhi_epi32(v0, v1);
+                        let t3 = _mm256_unpackhi_epi32(v2, v3);
+                        let r0 = _mm256_unpacklo_epi64(t0, t1);
+                        let r1 = _mm256_unpackhi_epi64(t0, t1);
+                        let r2 = _mm256_unpacklo_epi64(t2, t3);
+                        let r3 = _mm256_unpackhi_epi64(t2, t3);
+                        let g01 = _mm256_permute2x128_si256::<0x20>(r0, r1);
+                        let g23 = _mm256_permute2x128_si256::<0x20>(r2, r3);
+                        let g_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(g01), g23);
+                        _mm512_stream_si512(tile_g_kt.add(k_off) as *mut __m512i, g_z);
+                        let u01 = _mm256_permute2x128_si256::<0x31>(r0, r1);
+                        let u23 = _mm256_permute2x128_si256::<0x31>(r2, r3);
+                        let u_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(u01), u23);
+                        _mm512_stream_si512(tile_u_kt.add(k_off) as *mut __m512i, u_z);
                     }
                 }
             }
@@ -362,29 +339,22 @@ unsafe fn repack_expert_node_range_mxfp4_b12x_avx512(
                     for k32 in 0..4usize {
                         let bo = k32 * 16;
                         let k_off = (k32 << 10) + row_off;
-                        let b0 = p0.add(bo);
-                        let b1 = p1.add(bo);
-                        let b2 = p2.add(bo);
-                        let b3 = p3.add(bo);
-                        let d_line = [
-                            std::ptr::read_unaligned(b0 as *const u32),
-                            std::ptr::read_unaligned(b1 as *const u32),
-                            std::ptr::read_unaligned(b2 as *const u32),
-                            std::ptr::read_unaligned(b3 as *const u32),
-                            std::ptr::read_unaligned(b0.add(4) as *const u32),
-                            std::ptr::read_unaligned(b1.add(4) as *const u32),
-                            std::ptr::read_unaligned(b2.add(4) as *const u32),
-                            std::ptr::read_unaligned(b3.add(4) as *const u32),
-                            std::ptr::read_unaligned(b0.add(8) as *const u32),
-                            std::ptr::read_unaligned(b1.add(8) as *const u32),
-                            std::ptr::read_unaligned(b2.add(8) as *const u32),
-                            std::ptr::read_unaligned(b3.add(8) as *const u32),
-                            std::ptr::read_unaligned(b0.add(12) as *const u32),
-                            std::ptr::read_unaligned(b1.add(12) as *const u32),
-                            std::ptr::read_unaligned(b2.add(12) as *const u32),
-                            std::ptr::read_unaligned(b3.add(12) as *const u32),
-                        ];
-                        stream_u32x16(tile_kt.add(k_off), &d_line);
+                        let v0 = _mm_loadu_si128(p0.add(bo) as *const __m128i);
+                        let v1 = _mm_loadu_si128(p1.add(bo) as *const __m128i);
+                        let v2 = _mm_loadu_si128(p2.add(bo) as *const __m128i);
+                        let v3 = _mm_loadu_si128(p3.add(bo) as *const __m128i);
+                        let t0 = _mm_unpacklo_epi32(v0, v1);
+                        let t1 = _mm_unpacklo_epi32(v2, v3);
+                        let t2 = _mm_unpackhi_epi32(v0, v1);
+                        let t3 = _mm_unpackhi_epi32(v2, v3);
+                        let r0 = _mm_unpacklo_epi64(t0, t1);
+                        let r1 = _mm_unpackhi_epi64(t0, t1);
+                        let r2 = _mm_unpacklo_epi64(t2, t3);
+                        let r3 = _mm_unpackhi_epi64(t2, t3);
+                        let d01 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r0), r1);
+                        let d23 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r2), r3);
+                        let d_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(d01), d23);
+                        _mm512_stream_si512(tile_kt.add(k_off) as *mut __m512i, d_z);
                     }
                 }
             }

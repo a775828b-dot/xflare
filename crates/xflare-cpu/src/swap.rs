@@ -278,8 +278,9 @@ impl CudaDriver {
                 let _ = cu_stream_destroy(stream);
                 return Err(format!("mmap({raw_len}) failed"));
             }
-            // Protect Node 0 (PCIe/CUDA primary driver node) and Node 4 (Socket-1 imbalance partner):
-            // interleave decode hot-swap slabs across Nodes 5..7 on 8-NUMA systems (0xE0), or Nodes 1..N-1.
+            // Bind decode hot-swap DMA slabs to Socket-0 Nodes 1..3 (mask 0x0E: 9 DDR5 channels local to
+            // the GPU PCIe 5.0 Root Complex -> zero cross-socket xGMI hops, while keeping Node 0 free for
+            // CUDA driver pinned pages!). Overrideable via `XFLARE_SWAP_NUMA_MASK`.
             let n_nodes = std::fs::read_dir("/sys/devices/system/node")
                 .ok()
                 .map(|rd| {
@@ -292,13 +293,22 @@ impl CudaDriver {
                         .count()
                 })
                 .unwrap_or(1);
-            let nodemask: libc::c_ulong = if n_nodes >= 8 {
+            // Interleave pinned swap staging slabs across all 7 non-Node-4 nodes (`0xEF` on 8-NUMA)
+            // so all 8-NUMA AVX-512 repack workers saturate dual-socket DDR5 write bandwidth (~130 us
+            // vs ~210 us on 3-node `0x0E`, while async Copy Engine H2D stays ~10-12 us).
+            let default_nodemask: libc::c_ulong = if n_nodes >= 8 {
                 0xEF
             } else if n_nodes >= 2 {
                 (((1u64 << n_nodes.min(63)) - 1) & !1u64) as libc::c_ulong
             } else {
                 0x01
             };
+            let nodemask: libc::c_ulong = std::env::var("XFLARE_SWAP_NUMA_MASK")
+                .ok()
+                .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+                .filter(|&m| m != 0)
+                .map(|m| m as libc::c_ulong)
+                .unwrap_or(default_nodemask);
             let _ = libc::syscall(
                 SYS_MBIND,
                 raw_host,
@@ -528,6 +538,10 @@ struct LayerState {
     slot_to_eid: Vec<i32>,
     eid_to_slot: Vec<i32>,
     ema: Vec<f32>,
+    /// 16-step recency bitmask per expert (bit 0 = missed on most recent decode step) for two-strike admission.
+    cold_recent_steps: Vec<u16>,
+    /// Per-layer EMA of CPU decode latency (us) so swap budget prioritizes CPU-bottlenecked layers.
+    cpu_us_ema: f32,
     slot_cooldown: Vec<u16>,
     slot_in_flight: Vec<bool>,
     cand_in_flight: Vec<bool>,
@@ -556,6 +570,8 @@ pub struct DynamicHotSwapper {
     swap_ratio: f32,
     swap_bias: f32,
     swap_cooldown: u16,
+    min_strikes: u32,
+    sublinear_m: bool,
     budget_us: u64,
     cuda_context: usize,
     max_single_slab_bytes: usize,
@@ -609,15 +625,19 @@ impl DynamicHotSwapper {
         let max_per_layer = std::env::var("XFLARE_SWAP_PER_LAYER")
             .ok().and_then(|s| s.parse().ok()).unwrap_or(3usize).clamp(1, 4);
         let ema_decay = std::env::var("XFLARE_SWAP_DECAY")
-            .ok().and_then(|s| s.parse().ok()).unwrap_or(0.94f32).clamp(0.70, 0.995);
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(0.945f32).clamp(0.70, 0.995);
         let swap_ratio = std::env::var("XFLARE_SWAP_RATIO")
             .ok().and_then(|s| s.parse().ok()).unwrap_or(1.25f32).clamp(1.0, 3.0);
         let swap_bias = std::env::var("XFLARE_SWAP_BIAS")
-            .ok().and_then(|s| s.parse().ok()).unwrap_or(0.75f32).clamp(0.0, 5.0);
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(0.90f32).clamp(0.0, 6.0);
         let swap_cooldown = std::env::var("XFLARE_SWAP_COOLDOWN")
-            .ok().and_then(|s| s.parse().ok()).unwrap_or(6u16).min(32);
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(6u16).min(64);
+        let min_strikes = std::env::var("XFLARE_SWAP_MIN_STRIKES")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(1u32).clamp(1, 8);
+        let sublinear_m = std::env::var("XFLARE_SWAP_SUBLINEAR")
+            .ok().map(|s| s != "0").unwrap_or(false);
         let budget_us = std::env::var("XFLARE_SWAP_BUDGET_US")
-            .ok().and_then(|s| s.parse().ok()).unwrap_or(3800u64).clamp(1000, 10000);
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(3200u64).clamp(500, 10000);
         let layers = (0..num_layers)
             .map(|_| LayerState {
                 desc: None,
@@ -630,6 +650,8 @@ impl DynamicHotSwapper {
                 slot_to_eid: Vec::new(),
                 eid_to_slot: vec![-1; num_experts],
                 ema: vec![0.0; num_experts],
+                cold_recent_steps: vec![0u16; num_experts],
+                cpu_us_ema: 250.0,
                 slot_cooldown: Vec::new(),
                 slot_in_flight: Vec::new(),
                 cand_in_flight: vec![false; num_experts],
@@ -646,6 +668,8 @@ impl DynamicHotSwapper {
             swap_ratio,
             swap_bias,
             swap_cooldown,
+            min_strikes,
+            sublinear_m,
             budget_us,
             cuda_context,
             max_single_slab_bytes,
@@ -690,6 +714,31 @@ impl DynamicHotSwapper {
 
     pub fn is_enabled(&self) -> bool {
         self.max_swaps_per_step > 0 && !self.driver_failed
+    }
+
+    /// Return `(active_elastic_slots, total_elastic_slots)` across all layers.
+    pub fn elastic_active_counts(&self) -> (usize, usize) {
+        let mut active = 0usize;
+        let mut total = 0usize;
+        for st in &self.layers {
+            if st.elastic_desc.is_some() && st.hot_slots > st.base_hot_slots {
+                for s in st.base_hot_slots..st.hot_slots {
+                    total += 1;
+                    if st.slot_to_eid[s] >= 0 {
+                        active += 1;
+                    }
+                }
+            }
+        }
+        (active, total)
+    }
+
+    /// Record observed CPU decode latency (us) for `layer` so swap priority focuses on CPU-bottlenecked layers.
+    #[inline]
+    pub fn observe_layer_cpu_us(&mut self, layer: usize, cpu_us: f32) {
+        if let Some(ls) = self.layers.get_mut(layer) {
+            ls.cpu_us_ema = ls.cpu_us_ema * 0.90 + cpu_us.clamp(20.0, 3000.0) * 0.10;
+        }
     }
 
     /// Populate bitset of local expert IDs in `layer_id` currently in-flight across the 4-stage
@@ -929,6 +978,9 @@ impl DynamicHotSwapper {
         for v in st.ema.iter_mut() {
             *v *= decay;
         }
+        for mask in st.cold_recent_steps.iter_mut() {
+            *mask <<= 1;
+        }
         for cd in st.slot_cooldown.iter_mut() {
             if *cd > 0 {
                 *cd -= 1;
@@ -941,16 +993,50 @@ impl DynamicHotSwapper {
                     self.total_hot_hits += c as u64;
                     let eid = st.slot_to_eid[slot];
                     if eid >= 0 && (eid as usize) < self.num_experts {
-                        st.ema[eid as usize] += c as f32;
+                        let inc = if self.sublinear_m {
+                            1.0 + 0.15 * (c.saturating_sub(1) as f32)
+                        } else {
+                            c as f32
+                        };
+                        st.ema[eid as usize] += inc;
                     }
                 }
             }
         }
-        for &e in miss_eids {
-            let ei = e as usize;
-            if ei < self.num_experts {
-                self.total_cold_misses += 1;
-                st.ema[ei] += 1.0;
+        if self.sublinear_m {
+            let mut step_cnt = [0u16; 512];
+            let mut touched = [0u16; 512];
+            let mut n_touched = 0usize;
+            for &e in miss_eids {
+                let ei = e as usize;
+                if ei < self.num_experts {
+                    self.total_cold_misses += 1;
+                    if ei < 512 {
+                        if step_cnt[ei] == 0 {
+                            touched[n_touched] = ei as u16;
+                            n_touched += 1;
+                        }
+                        step_cnt[ei] = step_cnt[ei].saturating_add(1);
+                    } else {
+                        st.ema[ei] += 1.0;
+                        st.cold_recent_steps[ei] |= 1;
+                    }
+                }
+            }
+            for &eu in &touched[..n_touched] {
+                let ei = eu as usize;
+                let c = step_cnt[ei];
+                st.ema[ei] += 1.0 + 0.15 * (c.saturating_sub(1) as f32);
+                st.cold_recent_steps[ei] |= 1;
+            }
+        } else {
+            for &e in miss_eids {
+                let ei = e as usize;
+                if ei < self.num_experts {
+                    self.total_cold_misses += 1;
+                    st.ema[ei] += 1.0;
+                    st.cold_recent_steps[ei] |= 1;
+                }
             }
         }
     }
@@ -1227,10 +1313,13 @@ impl DynamicHotSwapper {
         }
 
         let t_win = std::time::Instant::now();
-        let mut did_fast_fill = false;
+        let mut did_fast_fill = self.evicted_queue.iter().any(|it| it.old_eid == usize::MAX);
+        let mut has_free_elastic = false;
 
         // --- FAST-FILL EMPTY ELASTIC SLOTS (1-step zero-eviction promotion straight into Stage 2b!) ---
-        if self.evicted_queue.is_empty() && self.d2h_queue.is_empty() && doorbell_seq.load(Ordering::Acquire) == last_seq {
+        // Refill whenever ANY elastic slot is empty (`n_free > 0`) and `evicted_queue` has headroom,
+        // and block Stage 1 steady-state eviction until 100% of empty elastic slots are filled!
+        if self.d2h_queue.is_empty() && doorbell_seq.load(Ordering::Acquire) == last_seq {
             let mut fill_cands: Vec<(f32, usize, usize, usize)> = Vec::new();
             for l in 0..self.num_layers {
                 let st = &self.layers[l];
@@ -1251,9 +1340,13 @@ impl DynamicHotSwapper {
                 if n_free == 0 {
                     continue;
                 }
+                has_free_elastic = true;
+                if self.evicted_queue.len() >= 16 {
+                    continue;
+                }
                 let mut top_cold: Vec<(f32, usize)> = Vec::with_capacity(n_free + 1);
                 for e in 0..self.num_experts {
-                    if st.eid_to_slot[e] < 0 && !st.cand_in_flight[e] && st.ema[e] > 0.15 && is_ram_resident(l, e) {
+                    if st.eid_to_slot[e] < 0 && !st.cand_in_flight[e] && st.ema[e] > 1e-5 && is_ram_resident(l, e) {
                         let sc = st.ema[e];
                         if top_cold.len() < n_free {
                             top_cold.push((sc, e));
@@ -1277,10 +1370,11 @@ impl DynamicHotSwapper {
                     fill_cands.push((sc * fmt_boost, l, free_slots[k], ce));
                 }
             }
-            if !fill_cands.is_empty() {
+            let room = MAX_SWAPS_PER_STEP.saturating_sub(self.evicted_queue.len());
+            if !fill_cands.is_empty() && room > 0 {
                 did_fast_fill = true;
                 fill_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
-                fill_cands.truncate(MAX_SWAPS_PER_STEP);
+                fill_cands.truncate(room);
                 for (_sc, layer, slot, new_eid) in fill_cands {
                     let st = &mut self.layers[layer];
                     st.slot_in_flight[slot] = true;
@@ -1298,11 +1392,10 @@ impl DynamicHotSwapper {
                 }
             }
         }
-
-        let all_elas_h2d = self.d2h_queue.is_empty() && self.evicted_queue.iter().all(|it| it.is_elastic);
-        if all_elas_h2d && !self.evicted_queue.is_empty() {
+        if has_free_elastic {
             did_fast_fill = true;
         }
+
         let step_h2d_cap = if did_fast_fill { MAX_SWAPS_PER_STEP } else { max_h2d_slabs };
         let budget = std::time::Duration::from_micros(if did_fast_fill {
             self.budget_us.max(15_000)
@@ -1425,7 +1518,8 @@ impl DynamicHotSwapper {
                 let slot = st.eid_to_slot[e];
                 let sc = st.ema[e];
                 if slot < 0 {
-                    if !st.cand_in_flight[e] && sc > self.swap_bias && ((!self.vram_exclusive && !has_elastic) || is_ram_resident(l, e)) {
+                    let strikes_ok = self.min_strikes <= 1 || st.cold_recent_steps[e].count_ones() >= self.min_strikes;
+                    if strikes_ok && !st.cand_in_flight[e] && sc > self.swap_bias && ((!self.vram_exclusive && !has_elastic) || is_ram_resident(l, e)) {
                         if cold_top.len() < cap {
                             cold_top.push((sc, e));
                             if cold_top.len() == cap {
@@ -1458,12 +1552,13 @@ impl DynamicHotSwapper {
             if hot_bot.len() > 1 {
                 hot_bot.sort_by(|a, b| a.0.total_cmp(&b.0));
             }
+            let layer_prio = (st.cpu_us_ema / 250.0).clamp(0.5, 3.0);
             let pairs = cold_top.len().min(hot_bot.len());
             for k in 0..pairs {
                 let (c_sc, c_eid) = cold_top[k];
                 let (h_sc, h_slot, h_eid) = hot_bot[k];
                 if c_sc > h_sc * self.swap_ratio + self.swap_bias {
-                    cands.push((c_sc - h_sc, l, h_slot, h_eid, c_eid));
+                    cands.push(((c_sc - h_sc) * layer_prio, l, h_slot, h_eid, c_eid));
                 } else {
                     break;
                 }
@@ -2087,8 +2182,11 @@ impl StageDmaEngine {
             on_dma_ready();
         }
         let tile_dma_ns = t_dma0.elapsed().as_nanos() as u64;
+        let tile_bytes = (b_w1 + b_s1 + b_w2 + b_s2 + layout.g1_bytes + layout.g2_bytes) as u64;
         self.chunk_dma_ns += tile_dma_ns;
-        self.chunk_bytes += (b_w1 + b_s1 + b_w2 + b_s2 + layout.g1_bytes + layout.g2_bytes) as u64;
+        self.total_dma_ns += tile_dma_ns;
+        self.chunk_bytes += tile_bytes;
+        self.total_dma_bytes += tile_bytes;
         self.chunk_tiles += 1;
         self.total_tiles += 1;
         if self.chunk_tiles == 220 || (next_layer_hint == Some(0) && self.chunk_tiles >= 80) {

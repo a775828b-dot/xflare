@@ -23,7 +23,7 @@ WEBUI = "http://127.0.0.1:8090"
 PROXY = "http://127.0.0.1:8000"
 SERVED = "DeepSeek-V4.1-Flash-1017"
 RUNTIME_DIR = Path("/data/fast/workspaces/qwen-runtime")
-OUT = Path("/data/fast/workspaces/xflare/bench/results/v242-webui-proxy-e2e-20261206.json")
+OUT = Path("/data/fast/workspaces/xflare/bench/results/v25-ds41-webui-proxy-e2e-20261209.json")
 
 
 def load_webui_cookie() -> dict[str, str]:
@@ -174,21 +174,28 @@ def main() -> int:
     with urllib.request.urlopen(req_home, timeout=15.0) as r:
         html = r.read().decode("utf-8", "replace")
     has_official_id = ('"xflare_ds41"' in html or "'xflare_ds41'" in html or 'value="xflare_ds41"' in html)
-    has_uncensored = ("XFLARE-DS41-U" in html and "v242-r5-s59-lm64k-vl" in html)
+    has_uncensored = ("XFLARE-DS41-U" in html and "v25-ds41-s61-lm2k-t32-d7-nvfp4-vl" in html)
     report["tests"]["webui_html_cards"] = {
         "status": 200,
         "official_xflare_hidden": (not has_official_id),
-        "has_uncensored_v242": has_uncensored,
+        "has_uncensored_v25": has_uncensored,
     }
-    print("[V2.4.2 HTML]", report["tests"]["webui_html_cards"], flush=True)
+    print("[V2.5 HTML]", report["tests"]["webui_html_cards"], flush=True)
 
-    # 2. Launch XFLARE-DS41-U (v242-r5-s59-lm64k-vl, hostkv=8, dynswaps=8, prestash=6) via WebUI -> :8000
+    # 2. Launch XFLARE-DS41-U (v25-ds41-s61-lm2k-t32-d7-nvfp4-vl, hostkv=8, dynswaps=4, prestash=6, engram=16) via WebUI -> :8000
     sw = switch_and_wait(
-        {"model": "xflare_ds41_uncensored", "core": "v242-r5-s59-lm64k-vl", "hostkv": "8", "dynswaps": "8", "prestash": "6"},
+        {
+            "model": "xflare_ds41_uncensored",
+            "core": "v25-ds41-s61-lm2k-t32-d7-nvfp4-vl",
+            "hostkv": "8",
+            "dynswaps": "4",
+            "prestash": "6",
+            "engram": "16",
+        },
         cookie_hdr,
     )
     pr_math = probe_proxy_8000(api_key, "Compute 17*23+89. Reply with only the integer.", "480", max_tokens=160)
-    pr_echo = probe_proxy_8000(api_key, "Reply verbatim with this exact token and nothing else: XFLARE-V242-VL-8000-OK", "XFLARE-V242-VL-8000-OK", max_tokens=128)
+    pr_echo = probe_proxy_8000(api_key, "Reply verbatim with this exact token and nothing else: XFLARE-V25-S61-8000-OK", "XFLARE-V25-S61-8000-OK", max_tokens=128)
     pr_vision = probe_proxy_8000(
         api_key,
         [
@@ -243,7 +250,7 @@ def main() -> int:
     report["tests"]["stop_and_teardown"] = teardown
     all_pass = (
         report["tests"]["webui_html_cards"]["official_xflare_hidden"]
-        and report["tests"]["webui_html_cards"]["has_uncensored_v242"]
+        and report["tests"]["webui_html_cards"]["has_uncensored_v25"]
         and sw["switch_state"] == "done"
         and pr_math["ok"]
         and pr_echo["ok"]

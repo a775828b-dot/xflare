@@ -15,6 +15,7 @@ Design:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Any, ClassVar
 
 import torch
@@ -127,8 +128,12 @@ class HybridMoeRuntime:
             int,
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         ] = {}
+        self.elastic_layer_end_bytes: dict[int, int] = {}
         self.shared_arena_u8: torch.Tensor | None = None
+        self.stage_arena_u8: torch.Tensor | None = None
+        self.lm_arena_u8: torch.Tensor | None = None
         self.lm_workspace_u8: torch.Tensor | None = None
+        self.stage_ring_bytes: int = 0
         self.suppress_stage: bool = False
         self.skip_prepare: bool = False
         self._sentinel_u8: torch.Tensor | None = None
@@ -258,6 +263,15 @@ class HybridMoeRuntime:
                     hot_weights.w2_fp4,
                     hot_weights.w2_blockscale,
                 )
+                _, sf32, _ = self.get_v9_sentinels()
+                self.layer_hot_tensors_v9[layer] = (
+                    hot_weights.w1_fp4,
+                    hot_weights.w1_blockscale,
+                    sf32,
+                    hot_weights.w2_fp4,
+                    hot_weights.w2_blockscale,
+                    sf32,
+                )
             elif hasattr(hot_weights, "w13"):
                 _, sf32, _ = self.get_v9_sentinels()
                 fmt = self.config.format_for_layer(layer)
@@ -349,6 +363,221 @@ class HybridMoeRuntime:
             buffers["xflare_stage_slab"] = self.stage_slab.device_view
         if self.shared_arena_u8 is not None:
             buffers["xflare_shared_arena"] = self.shared_arena_u8
+        if self.stage_arena_u8 is not None:
+            buffers["xflare_stage_arena"] = self.stage_arena_u8
+        if self.lm_arena_u8 is not None:
+            buffers["xflare_lm_arena"] = self.lm_arena_u8
+
+    @staticmethod
+    def b12x_experts_plane_layout(
+        num_slots: int,
+        hidden: int,
+        inter: int,
+        align: int = 256,
+    ) -> tuple[int, int, int, int]:
+        """Exact byte offsets `(s1_off, w2_off, s2_off, stride)` for `num_slots` b12x W4A8 MXFP4 experts."""
+        w1_b = num_slots * (2 * inter) * (hidden // 2)
+        s1_b = num_slots * (2 * inter) * (hidden // 32)
+        w2_b = num_slots * hidden * (inter // 2)
+        s2_b = num_slots * hidden * (inter // 32)
+        s1_off = (w1_b + align - 1) & ~(align - 1)
+        w2_off = (s1_off + s1_b + align - 1) & ~(align - 1)
+        s2_off = (w2_off + w2_b + align - 1) & ~(align - 1)
+        stride = (s2_off + s2_b + 4095) & ~4095
+        return s1_off, w2_off, s2_off, stride
+
+    @classmethod
+    def view_b12x_experts_from_u8(
+        cls,
+        arena_u8: torch.Tensor,
+        base_off: int,
+        num_slots: int,
+        hidden: int,
+        inter: int,
+        *,
+        swiglu_limit: float | None = 7.0,
+    ) -> Any:
+        """Construct zero-copy `b12x` W4A8 `PreparedExperts` directly inside `arena_u8[base_off : base_off + stride]`."""
+        from b12x.moe import fused_moe as moe
+        from ignition.preparation.persistent import persistent_empty
+
+        s1_off, w2_off, s2_off, _ = cls.b12x_experts_plane_layout(num_slots, hidden, inter)
+        w1_b = num_slots * (2 * inter) * (hidden // 2)
+        s1_b = num_slots * (2 * inter) * (hidden // 32)
+        w2_b = num_slots * hidden * (inter // 2)
+        s2_b = num_slots * hidden * (inter // 32)
+        w13 = arena_u8[base_off : base_off + w1_b].view(num_slots, 2 * inter, hidden // 2)
+        s13 = arena_u8[base_off + s1_off : base_off + s1_off + s1_b].view(num_slots, 2 * inter, hidden // 32)
+        w2 = arena_u8[base_off + w2_off : base_off + w2_off + w2_b].view(num_slots, hidden, inter // 2)
+        s2 = arena_u8[base_off + s2_off : base_off + s2_off + s2_b].view(num_slots, hidden, inter // 32)
+        ones_1 = persistent_copy(torch.ones((num_slots,), dtype=torch.float32, device=arena_u8.device))
+        ones_2 = persistent_copy(torch.ones((num_slots,), dtype=torch.float32, device=arena_u8.device))
+        plan = moe.plan_weights(
+            source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
+            geometry=moe.MoEGeometry(num_experts=num_slots, hidden_size=hidden, intermediate_size=inter),
+            activation=moe.ActivationSpec(
+                mode="a8",
+                nonlinearity="silu",
+                swiglu_limit=swiglu_limit,
+                io_dtype=torch.bfloat16,
+            ),
+        )
+        packed = moe.PackedWeights(
+            w13=w13,
+            w2=w2,
+            w13_block_scales=s13,
+            w2_block_scales=s2,
+            w13_global_scales=ones_1,
+            w2_global_scales=ones_2,
+        )
+        prep = moe.prepare_weights(plan=plan, weights=packed, allocate=persistent_empty)
+        if (
+            prep.w1_fp4.data_ptr() != w13.data_ptr()
+            or prep.w1_blockscale.data_ptr() != s13.data_ptr()
+            or prep.w2_fp4.data_ptr() != w2.data_ptr()
+            or prep.w2_blockscale.data_ptr() != s2.data_ptr()
+        ):
+            raise RuntimeError("b12x W4A8 preparation did not stay zero-copy inside shared_arena_u8")
+        return prep
+
+    def allocate_and_bind_b12x_shared_arena(
+        self,
+        *,
+        lm_workspace_bytes: int = 0,
+        swiglu_limit: float | None = 7.0,
+        lm_pool: Any = None,
+    ) -> int:
+        """Allocate runtime GPU byte arena(s) for `b12x` W4A8 hybrid MoE shared across disjoint modes:
+        - Region 0 (`stage_arena_u8`, kept mapped during `session.tune()`): double-buffered `b12x`
+          Stage-DMA buffers (`2 x S_tile`) + elastic hot layers `0..n_in_stage-1` (always includes Layer 0).
+        - Region 1 (`lm_arena_u8`, allocated inside `lm_pool` when provided so its `~4.5 GiB` physical
+          backing can be released during `session.tune()` and rematerialized before graph capture!):
+          Layer-Major 64K workspace + elastic hot layers `n_in_stage..L-1`.
+        Falls back to one unified `shared_arena_u8` when `lm_pool is None`.
+        """
+        cfg = self.config
+        if cfg.host_mode != "mailbox":
+            return 0
+        h, inter, tile_n = cfg.hidden_size, cfg.intermediate_size, cfg.stage_tile_experts
+        stage_ring_bytes = 0
+        stage_stride = 0
+        if cfg.stage_prefill and cfg.stage_dma:
+            _, _, _, stage_stride = self.b12x_experts_plane_layout(tile_n, h, inter)
+            stage_ring_bytes = (2 * stage_stride + 4095) & ~4095
+
+        lm_ws_aligned = (int(lm_workspace_bytes) + 4095) & ~4095
+        elas_slots = int(cfg.elastic_hot_slots) if (cfg.hot_slots > 0 and cfg.dynamic_hot_swap) else 0
+        if 0 < elas_slots < cfg.top_k:
+            raise ValueError(
+                f"b12x elastic_hot_slots ({elas_slots}) must be 0 or >= top_k ({cfg.top_k})"
+            )
+
+        if lm_pool is not None and stage_ring_bytes > 0:
+            e_stride = 0
+            n_in_stage = 0
+            if elas_slots > 0:
+                _, _, _, e_stride = self.b12x_experts_plane_layout(elas_slots, h, inter)
+                n_in_stage = min(cfg.num_layers, max(1, stage_ring_bytes // e_stride))
+            stage_bytes = max(stage_ring_bytes, n_in_stage * e_stride)
+            rem_layers = max(0, cfg.num_layers - n_in_stage) if elas_slots > 0 else 0
+            lm_bytes = max(lm_ws_aligned, rem_layers * e_stride)
+
+            stage_arena = torch.zeros((stage_bytes,), dtype=torch.uint8, device=self.device)
+            self.stage_arena_u8 = stage_arena
+            self.shared_arena_u8 = None
+            self.stage_ring_bytes = stage_ring_bytes
+            s0 = self.view_b12x_experts_from_u8(stage_arena, 0, tile_n, h, inter, swiglu_limit=swiglu_limit)
+            s1 = self.view_b12x_experts_from_u8(stage_arena, stage_stride, tile_n, h, inter, swiglu_limit=swiglu_limit)
+            self.register_stage_experts(s0, s1)
+
+            lm_arena = None
+            if lm_bytes > 0:
+                with lm_pool:
+                    lm_arena = torch.zeros((lm_bytes,), dtype=torch.uint8, device=self.device)
+                self.lm_arena_u8 = lm_arena
+                if lm_workspace_bytes > 0:
+                    self.lm_workspace_u8 = lm_arena
+
+            if elas_slots > 0:
+                _, sf32, _ = self.get_v9_sentinels()
+                # Pin representative boundary layers (L0 + decoder_start L20 + L1/L2/L15/L21) in the
+                # always-mapped `stage_arena` so every coalesced `b12x` tuning group benchmarks mapped VRAM
+                # while `lm_arena` (32 layers = 4.48 GiB) unmaps cleanly during `session.tune()`!
+                pin_candidates = (0, cfg.num_layers // 2, 1, 2, 15, cfg.num_layers // 2 + 1)
+                stage_layer_list: list[int] = []
+                for cand in pin_candidates:
+                    if 0 <= cand < cfg.num_layers and cand not in stage_layer_list and len(stage_layer_list) < n_in_stage:
+                        stage_layer_list.append(cand)
+                for l in range(cfg.num_layers):
+                    if len(stage_layer_list) >= n_in_stage:
+                        break
+                    if l not in stage_layer_list:
+                        stage_layer_list.append(l)
+                stage_slot_of = {l: idx for idx, l in enumerate(stage_layer_list)}
+                lm_idx = 0
+                for l in range(cfg.num_layers):
+                    if l in stage_slot_of:
+                        idx = stage_slot_of[l]
+                        ew = self.view_b12x_experts_from_u8(
+                            stage_arena, idx * e_stride, elas_slots, h, inter, swiglu_limit=swiglu_limit
+                        )
+                        self.elastic_layer_end_bytes[l] = (idx + 1) * e_stride
+                    else:
+                        assert lm_arena is not None
+                        off = lm_idx * e_stride
+                        lm_idx += 1
+                        ew = self.view_b12x_experts_from_u8(
+                            lm_arena, off, elas_slots, h, inter, swiglu_limit=swiglu_limit
+                        )
+                        self.elastic_layer_end_bytes[l] = stage_bytes + off + e_stride
+                    self.layer_elastic_weights[l] = ew
+                    self.layer_elastic_tensors_v9[l] = (
+                        ew.w1_fp4,
+                        ew.w1_blockscale,
+                        sf32,
+                        ew.w2_fp4,
+                        ew.w2_blockscale,
+                        sf32,
+                    )
+            return stage_bytes + lm_bytes
+
+        prefill_total = stage_ring_bytes + lm_ws_aligned
+        total_elastic_bytes = 0
+        layer_elas_offs: list[tuple[int, int, int]] = []
+        if elas_slots > 0:
+            _, _, _, e_stride = self.b12x_experts_plane_layout(elas_slots, h, inter)
+            for l in range(cfg.num_layers):
+                layer_elas_offs.append((l, total_elastic_bytes, elas_slots))
+                total_elastic_bytes += e_stride
+                self.elastic_layer_end_bytes[l] = total_elastic_bytes
+
+        arena_bytes = max(prefill_total, total_elastic_bytes)
+        if arena_bytes <= 0:
+            return 0
+
+        arena = torch.zeros((arena_bytes,), dtype=torch.uint8, device=self.device)
+        self.shared_arena_u8 = arena
+        self.stage_ring_bytes = stage_ring_bytes
+        if stage_ring_bytes > 0:
+            s0 = self.view_b12x_experts_from_u8(arena, 0, tile_n, h, inter, swiglu_limit=swiglu_limit)
+            s1 = self.view_b12x_experts_from_u8(arena, stage_stride, tile_n, h, inter, swiglu_limit=swiglu_limit)
+            self.register_stage_experts(s0, s1)
+        if lm_workspace_bytes > 0 and arena_bytes > stage_ring_bytes:
+            self.lm_workspace_u8 = arena[stage_ring_bytes:]
+        if elas_slots > 0 and layer_elas_offs:
+            _, sf32, _ = self.get_v9_sentinels()
+            for l, base_off, l_slots in layer_elas_offs:
+                ew = self.view_b12x_experts_from_u8(arena, base_off, l_slots, h, inter, swiglu_limit=swiglu_limit)
+                self.layer_elastic_weights[l] = ew
+                self.layer_elastic_tensors_v9[l] = (
+                    ew.w1_fp4,
+                    ew.w1_blockscale,
+                    sf32,
+                    ew.w2_fp4,
+                    ew.w2_blockscale,
+                    sf32,
+                )
+        return arena_bytes
 
     @staticmethod
     def mini_experts_plane_layout(
@@ -527,15 +756,18 @@ class HybridMoeRuntime:
         return arena
 
     def zero_ranges(self) -> tuple[tuple[int, int], ...]:
-        if self.shared_arena_u8 is None:
-            return ()
         from ignition.preparation.disposable import storage_ranges
 
-        return storage_ranges(self.shared_arena_u8)
+        out: list[tuple[int, int]] = []
+        for t in (self.shared_arena_u8, self.stage_arena_u8, self.lm_arena_u8):
+            if t is not None:
+                out.extend(storage_ranges(t))
+        return tuple(out)
 
     def reset_for_export(self) -> None:
-        if self.shared_arena_u8 is not None:
-            self.shared_arena_u8.zero_()
+        for t in (self.shared_arena_u8, self.stage_arena_u8, self.lm_arena_u8):
+            if t is not None:
+                t.zero_()
 
     def close(self) -> None:
         pass
@@ -641,7 +873,16 @@ class PreparedHybridRoutedExperts:
         self.mailbox_view = layer_experts.runtime.mailbox.device_view
         self.dev_seq_state = layer_experts.runtime.dev_seq_state
         self.host_mode = layer_experts.runtime.config.host_mode
+        self.expert_format = layer_experts.runtime.config.format_for_layer(self.layer)
         self.hot_tensors = layer_experts.runtime.layer_hot_tensors.get(self.layer)
+        self.hot_tensors_v9 = layer_experts.runtime.layer_hot_tensors_v9.get(self.layer)
+        self.elastic_weights = layer_experts.runtime.layer_elastic_weights.get(self.layer)
+        self.elastic_tensors_v9 = layer_experts.runtime.layer_elastic_tensors_v9.get(self.layer)
+        self.elastic_slots = (
+            int(self.elastic_weights.w1_fp4.shape[0])
+            if (self.elastic_weights is not None and hasattr(self.elastic_weights, "w1_fp4"))
+            else 0
+        )
         self.tile_2d = layer_experts.runtime.layer_tile_2d.get(self.layer)
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
@@ -651,6 +892,7 @@ class PreparedHybridRoutedExperts:
         if getattr(layer_experts.runtime, "skip_prepare", False):
             self._is_noop = True
             self.hot = None
+            self.elastic_hot = None
             self.stage_moe = None
             self.stage_moe_pair = None
             self.plan = None
@@ -718,6 +960,28 @@ class PreparedHybridRoutedExperts:
             reserve_sms=reserve_sms,
         )
         self.plan = self.hot.plan
+        self.elastic_hot: PreparedRoutedExperts | None = None
+        if (
+            self.host_mode == "mailbox"
+            and self.tokens <= MAX_SINGLE_SHOT_TOKENS
+            and self.elastic_weights is not None
+            and self.elastic_slots > 0
+        ):
+            self.elastic_hot = PreparedRoutedExperts(
+                ex_moe_src,
+                self.elastic_weights,
+                ex_ids,
+                ex_weights,
+                torch.empty_like(ex_out),
+                session=session,
+                name=f"{name}.elastic",
+                workspace=workspace,
+                router_plan=None,
+                a4_prefill=a4_prefill,
+                activation_mode=activation_mode,
+                a_scales=ex_moe_scales,
+                reserve_sms=reserve_sms,
+            )
 
         # Phase 3 / 3.6: For large prefill (T >= stage_min_tokens), bind shared S_stage=16 b12x runner(s)!
         self.stage_moe: PreparedRoutedExperts | None = None
@@ -825,6 +1089,8 @@ class PreparedHybridRoutedExperts:
         if self._is_noop:
             return self
         self.hot.functional(session=session)
+        if self.elastic_hot is not None:
+            self.elastic_hot.functional(session=session)
         if self.stage_moe_pair is not None:
             m0, m1 = self.stage_moe_pair
             if not getattr(m0, "_xflare_functionalized", False):
@@ -856,13 +1122,138 @@ class PreparedHybridRoutedExperts:
         accumulate_into_chunks: bool = False,
         shared_scratch_buf: torch.Tensor | None = None,
         stage_tmp_buf: torch.Tensor | None = None,
+        elastic_invalidated: bool = False,
     ) -> torch.Tensor:
         del router_logits, selected_logits, image_mask, num_valid_tokens
         if self.host_mode == "mailbox" and self.tokens <= MAX_SINGLE_SHOT_TOKENS:
-            # Concurrent GPU-hot + CPU-miss execution (T <= 64: decode & speculative verification):
+            # Concurrent GPU-hot (+ optional read-only Elastic hot) + CPU-miss execution (T <= 256):
             # 1. Dispatch partitions hot vs miss, sends misses + BF16 activations to Node-0 mailbox, rings doorbell.
             local_ids = torch.empty_like(ids, dtype=torch.int32)
             local_weights = torch.empty_like(weights, dtype=torch.float32)
+            if (
+                self.elastic_hot is not None
+                and self.elastic_tensors_v9 is not None
+                and self.hot_tensors_v9 is not None
+            ):
+                hw1, hs1, hg1, hw2, hs2, hg2 = self.hot_tensors_v9
+                ew1, es1, eg1, ew2, es2, eg2 = self.elastic_tensors_v9
+                if self.tile_2d is not None:
+                    te2d, tm2d = self.tile_2d
+                else:
+                    _, _, si32 = self.runtime.get_v9_sentinels()
+                    te2d = tm2d = si32
+                base_ids = local_ids
+                base_w = local_weights
+                elas_ids = torch.empty_like(ids, dtype=torch.int32)
+                elas_w = torch.empty_like(weights, dtype=torch.float32)
+                torch.ops.xflare.hybrid_moe_dispatch_v9_elastic_split(
+                    self.mailbox_view,
+                    self.dev_seq_state,
+                    source,
+                    ids.to(torch.int32),
+                    weights.to(torch.float32),
+                    self.hot_slot_map,
+                    hw1,
+                    hs1,
+                    hg1,
+                    hw2,
+                    hs2,
+                    hg2,
+                    ew1,
+                    es1,
+                    eg1,
+                    ew2,
+                    es2,
+                    eg2,
+                    te2d,
+                    tm2d,
+                    base_ids,
+                    base_w,
+                    elas_ids,
+                    elas_w,
+                    self.layer,
+                    self.hot_slots,
+                    self.elastic_slots,
+                    self.expert_format,
+                )
+                # 2. Execute base GPU-hot (main stream) + elastic GPU-hot (concurrent aux stream)
+                #    + 8-NUMA CPU misses IN PARALLEL (zero PyTorch mask/where/add overhead)!
+                concurrent_elas = (
+                    os.environ.get("XFLARE_CONCURRENT_ELASTIC", "1") != "0"
+                    and getattr(self.elastic_hot, "output", None) is None
+                    and not getattr(self.elastic_hot, "prequantized_input", False)
+                    and not getattr(self.elastic_hot, "integrated_routing", False)
+                    and a_scales is None
+                )
+                if concurrent_elas:
+                    e_shape, e_stride, e_dtype = self.elastic_hot.output_layout
+                    out_e = torch.empty_strided(e_shape, e_stride, dtype=e_dtype, device=source.device)
+                    scratch_e = torch.empty(self.elastic_hot.workspace_nbytes, dtype=torch.uint8, device=source.device)
+                    storage_e = [
+                        torch.empty_strided(s_sh, s_st, dtype=s_dt, device=source.device)
+                        for s_sh, s_st, s_dt in self.elastic_hot.scale_layouts
+                    ]
+                    scale_in_e = list(self.elastic_hot.scale_inputs)
+                    a4_flag = bool(self.elastic_hot.precision.get("a4_prefill", False))
+                    torch.ops.xflare.start_elastic_moe(
+                        source,
+                        elas_w,
+                        elas_ids,
+                        out_e,
+                        scratch_e,
+                        scale_in_e,
+                        storage_e,
+                        int(self.elastic_hot.plan.handle),
+                        a4_flag,
+                        prequant_a_values,
+                        prequant_a_scales,
+                    )
+                    out = self.hot(
+                        source,
+                        base_ids,
+                        base_w,
+                        prequant_a_values=prequant_a_values,
+                        prequant_a_scales=prequant_a_scales,
+                        a_scales=a_scales,
+                    )
+                    torch.ops.xflare.join_elastic_moe(
+                        source,
+                        elas_w,
+                        elas_ids,
+                        out_e,
+                        scratch_e,
+                        scale_in_e,
+                        storage_e,
+                        prequant_a_values,
+                        prequant_a_scales,
+                    )
+                else:
+                    out = self.hot(
+                        source,
+                        base_ids,
+                        base_w,
+                        prequant_a_values=prequant_a_values,
+                        prequant_a_scales=prequant_a_scales,
+                        a_scales=a_scales,
+                    )
+                    out_e = self.elastic_hot(
+                        source,
+                        elas_ids,
+                        elas_w,
+                        prequant_a_values=prequant_a_values,
+                        prequant_a_scales=prequant_a_scales,
+                        a_scales=a_scales,
+                    )
+                # 3. Wait for CPU completion + fuse `out += out_e + cpu_out` in ONE single kernel!
+                timeout_ns = DECODE_TIMEOUT_NS if self.tokens <= 32 else PREFILL_TIMEOUT_NS
+                torch.ops.xflare.hybrid_moe_combine_elastic(
+                    self.mailbox_view,
+                    self.dev_seq_state,
+                    out,
+                    out_e,
+                    timeout_ns,
+                )
+                return out
             if self.hot_tensors is not None:
                 hw1, hs1, hw2, hs2 = self.hot_tensors
                 if self.tile_2d is not None:
@@ -936,6 +1327,15 @@ class PreparedHybridRoutedExperts:
         # Phase 3.6 ABI v6 + v2.3 ABI v7: Direct Hardware Copy Engine double-buffered DMA overlapped
         # 100% with b12x stage_moe + bit-exact `hybrid_sparse_add` + optional Cooperative Prefill CPU-Share!
         if self.stage_moe_pair is not None and self.stage_tensors_pair is not None:
+            if (
+                self.layer == 0
+                and not elastic_invalidated
+                and self.elastic_slots > 0
+                and self.host_mode == "mailbox"
+            ):
+                torch.ops.xflare.hybrid_elastic_invalidate_sync(
+                    self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS
+                )
             s0_w1, s0_s1, s0_w2, s0_s2 = self.stage_tensors_pair[0]
             s1_w1, s1_s1, s1_w2, s1_s2 = self.stage_tensors_pair[1]
             ids_i32 = ids.to(torch.int32)
@@ -1348,6 +1748,15 @@ class PreparedHybridRoutedExperts:
 
         # Remap global expert IDs [0..E-1] (or -1 for padded rows) to GPU-hot slot [0..S-1].
         # Misses map to slot -1 with weight 0.0 so b12x skips them cleanly.
+        if (
+            self.layer == 0
+            and not elastic_invalidated
+            and self.elastic_slots > 0
+            and self.host_mode == "mailbox"
+        ):
+            torch.ops.xflare.hybrid_elastic_invalidate_sync(
+                self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS
+            )
         if self.host_mode == "mailbox" and self.hot_tensors is not None:
             # L2-coherent `__ldcg` remap so dynamic hot-slot swaps stay 100% consistent during chunked prefill too
             ids_i32 = ids.to(torch.int32)

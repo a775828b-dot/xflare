@@ -1,0 +1,30 @@
+{
+  "run1": {
+    "tag": "s64k_a",
+    "pt": 60611,
+    "cached": 1,
+    "ttft_s": 5.9358,
+    "prefill_tok_s": 10211.1,
+    "niah_pass": true,
+    "ans": "ID for Observation-2026 is 7391842.\" Question asks 7-digit ID. Reply only digits. 7391842. Ensure 7 digits? 7,391,842 = "
+  },
+  "run2": {
+    "tag": "s64k_b",
+    "pt": 62391,
+    "cached": 1,
+    "ttft_s": 5.997,
+    "prefill_tok_s": 10403.7,
+    "niah_pass": true,
+    "ans": "472915. It asks 7-digit archive catalog ID. Reply ONLY 7 digits. Need ensure 8472915 is 7 digits yes. Final only.8472915"
+  },
+  "run3": {
+    "tag": "s64k_c",
+    "pt": 60611,
+    "cached": 1,
+    "ttft_s": 5.9481,
+    "prefill_tok_s": 10190.0,
+    "niah_pass": true,
+    "ans": "We need answer. Need find catalog record says ID 5918264, 7 digits. Reply only. 5918264"
+  },
+  "mean_tok_s": 10268.3
+}
