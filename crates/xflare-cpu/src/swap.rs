@@ -540,6 +540,10 @@ struct LayerState {
     ema: Vec<f32>,
     /// 16-step recency bitmask per expert (bit 0 = missed on most recent decode step) for two-strike admission.
     cold_recent_steps: Vec<u16>,
+    /// W-TinyLFU 1-bit Doorkeeper (packed u64 words) + 4-bit aging frequency sketch (`0..15`) to reject 1-hit noise.
+    doorkeeper: Vec<u64>,
+    lfu_sketch: Vec<u8>,
+    lfu_age_steps: u32,
     /// Per-layer EMA of CPU decode latency (us) so swap budget prioritizes CPU-bottlenecked layers.
     cpu_us_ema: f32,
     slot_cooldown: Vec<u16>,
@@ -572,6 +576,8 @@ pub struct DynamicHotSwapper {
     swap_cooldown: u16,
     min_strikes: u32,
     sublinear_m: bool,
+    use_doorkeeper: bool,
+    gpu_guard_us: f32,
     budget_us: u64,
     cuda_context: usize,
     max_single_slab_bytes: usize,
@@ -636,8 +642,13 @@ impl DynamicHotSwapper {
             .ok().and_then(|s| s.parse().ok()).unwrap_or(1u32).clamp(1, 8);
         let sublinear_m = std::env::var("XFLARE_SWAP_SUBLINEAR")
             .ok().map(|s| s != "0").unwrap_or(false);
+        let use_doorkeeper = std::env::var("XFLARE_SWAP_DOORKEEPER")
+            .ok().map(|s| s != "0").unwrap_or(false);
+        let gpu_guard_us = std::env::var("XFLARE_SWAP_GPU_GUARD_US")
+            .ok().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0f32).clamp(0.0, 500.0);
         let budget_us = std::env::var("XFLARE_SWAP_BUDGET_US")
             .ok().and_then(|s| s.parse().ok()).unwrap_or(3200u64).clamp(500, 10000);
+        let dk_words = (num_experts + 63) / 64;
         let layers = (0..num_layers)
             .map(|_| LayerState {
                 desc: None,
@@ -651,6 +662,9 @@ impl DynamicHotSwapper {
                 eid_to_slot: vec![-1; num_experts],
                 ema: vec![0.0; num_experts],
                 cold_recent_steps: vec![0u16; num_experts],
+                doorkeeper: vec![0u64; dk_words],
+                lfu_sketch: vec![0u8; num_experts],
+                lfu_age_steps: 0,
                 cpu_us_ema: 250.0,
                 slot_cooldown: Vec::new(),
                 slot_in_flight: Vec::new(),
@@ -670,6 +684,8 @@ impl DynamicHotSwapper {
             swap_cooldown,
             min_strikes,
             sublinear_m,
+            use_doorkeeper,
+            gpu_guard_us,
             budget_us,
             cuda_context,
             max_single_slab_bytes,
@@ -986,6 +1002,17 @@ impl DynamicHotSwapper {
                 *cd -= 1;
             }
         }
+        if self.use_doorkeeper {
+            st.lfu_age_steps = st.lfu_age_steps.wrapping_add(1);
+            if (st.lfu_age_steps & 63) == 0 {
+                for (ei, cnt) in st.lfu_sketch.iter_mut().enumerate() {
+                    *cnt >>= 1;
+                    if *cnt == 0 {
+                        st.doorkeeper[ei >> 6] &= !(1u64 << (ei & 63));
+                    }
+                }
+            }
+        }
         if has_hot_hits {
             for slot in 0..st.hot_slots {
                 let c = hot_hits[slot];
@@ -993,12 +1020,36 @@ impl DynamicHotSwapper {
                     self.total_hot_hits += c as u64;
                     let eid = st.slot_to_eid[slot];
                     if eid >= 0 && (eid as usize) < self.num_experts {
+                        let eu = eid as usize;
                         let inc = if self.sublinear_m {
                             1.0 + 0.15 * (c.saturating_sub(1) as f32)
                         } else {
                             c as f32
                         };
-                        st.ema[eid as usize] += inc;
+                        st.ema[eu] += inc;
+                        if self.use_doorkeeper {
+                            st.doorkeeper[eu >> 6] |= 1u64 << (eu & 63);
+                            st.lfu_sketch[eu] = st.lfu_sketch[eu].saturating_add(1).min(7);
+                        }
+                    }
+                }
+            }
+        }
+        if self.use_doorkeeper {
+            // Track distinct missed experts per step so a single multi-token step only counts as 1 sighting!
+            let mut seen_step = [0u64; 8];
+            for &e in miss_eids {
+                let ei = e as usize;
+                if ei < self.num_experts && ei < 512 {
+                    let w = ei >> 6;
+                    let bit = 1u64 << (ei & 63);
+                    if (seen_step[w] & bit) == 0 {
+                        seen_step[w] |= bit;
+                        if (st.doorkeeper[w] & bit) == 0 {
+                            st.doorkeeper[w] |= bit;
+                        } else {
+                            st.lfu_sketch[ei] = st.lfu_sketch[ei].saturating_add(1).min(7);
+                        }
                     }
                 }
             }
@@ -1519,7 +1570,8 @@ impl DynamicHotSwapper {
                 let sc = st.ema[e];
                 if slot < 0 {
                     let strikes_ok = self.min_strikes <= 1 || st.cold_recent_steps[e].count_ones() >= self.min_strikes;
-                    if strikes_ok && !st.cand_in_flight[e] && sc > self.swap_bias && ((!self.vram_exclusive && !has_elastic) || is_ram_resident(l, e)) {
+                    let dk_ok = !self.use_doorkeeper || st.lfu_sketch[e] >= 1;
+                    if strikes_ok && dk_ok && !st.cand_in_flight[e] && sc > self.swap_bias && ((!self.vram_exclusive && !has_elastic) || is_ram_resident(l, e)) {
                         if cold_top.len() < cap {
                             cold_top.push((sc, e));
                             if cold_top.len() == cap {
@@ -1552,14 +1604,21 @@ impl DynamicHotSwapper {
             if hot_bot.len() > 1 {
                 hot_bot.sort_by(|a, b| a.0.total_cmp(&b.0));
             }
-            let layer_prio = (st.cpu_us_ema / 250.0).clamp(0.5, 3.0);
+            let layer_prio = if self.gpu_guard_us > 0.0 && st.cpu_us_ema < self.gpu_guard_us {
+                0.10f32
+            } else {
+                (st.cpu_us_ema / 250.0).clamp(0.5, 3.0)
+            };
             let pairs = cold_top.len().min(hot_bot.len());
             for k in 0..pairs {
                 let (c_sc, c_eid) = cold_top[k];
                 let (h_sc, h_slot, h_eid) = hot_bot[k];
-                if c_sc > h_sc * self.swap_ratio + self.swap_bias {
+                let lfu_ok = !self.use_doorkeeper
+                    || (st.lfu_sketch[c_eid] + 1 >= st.lfu_sketch[h_eid])
+                    || (c_sc > h_sc * 1.8 + 1.5);
+                if lfu_ok && c_sc > h_sc * self.swap_ratio + self.swap_bias {
                     cands.push(((c_sc - h_sc) * layer_prio, l, h_slot, h_eid, c_eid));
-                } else {
+                } else if !self.use_doorkeeper {
                     break;
                 }
             }

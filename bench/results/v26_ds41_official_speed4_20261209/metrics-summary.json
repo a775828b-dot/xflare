@@ -1,0 +1,72 @@
+{
+  "log_by_c": {
+    "c1": {
+      "n": 53,
+      "mean_accept": 2.854,
+      "mean_tps": 103.91,
+      "est_step_ms": 27.47
+    },
+    "c2": {
+      "n": 42,
+      "mean_accept": 3.05,
+      "mean_tps": 158.12,
+      "est_step_ms": 38.58
+    },
+    "c4": {
+      "n": 51,
+      "mean_accept": 2.281,
+      "mean_tps": 207.32,
+      "est_step_ms": 44.01
+    }
+  },
+  "metrics_deltas": {
+    "one": {
+      "generated_tokens": 3000,
+      "draft_steps": 3449,
+      "verify_steps": 1050,
+      "verification_drafts": 3449,
+      "verification_rounds": 1050,
+      "accepted_drafts": 1949,
+      "draft_rounds": 1050,
+      "completed": 1,
+      "replay_gpu_ns": 26682015030,
+      "replay_readiness_wait_ns": 13658208,
+      "replay_readiness_samples": 1050,
+      "reused_tokens": 16052,
+      "cached_pages": 23,
+      "free_pages": -23
+    },
+    "pair": {
+      "generated_tokens": 6000,
+      "draft_steps": 5899,
+      "verify_steps": 1083,
+      "verification_drafts": 7050,
+      "verification_rounds": 2038,
+      "accepted_drafts": 3960,
+      "draft_rounds": 1837,
+      "completed": 2,
+      "replay_gpu_ns": 38029131696,
+      "replay_readiness_wait_ns": 58215808,
+      "replay_readiness_samples": 1083,
+      "reused_tokens": 32398,
+      "cached_pages": 47,
+      "free_pages": -47
+    },
+    "quad": {
+      "generated_tokens": 12000,
+      "draft_steps": 9738,
+      "verify_steps": 1439,
+      "verification_drafts": 9812,
+      "verification_rounds": 5163,
+      "accepted_drafts": 6833,
+      "draft_rounds": 3723,
+      "completed": 4,
+      "replay_gpu_ns": 59889956126,
+      "replay_readiness_wait_ns": 38482848,
+      "replay_readiness_samples": 1439,
+      "reused_tokens": 68421,
+      "cached_pages": 95,
+      "free_pages": -266
+    }
+  }
+}

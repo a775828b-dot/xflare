@@ -2015,7 +2015,7 @@ __global__ void hybrid_recall_prefill_index_kernel(
                     }
                 }
                 if (!placed4) bkt4[recall_way7(p1, p2)] = pos;
-                bkt4[7] = pos;
+                atomicMax(&bkt4[7], pos);
                 if (p1 >= 0) {
                     const uint32_t h5 = recall_hash5(p1, t0, t1, t2, t3);
                     const uint32_t b5 = h5 & RECALL_HT5_MASK;
@@ -2029,7 +2029,7 @@ __global__ void hybrid_recall_prefill_index_kernel(
                         }
                     }
                     if (!placed5) bkt5[recall_way7(p2, p3)] = pos;
-                    bkt5[7] = pos;
+                    atomicMax(&bkt5[7], pos);
                 }
             }
         }
@@ -2202,6 +2202,7 @@ __global__ void hybrid_recall_propose_override_kernel(
                     const float draft_conf = (d_start < D) ? confidence[b * D + d_start] : 0.0f;
                     uint32_t chosen_ent = 0u;
                     int32_t chosen_lcs = 0;
+                    bool is_recency_fallback = false;
 
                     // Tier 1: 8-way 5..16-gram exact LCS in `ht_5gram`
                     if (end_idx >= 4) {
@@ -2249,6 +2250,8 @@ __global__ void hybrid_recall_propose_override_kernel(
                         uint32_t uniq_ent = 0u, uniq_rk = 0u;
                         int32_t uniq_lcs = 0, uniq_next_tok = -2;
                         bool uniq_conflict = false;
+                        uint32_t rec_ent = 0u, rec_rk = 0u;
+                        int32_t rec_lcs = 0;
                         for (uint32_t w = 0u; w < 8u; ++w) {
                             const uint32_t ent = ht_3gram[(b4 << 3) | w];
                             if (ent_valid(ent, 20u, 2u) &&
@@ -2283,6 +2286,11 @@ __global__ void hybrid_recall_propose_override_kernel(
                                     uniq_rk = rk;
                                     uniq_ent = ent;
                                 }
+                                if (rk > rec_rk || (rk == rec_rk && lcs > rec_lcs)) {
+                                    rec_rk = rk;
+                                    rec_lcs = lcs;
+                                    rec_ent = ent;
+                                }
                             }
                         }
                         if (best_ent != 0u) {
@@ -2292,6 +2300,19 @@ __global__ void hybrid_recall_propose_override_kernel(
                                    ent_rem(uniq_ent) >= 3u && draft_conf < 0.65f) {
                             chosen_ent = uniq_ent;
                             chosen_lcs = uniq_lcs;
+                        } else if (d_start == 0 && rec_ent != 0u &&
+                                   ent_rem(rec_ent) >= 3u && draft_conf < 0.48f) {
+                            // Recall v3.5: when DSpark is genuinely uncertain (<0.48) on a multi-file 4-gram,
+                            // prefer a recent continuation (current decode sub-ring or last 64K prefill)
+                            // rather than discarding the match due to an unrelated older file!
+                            const bool rec_is_recent =
+                                ((rec_ent & RECALL_TAG_DEC) != 0u) ||
+                                ((prefill_head > rec_ent) && ((prefill_head - rec_ent) <= 65536u));
+                            if (rec_is_recent) {
+                                chosen_ent = rec_ent;
+                                chosen_lcs = rec_lcs;
+                                is_recency_fallback = true;
+                            }
                         }
                     }
 
@@ -2324,7 +2345,7 @@ __global__ void hybrid_recall_propose_override_kernel(
                                 s_d_start = d_start;
                                 s_graft_k = valid_k;
                                 s_first_div = first_div;
-                                s_conf = (chosen_lcs >= 6 || agrees0) ? 0.98f : 0.92f;
+                                s_conf = is_recency_fallback ? 0.86f : ((chosen_lcs >= 6 || agrees0) ? 0.98f : 0.92f);
                                 atomicAdd(&ring_meta[3], 1u);
                                 break;
                             }

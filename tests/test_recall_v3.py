@@ -196,7 +196,76 @@ def main() -> int:
     )
     torch.cuda.synchronize()
     print("[PASS] Test 5: 64K decode sub-ring recalled exact match from 20.7K tokens ago + Vision token guard PASS!")
-    print("\nALL 5 RECALL V3 UNIT TESTS PASSED!")
+
+    # ---- Test 6: Parallel 64K Prefill Indexing Recency Determinism (`atomicMax` on way 7) ----
+    ring, meta, ht5, ht3, stail, smeta = make_state(dev)
+    big_seq = [10 + (i % 50) for i in range(45000)]
+    pat5 = [701, 702, 703, 704, 705]
+    # Place 10 occurrences of identical 10-tok context + pat5 with distinct continuations; last one at ~44000 must win!
+    for k in range(10):
+        pos = 1000 + k * 4200
+        big_seq[pos:pos + 5] = [71, 72, 73, 74, 75]
+        big_seq[pos + 5:pos + 10] = pat5
+        big_seq[pos + 10:pos + 17] = [800 + k * 10 + j for j in range(7)]
+    big_seq.extend([71, 72, 73, 74, 75, 701, 702, 703, 704])
+    torch.ops.xflare.hybrid_recall_ingest_prefill(
+        ring, meta, ht5, ht3, stail, smeta,
+        torch.tensor(big_seq, dtype=torch.int64, device=dev),
+        torch.tensor([len(big_seq)], dtype=torch.int32, device=dev), slots, gens
+    )
+    cands6 = torch.tensor([[705, 1, 2, 3, 4, 5, 6, 7]], dtype=torch.int64, device=dev)
+    drafts6 = torch.tensor([[1, 2, 3, 4, 5, 6, 7]], dtype=torch.int64, device=dev)
+    valid6 = torch.ones((1, D), dtype=torch.bool, device=dev)
+    probs6 = torch.full((1, D, V), 1.0 / V, dtype=torch.float32, device=dev)
+    conf6 = torch.full((1, D), 0.35, dtype=torch.float32, device=dev)
+    torch.ops.xflare.hybrid_recall_propose_override(
+        ring, meta, ht5, ht3, stail, smeta, slots, gens, submitted, cands6, drafts6, valid6, probs6, conf6
+    )
+    expected_latest = [890 + j for j in range(7)]
+    assert drafts6[0].tolist() == expected_latest, f"Test 6 FAILED: got {drafts6[0].tolist()}, expected {expected_latest}"
+    print("[PASS] Test 6: atomicMax way-7 deterministically selected newest occurrence in 45K parallel prefill!")
+
+    # ---- Test 7: Conflicting 4-gram Recency Fallback (<0.48 conf) + High-Confidence Guard (>=0.48) ----
+    ring, meta, ht5, ht3, stail, smeta = make_state(dev)
+    p7 = [20 + (i % 40) for i in range(500)]
+    pat4 = [911, 912, 913, 914]
+    # Old conflicting occurrence
+    p7[40:44] = pat4
+    p7[44:51] = [110, 111, 112, 113, 114, 115, 116]
+    # Newer conflicting occurrence (within last 64K)
+    p7[300:304] = pat4
+    p7[304:311] = [210, 211, 212, 213, 214, 215, 216]
+    # End with distinct prefix + pat4[:-1] (so 5-gram misses, 4-gram hits with uniq_conflict=True!)
+    p7.extend([999, 998, 997, 911, 912, 913])
+    torch.ops.xflare.hybrid_recall_ingest_prefill(
+        ring, meta, ht5, ht3, stail, smeta,
+        torch.tensor(p7, dtype=torch.int64, device=dev),
+        torch.tensor([len(p7)], dtype=torch.int32, device=dev), slots, gens
+    )
+    # (a) Uncertain DSpark (conf=0.35 < 0.48) -> must pick recent [210..216] with exact one-hot probs!
+    cands7a = torch.tensor([[914, 5, 6, 7, 8, 9, 10, 11]], dtype=torch.int64, device=dev)
+    drafts7a = torch.tensor([[5, 6, 7, 8, 9, 10, 11]], dtype=torch.int64, device=dev)
+    valid7a = torch.ones((1, D), dtype=torch.bool, device=dev)
+    probs7a = torch.full((1, D, V), 1.0 / V, dtype=torch.float32, device=dev)
+    conf7a = torch.full((1, D), 0.35, dtype=torch.float32, device=dev)
+    torch.ops.xflare.hybrid_recall_propose_override(
+        ring, meta, ht5, ht3, stail, smeta, slots, gens, submitted, cands7a, drafts7a, valid7a, probs7a, conf7a
+    )
+    assert drafts7a[0].tolist() == [210, 211, 212, 213, 214, 215, 216], f"Test 7a FAILED: {drafts7a[0].tolist()}"
+    assert torch.allclose(probs7a[0].sum(-1), torch.ones(D, device=dev))
+    # (b) Confident DSpark (conf=0.60 >= 0.48) -> must NOT override on conflicting 4-gram!
+    cands7b = torch.tensor([[914, 5, 6, 7, 8, 9, 10, 11]], dtype=torch.int64, device=dev)
+    drafts7b = torch.tensor([[5, 6, 7, 8, 9, 10, 11]], dtype=torch.int64, device=dev)
+    valid7b = torch.ones((1, D), dtype=torch.bool, device=dev)
+    probs7b = torch.full((1, D, V), 1.0 / V, dtype=torch.float32, device=dev)
+    conf7b = torch.full((1, D), 0.60, dtype=torch.float32, device=dev)
+    torch.ops.xflare.hybrid_recall_propose_override(
+        ring, meta, ht5, ht3, stail, smeta, slots, gens, submitted, cands7b, drafts7b, valid7b, probs7b, conf7b
+    )
+    assert drafts7b[0].tolist() == [5, 6, 7, 8, 9, 10, 11], f"Test 7b FAILED: overrode confident DSpark! {drafts7b[0].tolist()}"
+    torch.cuda.synchronize()
+    print("[PASS] Test 7: Conflicting 4-gram recency fallback + high-confidence guard PASS!")
+    print("\nALL 7 RECALL V3.5 UNIT TESTS PASSED!")
     return 0
 
 
