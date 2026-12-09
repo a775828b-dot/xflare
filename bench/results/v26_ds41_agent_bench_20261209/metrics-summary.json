@@ -1,0 +1,83 @@
+{
+  "speed4_one": {
+    "steady": {
+      "n": 40,
+      "weighted_accept": 2.92,
+      "mean_accept": 2.98,
+      "mean_tps": 109.7,
+      "est_step_ms": 26.6
+    },
+    "all_gt15": {
+      "n": 40,
+      "weighted_accept": 2.92,
+      "mean_accept": 2.98,
+      "mean_tps": 109.7,
+      "est_step_ms": 26.6
+    }
+  },
+  "speed4_pair": {
+    "steady": {
+      "n": 37,
+      "weighted_accept": 2.57,
+      "mean_accept": 2.57,
+      "mean_tps": 151.3,
+      "est_step_ms": 33.9
+    },
+    "all_gt15": {
+      "n": 37,
+      "weighted_accept": 2.57,
+      "mean_accept": 2.57,
+      "mean_tps": 151.3,
+      "est_step_ms": 33.9
+    }
+  },
+  "speed4_quad": {
+    "steady": {
+      "n": 55,
+      "weighted_accept": 2.3,
+      "mean_accept": 2.35,
+      "mean_tps": 199.4,
+      "est_step_ms": 46.2
+    },
+    "all_gt15": {
+      "n": 55,
+      "weighted_accept": 2.3,
+      "mean_accept": 2.35,
+      "mean_tps": 199.4,
+      "est_step_ms": 46.2
+    }
+  },
+  "agent_bench_r1": {
+    "steady": {
+      "n": 488,
+      "weighted_accept": 3.1,
+      "mean_accept": 3.28,
+      "mean_tps": 104.7,
+      "est_step_ms": 29.7
+    },
+    "all_gt15": {
+      "n": 488,
+      "weighted_accept": 3.1,
+      "mean_accept": 3.28,
+      "mean_tps": 104.7,
+      "est_step_ms": 29.7
+    }
+  },
+  "agent_bench_r2": {
+    "steady": {
+      "n": 810,
+      "weighted_accept": 3.01,
+      "mean_accept": 3.16,
+      "mean_tps": 105.3,
+      "est_step_ms": 28.6
+    },
+    "all_gt15": {
+      "n": 811,
+      "weighted_accept": 3.01,
+      "mean_accept": 3.16,
+      "mean_tps": 105.2,
+      "est_step_ms": 28.6
+    }
+  },
+  "xflare_cpu_summary": "[xflare-cpu SUMMARY] total_calls=2015999 decode_calls=1999570 avg_tok=5.26 avg_routes=9.66 avg_uniq=7.97 | avg_cpu=354.9us (p50=278.0 p95=707.0 p99=1044.6 prep=0.4 pack=0.1 max=15734.6us) | gpu_inter_layer=263.9us gpu_inter_step=3675.3us | gpu_wait_cpu=166.5us(cpu_early=31.1%) | smt_elastic=314917/1999570(64->112,wakes=314917) | est_step=28.16ms | prestash=1999570(aborts=260560,hits=2759508) | dyn_swaps=200144(gpu_hit=69.4%,aborts=1,evict=8us,repack=126us,dma=12us,pub=23us) | timeouts=0"
+}

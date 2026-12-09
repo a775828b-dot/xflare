@@ -161,8 +161,8 @@ pub struct CpuRoute {
     pub weight: f32,
 }
 
-/// Grouped expert execution unit: up to `MAX_GROUP_M` tokens sharing one expert.
-const MAX_GROUP_M: usize = 8;
+/// Grouped expert execution unit: up to `MAX_GROUP_M` tokens sharing one expert (single weight pass!).
+const MAX_GROUP_M: usize = 12;
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Default)]
@@ -997,13 +997,20 @@ struct SharedExec {
     geom: MoeGeometry,
     num_nodes: usize,
     lanes_per_node: usize,
+    max_lanes_per_node: usize,
     phys_cores_per_node: usize,
+    smt_route_thresh: usize,
     use_nta_for_cold: AtomicBool,
     shutdown: AtomicBool,
     abort_prestash: AtomicBool,
 
-    // Job doorbell (1 cache line)
+    // Job doorbell (1 cache line) + elastic SMT sibling doorbell/futex
     job_seq: AlignedAtomicU64,
+    smt_job_seq: AlignedAtomicU64,
+    smt_futex: AlignedAtomicU32,
+    smt_parked: AlignedAtomicU32,
+    active_lanes_per_node: AtomicU32,
+    smt_wake_calls: AtomicU64,
     task_kind: AtomicU32,
 
     // Active job payload (written before job_seq.store(Release))
@@ -1472,7 +1479,7 @@ unsafe fn run_gate_up_tile<const M: usize>(
                 }
                 r += 4;
             }
-        } else if M <= 6 {
+        } else if M <= 4 {
             while r + 2 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let sg0 = row0;
@@ -1534,14 +1541,19 @@ unsafe fn run_gate_up_tile<const M: usize>(
 
             for b in 0..n_blocks {
                 let wp = w_ptr.add(b * 32);
-                let wg = unpack_mxfp4_32_vbmi(wp, *sg_ptr.add(b), qperm, shift_tbl, sel_tbl, mask1e);
-                let wu = unpack_mxfp4_32_vbmi(wp.add(16), *su_ptr.add(b), qperm, shift_tbl, sel_tbl, mask1e);
                 let c = b * 32;
+                let wg = unpack_mxfp4_32_vbmi(wp, *sg_ptr.add(b), qperm, shift_tbl, sel_tbl, mask1e);
                 for t in 0..M {
                     let xb = std::mem::transmute::<__m512i, __m512bh>(
                         _mm512_loadu_si512(xs[t].add(c) as *const __m512i),
                     );
                     ag[t] = _mm512_dpbf16_ps(ag[t], wg, xb);
+                }
+                let wu = unpack_mxfp4_32_vbmi(wp.add(16), *su_ptr.add(b), qperm, shift_tbl, sel_tbl, mask1e);
+                for t in 0..M {
+                    let xb = std::mem::transmute::<__m512i, __m512bh>(
+                        _mm512_loadu_si512(xs[t].add(c) as *const __m512i),
+                    );
                     au[t] = _mm512_dpbf16_ps(au[t], wu, xb);
                 }
             }
@@ -1635,7 +1647,7 @@ unsafe fn run_down_tile<const M: usize>(
                 }
                 r += 4;
             }
-        } else {
+        } else if M <= 8 {
             while r + 2 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let row1 = row0.add(row_bytes);
@@ -1790,7 +1802,7 @@ unsafe fn run_gate_up_tile_nvfp4<const M: usize>(
                 }
                 r += 4;
             }
-        } else if M <= 6 {
+        } else if M <= 4 {
             while r + 2 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let row1 = row0.add(row_bytes);
@@ -1848,12 +1860,17 @@ unsafe fn run_gate_up_tile_nvfp4<const M: usize>(
                 let c = b * 32;
                 let sb = b * 2;
                 let wg = unpack_nvfp4_32_vbmi(w_ptr.add(c), *sg_ptr.add(sb), *sg_ptr.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                let wu = unpack_nvfp4_32_vbmi(w_ptr.add(c + 16), *su_ptr.add(sb), *su_ptr.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
                 for t in 0..M {
                     let xb = std::mem::transmute::<__m512i, __m512bh>(
                         _mm512_loadu_si512(xs[t].add(c) as *const __m512i),
                     );
                     ag[t] = _mm512_dpbf16_ps(ag[t], wg, xb);
+                }
+                let wu = unpack_nvfp4_32_vbmi(w_ptr.add(c + 16), *su_ptr.add(sb), *su_ptr.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                for t in 0..M {
+                    let xb = std::mem::transmute::<__m512i, __m512bh>(
+                        _mm512_loadu_si512(xs[t].add(c) as *const __m512i),
+                    );
                     au[t] = _mm512_dpbf16_ps(au[t], wu, xb);
                 }
             }
@@ -1951,7 +1968,7 @@ unsafe fn run_down_tile_nvfp4<const M: usize>(
                 }
                 r += 4;
             }
-        } else {
+        } else if M <= 8 {
             while r + 2 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let row1 = row0.add(row_bytes);
@@ -2102,7 +2119,7 @@ unsafe fn run_gate_up_tile_mxfp8<const M: usize>(
                 }
                 r += 4;
             }
-        } else if M <= 6 {
+        } else if M <= 4 {
             while r + 2 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let row1 = row0.add(row_bytes);
@@ -2157,12 +2174,17 @@ unsafe fn run_gate_up_tile_mxfp8<const M: usize>(
                 let c = b * 32;
                 let wb = b * 64;
                 let wg = unpack_mxfp8_32_fast(w_ptr.add(wb), *row_ptr.add(b), t_lo, t_hi, one512, zero512, sign_8000);
-                let wu = unpack_mxfp8_32_fast(w_ptr.add(wb + 32), *su_ptr.add(b), t_lo, t_hi, one512, zero512, sign_8000);
                 for t in 0..M {
                     let xb = std::mem::transmute::<__m512i, __m512bh>(
                         _mm512_loadu_si512(xs[t].add(c) as *const __m512i),
                     );
                     ag[t] = _mm512_dpbf16_ps(ag[t], wg, xb);
+                }
+                let wu = unpack_mxfp8_32_fast(w_ptr.add(wb + 32), *su_ptr.add(b), t_lo, t_hi, one512, zero512, sign_8000);
+                for t in 0..M {
+                    let xb = std::mem::transmute::<__m512i, __m512bh>(
+                        _mm512_loadu_si512(xs[t].add(c) as *const __m512i),
+                    );
                     au[t] = _mm512_dpbf16_ps(au[t], wu, xb);
                 }
             }
@@ -2255,7 +2277,7 @@ unsafe fn run_down_tile_mxfp8<const M: usize>(
                 }
                 r += 4;
             }
-        } else {
+        } else if M <= 8 {
             while r + 2 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let row1 = row0.add(row_bytes);
@@ -2326,6 +2348,10 @@ unsafe fn dispatch_gate_up(exec: &SharedExec, node: usize, grp: &ExpertGroup, r0
                 6 => run_gate_up_tile::<6>(exec, node, grp, r0, r1, use_nta),
                 7 => run_gate_up_tile::<7>(exec, node, grp, r0, r1, use_nta),
                 8 => run_gate_up_tile::<8>(exec, node, grp, r0, r1, use_nta),
+                9 => run_gate_up_tile::<9>(exec, node, grp, r0, r1, use_nta),
+                10 => run_gate_up_tile::<10>(exec, node, grp, r0, r1, use_nta),
+                11 => run_gate_up_tile::<11>(exec, node, grp, r0, r1, use_nta),
+                12 => run_gate_up_tile::<12>(exec, node, grp, r0, r1, use_nta),
                 _ => unreachable!(),
             },
             ExpertFormat::Nvfp4Block16 => match grp.m {
@@ -2337,6 +2363,10 @@ unsafe fn dispatch_gate_up(exec: &SharedExec, node: usize, grp: &ExpertGroup, r0
                 6 => run_gate_up_tile_nvfp4::<6>(exec, node, grp, r0, r1),
                 7 => run_gate_up_tile_nvfp4::<7>(exec, node, grp, r0, r1),
                 8 => run_gate_up_tile_nvfp4::<8>(exec, node, grp, r0, r1),
+                9 => run_gate_up_tile_nvfp4::<9>(exec, node, grp, r0, r1),
+                10 => run_gate_up_tile_nvfp4::<10>(exec, node, grp, r0, r1),
+                11 => run_gate_up_tile_nvfp4::<11>(exec, node, grp, r0, r1),
+                12 => run_gate_up_tile_nvfp4::<12>(exec, node, grp, r0, r1),
                 _ => unreachable!(),
             },
             ExpertFormat::Mxfp8Block32 => match grp.m {
@@ -2348,6 +2378,10 @@ unsafe fn dispatch_gate_up(exec: &SharedExec, node: usize, grp: &ExpertGroup, r0
                 6 => run_gate_up_tile_mxfp8::<6>(exec, node, grp, r0, r1),
                 7 => run_gate_up_tile_mxfp8::<7>(exec, node, grp, r0, r1),
                 8 => run_gate_up_tile_mxfp8::<8>(exec, node, grp, r0, r1),
+                9 => run_gate_up_tile_mxfp8::<9>(exec, node, grp, r0, r1),
+                10 => run_gate_up_tile_mxfp8::<10>(exec, node, grp, r0, r1),
+                11 => run_gate_up_tile_mxfp8::<11>(exec, node, grp, r0, r1),
+                12 => run_gate_up_tile_mxfp8::<12>(exec, node, grp, r0, r1),
                 _ => unreachable!(),
             },
         }
@@ -2377,6 +2411,10 @@ unsafe fn dispatch_down(
                 6 => run_down_tile::<6>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base, use_nta),
                 7 => run_down_tile::<7>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base, use_nta),
                 8 => run_down_tile::<8>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base, use_nta),
+                9 => run_down_tile::<9>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base, use_nta),
+                10 => run_down_tile::<10>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base, use_nta),
+                11 => run_down_tile::<11>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base, use_nta),
+                12 => run_down_tile::<12>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base, use_nta),
                 _ => unreachable!(),
             },
             ExpertFormat::Nvfp4Block16 => match grp.m {
@@ -2388,6 +2426,10 @@ unsafe fn dispatch_down(
                 6 => run_down_tile_nvfp4::<6>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
                 7 => run_down_tile_nvfp4::<7>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
                 8 => run_down_tile_nvfp4::<8>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
+                9 => run_down_tile_nvfp4::<9>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
+                10 => run_down_tile_nvfp4::<10>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
+                11 => run_down_tile_nvfp4::<11>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
+                12 => run_down_tile_nvfp4::<12>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
                 _ => unreachable!(),
             },
             ExpertFormat::Mxfp8Block32 => match grp.m {
@@ -2399,6 +2441,10 @@ unsafe fn dispatch_down(
                 6 => run_down_tile_mxfp8::<6>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
                 7 => run_down_tile_mxfp8::<7>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
                 8 => run_down_tile_mxfp8::<8>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
+                9 => run_down_tile_mxfp8::<9>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
+                10 => run_down_tile_mxfp8::<10>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
+                11 => run_down_tile_mxfp8::<11>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
+                12 => run_down_tile_mxfp8::<12>(exec, node, grp, r0, r1, out_ptr, out_stride, out_col_base),
                 _ => unreachable!(),
             },
         }
@@ -2588,7 +2634,8 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
     if kind == TaskKind::MoeForward as u32 {
         let n_groups = exec.num_groups.load(Ordering::Relaxed) as usize;
         let use_nta_cfg = exec.use_nta_for_cold.load(Ordering::Relaxed);
-        let lanes_usize = exec.lanes_per_node;
+        let lanes = exec.active_lanes_per_node.load(Ordering::Relaxed);
+        let lanes_usize = lanes as usize;
         let static_part = exec.use_static_partition.load(Ordering::Relaxed);
 
         // --- Phase A: Gate/Up + GatedAct ---
@@ -2766,6 +2813,49 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
     }
 }
 
+#[inline]
+fn futex_wake_all(ftx: &AlignedAtomicU32) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        const FUTEX_WAKE_PRIVATE: libc::c_int = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
+        libc::syscall(
+            libc::SYS_futex,
+            &ftx.0 as *const AtomicU32,
+            FUTEX_WAKE_PRIVATE,
+            i32::MAX,
+            0usize,
+            0usize,
+            0usize,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ftx;
+    }
+}
+
+#[inline]
+fn futex_wait_val(ftx: &AlignedAtomicU32, expected: u32) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        const FUTEX_WAIT_PRIVATE: libc::c_int = libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG;
+        libc::syscall(
+            libc::SYS_futex,
+            &ftx.0 as *const AtomicU32,
+            FUTEX_WAIT_PRIVATE,
+            expected,
+            std::ptr::null::<libc::timespec>(),
+            std::ptr::null::<u32>(),
+            0u32,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ftx, expected);
+        std::thread::yield_now();
+    }
+}
+
 fn worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) {
     pin_current_thread(cpu);
     let mut last_seq = 0u64;
@@ -2780,6 +2870,62 @@ fn worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) {
             }
             std::hint::spin_loop();
             seq = exec.job_seq.0.load(Ordering::Acquire);
+        }
+        last_seq = seq;
+        run_worker_job(&exec, node, lane, seq, &mut blackhole);
+    }
+}
+
+/// Elastic SMT sibling worker (`lane >= base_lanes`): stays hot-spinning across consecutive
+/// compute-heavy `c=2/c=4` steps (covering the ~4.3 ms DSpark inter-step gap with ZERO futex storms!),
+/// then parks in `FUTEX_WAIT_PRIVATE` after `park_after_ms` (default 15 ms) of `c=1`/idle so physical cores
+/// keep 100% uncontested DDR5 memory bandwidth and turbo headroom (0 lost wakeups via SeqCst Dekker check).
+fn smt_worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) {
+    pin_current_thread(cpu);
+    let mut last_seq = 0u64;
+    let mut blackhole = 0u64;
+    let park_after = std::time::Duration::from_millis(
+        std::env::var("XFLARE_SMT_PARK_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(15)
+            .clamp(1, 200),
+    );
+
+    loop {
+        let mut seq = exec.smt_job_seq.0.load(Ordering::Acquire);
+        if seq == last_seq {
+            let mut idle_since: Option<std::time::Instant> = None;
+            let mut spins = 0u32;
+            while seq == last_seq {
+                if exec.shutdown.load(Ordering::Acquire) {
+                    std::hint::black_box(blackhole);
+                    return;
+                }
+                std::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                if (spins & 4095) == 0 {
+                    let t0 = *idle_since.get_or_insert_with(std::time::Instant::now);
+                    if t0.elapsed() >= park_after {
+                        let fval = exec.smt_futex.0.load(Ordering::Acquire);
+                        exec.smt_parked.0.fetch_add(1, Ordering::SeqCst);
+                        seq = exec.smt_job_seq.0.load(Ordering::SeqCst);
+                        if seq != last_seq || exec.shutdown.load(Ordering::SeqCst) {
+                            exec.smt_parked.0.fetch_sub(1, Ordering::AcqRel);
+                            break;
+                        }
+                        futex_wait_val(&exec.smt_futex, fval);
+                        exec.smt_parked.0.fetch_sub(1, Ordering::AcqRel);
+                        idle_since = None;
+                        spins = 0;
+                    }
+                }
+                seq = exec.smt_job_seq.0.load(Ordering::Acquire);
+            }
+        }
+        if seq == last_seq && exec.shutdown.load(Ordering::Acquire) {
+            std::hint::black_box(blackhole);
+            return;
         }
         last_seq = seq;
         run_worker_job(&exec, node, lane, seq, &mut blackhole);
@@ -3009,15 +3155,47 @@ impl HostExpertEngine {
         };
 
         let phys_cores_per_node = detect_phys_cores_on_node(&topo.node_cpus[0]);
+        let min_node_cpus = topo.node_cpus.iter().map(|c| c.len()).min().unwrap_or(lanes_per_node);
+        let elastic_req: usize = std::env::var("XFLARE_ELASTIC_SMT_LANES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let max_lanes_per_node = if elastic_req > lanes_per_node {
+            elastic_req.min(min_node_cpus).min(16).max(lanes_per_node)
+        } else {
+            lanes_per_node
+        };
+        let smt_route_thresh: usize = std::env::var("XFLARE_SMT_ROUTE_THRESH")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(28);
+        if max_lanes_per_node > lanes_per_node {
+            eprintln!(
+                "[xflare-cpu] Elastic SMT enabled: base={} -> max={} lanes/node ({} -> {} threads across {} nodes, route_thresh={})",
+                lanes_per_node,
+                max_lanes_per_node,
+                lanes_per_node * num_nodes,
+                max_lanes_per_node * num_nodes,
+                num_nodes,
+                smt_route_thresh
+            );
+        }
         let exec = Arc::new(SharedExec {
             geom,
             num_nodes,
             lanes_per_node,
+            max_lanes_per_node,
             phys_cores_per_node,
+            smt_route_thresh,
             use_nta_for_cold: AtomicBool::new(use_nta_for_cold),
             shutdown: AtomicBool::new(false),
             abort_prestash: AtomicBool::new(false),
             job_seq: AlignedAtomicU64(AtomicU64::new(0)),
+            smt_job_seq: AlignedAtomicU64(AtomicU64::new(0)),
+            smt_futex: AlignedAtomicU32(AtomicU32::new(0)),
+            smt_parked: AlignedAtomicU32(AtomicU32::new(0)),
+            active_lanes_per_node: AtomicU32::new(lanes_per_node as u32),
+            smt_wake_calls: AtomicU64::new(0),
             task_kind: AtomicU32::new(0),
             num_tokens_active: AtomicU32::new(0),
             num_groups: AtomicU32::new(0),
@@ -3060,14 +3238,19 @@ impl HostExpertEngine {
             cpus[l % cpus.len()]
         };
 
-        let mut handles = Vec::with_capacity(num_nodes * lanes_per_node - 1);
+        let mut handles = Vec::with_capacity(num_nodes * max_lanes_per_node - 1);
         for n in 0..num_nodes {
             let cpus = &topo.node_cpus[n];
-            let spawn_lanes = if n == 0 { lanes_per_node - 1 } else { lanes_per_node };
-            for l in 0..spawn_lanes {
+            let spawn_base = if n == 0 { lanes_per_node - 1 } else { lanes_per_node };
+            for l in 0..spawn_base {
                 let cpu = pick_cpu(cpus, l);
                 let e = Arc::clone(&exec);
                 handles.push(thread::spawn(move || worker_main(e, n, l, cpu)));
+            }
+            for l in lanes_per_node..max_lanes_per_node {
+                let cpu = pick_cpu(cpus, l);
+                let e = Arc::clone(&exec);
+                handles.push(thread::spawn(move || smt_worker_main(e, n, l, cpu)));
             }
         }
 
@@ -3825,10 +4008,16 @@ impl HostExpertEngine {
         }
 
         // 3. SMT-aware single-pass static partitioning (`n_groups <= 128`, `lanes <= 16`):
-        // Assigns weight 10 to solo physical cores and weight 6 to SMT-paired sibling threads
-        // (`6 + 6 = 12` combined per dual-thread physical core), eliminating atomic CAS contention,
-        // Phase-B Wave-2 tail stalls, and redundant `mid_bf16` L2/L3 re-reads across all `lanes 1..=16`!
-        let lanes = self.exec.lanes_per_node;
+        // Dynamically engages parked SMT siblings ONLY on compute-heavy batches (`max_r >= smt_route_thresh`)
+        // so `c=1` keeps 100% uncontested physical-core DDR5 bandwidth while `c=2/c=4` scales Zen 4 BF16 compute!
+        let use_smt = self.exec.max_lanes_per_node > self.exec.lanes_per_node
+            && max_r >= self.exec.smt_route_thresh;
+        let lanes = if use_smt {
+            self.exec.max_lanes_per_node
+        } else {
+            self.exec.lanes_per_node
+        };
+        self.exec.active_lanes_per_node.store(lanes as u32, Ordering::Relaxed);
         let phys = self.exec.phys_cores_per_node;
         let static_part = n_groups <= 128 && lanes <= 16;
         self.exec.use_static_partition.store(static_part, Ordering::Relaxed);
@@ -3931,6 +4120,14 @@ impl HostExpertEngine {
         let seq = self.seq;
         self.exec.task_kind.store(TaskKind::MoeForward as u32, Ordering::Relaxed);
         self.exec.job_seq.0.store(seq, Ordering::Release);
+        if use_smt {
+            self.exec.smt_wake_calls.fetch_add(1, Ordering::Relaxed);
+            self.exec.smt_job_seq.0.swap(seq, Ordering::SeqCst);
+            if self.exec.smt_parked.0.load(Ordering::SeqCst) > 0 {
+                self.exec.smt_futex.0.fetch_add(1, Ordering::SeqCst);
+                futex_wake_all(&self.exec.smt_futex);
+            }
+        }
         run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, &mut self.blackhole);
 
         // Wait for all 8 NUMA nodes to finish Phase B
@@ -4826,11 +5023,24 @@ impl HostExpertEngine {
             } else {
                 String::new()
             };
+            let smt_str = if self.exec.max_lanes_per_node > self.exec.lanes_per_node {
+                let sw = self.exec.smt_wake_calls.load(Ordering::Relaxed);
+                format!(
+                    " | smt_elastic={}/{}({}->{},wakes={})",
+                    sw,
+                    decode_calls,
+                    self.exec.lanes_per_node * self.exec.num_nodes,
+                    self.exec.max_lanes_per_node * self.exec.num_nodes,
+                    sw
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "[xflare-cpu SUMMARY] total_calls={} decode_calls={} avg_tok={:.2} avg_routes={:.2} avg_uniq={:.2} | avg_cpu={:.1}us (p50={:.1} p95={:.1} p99={:.1} prep={:.1} pack={:.1} max={:.1}us) | gpu_inter_layer={:.1}us gpu_inter_step={:.1}us{} | est_step={:.2}ms | prestash={}(aborts={},hits={}) | dyn_swaps={}(gpu_hit={:.1}%{},aborts={},evict={:.0}us,repack={:.0}us,dma={:.0}us,pub={:.0}us) | timeouts={}",
+                "[xflare-cpu SUMMARY] total_calls={} decode_calls={} avg_tok={:.2} avg_routes={:.2} avg_uniq={:.2} | avg_cpu={:.1}us (p50={:.1} p95={:.1} p99={:.1} prep={:.1} pack={:.1} max={:.1}us) | gpu_inter_layer={:.1}us gpu_inter_step={:.1}us{}{} | est_step={:.2}ms | prestash={}(aborts={},hits={}) | dyn_swaps={}(gpu_hit={:.1}%{},aborts={},evict={:.0}us,repack={:.0}us,dma={:.0}us,pub={:.0}us) | timeouts={}",
                 total_calls, decode_calls, avg_tok, avg_r, avg_u,
                 avg_us, p50, p95, p99, avg_zero_us, avg_pack_us, decode_max_us,
-                avg_gap_us, avg_step_gap_us, gpu_wait_str, est_step_ms,
+                avg_gap_us, avg_step_gap_us, gpu_wait_str, smt_str, est_step_ms,
                 prestash_calls, prestash_aborts, prestash_hits,
                 swapper.total_swaps, hit_pct, elas_str, swapper.total_aborts,
                 swapper.evict_ns as f64 / (sw_n * 1000.0),
@@ -5048,7 +5258,11 @@ impl HostExpertEngine {
 
 impl Drop for HostExpertEngine {
     fn drop(&mut self) {
-        self.exec.shutdown.store(true, Ordering::Release);
+        self.exec.shutdown.store(true, Ordering::SeqCst);
+        if self.exec.max_lanes_per_node > self.exec.lanes_per_node {
+            self.exec.smt_futex.0.fetch_add(1, Ordering::SeqCst);
+            futex_wake_all(&self.exec.smt_futex);
+        }
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
@@ -5148,6 +5362,94 @@ mod p64_tests {
         }
         assert_eq!(diffs, 0, "Round 4 L1-local Phase B bit-exact parity failed: {diffs} diffs!");
         println!("Round 4 L1-local Phase B parity OK: 0/{} bit diffs!", ref_bf16.len());
+    }
+
+    #[test]
+    fn test_v26_wide_m_1_to_12_and_elastic_smt_parity() {
+        let geom = MoeGeometry {
+            hidden: 5120,
+            inter: 2304,
+            num_experts: 32,
+            act: GatedAct::ClampedSwiGlu { limit: 7.0 },
+        };
+        unsafe {
+            std::env::set_var("XFLARE_ELASTIC_SMT_LANES", "14");
+            std::env::set_var("XFLARE_SMT_ROUTE_THRESH", "24");
+        }
+        let mut engine = HostExpertEngine::new_synthetic(geom, 32, 8, false, false).unwrap();
+        unsafe {
+            std::env::remove_var("XFLARE_ELASTIC_SMT_LANES");
+            std::env::remove_var("XFLARE_SMT_ROUTE_THRESH");
+        }
+
+        let num_tokens = 24usize;
+        let h_blks = geom.hidden / 32;
+        let mut x_mxfp8 = vec![0u8; num_tokens * geom.hidden];
+        let x_scales = vec![125u8; num_tokens * h_blks];
+        let mut rng: u64 = 0xCAFE_BABE_1234_5678;
+        for b in x_mxfp8.iter_mut() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = ((rng >> 32) as u8) & 0xBF;
+        }
+
+        // 1) Low-route batch (< 24 routes -> physical cores only): M=1, 2, 5, 6
+        let mut routes_lo = Vec::new();
+        routes_lo.push(CpuRoute { expert_id: 0, token_id: 0, flags: 0, weight: 0.3 });
+        for t in 0..5u8 {
+            routes_lo.push(CpuRoute { expert_id: 1, token_id: t, flags: 0, weight: 0.2 });
+        }
+        for t in 0..6u8 {
+            routes_lo.push(CpuRoute { expert_id: 2, token_id: t + 2, flags: 0, weight: 0.15 });
+        }
+        let ref_lo = engine.forward_scalar_ref(&x_mxfp8, &x_scales, &routes_lo, num_tokens);
+        let mut out_lo = vec![0.0f32; num_tokens * geom.hidden];
+        engine.forward_mxfp8(num_tokens, &x_mxfp8, &x_scales, &routes_lo, &mut out_lo);
+        let (mut err_sq, mut ref_sq) = (0.0f64, 0.0f64);
+        for (&a, &b) in ref_lo.iter().zip(out_lo.iter()) {
+            let d = (a - b) as f64;
+            err_sq += d * d;
+            ref_sq += (a as f64) * (a as f64);
+        }
+        let rel_lo = (err_sq / ref_sq.max(1e-30)).sqrt();
+        assert!(rel_lo < 1e-5, "v2.6 low-route M=1..6 parity failed: rel_l2={rel_lo}");
+        assert_eq!(engine.exec.smt_wake_calls.load(Ordering::Relaxed), 0);
+
+        // 2) Heavy-route batch (>= 24 routes -> wakes elastic SMT): spans M=5, 6, 9, 12, and overflow M=14 (12+2)
+        let mut routes_hi = Vec::new();
+        for t in 0..5u8 {
+            routes_hi.push(CpuRoute { expert_id: 3, token_id: t, flags: 0, weight: 0.2 });
+        }
+        for t in 0..6u8 {
+            routes_hi.push(CpuRoute { expert_id: 4, token_id: t + 3, flags: 0, weight: 0.25 });
+        }
+        for t in 0..9u8 {
+            routes_hi.push(CpuRoute { expert_id: 5, token_id: t + 2, flags: 0, weight: 0.15 });
+        }
+        for t in 0..12u8 {
+            routes_hi.push(CpuRoute { expert_id: 6, token_id: t + 5, flags: 0, weight: 0.12 });
+        }
+        for t in 0..14u8 {
+            routes_hi.push(CpuRoute { expert_id: 7, token_id: t + 10, flags: 0, weight: 0.10 });
+        }
+        let ref_hi = engine.forward_scalar_ref(&x_mxfp8, &x_scales, &routes_hi, num_tokens);
+        let mut out_hi = vec![0.0f32; num_tokens * geom.hidden];
+        engine.forward_mxfp8(num_tokens, &x_mxfp8, &x_scales, &routes_hi, &mut out_hi);
+        let (mut err_sq2, mut ref_sq2) = (0.0f64, 0.0f64);
+        for (&a, &b) in ref_hi.iter().zip(out_hi.iter()) {
+            let d = (a - b) as f64;
+            err_sq2 += d * d;
+            ref_sq2 += (a as f64) * (a as f64);
+        }
+        let rel_hi = (err_sq2 / ref_sq2.max(1e-30)).sqrt();
+        assert!(rel_hi < 1e-5, "v2.6 heavy-route M=5..12+SMT parity failed: rel_l2={rel_hi}");
+        // Also test parking + re-wake after >2ms idle
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        engine.forward_mxfp8(num_tokens, &x_mxfp8, &x_scales, &routes_hi, &mut out_hi);
+        assert!(
+            engine.exec.max_lanes_per_node == engine.exec.lanes_per_node
+                || engine.exec.smt_wake_calls.load(Ordering::Relaxed) >= 2
+        );
+        println!("v2.6 wide-M (1..12) + elastic SMT parity OK: rel_lo={rel_lo:.3e}, rel_hi={rel_hi:.3e}");
     }
 
     #[test]

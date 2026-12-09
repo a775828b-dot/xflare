@@ -545,6 +545,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0);
+        let min_b1_packed: usize = std::env::var("XFLARE_MIN_B1_PACKED")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let min_b2_packed: usize = std::env::var("XFLARE_MIN_B2_PACKED")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let min_b4_packed: usize = std::env::var("XFLARE_MIN_B4_PACKED")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        // Compute validated per-batch minimum packed floor (NEVER remove entries from `manifest.graphs`,
+        // because Helios binds CUDA graph handles by descriptor order; demote via huge non-zero duration!).
+        let mut active_min_floor = [0usize; 5];
+        for &(b, fl) in &[(1usize, min_b1_packed), (2usize, min_b2_packed), (4usize, min_b4_packed)] {
+            if fl >= 2 {
+                let has_survivor = manifest.graphs.iter().any(|g| {
+                    g.batch_capacity == b && g.draft_tokens > 0 && g.packed_tokens() >= fl
+                });
+                if has_survivor {
+                    active_min_floor[b] = fl;
+                } else {
+                    eprintln!(
+                        "[xflare-serve] WARNING: XFLARE_MIN_B{}_PACKED={} has no surviving graph; ignoring floor",
+                        b, fl
+                    );
+                }
+            }
+        }
         let log_graphs = std::env::var("XFLARE_LOG_GRAPHS")
             .ok()
             .map(|s| s != "0" && !s.is_empty())
@@ -579,11 +609,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     && g.draft_tokens > 0
                     && ((b == 1 && max_b1_packed >= 2 && p_usz > max_b1_packed)
                         || (b == 2 && max_b2_packed >= 4 && p_usz > max_b2_packed)
-                        || (b == 4 && max_b4_packed >= 8 && p_usz > max_b4_packed));
+                        || (b == 4 && max_b4_packed >= 8 && p_usz > max_b4_packed)
+                        || (b <= 4 && active_min_floor[b] >= 2 && p_usz < active_min_floor[b]));
                 let orig_ns = g.estimated_duration_ns;
                 if demote_sub_cap {
-                    let penalty_ns = (p_fixed_ns * 24.0) as u64 + cpu_moe_ns.saturating_mul(8);
-                    g.estimated_duration_ns = g.estimated_duration_ns.max(p_fixed_ns as u64).saturating_add(penalty_ns);
+                    // Use a huge non-zero duration (10s) so Helios neither picks it nor zero-duration explores it.
+                    g.estimated_duration_ns = 10_000_000_000u64;
                     pruned_starvation_cnt += 1;
                 } else if is_spec && g.draft_tokens == 0 && has_wide_peer {
                     // Prevent width-1 zero-draft fallback (`speculative{B}x1`) from outpricing uncalibrated

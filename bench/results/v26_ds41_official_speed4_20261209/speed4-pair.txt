@@ -1,0 +1,4 @@
+   pair_0: prompt 15330, 3000 tokens in 2997 steps, 11.9 ms/step, 1.0 tokens/step, 84.2 tok/s
+   pair_1: prompt 17068, 3000 tokens in 2999 steps, 12.78 ms/step, 1.0 tokens/step, 78.3 tok/s
+   all 2 decoding for 35.6 s: 11.9-13.11 ms/step, 160.4 tok/s in total
+STEPS {"requests": [{"name": "pair_0", "prompt": 15330, "tokens": 3000, "chunks": 2997, "ms_step": 11.9, "tok_step": 1.0, "tok_s": 84.2, "error": null}, {"name": "pair_1", "prompt": 17068, "tokens": 3000, "chunks": 2999, "ms_step": 12.78, "tok_step": 1.0, "tok_s": 78.3, "error": null}], "window_s": 35.64, "window_ms_step": [11.9, 13.11], "window_tok_s": 160.4}

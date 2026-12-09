@@ -8,8 +8,8 @@
 - **100% 模型无关运行期底座（方便快速接入新模型）**：`crates/` 与 `csrc/` 源码含 **`0` 模型特化字符串**，全链路参数化于 `(hidden, inter, num_experts, top_k, per-layer format, activation)`，原生支持单模型层间混合精度（`MXFP4` / `NVFP4` / `MXFP8`）与 `SwiGLU` / `ClampedSwiGLU` / `SiTU` 激活；新增 MoE 模型无需修改任何 Rust/CUDA 核心，只需在 `python/xflare_recipes/` 新增编译期 Ignition 导出配方即可接入。
 - **运行期零 Python & 零侵入上游**：服务进程是单一纯 Rust 二进制 `xflare-serve`，冷启 `~30 s` 就绪，停机 `~4 s` 全清零；不修改上游 `hyperflare-inference`、`hyperflare-recipes` 或同机 `xtier` 源码，内置 `tools/check_upstream.py --strict` 上游契约零漂移守卫。
 
-**当前版本：`v0.2.0` + `main` (`v2.5-ds41`)**。已完成两大异构超大 MoE 模型端到端实机验证：
-1. **`DeepSeek-V4.1-Flash-1017`（`v2.5-ds41` 主力旗舰，`S=61` + MXFP4 + Engram + DSpark + Vision）**：单趟 `64K/256K/480K` 冷预填 **`10,268 / 10,214 / 9,348 tok/s`**，`agent_bench`（`64K→500K`）两轮每步 **`26.3 ms`**、`speed4`（`16K×3000`）`c=1/2/4` 达 **`110.1 / 145.2 / 184.1 tok/s`**、`5×1024` CI `c=1` 峰 **`116.17`** / `c=2` **`132.52`** / `c=4` **`175.1–189.3 tok/s`**、Recall v3 代码改写 **`120.74 tok/s`**，`1.529M` 显存 + `8 GiB` DDR5 分级 KV（`~8.6M` 总池），内置硬件 `gpu_wait_cpu / cpu_early%` 闭环遥测与系统性[混合推理优化方法论](docs/HYBRID_MOE_METHODOLOGY.md)。
+**当前版本：`v0.2.0` + `main` (`v2.6-ds41`)**。已完成两大异构超大 MoE 模型端到端实机验证：
+1. **`DeepSeek-V4.1-Flash-1017`（`v2.6-ds41` 主力旗舰，`S=61` + 宽 `M=1..12` + `64↔112` 弹性 SMT + W-TinyLFU + Recall v3.5 + Vision）**：`agent_bench`（`64K→500K`）无限制版两轮长回复 **`112.5 / 111.3 tok/s`**（R2 `+4.0%`，`500K` 冷预填 **`9,517 tok/s`**）、`speed4`（`16K×3000`）无限制版 `c=1/2/4` 达 **`112.2 / 151.7 / 199.4 tok/s`**（`c=4 +8.3%`）、官方版 `c=4` 突破 **`207.2 tok/s`**，`gpu_wait_cpu` 降至 **`166.5 µs`**（`-30%`），保留 `1.529M` 显存 + `8 GiB` DDR5 分级 KV（`~8.6M` 总池），沉淀[混合推理优化方法论](docs/HYBRID_MOE_METHODOLOGY.md)。
 2. **`Inkling-2-Small`**（`594B` 总参 / `17B` 激活，跨 `384 GiB` 内存边界，混合 `L0–39 NVFP4 + L40–47 MXFP8 + SiTU + 23L ViT + 5L DSpark`）：作为**通用多精度架构与 4×NVMe `io_uring` 冷专家引擎验证标杆**，完整打通多精度 `XFW v2`、Scheme A 显存独占双向换槽、Scheme B 非均匀 NUMA 分片、非对称弹性热槽与 4×9100 PRO 冷专家直读，`64K NIAH` 达 `3,788.1 tok/s`、`500K` 冷预填 `1,615.8 tok/s`、`6×4096 ΔNLL=-0.00342` 无损通过。
 
 ---
@@ -91,7 +91,7 @@ cargo build --release --manifest-path crates/xflare-runtime/Cargo.toml
 ### 2. 导出与运行 `DeepSeek-V4.1-Flash-1017`（MXFP4 + Engram + Vision 主力旗舰）
 导出前请先 `unset PYTORCH_CUDA_ALLOC_CONF`：
 ```bash
-# 编译期导出静态图 Core（v2.5-ds41：S=61 热槽 + lm2k + tile32 + d=7 NVFP4 草稿头 + Vision + Recall v3）
+# 编译期导出静态图 Core（v2.6-ds41：S=61 热槽 + lm2k + tile32 + d=7 NVFP4 草稿头 + Vision + Recall v3.5）
 python tools/t06a_sm120_tp1_spike.py \
   --mode full --model /path/to/DeepSeek-V4.1-Flash-1017 \
   --weight-overlay /path/to/wo_b_overlay.safetensors \
@@ -103,11 +103,13 @@ python tools/t06a_sm120_tp1_spike.py \
   --native-dense --stage-prefill --layer-major-prefill \
   --dynamic-hot-swap --context-recall --vision --image-concurrency 2 \
   --snapshot-budget-mib 32 --reserve-mib 256 \
-  --export-dir /path/to/cores/v25-ds41-s61-lm2k-t32-d7-nvfp4-vl
+  --export-dir /path/to/cores/v26-ds41-s61-lm2k-t32-d7-nvfp4-vl
 
-# 运行期启动纯 Rust 服务（或直接运行 ./scripts/run-xflare-ds41.sh）
+# 运行期启动纯 Rust 服务（./scripts/run-xflare-ds41.sh 默认开启 64↔112 弹性 SMT 与 W-TinyLFU 换槽）
+XFLARE_ELASTIC_SMT_LANES=14 XFLARE_SMT_ROUTE_THRESH=16 XFLARE_SMT_PARK_MS=15 \
+XFLARE_SWAP_DOORKEEPER=1 XFLARE_SWAP_GPU_GUARD_US=170 \
 ./target/release/xflare-serve \
-  --core /path/to/cores/v25-ds41-s61-lm2k-t32-d7-nvfp4-vl \
+  --core /path/to/cores/v26-ds41-s61-lm2k-t32-d7-nvfp4-vl \
   --pool /path/to/xfw1-pool/manifest.json \
   --bind 127.0.0.1:39504 --served-model-name DeepSeek-V4.1-Flash-1017 \
   --lanes-per-node 8 --hot-slots 61 --prestash-k 6 --dyn-swaps 4 \
@@ -147,7 +149,7 @@ python tools/export_inkling2.py \
 
 | 模型 | 配方 | 精度 / 激活 / 多模态 | 上下文 / 并发 | 显存 + 宿主 KV | 定位与实测验证状态 |
 |---|---|---|---|---:|---|
-| **DeepSeek-V4.1-Flash-1017-Uncensored**<br>（40 层 MoE，384 专家，Engram + DSpark） | `deepseek41` | `MXFP4` · `ClampedSwiGLU`<br>✅ 原生 Vision (`c=2`) | `512K` / `4` | `1.53M` 显存<br>`+ 8 GiB` DDR5<br>（`~8.6M` 总池） | **现役主力旗舰（`v25-ds41-s61-lm2k-t32-d7-nvfp4-vl`）**：`S=61`、38L 无限制 `wo_b` 位精确叠加、Recall v3、静默热身、单趟 `64K/256K/480K` `10,268 / 10,214 / 9,348 tok/s`、`agent_bench` 每步 `26.3 ms`、`speed4` `110.1 / 145.2 / 184.1 tok/s`、53K `ΔNLL=+0.00455` PASS |
+| **DeepSeek-V4.1-Flash-1017-Uncensored**<br>（40 层 MoE，384 专家，Engram + DSpark） | `deepseek41` | `MXFP4` · `ClampedSwiGLU`<br>✅ 原生 Vision (`c=2`) | `512K` / `4` | `1.53M` 显存<br>`+ 8 GiB` DDR5<br>（`~8.6M` 总池） | **现役主力旗舰（`v26-ds41-s61-lm2k-t32-d7-nvfp4-vl`）**：`S=61`、38L 无限制 `wo_b` 位精确叠加、`64↔112` 弹性 SMT + 宽 `M=1..12`、W-TinyLFU 换槽、Recall v3.5、`agent_bench` `112.5/111.3`、`speed4` `112.2 / 151.7 / 199.4 tok/s`、53K `ΔNLL=+0.00455` PASS |
 | **DeepSeek-V4.1-Flash-1017（官方版）**<br>（40 层 MoE，384 专家） | `deepseek41` | `MXFP4` · `ClampedSwiGLU`<br>✅ 同构支持 | `512K` / `4` | `1.53–3.16M`<br>`+ 8 GiB` DDR5 | **完整验证通过**：三语料 53K `bf16 NLL=1.19944`、`auto ΔNLL=+0.00038` PASS；与无限制版 100% 共享 `268.95 GiB` `XFW1` 专家池与双傲腾 Engram 表 |
 | **Inkling-2-Small**<br>（594B 总参 / 17B 激活，48 层 MoE，384 专家，5L DSpark） | `inkling2` | **L0–39 `NVFP4` + L40–47 `MXFP8`**<br>`SiTU` 软截断<br>✅ 原生 23L ViT (`c=2`) | `546K` / `2` | `541K` 显存<br>`+ 6 GiB` DDR5 | **通用多精度 & NVMe 冷专家验证标杆（已归档）**：`S=32` + 非对称弹性热槽（`+9 NVFP4 / +23 MXFP8`）、4×9100 PRO `O_DIRECT + io_uring` 冷尾 `1.04%`、冷启 `30.3–34.1 s`、`6×4096 ΔNLL=-0.00342`、Copy `0/8`、Vision 全过、`64K NIAH 3,788` / `500K 1,616 tok/s` |
 | **未来新 MoE 模型**<br>（如 Qwen3.8 / GLM-5 等） | `python/xflare_recipes/` 新增配方 | 随模型自动支持 `MXFP4 / NVFP4 / MXFP8` + `SwiGLU / SiTU` | 按显存定容 | 按显存定容 | 运行期 `crates/` 与 `csrc/` **零模型硬编码**，新模型直接复用三级存储、NVMe `io_uring` 冷专家引擎、Stage-DMA 与 Recall v3 |
@@ -185,21 +187,21 @@ python tools/export_inkling2.py \
 
 单位 `tok/s`。所有原始测速 JSON 均完整冻结于 `bench/results/`。
 
-### 1. DeepSeek-V4.1-Flash-1017（`v2.5-ds41` · `S=61` · 512K / 4 并发）
+### 1. DeepSeek-V4.1-Flash-1017（`v2.6-ds41` · `S=61` · 512K / 4 并发）
 
-两轮 `agent_bench`（`64K → 500K` 编码代理）与 `speed4`（`16K × 3,000` tok，`T=0`）实测，原始存档：[官方版](bench/results/v25_ds41_official_agent_bench_20261209/)、[无限制版](bench/results/v25_ds41_agent_bench_20261209/)、[全量门禁](bench/results/v25-ds41-s61-final-gate-20261209.json)、[53K 精度](bench/results/v24-r5-precision-nll-53k.json)。
+两轮 `agent_bench`（`64K → 500K` 编码代理）与 `speed4`（`16K × 3,000` tok，`T=0`）实测，原始存档：[官方版](bench/results/v25_ds41_official_agent_bench_20261209/)、[官方版 v2.6 并发](bench/results/v26_ds41_official_speed4_20261209/)、[无限制版 v2.6](bench/results/v26_ds41_agent_bench_20261209/)、[53K 精度](bench/results/v24-r5-precision-nll-53k.json)。
 
-| DSpark（`S=61` + Recall v3） | 轮 | 冷 prefill 64K | 冷 prefill 500K | decode（长回复） | 接受长度 | 每步 |
+| DSpark（`S=61` + Recall v3.5） | 轮 | 冷 prefill 64K | 冷 prefill 500K | decode（长回复） | 接受长度 | 每步 |
 |---|:-:|---:|---:|---:|---:|---:|
 | **官方版** | 1 | 7,390 | 8,458 | **114.0** | 3.15 | 27.6 ms |
 |  | 2 | **8,891** | **8,844** | **112.3** | 3.13 | 27.9 ms |
-| **官方版，4 并发合计** | — | — | — | **200.3** | 2.35 | 41.6 ms |
-| **无限制版** | 1 | 7,419 | 8,724 | **110.7** | 2.92 | 26.4 ms |
-|  | 2 | **8,922** | **9,193** | **107.1** | 2.82 | 26.4 ms |
-| **无限制版，4 并发合计** | — | — | — | **184.1** | 2.50 | 50.4 ms |
+| **官方版，4 并发合计** | — | — | — | **207.2** | 2.32 | 41.6 ms |
+| **无限制版** | 1 | 7,347 | **9,517** | **112.5** | 3.10 | 27.6 ms |
+|  | 2 | **8,722** | **8,915** | **111.3** | 3.01 | 27.0 ms |
+| **无限制版，4 并发合计** | — | — | — | **199.4** | 2.30 | 46.2 ms |
 
-> - 单趟 `<64K` 冷预填实测 **`10,268 tok/s`**（`256K` **`10,214`**、`480K` **`9,348`**），`256K` 续轮缓存 TTFT **`0.278 s`**（`99.99%` 命中），`agent_bench` 多轮续轮中位 TTFT **`0.62–0.68 s`**；Recall v3 代码改写 **`120.7 tok/s`**，短/长图原生 Vision（`0.516 s` / `3.62 s`）与 `3/3` NIAH 全 PASS。
-> - 精度与长稳：三语料 `53,235` tok 精度门禁 **`ΔNLL = +0.00455 ≤ 0.005`（PASS）**，无限制版 38 层 `wo_b` SHA-256 位精确一致；单次 `~30–45 min` 全套压测累计逾 `207 万` 次层调用、`20.7 万` 次动态换槽，`0` 中断、`0` 超时。
+> - 单趟 `<64K` 冷预填实测 **`10,268 tok/s`**（`256K` **`10,214`**、`480K` **`9,348`**），`256K` 续轮缓存 TTFT **`0.278 s`**（`99.99%` 命中），`agent_bench` 多轮续轮中位 TTFT **`0.60–0.64 s`**；`speed4` `c=1/2/4` 达 **`112.2 / 151.7 / 199.4 tok/s`**（官方版 `c=2/4` **`160.4 / 207.2 tok/s`**），短/长图原生 Vision 与 `3/3` NIAH 全 PASS。
+> - 精度与长稳：三语料 `53,235` tok 精度门禁 **`ΔNLL = +0.00455 ≤ 0.005`（PASS）**，无限制版 38 层 `wo_b` SHA-256 位精确一致；单次 `~45 min` 全量压测累计 **`201.6 万`** 次层调用、`20.0 万` 次动态换槽，`gpu_wait_cpu` 降至 **`166.5 µs`**，`0` 超时。
 
 ### 2. Inkling-2-Small（594B 混合精度 `NVFP4 + MXFP8` · 4×NVMe `io_uring` 冷专家）
 
@@ -215,19 +217,20 @@ python tools/export_inkling2.py \
 
 ## 核心技术特性
 
-1. **100% 模型无关多精度内核与 ABI v9（`MXFP4 / NVFP4 / MXFP8` + `SwiGLU / SiTU`）**：纯 Rust 8-NUMA AVX-512 VBMI+BF16 双内核覆盖 3 种主流低比特专家格式，其中 9 指令 VBMI `MXFP8` 解包核经 `65,280` 组穷举字节对校验 100% 比特精确，实测 8-NUMA 持续带宽达 **`514–530 GB/s`**；配合核内 `%globaltimer` 硬件 `gpu_wait_cpu / cpu_early%` 闭环遥测、`L3` 预取与 `Phase B` L1 栈累加（`0 / 61,440` 比特差异），CPU 中位层延迟压至 `244–556 µs`。
+1. **100% 模型无关多精度内核、宽 `M=1..12` 复用与 `64↔112` 动态弹性 SMT**：纯 Rust 8-NUMA AVX-512 VBMI+BF16 双内核覆盖 `MXFP4 / NVFP4 / MXFP8` 与 `SwiGLU / SiTU`，消除 `M=5..6` ZMM 寄存器溢出并扩展 `MAX_GROUP_M=12` 消除热冷专家二次读权；低并发坚守 `64` 物理核满带宽（`514–530 GB/s`），高并发（`routes≥16`）经无丢唤醒 `SeqCst` futex 弹性拉起至 `112` 线程（`15 ms` 泊车窗跨越 DSpark 步间空隙）；配合核内 `%globaltimer` `gpu_wait_cpu` 闭环遥测与 `Phase B` L1 栈累加（`0 / 61,440` 比特差），`gpu_wait_cpu` 压至 `166.5 µs`。
 2. **纯 Rust 4×NVMe `O_DIRECT + io_uring` 冷专家引擎 + Scheme A/B 内存管理**：
    - **`XFW v2` 4 KiB 扇区对齐条带池**：支持异构层精度与非均匀 32 行对齐 NUMA 分片（Scheme B）；
    - **Scheme A `--vram-exclusive` 显存独占**：GPU 热专家不重复占 DDR5，通过 4 阶段零同步 D2H 驱逐回写 + H2D 晋升流水线动态换槽；
    - **L3 NVMe 冷尾直读（`crates/xflare-cpu/src/cold_tier.rs`）**：通过 Linux 原生 `io_uring` + `O_DIRECT` 绕过页缓存直接异步读取最冷尾专家，与 RAM 温专家计算双趟重叠，使超内存模型（594B on 384 GiB）稳态零驱逐、零超时运行。
-3. **单上下文硬件 Stage-DMA（`52.1–57.5 GB/s`）+ 影子窗动态热槽**：`StageDmaEngine` 与 `DynamicHotSwapper` 绑定 Helios 原生 `CUcontext`，结合 `4×4` 向量化重排、`CUevent` 逐块提前放行与 `cuBLAS` FP32 路由加速单趟 `64K/67K` Layer-Major 预填；Decode 端支持 `0xEF` 7-NUMA 锁页中转（`127 µs` 重排）、CPU 瓶颈层加权换槽与按需弹性热槽。
-4. **无损 GPU Context Recall v3（`16.01 MiB` 零额外显存）**：真 8 路组相联上下文哈希 + `16-token` 精确 LCS + `4×64K` 并发解码子环 + 链式后缀嫁接 + `T>0` 共识概率保留，兼容常规 packed speculative 与词汇并行 DSpark。
+3. **单上下文硬件 Stage-DMA（`52.1–57.5 GB/s`）+ W-TinyLFU 抗噪声影子窗换槽**：`StageDmaEngine` 与 `DynamicHotSwapper` 绑定 Helios 原生 `CUcontext`，结合 `4×4` 向量化重排、`CUevent` 逐块提前放行与 `cuBLAS` FP32 路由加速单趟 `64K/67K` Layer-Major 预填；Decode 端融合 `0xEF` 7-NUMA 锁页中转（`126 µs` 重排）、**W-TinyLFU 1-bit Doorkeeper + 3-bit 64 步衰减草图**过滤一次性噪声与 **`170 µs` GPU 慢腿降权保护**，步间耗时压至 `3.68 ms`。
+4. **无损 GPU Context Recall v3.5（`16.01 MiB` 零额外显存）**：真 8 路组相联上下文哈希（含 64K 并行预填 `atomicMax` 防竞争修复）+ `16-token` 精确 LCS + `4×64K` 并发解码子环 + 链式后缀嫁接 + 低置信度近距 4-gram 冲突回退，通过 `7/7` 显存算子单测，兼容 packed speculative 与 DSpark。
 5. **原生多模态视觉（`--vision`）+ 静默自热身 + 零侵入上游守卫**：支持 `DeepSeek-V4.1` Vision 与 `Inkling-2` 23L ViT（`image_concurrency=2`）；就绪前静默自热身消除首条冷请求抖动；`tools/check_upstream.py --strict`（40 符号 + 11 Rust 令牌 0 漂移）与 `scripts/upstream-rollback.sh` 保障上游周度同步安全可控。
 
 ---
 
 ## 更新记录
 
+- **2026-12-09（`main` · `v2.6-ds41` 弹性多核无损提速）**：落地宽 `M=1..12` 零溢出微核、`64↔112` 动态弹性 SMT、W-TinyLFU 抗噪换槽 + GPU 慢腿保护与 Recall v3.5，无限制版 `agent_bench` R2 升至 `111.3`、`speed4 c=4` 达 `199.4`（官方 `207.2 tok/s`），具体见 [交接报告](docs/HANDOVER.md)。
 - **2026-12-09（`main` · `v2.5-ds41` 无损提速）**：DS4.1 默认 Core 升至 `S=61`（38L 无限制叠加、`1.53M` 显存 + `8G` DDR5 KV），落地核内 `gpu_wait_cpu` 遥测、`0xEF` `127 µs` 重排、`ds=4` 影子窗（`4.07 ms`）与 `agent_bench`/`speed4` 实测；沉淀 [混合推理方法论](docs/HYBRID_MOE_METHODOLOGY.md)，具体见 [交接报告](docs/HANDOVER.md)。
 - **2026-12-08（`main` · 启动台精简与存储整理）**：DS4.1 无限制版归口单卡 `XFLARE-DS41-U`，`Inkling-2-Small` 验证结项归档并下线启动卡；收紧 WebUI 卡片高度并去底部裁切，具体见 [交接报告](docs/HANDOVER.md)。
 - **2026-12-08（`v0.2.0` · 通用多精度与 NVMe 冷专家）**：核心引擎 100% 模型无关重构，升级 ABI v9，新增 AVX-512 VBMI `NVFP4`/`MXFP8` 核与 4×NVMe `io_uring` 冷尾引擎，完成 594B `Inkling-2-Small` 验证与上游守卫，具体见 [架构设计](docs/architecture.md) 与 [总表](docs/PLAN.md)。

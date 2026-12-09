@@ -1,0 +1,6 @@
+   quad_0: prompt 15330, 3000 tokens in 2989 steps, 19.09 ms/step, 1.0 tokens/step, 52.6 tok/s
+   quad_1: prompt 17068, 3000 tokens in 2911 steps, 20.55 ms/step, 1.03 tokens/step, 50.2 tok/s
+   quad_2: prompt 17767, 3000 tokens in 2942 steps, 18.39 ms/step, 1.02 tokens/step, 55.5 tok/s
+   quad_3: prompt 18256, 3000 tokens in 2988 steps, 17.22 ms/step, 1.0 tokens/step, 58.3 tok/s
+   all 4 decoding for 50.5 s: 17.24-22.71 ms/step, 207.2 tok/s in total
+STEPS {"requests": [{"name": "quad_0", "prompt": 15330, "tokens": 3000, "chunks": 2989, "ms_step": 19.09, "tok_step": 1.0, "tok_s": 52.6, "error": null}, {"name": "quad_1", "prompt": 17068, "tokens": 3000, "chunks": 2911, "ms_step": 20.55, "tok_step": 1.03, "tok_s": 50.2, "error": null}, {"name": "quad_2", "prompt": 17767, "tokens": 3000, "chunks": 2942, "ms_step": 18.39, "tok_step": 1.02, "tok_s": 55.5, "error": null}, {"name": "quad_3", "prompt": 18256, "tokens": 3000, "chunks": 2988, "ms_step": 17.22, "tok_step": 1.0, "tok_s": 58.3, "error": null}], "window_s": 50.46, "window_ms_step": [20.48, 22.71, 18.57, 17.24], "window_tok_s": 207.2}

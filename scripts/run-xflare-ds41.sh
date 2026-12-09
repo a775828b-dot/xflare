@@ -9,8 +9,13 @@
 #   XFLARE_SEED_PROFILE      Path to 40-layer hot/cold-tail profile JSON
 #   XFLARE_HOT_SLOTS         GPU-resident hot slots/layer in the Core (default 61)
 #   XFLARE_LANES_PER_NODE    CPU worker threads per NUMA node (default 8 = 64 physical cores)
+#   XFLARE_ELASTIC_SMT_LANES v2.6 dynamic SMT lanes/node for heavy c=2/c=4 bursts (default 14 = 112 threads; 0 disables)
+#   XFLARE_SMT_ROUTE_THRESH  v2.6 cold-route threshold to wake SMT lanes (default 16)
+#   XFLARE_SMT_PARK_MS       v2.6 SMT spin-before-futex-park timeout in ms (default 15, bridges ~4ms DSpark gap)
 #   XFLARE_PRESTASH_K        L3 attention-window pre-stash experts/layer (default 6)
 #   XFLARE_DYN_SWAPS         DynamicHotSwapper v2 async DMA swaps/step (default 4, fits inside DSpark gap)
+#   XFLARE_SWAP_DOORKEEPER   v2.6 W-TinyLFU 1-bit Doorkeeper + 3-bit aging sketch filter (default 1)
+#   XFLARE_SWAP_GPU_GUARD_US v2.6 GPU-slow-leg guard threshold in us (default 170)
 #   XFLARE_ADAPTIVE_ALPHA    Optional Helios DSpark adaptive verification alpha (empty = Helios default 1.0)
 #   XFLARE_ENGRAM_CACHE_GIB  Host RAM Engram embedding cache in GiB (default 16)
 #   XFLARE_ENGRAM_WORKERS    Parallel Optane/NVMe Engram reader workers (default 0 = Helios auto)
@@ -22,13 +27,18 @@ set -euo pipefail
 ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
 PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1017}"
-CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v25-ds41-s61-lm2k-t32-d7-nvfp4-vl}"
+CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v26-ds41-s61-lm2k-t32-d7-nvfp4-vl}"
 POOL="${XFLARE_POOL:-/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1017/manifest.json}"
 SEED="${XFLARE_SEED_PROFILE:-${ENV_ROOT}/xflare-seed-40l.json}"
 HOT_SLOTS="${XFLARE_HOT_SLOTS:-61}"
 LANES="${XFLARE_LANES_PER_NODE:-8}"
+export XFLARE_ELASTIC_SMT_LANES="${XFLARE_ELASTIC_SMT_LANES:-14}"
+export XFLARE_SMT_ROUTE_THRESH="${XFLARE_SMT_ROUTE_THRESH:-16}"
+export XFLARE_SMT_PARK_MS="${XFLARE_SMT_PARK_MS:-15}"
 PRESTASH_K="${XFLARE_PRESTASH_K:-6}"
 DYN_SWAPS="${XFLARE_DYN_SWAPS:-4}"
+export XFLARE_SWAP_DOORKEEPER="${XFLARE_SWAP_DOORKEEPER:-1}"
+export XFLARE_SWAP_GPU_GUARD_US="${XFLARE_SWAP_GPU_GUARD_US:-170}"
 ADAPTIVE_ALPHA="${XFLARE_ADAPTIVE_ALPHA:-}"
 ENGRAM_GIB="${XFLARE_ENGRAM_CACHE_GIB:-16}"
 ENGRAM_WORKERS="${XFLARE_ENGRAM_WORKERS:-0}"
@@ -90,7 +100,7 @@ if [[ -n "${ADAPTIVE_ALPHA}" ]]; then
   EXTRA_ARGS+=(--adaptive-alpha "${ADAPTIVE_ALPHA}")
 fi
 
-echo "[xflare] Starting pure-Rust xflare-serve on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}/node, prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}, alpha=${ADAPTIVE_ALPHA:-auto(1.0)}, engram=${ENGRAM_GIB} GiB/${ENGRAM_WORKERS}w, host_kv=${HOST_KV_GIB} GiB)"
+echo "[xflare] Starting pure-Rust xflare-serve on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}->${XFLARE_ELASTIC_SMT_LANES}/node[th=${XFLARE_SMT_ROUTE_THRESH},park=${XFLARE_SMT_PARK_MS}ms], prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}[dk=${XFLARE_SWAP_DOORKEEPER},guard=${XFLARE_SWAP_GPU_GUARD_US}us], alpha=${ADAPTIVE_ALPHA:-auto(1.0)}, engram=${ENGRAM_GIB} GiB/${ENGRAM_WORKERS}w, host_kv=${HOST_KV_GIB} GiB)"
 exec "${BIN}" \
   --core "${CORE}" \
   --pool "${POOL}" \
