@@ -1,0 +1,198 @@
+{
+  "date": "2026-12-09 15:51:54 +0800",
+  "tests": {
+    "webui_html_cards": {
+      "status": 200,
+      "has_official_xflare": true,
+      "has_uncensored_v26": true,
+      "inkling_hidden": true
+    },
+    "launch_xflare_ds41_official": {
+      "switch_s": 49.17,
+      "switch_state": "done",
+      "message": "XTier · XFlare v2.6 · DeepSeek V4.1 Flash 1017（官方 S=61 弹性多核版） / 加速包 / DSpark / 纯 Rust Helios v2.6 / 官方原版权重 / S=61 单核热槽 / Recall v3 / W-TinyLFU 抗噪换槽 / 原生多模态视觉 Vision / 1.53M 显存 KV / 双傲腾 Engram / +8G DDR5 KV (~8.6M) / 动态热槽 v2 4/步 / L3 预取 K=6 / 64↔112 弹性 SMT 已切换到 8000；外部 Base URL / API Key 不变，模型名 DeepSeek-V4.1-Flash-1017。",
+      "proxy_8000_math": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 190.9,
+        "decode_tok_s": 100.4,
+        "completion_tokens": 25,
+        "snippet": "We need answer only integer. Compute 17*23=391. +89=480. Final only.480"
+      },
+      "proxy_8000_echo": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 226.4,
+        "decode_tok_s": 104.4,
+        "completion_tokens": 48,
+        "snippet": "We need answer exact token nothing else. Need comply verbatim: XFLARE-V26-OFFICIAL-8000-OK. Ensure no punctuation.XFLARE-V26-OFFICIAL-8000-OK"
+      },
+      "proxy_8000_vision": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 599.5,
+        "decode_tok_s": 119.2,
+        "completion_tokens": 256,
+        "snippet": "1.  **Analyze the user's request:** The user has provided an image and asked a direct question: \"What color is the top half and what color is the bottom half of this image? Reply c"
+      },
+      "xtier_status": {
+        "state": "online",
+        "model": "xflare_ds41",
+        "label": "XTier · XFlare v2.6 · DeepSeek V4.1 Flash 1017（官方 S=61 弹性多核版） / 加速包 / DSpark / 纯 Rust Helios v2.6 / 官方原版权重 / S=61 单核热槽 / Recall v3 / W-TinyLFU 抗噪换槽 / 原生多模态视觉 Vision / 1.53M 显存 KV / 双傲腾 Engram / +8G DDR5 KV (~8.6M) / 动态热槽 v2 4/步 / L3 预取 K=6 / 64↔112 弹性 SMT",
+        "gpu": {
+          "name": "RTX PRO 5000 72GB Blackwell",
+          "count": 1,
+          "mem_used": 70.8,
+          "mem_total": 71.7,
+          "util": 100,
+          "power": 196
+        },
+        "port": 39504,
+        "served": "DeepSeek-V4.1-Flash-1017",
+        "started_at": 1796802716.2301543,
+        "options": {
+          "core": "v25-ds41-official-s61-lm2k-t32-d7-nvfp4-vl",
+          "hostkv": "8",
+          "dynswaps": "4",
+          "prestash": "6",
+          "lanes": "8",
+          "smt_lanes": "14",
+          "engram": "16"
+        },
+        "elapsed": 52,
+        "version": "xflare-0.2.0",
+        "layers": 0,
+        "progress": 100,
+        "phase": "online",
+        "phase_label": "在线",
+        "running": 1,
+        "tokens": 9329,
+        "accept": 3.14,
+        "tps": 112.8,
+        "spark": [
+          154.2,
+          8.0,
+          25.0,
+          47.9,
+          108.8,
+          112.8
+        ],
+        "last_prefill": 237,
+        "load_s": 47,
+        "tail": [
+          "15:52:45 decode 1 请求 · 9.1K token · 接受 3.43 · 47.9 tok/s",
+          "15:52:46 prefill 1 请求 · 新 237 · 命中 9,216 · 237 tok/s",
+          "15:52:46 decode 1 请求 · 9.3K token · 接受 3.89 · 108.8 tok/s",
+          "[xflare-cpu] decode_calls=4000 avg_cpu=502.2us max=2380.2us avg_routes=16.14 avg_uniq=11.63 prestash=4000(aborts=1165,hits=9599) dyn_swaps=388(hit=44.2%,aborts=0)",
+          "15:52:47 decode 1 请求 · 9.3K token · 接受 3.14 · 112.8 tok/s"
+        ]
+      }
+    },
+    "launch_xflare_ds41_u_v26": {
+      "switch_s": 53.69,
+      "switch_state": "done",
+      "message": "XTier · XFlare v2.6 · DeepSeek V4.1 Flash 1017（无限制 S=61 弹性多核版） / 加速包 / DSpark / 纯 Rust Helios v2.6 / 38L 无限制叠加 / S=61 单核热槽 / Recall v3.5 / W-TinyLFU 抗噪换槽 / 原生多模态视觉 Vision / 1.57M 显存 KV / 双傲腾 Engram / +8G DDR5 KV (~8.6M) / 动态热槽 v2 4/步 / L3 预取 K=6 / 64↔112 弹性 SMT 已切换到 8000；外部 Base URL / API Key 不变，模型名 DeepSeek-V4.1-Flash-1017。",
+      "proxy_8000_math": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 201.9,
+        "decode_tok_s": 98.6,
+        "completion_tokens": 39,
+        "snippet": "We need answer only integer. Compute 17*23 = 391? 17*20=340, +51=391. +89=480. Final only integer.480"
+      },
+      "proxy_8000_echo": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 227.6,
+        "decode_tok_s": 113.4,
+        "completion_tokens": 49,
+        "snippet": "We need answer verbatim exact token and nothing else: XFLARE-V26-UNCENSORED-8000-OK. Need ensure no extra.XFLARE-V26-UNCENSORED-8000-OK"
+      },
+      "proxy_8000_vision": {
+        "models": [
+          "DeepSeek-V4.1-Flash-1017"
+        ],
+        "ok": true,
+        "ttft_ms": 587.3,
+        "decode_tok_s": 99.1,
+        "completion_tokens": 139,
+        "snippet": "1.  **Analyze the Request:** The user provides an image and asks for the colors of the top half and bottom half, requesting a concise reply.\n2.  **Examine the Image:**\n    *   Look"
+      },
+      "xtier_status": {
+        "state": "online",
+        "model": "xflare_ds41_uncensored",
+        "label": "XTier · XFlare v2.6 · DeepSeek V4.1 Flash 1017（无限制 S=61 弹性多核版） / 加速包 / DSpark / 纯 Rust Helios v2.6 / 38L 无限制叠加 / S=61 单核热槽 / Recall v3.5 / W-TinyLFU 抗噪换槽 / 原生多模态视觉 Vision / 1.57M 显存 KV / 双傲腾 Engram / +8G DDR5 KV (~8.6M) / 动态热槽 v2 4/步 / L3 预取 K=6 / 64↔112 弹性 SMT",
+        "gpu": {
+          "name": "RTX PRO 5000 72GB Blackwell",
+          "count": 1,
+          "mem_used": 70.8,
+          "mem_total": 71.7,
+          "util": 100,
+          "power": 190
+        },
+        "port": 39504,
+        "served": "DeepSeek-V4.1-Flash-1017",
+        "started_at": 1796802774.959171,
+        "options": {
+          "core": "v26-ds41-s61-lm2k-t32-d7-nvfp4-vl",
+          "hostkv": "8",
+          "dynswaps": "4",
+          "prestash": "6",
+          "lanes": "8",
+          "smt_lanes": "14",
+          "engram": "16"
+        },
+        "elapsed": 50,
+        "version": "xflare-0.2.0",
+        "layers": 0,
+        "progress": 100,
+        "phase": "online",
+        "phase_label": "在线",
+        "running": 1,
+        "tokens": 9446,
+        "accept": 3.0,
+        "tps": 101.8,
+        "spark": [
+          146.3,
+          8.0,
+          12.0,
+          83.8,
+          36.9,
+          101.8
+        ],
+        "last_prefill": 237,
+        "load_s": 47,
+        "tail": [
+          "15:53:42 decode 1 请求 · 9.2K token · 接受 3.36 · 83.8 tok/s",
+          "15:53:43 prefill 1 请求 · 新 237 · 命中 9,216 · 250 tok/s",
+          "15:53:43 decode 1 请求 · 9.3K token · 接受 3.08 · 36.9 tok/s",
+          "[xflare-cpu] decode_calls=4000 avg_cpu=487.9us max=3683.1us avg_routes=14.78 avg_uniq=11.01 prestash=4000(aborts=841,hits=9921) dyn_swaps=388(hit=45.0%,aborts=0)",
+          "15:53:44 decode 1 请求 · 9.4K token · 接受 3.00 · 101.8 tok/s"
+        ]
+      }
+    },
+    "stop_and_teardown": {
+      "stop_resp": {
+        "ok": true,
+        "message": "已停止 XTier · XFlare v2.6 · DeepSeek V4.1 Flash 1017（无限制 S=61 弹性多核版） / 加速包 / DSpark / 纯 Rust Helios v2.6 / 38L 无限制叠加 / S=61 单核热槽 / Recall v3.5 / W-TinyLFU 抗噪换槽 / 原生多模态视觉 Vision / 1.57M 显存 KV / 双傲腾 Engram / +8G DDR5 KV (~8.6M) / 动态热槽 v2 4/步 / L3 预取 K=6 / 64↔112 弹性 SMT"
+      },
+      "stop_s": 5.77,
+      "gpu_mem_mib": 2,
+      "static_hugepages_total": 0,
+      "mem_available_gib": 369.37,
+      "scope_state": "inactive",
+      "xtier_git_clean": true
+    }
+  },
+  "status": "PASS"
+}
