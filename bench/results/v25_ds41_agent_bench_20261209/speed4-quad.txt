@@ -1,0 +1,6 @@
+   q0: prompt 15330, 3000 tokens in 2993 steps, 21.44 ms/step, 1.0 tokens/step, 46.8 tok/s
+   q1: prompt 17068, 3000 tokens in 2895 steps, 22.33 ms/step, 1.04 tokens/step, 46.4 tok/s
+   q2: prompt 17767, 3000 tokens in 2938 steps, 21.33 ms/step, 1.02 tokens/step, 47.9 tok/s
+   q3: prompt 18256, 3000 tokens in 2906 steps, 21.3 ms/step, 1.03 tokens/step, 48.5 tok/s
+   all 4 decoding for 60.6 s: 21.37-23.27 ms/step, 184.1 tok/s in total
+STEPS {"requests": [{"name": "q0", "prompt": 15330, "tokens": 3000, "chunks": 2993, "ms_step": 21.44, "tok_step": 1.0, "tok_s": 46.8, "error": null}, {"name": "q1", "prompt": 17068, "tokens": 3000, "chunks": 2895, "ms_step": 22.33, "tok_step": 1.04, "tok_s": 46.4, "error": null}, {"name": "q2", "prompt": 17767, "tokens": 3000, "chunks": 2938, "ms_step": 21.33, "tok_step": 1.02, "tok_s": 47.9, "error": null}, {"name": "q3", "prompt": 18256, "tokens": 3000, "chunks": 2906, "ms_step": 21.3, "tok_step": 1.03, "tok_s": 48.5, "error": null}], "window_s": 60.61, "window_ms_step": [23.01, 23.27, 21.37, 21.39], "window_tok_s": 184.1}
