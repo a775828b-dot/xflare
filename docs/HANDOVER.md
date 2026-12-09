@@ -152,3 +152,27 @@ systemctl --user restart qwen-webui.service
   - **WebUI 下线与 UI 紧凑化**：`deploy/xflare_console_models.py` 已移除 `XFLARE-INKLING2` 卡片注册（XFlare WebUI 保持唯一单卡 `XFLARE-DS41-U`），`qwen-runtime/xtier_launcher.py` 已同步移除 XTier `inkling2` 卡片，`qwen-runtime/xtier_ds1017_storage.py` 已移除 XTier `ds41uncensored`（无限制版统一由 XFlare 承载，启动台精简为 5 卡）；同期在 `qwen-runtime/xtier_console.py` 通过 `LOCAL_CSS` 覆盖将左侧模型卡片压矮约一半（`84.7px → 44.0px`）并取消 `.xt-models` `max-height:404px` 底部裁切（不修改 `/data/fast/workspaces/xtier`，备份 `xtier_console.py.bak-20261208-compact-cards`）；
   - **实测结项成绩**：`64K NIAH 3,788.1 tok/s` 与 `500K` 冷预填 `1,615.8 tok/s` 均反超 XTier `v0.1.16`，`64K/262K` `context_speed` 提速 `+42.4%/+26.7%` 至 `3,647.0 / 2,323.9 tok/s`，CPU `p50` 层延迟 `-54.2%` 至 `556.3 µs`，Decode `c=1` 稳态 `61.23–64.39` / `c=2` 满载 `74.14–74.55 tok/s`，`DS4.1` 零回退；
   - 原始验收存档保留于仓库：`bench/results/stage3.3-core-s32.json`、`bench/results/stage3.4-inkling2-ab.json`、`bench/results/stage3.4-webui-inkling2-e2e.json`。
+
+---
+
+## 七、XTier × XFlare 能力互补与 XFlare 后续优化分层路线（2026-12-09）
+
+> 完整双引擎互补矩阵、12-06 真实多模态 Agent 日志拆分与 12-09 官方/无限制同脚本三方实测见 [HYBRID_MOE_METHODOLOGY.md](HYBRID_MOE_METHODOLOGY.md) §七。以下聚焦 **XFlare 侧可直接借鉴 XTier 强项的后续路线**，并明确界定**通用优化（模型无关底座）**与**DS 专属加速**边界，严守「零模型特化核心引擎」红线。
+
+### 1. XFlare 相对 XTier 的既有优势（须持续守住）
+- **冷预填与单步低抖动**：`LayerMajor` 异步 PCIe 5.0 流水线（`64K` 冷预填 `8,891–10,268 tok/s`）+ 纯 Rust Helios 零 GIL 调度（`c=1/2/4` 单步 `25.6–41.6 ms`，`0.19s` 冷启首条 TTFT）；
+- **真实多轮多模态 Agent Prefix 稳定性**：`99.45%–99.52%` 命中、`0` 次整段冷重算（对比 XTier 同实战 `69.07%` 命中 / `44` 次冷重算）；
+- **8-NUMA 内存确定性与硬件闭环遥测**：`2 MiB` THP + `MPOL_INTERLEAVE`（`HugePages_Total == 0`）、核内 `%globaltimer` `gpu_wait_cpu / cpu_early%` 实时闭环、单启动 `S=61` 静态永久热槽 + 双傲腾 Engram 零显存挤占。
+
+### 2. XFlare 后续借鉴 XTier 的分层优化清单（通用优化 vs DS 专属加速）
+
+| 优先级 | 归属分层 | 目标模块 | 优化内容（对应 XTier 优势） | 实测根因与预期收益 |
+|---|---|---|---|---|
+| **P0** | **通用优化** | `crates/xflare-cpu/src/lib.rs` | **CPU 冷专家宽 `M`（`M=2..8`）权重复用微核**（借鉴 XTier `SLOT_TOKENS=24` 批量复用）：读一次 MXFP4/MXFP8 权重同时算多行激活，压平验证宽度上升时的 CPU 步耗斜率 | 解决 `speed4 c=2/4` 下每 token 命中率高达 `68.6%/66.8%` 却因步耗斜率陡被 Helios 截短 `cap=2.77–3.01` 的头号瓶颈；解锁高 `cap` 后多并发有望冲至 `185–240+ tok/s`，全 MoE 模型受益 |
+| **P0** | **通用优化** | `crates/xflare-runtime/`（调度/启动参数） | **单并发低置信度段 `cap` 下限保护 + CUDA Graph 图档对齐补草稿**（不改上游 `helios` 源码的前提下优先走参数/步耗校准） | 12-06 真实实战日志显示 XFlare `c=1` 有 `42%` 步数落在 `accept < 2.5`（XTier 锁 `cap=6.00` 仅 `11%`，且 `c=1` 单步中位耗时几乎不涨）；有望在真实单并发直接拿回 **`+5%~+12%`** |
+| **P0** | **DS 专属加速** | `python/xflare_recipes/deepseek41.py`、`scripts/run-xflare-ds41.sh` | **DSpark 验证块宽与最小送审宽度标定**：结合 DS4.1 接受率曲线做 `dspark_block_size=5` vs `7` 及 `c=1` 最小宽度 A/B 实测 | 平衡草稿头开销与图档对齐收益，最大化 DS4.1 真实单步净吞吐 |
+| **P1** | **通用优化** | `python/xflare_recipes/recall.py`、`csrc/hybrid_moe/xflare_hybrid_ops.cu` | **无损 GPU Context Recall 融合轻触发模式**：在 `16.01 MiB` 零额外显存内，叠加短 n-gram（4–6 tok）起跳 + 最长 8-tok 完整覆盖提案 + 仅在低置信度分支替换，保留现有 `d_start` 链式后缀嫁接 | 补齐代码编辑/结构化 Agent（`agent_bench`）爆发力，同时保持真实多模态任务零负作用 |
+| **P1** | **通用优化** | `crates/xflare-cpu/src/swap.rs`、`python/xflare_recipes/hybrid_moe.py` | **W-TinyLFU / Doorkeeper 抗噪声换槽 + 遥测驱动异构槽位规划**：过滤一次性噪声专家并依据 `gpu_wait_cpu / cpu_early%` 自动评估各层热槽收益 | 降低无效 PCIe 换槽，避免高热槽反把 GPU 压成慢腿 |
+| **P1** | **DS 专属加速** | `python/xflare_recipes/deepseek41.py` | **DS4.1 38 层非均匀热槽配比验证**：按前/中/后层路由偏度与 `T_gpu ≈ T_cpu` 实测分配异构槽数 | 在同等总显存下比均匀 `S=61` 进一步抬升综合热命中率 |
+| **P2** | **通用优化** | `crates/xflare-cpu/src/cold_tier.rs`、`crates/xflare-runtime/` | **4×9100 PRO `io_uring` 无损压缩 NVMe L2 KV 卸载** + **高并发 CPU→GPU 反向分担**（`T_cpu > T_gpu + margin` 时少量冷专家经 PCIe 5.0 借道 GPU 补算） | 突破 `8 GiB` DDR5 Host KV 上限；多并发下落实「不让硬件空转」 |
+| **P2** | **DS 专属加速** | `python/xflare_recipes/deepseek41.py` | **追踪上游 `hyperflare-inference` / `b12x` 的 DS4.1 低比特 KV（FP4 KV）与 DSA 融合更新** | 省出的显存按 `1M` KV 底线规则直接转化为 `S=61 → S=64+` 永久热槽 |
