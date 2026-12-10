@@ -101,6 +101,10 @@ def load_hot_expert_profile(
     return out
 
 
+MAILBOX_ABI_VERSION = 10
+MAILBOX_STRUCT_BYTES = 6_431_872
+
+
 def write_hot_init_manifest(
     export_dir: Path | str,
     hot_ids_per_layer: list[list[int]],
@@ -118,6 +122,8 @@ def write_hot_init_manifest(
         "num_layers": len(hot_ids_per_layer),
         "hot_slots": len(hot_ids_per_layer[0]) if hot_ids_per_layer else 0,
         "elastic_hot_slots": max(0, int(elastic_hot_slots)),
+        "mailbox_abi_version": MAILBOX_ABI_VERSION,
+        "mailbox_struct_bytes": MAILBOX_STRUCT_BYTES,
         "hot_eids": [[int(e) for e in row] for row in hot_ids_per_layer],
     }
     if model_name:

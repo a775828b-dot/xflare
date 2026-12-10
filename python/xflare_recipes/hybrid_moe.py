@@ -98,6 +98,10 @@ class HybridMoeRuntime:
         self.config = config
         self.device = device
         self.mailbox = core_storage.host_allocate("xflare_mailbox", (config.mailbox_bytes,), torch.uint8)
+        try:
+            self.mailbox.name = "xflare_mailbox"
+        except AttributeError:
+            pass
         # Persistent GPU-side monotonic sequence state: [0]=monotonic seq, [1]=active seq (0=skip)
         seq_init = torch.zeros((2,), dtype=torch.int64, device=device)
         self.dev_seq_state = persistent_copy(seq_init)
@@ -1029,14 +1033,15 @@ class PreparedHybridRoutedExperts:
             self.stage_tensors_pair = self.runtime.stage_tensors_pair
             self.tile_eids = self.runtime.layer_tile_eids[self.layer]
             self.tile_maps = self.runtime.layer_tile_maps[self.layer]
-            # Cross-layer L+1 Tile 0 (and final stage layer -> L0 chunk wrap-around) lookahead -> 99.9%+ hit rate!
+            # Cross-layer L+1 Tile 0 (and final stage layer -> first routed layer wrap-around) lookahead -> 99.9%+ hit rate!
+            first_routed = min(self.runtime.layer_tile_eids) if self.runtime.layer_tile_eids else 0
             if (self.layer + 1) < stage_end and (self.layer + 1) in self.runtime.layer_tile_eids:
                 nxt_tiles = self.runtime.layer_tile_eids[self.layer + 1]
                 if nxt_tiles:
                     self.next_layer_tile0 = nxt_tiles[0]
                     self.next_layer_flag = 2
-            elif (self.layer + 1) == stage_end and 0 in self.runtime.layer_tile_eids:
-                nxt_tiles = self.runtime.layer_tile_eids[0]
+            elif (self.layer + 1) == stage_end and first_routed in self.runtime.layer_tile_eids:
+                nxt_tiles = self.runtime.layer_tile_eids[first_routed]
                 if nxt_tiles:
                     self.next_layer_tile0 = nxt_tiles[0]
                     self.next_layer_flag = 3
@@ -1104,6 +1109,8 @@ class PreparedHybridRoutedExperts:
         self.runtime.release_examples()
         return self
 
+    supports_shared_overlap: ClassVar[bool] = True
+
     def __call__(
         self,
         source: torch.Tensor,
@@ -1122,6 +1129,7 @@ class PreparedHybridRoutedExperts:
         accumulate_into_chunks: bool = False,
         shared_scratch_buf: torch.Tensor | None = None,
         stage_tmp_buf: torch.Tensor | None = None,
+        shared_fn: Any = None,
         elastic_invalidated: bool = False,
     ) -> torch.Tensor:
         del router_logits, selected_logits, image_mask, num_valid_tokens
@@ -1244,6 +1252,7 @@ class PreparedHybridRoutedExperts:
                         prequant_a_scales=prequant_a_scales,
                         a_scales=a_scales,
                     )
+                shared_out = shared_fn() if shared_fn is not None else None
                 # 3. Wait for CPU completion + fuse `out += out_e + cpu_out` in ONE single kernel!
                 timeout_ns = DECODE_TIMEOUT_NS if self.tokens <= 32 else PREFILL_TIMEOUT_NS
                 torch.ops.xflare.hybrid_moe_combine_elastic(
@@ -1253,8 +1262,37 @@ class PreparedHybridRoutedExperts:
                     out_e,
                     timeout_ns,
                 )
-                return out
-            if self.hot_tensors is not None:
+                return out + shared_out if shared_out is not None else out
+            route_count = self.tokens * self.top_k
+            if self.hot_tensors_v9 is not None and route_count > 1536:
+                hw1, hs1, hg1, hw2, hs2, hg2 = self.hot_tensors_v9
+                if self.tile_2d is not None:
+                    te2d, tm2d = self.tile_2d
+                else:
+                    _, _, si32 = self.runtime.get_v9_sentinels()
+                    te2d = tm2d = si32
+                torch.ops.xflare.hybrid_moe_dispatch_v9(
+                    self.mailbox_view,
+                    self.dev_seq_state,
+                    source,
+                    ids.to(torch.int32),
+                    weights.to(torch.float32),
+                    self.hot_slot_map,
+                    hw1,
+                    hs1,
+                    hg1,
+                    hw2,
+                    hs2,
+                    hg2,
+                    te2d,
+                    tm2d,
+                    local_ids,
+                    local_weights,
+                    self.layer,
+                    self.hot_slots,
+                    self.expert_format,
+                )
+            elif self.hot_tensors is not None:
                 hw1, hs1, hw2, hs2 = self.hot_tensors
                 if self.tile_2d is not None:
                     te2d, tm2d = self.tile_2d
@@ -1314,6 +1352,7 @@ class PreparedHybridRoutedExperts:
                 prequant_a_scales=prequant_a_scales,
                 a_scales=a_scales,
             )
+            shared_out = shared_fn() if shared_fn is not None else None
             # 3. Wait for CPU completion (with hardware %globaltimer timeout guard) & fuse out += cpu_out!
             timeout_ns = DECODE_TIMEOUT_NS if self.tokens <= 32 else PREFILL_TIMEOUT_NS
             torch.ops.xflare.hybrid_moe_combine(
@@ -1322,13 +1361,14 @@ class PreparedHybridRoutedExperts:
                 out,
                 timeout_ns,
             )
-            return out
+            return out + shared_out if shared_out is not None else out
 
         # Phase 3.6 ABI v6 + v2.3 ABI v7: Direct Hardware Copy Engine double-buffered DMA overlapped
         # 100% with b12x stage_moe + bit-exact `hybrid_sparse_add` + optional Cooperative Prefill CPU-Share!
         if self.stage_moe_pair is not None and self.stage_tensors_pair is not None:
+            first_routed = min(self.runtime.layer_tile_eids) if self.runtime.layer_tile_eids else 0
             if (
-                self.layer == 0
+                self.layer == first_routed
                 and not elastic_invalidated
                 and self.elastic_slots > 0
                 and self.host_mode == "mailbox"
@@ -1691,6 +1731,8 @@ class PreparedHybridRoutedExperts:
                 del shared_scratch
             if owned_tmp:
                 del stage_out_tmp
+            if not use_chunks and shared_fn is not None:
+                out = out + shared_fn()
             return out_chunks[0] if use_chunks else out
 
         # Phase 3 legacy fallback: SM copy kernel from Mapped-Host staging slab
@@ -1744,12 +1786,15 @@ class PreparedHybridRoutedExperts:
                     a_scales=a_scales,
                 )
                 out.add_(stage_out)
+            if shared_fn is not None:
+                out = out + shared_fn()
             return out
 
         # Remap global expert IDs [0..E-1] (or -1 for padded rows) to GPU-hot slot [0..S-1].
         # Misses map to slot -1 with weight 0.0 so b12x skips them cleanly.
+        first_routed = min(self.runtime.layer_tile_eids) if self.runtime.layer_tile_eids else 0
         if (
-            self.layer == 0
+            self.layer == first_routed
             and not elastic_invalidated
             and self.elastic_slots > 0
             and self.host_mode == "mailbox"
@@ -1793,6 +1838,8 @@ class PreparedHybridRoutedExperts:
                 self.layer,
                 PREFILL_TIMEOUT_NS,
             )
+        if shared_fn is not None:
+            out = out + shared_fn()
         return out
 
 
@@ -2768,13 +2815,14 @@ class PreparedHybridSiTUExperts:
 
             self.tile_eids = self.runtime.layer_tile_eids[self.layer]
             self.tile_maps = self.runtime.layer_tile_maps[self.layer]
+            first_routed = min(self.runtime.layer_tile_eids) if self.runtime.layer_tile_eids else 0
             if (self.layer + 1) < stage_end and (self.layer + 1) in self.runtime.layer_tile_eids:
                 nxt_tiles = self.runtime.layer_tile_eids[self.layer + 1]
                 if nxt_tiles:
                     self.next_layer_tile0 = nxt_tiles[0]
                     self.next_layer_flag = 2
-            elif (self.layer + 1) == stage_end and 0 in self.runtime.layer_tile_eids:
-                nxt_tiles = self.runtime.layer_tile_eids[0]
+            elif (self.layer + 1) == stage_end and first_routed in self.runtime.layer_tile_eids:
+                nxt_tiles = self.runtime.layer_tile_eids[first_routed]
                 if nxt_tiles:
                     self.next_layer_tile0 = nxt_tiles[0]
                     self.next_layer_flag = 3
