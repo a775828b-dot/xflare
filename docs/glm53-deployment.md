@@ -226,8 +226,8 @@ python3 "$XFLARE_DIR/tools/verify_glm_c2_mtp.py" \
 ```
 
 实测验收参考值（ABI v10 / `--max-draft-tokens 3` / `c=2`）：
-- E2E 准确性 5/5 PASS，`--quick` 短流 decode `~36.5–41.3 tok/s`，2 并发对称聚合 **`50.09 tok/s`**；
-- 长上下文 `32K / 64K / 532K`（`544,452` tok）冷预填充分别为 **`1,485.6 / 1,421.6 / 1,258.3 tok/s`**，532K Needle 召回 PASS（decode `41.27 tok/s`）。
+- E2E 准确性 5/5 PASS，`--quick` 短流 decode `~35.4–40.8 tok/s`，2 并发对称聚合 **`46.33 tok/s`**；
+- 长上下文 `32K / 64K / 532K`（`544,452` tok）冷预填充分别为 **`1,485.8 / 1,420.6 / 1,257.6 tok/s`**，532K Needle 召回 PASS（decode `40.8 tok/s`）。
 
 ---
 
