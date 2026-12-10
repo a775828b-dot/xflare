@@ -1,0 +1,58 @@
+{
+  "tag": "glm53-xtier-nll-8192",
+  "source": "XTier v0.1.15 + SGLang 4f705e, GLM-5.3-NVFP4, FP8 KV, context=8192, MEM_FRACTION=0.85",
+  "tokenizer": "GLM-5.3-NVFP4",
+  "corpus": "tools/data/glm53_nll_corpus.txt",
+  "segments": 6,
+  "tokens": 2048,
+  "rows": [
+    {
+      "corpus": "glm53_nll_corpus",
+      "seg": 0,
+      "n": 2047,
+      "nll": 2.3277860421239023
+    },
+    {
+      "corpus": "glm53_nll_corpus",
+      "seg": 1,
+      "n": 2047,
+      "nll": 2.3164013820955542
+    },
+    {
+      "corpus": "glm53_nll_corpus",
+      "seg": 2,
+      "n": 2047,
+      "nll": 1.8870761685990947
+    },
+    {
+      "corpus": "glm53_nll_corpus",
+      "seg": 3,
+      "n": 2047,
+      "nll": 5.994715456922257
+    },
+    {
+      "corpus": "glm53_nll_corpus",
+      "seg": 4,
+      "n": 2047,
+      "nll": 2.5627956077057092
+    },
+    {
+      "corpus": "glm53_nll_corpus",
+      "seg": 5,
+      "n": 2047,
+      "nll": 1.9746580723699554
+    }
+  ],
+  "summary": {
+    "glm53_nll_corpus": {
+      "segments": 6,
+      "nll": 2.84391,
+      "ppl": 17.1827
+    },
+    "all": {
+      "segments": 6,
+      "nll": 2.84391,
+      "ppl": 17.1827
+    }
+  }
+}
