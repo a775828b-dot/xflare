@@ -187,6 +187,8 @@ nohup "$XFLARE_DIR/target/release/xflare-serve" \
 
 ### 启动成功标志
 查看 `/var/log/xflare-glm53.log` 出现类似日志即就绪（注：首次全冷盘加载约需 **3–6 分钟** 从 NVMe 读取 `364 GiB` XFW1 池；OS 页缓存热身后仅需 **~65–130 秒**）：
+
+> 也可直接运行 `scripts/run-xflare-glm53.sh`：用 `XFLARE_CORE` / `XFLARE_POOL` / `PORT` / `XFLARE_LANES_PER_NODE` / `XFLARE_MTP_DRAFT_TOKENS` 覆盖默认值，脚本会检查二进制、Core 与 pool manifest，再 `exec xflare-serve`。
 ```text
 [xflare-serve] Mapped `xflare_mailbox` (`xflare_mailbox`) at UVA=0x... (8388608 B, ABI v10, struct=6431872 B) · 25 graphs loaded ...
 [xflare-serve] Loaded 8-NUMA XFW1 pool 'GLM-5.3-NVFP4' (79L x 256E, lanes=40/node, nta=true, prestash_k=0) ...
@@ -226,8 +228,23 @@ python3 "$XFLARE_DIR/tools/verify_glm_c2_mtp.py" \
 ```
 
 实测验收参考值（ABI v10 / `--max-draft-tokens 3` / `c=2`）：
-- E2E 准确性 5/5 PASS，`--quick` 短流 decode `~35.4–40.8 tok/s`，2 并发对称聚合 **`46.33 tok/s`**；
+- E2E 准确性 5/5 PASS，`--quick` 短流 decode `~34.1–38.5 tok/s`（mean `36.2`），2 并发对称聚合 **`46.33 tok/s`**；
 - 长上下文 `32K / 64K / 532K`（`544,452` tok）冷预填充分别为 **`1,485.8 / 1,420.6 / 1,257.6 tok/s`**，532K Needle 召回 PASS（decode `40.8 tok/s`）。
+
+### 7.5 固定语料 `ΔNLL` 门禁
+
+`tools/verify_glm_nll.py` 在固定 6×2048 token 语料（`tools/data/glm53_nll_corpus.txt`）上与参考引擎逐段比较 prompt-NLL，阈值 `0.005`。该门禁需要带 `--prompt-logprobs` 的 Core：在 §5.1 命令基础上改为 `--context 8192 --prefill-chunk 8192 --max-active 1 --prompt-logprobs`，并去掉 `--dspark / --mtp-only / --context 655360`，即可复用一个 8K 小 Core（与主 Core 共享同一 XFW1 池）。
+
+```bash
+python tools/verify_glm_nll.py \
+  --tokenizer "$MODEL_DIR" \
+  --baseline tools/glm53_nll_baseline.json \
+  --max-dnll 0.005
+```
+
+参考基线已由 XTier / SGLang（`GLM-5.3-NVFP4`，FP8 KV，8K 上下文）在同一语料上固化到 `tools/glm53_nll_baseline.json`，门禁输出逐段 NLL 与加权 `ΔNLL`，超过阈值返回非零退出码。
+
+> 注意：当前 `glm_moe_dsa` 配方只接入了 `PromptScoring` 的导入，尚未生成 `scored_prefill` 图；因此 `--prompt-logprobs` 不会让服务端接受 prompt logprobs 请求，需先补齐配方的 ScoredPrefill 路径，本门禁才能对 XFlare 生效。
 
 ---
 
