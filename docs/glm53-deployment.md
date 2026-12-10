@@ -52,7 +52,7 @@ export HFI_DIR=/opt/llm/hyperflare-inference
 export FL_INF_DIR=/opt/llm/flashinfer
 
 # 应用配套的 hyperflare-recipes GLM-5.3 配方补丁（若已从带补丁仓库拉取可跳过）
-git -C "$HFR_DIR" apply /path/to/hyperflare-recipes-glm-moe-dsa.patch
+git -C "$HFR_DIR" am /path/to/hyperflare-recipes-glm-moe-dsa.patch
 
 # 注：当前 crates/xflare-runtime/Cargo.toml 通过 /data/fast/nvme1/xflare-env/src/hyperflare-inference
 # 引用 Helios 依赖；全新机器若使用其它路径，可建软链或改 Cargo.toml 中 flare-helios path
