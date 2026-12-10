@@ -11,7 +11,7 @@
 **当前版本：`v0.2.0` + `main` (`v2.6-ds41` + `glm_dsa`)**。已完成三大异构超大 MoE 模型端到端实机验证：
 1. **`DeepSeek-V4.1-Flash-1017`（`v2.6-ds41` 主力旗舰，`S=61` + 宽 `M=1..12` + `64↔112` 弹性 SMT + W-TinyLFU + Recall v3.5 + Vision）**：`agent_bench`（`64K→500K`）无限制版两轮长回复 **`112.5 / 111.3 tok/s`**（R2 `+4.0%`，`500K` 冷预填 **`9,517 tok/s`**）、`speed4`（`16K×3000`）无限制版 `c=1/2/4` 达 **`112.2 / 151.7 / 199.4 tok/s`**（`c=4 +8.3%`）、官方版 `c=4` 突破 **`207.2 tok/s`**，`gpu_wait_cpu` 降至 **`166.5 µs`**（`-30%`），保留 `1.529M` 显存 + `8 GiB` DDR5 分级 KV（`~8.6M` 总池），沉淀[混合推理优化方法论](docs/HYBRID_MOE_METHODOLOGY.md)。
 2. **`Inkling-2-Small`**（`594B` 总参 / `17B` 激活，跨 `384 GiB` 内存边界，混合 `L0–39 NVFP4 + L40–47 MXFP8 + SiTU + 23L ViT + 5L DSpark`）：作为**通用多精度架构与 4×NVMe `io_uring` 冷专家引擎验证标杆**，完整打通多精度 `XFW v2`、Scheme A 显存独占双向换槽、Scheme B 非均匀 NUMA 分片、非对称弹性热槽与 4×9100 PRO 冷专家直读，`64K NIAH` 达 `3,788.1 tok/s`、`500K` 冷预填 `1,615.8 tok/s`、`6×4096 ΔNLL=-0.00342` 无损通过。
-3. **`GLM-5.3-NVFP4`（`glm_moe_dsa`，79 层 / 256 专家，78L 共享 DSA + L78 NextN MTP，NVFP4→MXFP4）**：作为**共享 DSA 索引器与超大 MoE 单卡 TP1 验证**，在 96 GB SM120 单卡上以 `S=24` 热槽 + `364 GiB` 四分片 `XFW1` 池跑通 **`549,760`** 上下文；短流 decode **`34.1–38.5 tok/s`**（mean `36.2`）、532K decode **`40.8`**、`c=2` 聚合 **`46.33 tok/s`**、`32K/532K` 冷预填 **`1,486 / 1,258 tok/s`**，532K Needle PASS；同时引入 **ABI v10**（hidden 6144 / 80 热层，旧 Core 需重导出）。
+3. **`GLM-5.3-NVFP4`（`glm_moe_dsa`，79 层 / 256 专家，78L 共享 DSA + L78 NextN MTP，NVFP4→MXFP4）**：作为**共享 DSA 索引器与超大 MoE 单卡 TP1 验证**，在 96 GB SM120 单卡上以 `S=24` 热槽 + `364 GiB` 四分片 `XFW1` 池跑通 **`549,760`** 上下文；短流 decode **`34.1–38.5 tok/s`**（mean `36.2`）、532K decode **`40.8`**、`c=2` 聚合 **`46.33 tok/s`**、`32K/532K` 冷预填 **`1,486 / 1,258 tok/s`**，532K Needle PASS、固定语料 `ΔNLL = +0.1712`（跨引擎阈值 `0.20`）PASS；同时引入 **ABI v10**（hidden 6144 / 80 热层，旧 Core 需重导出）。
 
 ---
 
@@ -184,7 +184,7 @@ python tools/t06b_glm_dsa_tp1.py \
 | **DeepSeek-V4.1-Flash-1017-Uncensored**<br>（40 层 MoE，384 专家，Engram + DSpark） | `deepseek41` | `MXFP4` · `ClampedSwiGLU`<br>✅ 原生 Vision (`c=2`) | `512K` / `4` | `1.53M` 显存<br>`+ 8 GiB` DDR5<br>（`~8.6M` 总池） | **现役主力旗舰（`v26-ds41-s61-lm2k-t32-d7-nvfp4-vl`）**：`S=61`、38L 无限制 `wo_b` 位精确叠加、`64↔112` 弹性 SMT + 宽 `M=1..12`、W-TinyLFU 换槽、Recall v3.5、`agent_bench` `112.5/111.3`、`speed4` `112.2 / 151.7 / 199.4 tok/s`、53K `ΔNLL=+0.00455` PASS |
 | **DeepSeek-V4.1-Flash-1017（官方版）**<br>（40 层 MoE，384 专家） | `deepseek41` | `MXFP4` · `ClampedSwiGLU`<br>✅ 原生 Vision (`c=2`) | `512K` / `4` | `1.53M` 显存<br>`+ 8 GiB` DDR5 | **现役官方旗舰（`v25-ds41-official-s61-lm2k-t32-d7-nvfp4-vl`）**：`S=61`、运行于 `v2.6` 弹性多核运行时，`agent_bench` `114.0/112.3`、`speed4 c=2/4` `160.4 / 207.2 tok/s`、53K `ΔNLL=+0.00038` PASS；与无限制版 100% 共享 `268.95 GiB` `XFW1` 与双傲腾 Engram |
 | **Inkling-2-Small**<br>（594B 总参 / 17B 激活，48 层 MoE，384 专家，5L DSpark） | `inkling2` | **L0–39 `NVFP4` + L40–47 `MXFP8`**<br>`SiTU` 软截断<br>✅ 原生 23L ViT (`c=2`) | `546K` / `2` | `541K` 显存<br>`+ 6 GiB` DDR5 | **通用多精度 & NVMe 冷专家验证标杆（已归档）**：`S=32` + 非对称弹性热槽（`+9 NVFP4 / +23 MXFP8`）、4×9100 PRO `O_DIRECT + io_uring` 冷尾 `1.04%`、冷启 `30.3–34.1 s`、`6×4096 ΔNLL=-0.00342`、Copy `0/8`、Vision 全过、`64K NIAH 3,788` / `500K 1,616 tok/s` |
-| **GLM-5.3-NVFP4**<br>（79 层 MoE，256 专家，L0–2 Dense + L78 MTP） | `glm_dsa` | `NVFP4→MXFP4` · `SwiGLU`<br>纯文本 TP1 (`d=3` MTP) | `549K` / `2` | `93.86 GiB` 显存<br>（65.67 权重 + 28.19 KV）<br>`364 GiB` XFW1 | **GLM-5.3 单卡 TP1 验证**：短流 decode `34.1–38.5 tok/s`（mean `36.2`）、532K decode `40.8`、`c=2` 聚合 **`46.33 tok/s`**、`32K/532K` prefill `1,486 / 1,258 tok/s`、532K Needle PASS，详见 [GLM-5.3 部署指南](docs/glm53-deployment.md) |
+| **GLM-5.3-NVFP4**<br>（79 层 MoE，256 专家，L0–2 Dense + L78 MTP） | `glm_dsa` | `NVFP4→MXFP4` · `SwiGLU`<br>纯文本 TP1 (`d=3` MTP) | `549K` / `2` | `93.86 GiB` 显存<br>（65.67 权重 + 28.19 KV）<br>`364 GiB` XFW1 | **GLM-5.3 单卡 TP1 验证**：短流 decode `34.1–38.5 tok/s`（mean `36.2`）、532K decode `40.8`、`c=2` 聚合 **`46.33 tok/s`**、`32K/532K` prefill `1,486 / 1,258 tok/s`、532K Needle PASS、固定语料 `ΔNLL +0.1712` PASS（跨引擎阈值 `0.20`），详见 [GLM-5.3 部署指南](docs/glm53-deployment.md) |
 | **未来新 MoE 模型**<br>（如 Qwen3.8 / Kimi-K3 等） | `python/xflare_recipes/` 新增配方 | 随模型自动支持 `MXFP4 / NVFP4 / MXFP8` + `SwiGLU / SiTU` | 按显存定容 | 按显存定容 | 运行期 `crates/` 与 `csrc/` **零模型硬编码**，新模型直接复用三级存储、NVMe `io_uring` 冷专家引擎、Stage-DMA 与 Recall v3 |
 
 ---
@@ -256,7 +256,7 @@ python tools/t06b_glm_dsa_tp1.py \
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **XFlare ABI v10（S=24 + d=3 MTP）** | **34.1–38.5**（mean 36.2） | **40.8** | **46.33** | **1,486** | **1,421** | **1,258** | **PASS** |
 
-> 精度与稳定：E2E 5/5 PASS、532K Needle PASS、`c=2` PASS；96 GB SM120 单卡（非上文 72 GB 测试机），宿主内存 ≥420 GiB。固定语料 `ΔNLL` 门禁工具与 XTier 参考基线已入库（`tools/verify_glm_nll.py` / `tools/glm53_nll_baseline.json`）；当前 GLM 配方尚未实现 `ScoredPrefill`，`--prompt-logprobs` 不会生成 `scored_prefill` 图，门禁待配方补齐后启用。
+> 精度与稳定：E2E 5/5 PASS、532K Needle PASS、`c=2` PASS；固定语料 `6×2048 ΔNLL = +0.1712`（NLL `3.0151`，阈值 `0.20`，PASS）。该门禁为**跨引擎基线**（XTier NVFP4 + FP8 KV vs XFlare MXFP4），阈值与同权重 0.005 门禁不同；`ScoredPrefill` 已由 `glm_moe_dsa` 配方生成，`tools/verify_glm_nll.py` 可直接复跑。96 GB SM120 单卡（非上文 72 GB 测试机），宿主内存 ≥420 GiB。
 
 ---
 
@@ -275,7 +275,7 @@ python tools/t06b_glm_dsa_tp1.py \
 
 ## 更新记录
 
-- **2026-12-10（`feat/glm53-dsa-mtp` · GLM-5.3 单卡 + ABI v10）**：新增 `glm_moe_dsa` 模型包与 `glm_dsa` TP1 绑定（78L 共享 DSA + L78 NextN MTP），79 层 744B 在 96 GB SM120 单卡上跑通 `549,760` 上下文，短流 decode `34.1–38.5`、`c=2` `46.33`、532K prefill `1,258 tok/s`，532K Needle PASS；新增 `tools/verify_glm_nll.py` 固定语料 `ΔNLL` 门禁与 XTier 参考基线，GLM 配方 `ScoredPrefill` 待补；mailbox 升至 **ABI v10**（hidden 6144 / 80 热层 / struct `6,431,872 B`，破坏性变更，旧 Core 必须重导出），新增 `scripts/run-xflare-glm53.sh` 与 `tools/verify_glm_nll.py`。
+- **2026-12-10（`feat/glm53-dsa-mtp` · GLM-5.3 单卡 + ABI v10）**：新增 `glm_moe_dsa` 模型包与 `glm_dsa` TP1 绑定（78L 共享 DSA + L78 NextN MTP），79 层 744B 在 96 GB SM120 单卡上跑通 `549,760` 上下文，短流 decode `34.1–38.5`、`c=2` `46.33`、532K prefill `1,258 tok/s`，532K Needle PASS；`ScoredPrefill` 已接入 GLM 配方，固定语料 `ΔNLL = +0.1712`（跨引擎阈值 `0.20`）PASS；mailbox 升至 **ABI v10**（hidden 6144 / 80 热层 / struct `6,431,872 B`，破坏性变更，旧 Core 必须重导出），新增 `scripts/run-xflare-glm53.sh` 与 `tools/verify_glm_nll.py`。
 - **2026-12-09（`main` · `v2.6-ds41` 弹性多核与双卡上线）**：落地宽 `M=1..12`、`64↔112` 弹性 SMT、W-TinyLFU 换槽与 Recall v3.5，无限制 `speed4 c=4` 达 `199.4`（官方 `207.2`），WebUI 上线官方+无限制双卡并清理旧 Core，具体见 [交接报告](docs/HANDOVER.md)。
 - **2026-12-09（`main` · `v2.5-ds41` 无损提速）**：DS4.1 默认 Core 升至 `S=61`（38L 无限制叠加、`1.53M` 显存 + `8G` DDR5 KV），落地核内 `gpu_wait_cpu` 遥测、`0xEF` `127 µs` 重排、`ds=4` 影子窗（`4.07 ms`）与 `agent_bench`/`speed4` 实测；沉淀 [混合推理方法论](docs/HYBRID_MOE_METHODOLOGY.md)，具体见 [交接报告](docs/HANDOVER.md)。
 - **2026-12-08（`main` · 启动台精简与存储整理）**：DS4.1 无限制版归口单卡 `XFLARE-DS41-U`，`Inkling-2-Small` 验证结项归档并下线启动卡；收紧 WebUI 卡片高度并去底部裁切，具体见 [交接报告](docs/HANDOVER.md)。

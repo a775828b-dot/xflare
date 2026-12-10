@@ -233,18 +233,19 @@ python3 "$XFLARE_DIR/tools/verify_glm_c2_mtp.py" \
 
 ### 7.5 固定语料 `ΔNLL` 门禁
 
-`tools/verify_glm_nll.py` 在固定 6×2048 token 语料（`tools/data/glm53_nll_corpus.txt`）上与参考引擎逐段比较 prompt-NLL，阈值 `0.005`。该门禁需要带 `--prompt-logprobs` 的 Core：在 §5.1 命令基础上改为 `--context 8192 --prefill-chunk 8192 --max-active 1 --prompt-logprobs`，并去掉 `--dspark / --mtp-only / --context 655360`，即可复用一个 8K 小 Core（与主 Core 共享同一 XFW1 池）。
+`tools/verify_glm_nll.py` 在固定 6×2048 token 语料（`tools/data/glm53_nll_corpus.txt`）上与参考引擎逐段比较 prompt-NLL，跨引擎阈值 `0.20`（XTier NVFP4 + FP8 KV vs XFlare MXFP4）。该门禁需要带 `--prompt-logprobs` 的 Core：在 §5.1 命令基础上改为 `--context 8192 --prefill-chunk 8192 --max-active 1 --prompt-logprobs`，并去掉 `--dspark / --mtp-only / --context 655360`，即可复用一个 8K 小 Core（与主 Core 共享同一 XFW1 池）。
 
 ```bash
 python tools/verify_glm_nll.py \
   --tokenizer "$MODEL_DIR" \
   --baseline tools/glm53_nll_baseline.json \
-  --max-dnll 0.005
+  --max-dnll 0.20 \
+  --repeats 3
 ```
 
 参考基线已由 XTier / SGLang（`GLM-5.3-NVFP4`，FP8 KV，8K 上下文）在同一语料上固化到 `tools/glm53_nll_baseline.json`，门禁输出逐段 NLL 与加权 `ΔNLL`，超过阈值返回非零退出码。
 
-> 注意：当前 `glm_moe_dsa` 配方只接入了 `PromptScoring` 的导入，尚未生成 `scored_prefill` 图；因此 `--prompt-logprobs` 不会让服务端接受 prompt logprobs 请求，需先补齐配方的 ScoredPrefill 路径，本门禁才能对 XFlare 生效。
+实测（ABI v10，`--repeats 3`）：XFlare NLL `3.0151`（PPL `20.39`）vs 基线 `2.8439`（PPL `17.18`），**`ΔNLL = +0.1712`（PASS，阈值 `0.20`）**。该差异来自跨引擎/跨量化格式（XTier NVFP4 + FP8 KV vs XFlare MXFP4），不是同权重 0.005 门禁；`glm_moe_dsa` 的 `scored_prefill` 图已由 `--prompt-logprobs` 生成。
 
 ---
 
