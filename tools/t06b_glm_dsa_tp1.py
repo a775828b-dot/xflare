@@ -32,7 +32,7 @@ from ignition.preparation.core_snapshot import export_options
 from ignition.preparation.core_storage import CoreStorage
 from ignition.preparation.model_core import export_core
 from ignition.preparation.module_images import ModuleImages
-from hyperflare_recipes.recipes.glm_moe_dsa.recipe import GlmMoeDsaParameters as DeepSeek41Parameters, RECIPE
+from xflare_recipes.glm_moe_dsa.recipe import GlmMoeDsaParameters as DeepSeek41Parameters, RECIPE
 from xflare_recipes.common import load_hot_expert_profile, write_hot_init_manifest
 from xflare_recipes.glm_dsa import XFlareGlmTP1Config as XFlareTP1Config, prepare_rank_tp1
 

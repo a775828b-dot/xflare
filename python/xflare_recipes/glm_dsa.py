@@ -15,9 +15,9 @@ from pathlib import Path
 
 import torch
 
-from hyperflare_recipes.recipes.glm_moe_dsa import bootstrap as glm_bootstrap
-from hyperflare_recipes.recipes.glm_moe_dsa import weights as glm_weights
-from hyperflare_recipes.recipes.glm_moe_dsa.config import ModelConfig
+from .glm_moe_dsa import bootstrap as glm_bootstrap
+from .glm_moe_dsa import weights as glm_weights
+from .glm_moe_dsa.config import ModelConfig
 
 from .hybrid_moe import (
     HybridMoeConfig,
