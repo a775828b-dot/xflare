@@ -549,6 +549,7 @@ struct LayerState {
     slot_cooldown: Vec<u16>,
     slot_in_flight: Vec<bool>,
     cand_in_flight: Vec<bool>,
+    pub total_hits: Vec<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -669,6 +670,7 @@ impl DynamicHotSwapper {
                 slot_cooldown: Vec::new(),
                 slot_in_flight: Vec::new(),
                 cand_in_flight: vec![false; num_experts],
+                total_hits: vec![0u64; num_experts],
             })
             .collect();
         Self {
@@ -1027,6 +1029,7 @@ impl DynamicHotSwapper {
                             c as f32
                         };
                         st.ema[eu] += inc;
+                        st.total_hits[eu] += c as u64;
                         if self.use_doorkeeper {
                             st.doorkeeper[eu >> 6] |= 1u64 << (eu & 63);
                             st.lfu_sketch[eu] = st.lfu_sketch[eu].saturating_add(1).min(7);
@@ -1062,6 +1065,7 @@ impl DynamicHotSwapper {
                 let ei = e as usize;
                 if ei < self.num_experts {
                     self.total_cold_misses += 1;
+                    st.total_hits[ei] += 1;
                     if ei < 512 {
                         if step_cnt[ei] == 0 {
                             touched[n_touched] = ei as u16;
@@ -1085,11 +1089,16 @@ impl DynamicHotSwapper {
                 let ei = e as usize;
                 if ei < self.num_experts {
                     self.total_cold_misses += 1;
+                    st.total_hits[ei] += 1;
                     st.ema[ei] += 1.0;
                     st.cold_recent_steps[ei] |= 1;
                 }
             }
         }
+    }
+
+    pub fn total_route_counts(&self) -> Vec<Vec<u64>> {
+        self.layers.iter().map(|st| st.total_hits.clone()).collect()
     }
 
     pub fn try_flush_pending(&mut self, sync_wait: bool, _miss_scores: Option<&mut [Vec<f32>]>) {
@@ -2248,7 +2257,9 @@ impl StageDmaEngine {
         self.total_dma_bytes += tile_bytes;
         self.chunk_tiles += 1;
         self.total_tiles += 1;
-        if self.chunk_tiles == 220 || (next_layer_hint == Some(0) && self.chunk_tiles >= 80) {
+        if self.chunk_tiles == 220
+            || (matches!(next_layer_hint, Some(nl) if nl <= 3) && self.chunk_tiles >= 80)
+        {
             let dma_ms = self.chunk_dma_ns as f64 / 1e6;
             let rep_ms = self.chunk_repack_ns as f64 / 1e6;
             let gb = self.chunk_bytes as f64 / 1e9;

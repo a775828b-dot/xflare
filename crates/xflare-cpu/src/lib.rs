@@ -25,13 +25,17 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::arch::x86_64::*;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 pub const MAX_NODES: usize = 16;
 pub const MAX_TOKENS: usize = 256;
 pub const MAX_ROUTES: usize = 4096; // 256 tokens * 16 top_k max (ABI v9 `routes_ext`)
+
+const IDLE_SPIN_WINDOW: Duration = Duration::from_millis(10);
+const IDLE_DISPATCH_SLEEP: Duration = Duration::from_micros(500);
 
 /// Per-layer expert weight quantization format (100% model-agnostic).
 #[repr(u8)]
@@ -1003,6 +1007,9 @@ struct SharedExec {
     use_nta_for_cold: AtomicBool,
     shutdown: AtomicBool,
     abort_prestash: AtomicBool,
+    wake_mu: Mutex<()>,
+    wake_cv: Condvar,
+    sleeping_workers: AtomicUsize,
 
     // Job doorbell (1 cache line) + elastic SMT sibling doorbell/futex
     job_seq: AlignedAtomicU64,
@@ -1060,6 +1067,18 @@ struct SharedExec {
 
 unsafe impl Send for SharedExec {}
 unsafe impl Sync for SharedExec {}
+
+impl SharedExec {
+    #[inline]
+    fn publish_job(&self, seq: u64) {
+        self.job_seq.0.store(seq, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.sleeping_workers.load(Ordering::Acquire) != 0 {
+            let _g = self.wake_mu.lock().unwrap();
+            self.wake_cv.notify_all();
+        }
+    }
+}
 
 impl Drop for SharedExec {
     fn drop(&mut self) {
@@ -2860,19 +2879,41 @@ fn worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) {
     pin_current_thread(cpu);
     let mut last_seq = 0u64;
     let mut blackhole = 0u64;
+    let mut last_active = Instant::now();
 
     loop {
         let mut seq = exec.job_seq.0.load(Ordering::Acquire);
         while seq == last_seq {
-            if exec.shutdown.load(Ordering::Relaxed) {
+            if exec.shutdown.load(Ordering::Acquire) {
                 std::hint::black_box(blackhole);
                 return;
             }
+
+            if last_active.elapsed() >= IDLE_SPIN_WINDOW {
+                let mut guard = exec.wake_mu.lock().unwrap();
+                exec.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+                while exec.job_seq.0.load(Ordering::Acquire) <= last_seq
+                    && !exec.shutdown.load(Ordering::Acquire)
+                {
+                    guard = exec.wake_cv.wait(guard).unwrap();
+                }
+                exec.sleeping_workers.fetch_sub(1, Ordering::Release);
+                drop(guard);
+                last_active = Instant::now();
+                seq = exec.job_seq.0.load(Ordering::Acquire);
+                if exec.shutdown.load(Ordering::Acquire) && seq == last_seq {
+                    std::hint::black_box(blackhole);
+                    return;
+                }
+                continue;
+            }
+
             std::hint::spin_loop();
             seq = exec.job_seq.0.load(Ordering::Acquire);
         }
         last_seq = seq;
         run_worker_job(&exec, node, lane, seq, &mut blackhole);
+        last_active = Instant::now();
     }
 }
 
@@ -3190,6 +3231,9 @@ impl HostExpertEngine {
             use_nta_for_cold: AtomicBool::new(use_nta_for_cold),
             shutdown: AtomicBool::new(false),
             abort_prestash: AtomicBool::new(false),
+            wake_mu: Mutex::new(()),
+            wake_cv: Condvar::new(),
+            sleeping_workers: AtomicUsize::new(0),
             job_seq: AlignedAtomicU64(AtomicU64::new(0)),
             smt_job_seq: AlignedAtomicU64(AtomicU64::new(0)),
             smt_futex: AlignedAtomicU32(AtomicU32::new(0)),
@@ -3310,7 +3354,7 @@ impl HostExpertEngine {
         self.exec.unpack_layer_id.store(layer_id as u32, Ordering::Relaxed);
         self.exec.unpack_ram_slot.store(ram_slot as u32, Ordering::Relaxed);
         self.exec.task_kind.store(TaskKind::UnpackSingleExpert as u32, Ordering::Relaxed);
-        self.exec.job_seq.0.store(seq, Ordering::Release);
+        self.exec.publish_job(seq);
 
         let disp_lane = self.exec.lanes_per_node - 1;
         run_worker_job(&self.exec, 0, disp_lane, seq, &mut self.blackhole);
@@ -3439,7 +3483,7 @@ impl HostExpertEngine {
         self.exec.stage_count.store(1, Ordering::Relaxed);
         self.exec.stage_slab_ptr.store(slab_base as u64, Ordering::Relaxed);
         self.exec.task_kind.store(TaskKind::RepackSingleExpert as u32, Ordering::Relaxed);
-        self.exec.job_seq.0.store(seq, Ordering::Release);
+        self.exec.publish_job(seq);
 
         let disp_lane = self.exec.lanes_per_node - 1;
         run_worker_job(&self.exec, 0, disp_lane, seq, &mut self.blackhole);
@@ -3455,7 +3499,7 @@ impl HostExpertEngine {
         self.seq += 1;
         let seq = self.seq;
         self.exec.task_kind.store(TaskKind::EmptyPing as u32, Ordering::Relaxed);
-        self.exec.job_seq.0.store(seq, Ordering::Release);
+        self.exec.publish_job(seq);
         run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
@@ -3492,7 +3536,7 @@ impl HostExpertEngine {
         self.exec.stage_count.store(end as u32, Ordering::Relaxed);
         self.exec.stage_slab_ptr.store(slab_ptr as u64, Ordering::Relaxed);
         self.exec.task_kind.store(TaskKind::StageB12xTile as u32, Ordering::Relaxed);
-        self.exec.job_seq.0.store(seq, Ordering::Release);
+        self.exec.publish_job(seq);
         run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
@@ -3520,7 +3564,7 @@ impl HostExpertEngine {
         }
         self.exec.prestash_count.store(cnt as u32, Ordering::Relaxed);
         self.exec.task_kind.store(TaskKind::PrestashL3 as u32, Ordering::Relaxed);
-        self.exec.job_seq.0.store(seq, Ordering::Release);
+        self.exec.publish_job(seq);
         run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
@@ -3552,7 +3596,7 @@ impl HostExpertEngine {
         }
         self.exec.prestash_count.store(cnt as u32, Ordering::Relaxed);
         self.exec.task_kind.store(TaskKind::PrestashL3 as u32, Ordering::Relaxed);
-        self.exec.job_seq.0.store(seq, Ordering::Release);
+        self.exec.publish_job(seq);
 
         // Dispatcher runs its own lane (node=0, lane=lanes-1) while polling GPU doorbell every 64 KiB!
         let lanes = self.exec.lanes_per_node as u32;
@@ -4119,7 +4163,7 @@ impl HostExpertEngine {
         self.seq += 1;
         let seq = self.seq;
         self.exec.task_kind.store(TaskKind::MoeForward as u32, Ordering::Relaxed);
-        self.exec.job_seq.0.store(seq, Ordering::Release);
+        self.exec.publish_job(seq);
         if use_smt {
             self.exec.smt_wake_calls.fetch_add(1, Ordering::Relaxed);
             self.exec.smt_job_seq.0.swap(seq, Ordering::SeqCst);
@@ -4281,6 +4325,9 @@ impl HostExpertEngine {
         let mut miss_local_eids = vec![0u16; mailbox::MAX_MAILBOX_ROUTES_V9];
         let mut routes_local = vec![CpuRoute::default(); mailbox::MAX_MAILBOX_ROUTES_V9];
         let mut hot_hits_snap = [0u32; mailbox::MAX_HOT_SLOTS_TRACKED];
+        let mut idle_since = Instant::now();
+        let mut first_routed_layer: usize = usize::MAX;
+        let mut max_seen_layer: usize = 0;
 
         while !stop.load(Ordering::Relaxed) {
             let seq = mb.door.doorbell_seq.load(Ordering::Acquire);
@@ -4295,14 +4342,20 @@ impl HostExpertEngine {
                             |m, xb, rts, of32| unsafe { (*eng_ptr).forward_bf16(m, xb, rts, of32) },
                             |m, xf, xs, rts, of32| unsafe { (*eng_ptr).forward_mxfp8(m, xf, xs, rts, of32) },
                         ) {
+                            idle_since = Instant::now();
                             continue;
                         }
                     }
                 }
-                std::hint::spin_loop();
+                if idle_since.elapsed() >= IDLE_SPIN_WINDOW {
+                    std::thread::sleep(IDLE_DISPATCH_SLEEP);
+                } else {
+                    std::hint::spin_loop();
+                }
                 continue;
             }
             last_seq = seq;
+            idle_since = Instant::now();
 
             if mb.abort.abort_flag.load(Ordering::Acquire) != 0 {
                 mb.abort.abort_flag.store(0, Ordering::Release);
@@ -4344,7 +4397,8 @@ impl HostExpertEngine {
                 }
                 mailbox::MAILBOX_CMD_STAGE_B12X_TILE => {
                     let slab_id = (mb.door.flags as usize) & 1;
-                    if layer_id == 0 && slab_id == 0 {
+                    if layer_id < first_routed_layer { first_routed_layer = layer_id; }
+                    if layer_id == first_routed_layer && slab_id == 0 {
                         // Ensure any in-flight inter-step tile-map DMA has 100% landed before 16K prefill reads tiles
                         swapper.try_flush_pending(true, None);
             self.complete_cold_lookahead_if_any();
@@ -4397,7 +4451,8 @@ impl HostExpertEngine {
                     mb.done.done_seq.store(seq, Ordering::Release);
                 }
                 mailbox::MAILBOX_CMD_STAGE_PREFETCH_RING => {
-                    if layer_id == 0 {
+                    if layer_id < first_routed_layer { first_routed_layer = layer_id; }
+                    if layer_id == first_routed_layer {
                         if mb.elastic_ctrl.active_elastic_count.load(Ordering::Acquire) != 0 {
                             let ring_base = mb.stage_ring_v9.w1_ptr[0];
                             let ring_span = if ring_base != 0 {
@@ -4485,7 +4540,8 @@ impl HostExpertEngine {
                     } else {
                         (door_flags as usize) & 1
                     };
-                    if layer_id == 0 && buf_id == 0 {
+                    if layer_id < first_routed_layer { first_routed_layer = layer_id; }
+                    if layer_id == first_routed_layer && buf_id == 0 {
                         if mb.elastic_ctrl.active_elastic_count.load(Ordering::Acquire) != 0 {
                             swapper.invalidate_elastic_slots(&mb.elastic_ctrl);
                         } else {
@@ -4551,8 +4607,9 @@ impl HostExpertEngine {
                                         (nl * num_experts) as u16
                                     }
                                     5 => {
-                                        next_layer_hint = Some(0);
-                                        0u16
+                                        let fl = if first_routed_layer < num_layers { first_routed_layer } else { 0 };
+                                        next_layer_hint = Some(fl);
+                                        (fl * num_experts) as u16
                                     }
                                     _ => layer_off,
                                 };
@@ -4602,7 +4659,8 @@ impl HostExpertEngine {
                     }
                 }
                 mailbox::MAILBOX_CMD_CPUSHARE_START => {
-                    if layer_id == 0 {
+                    if layer_id < first_routed_layer { first_routed_layer = layer_id; }
+                    if layer_id == first_routed_layer {
                         swapper.try_flush_pending(true, None);
             self.complete_cold_lookahead_if_any();
             if let Some(ref ct) = self.cold_tier {
@@ -4664,6 +4722,7 @@ impl HostExpertEngine {
                     mb.done.done_seq.store(seq, Ordering::Release);
                 }
                 mailbox::MAILBOX_CMD_MOE_FORWARD => {
+                    if layer_id < first_routed_layer { first_routed_layer = layer_id; }
                     let t0 = std::time::Instant::now();
                     if num_tokens <= 64 {
                         if let Some(prev_t) = last_done_instant {
@@ -4672,7 +4731,7 @@ impl HostExpertEngine {
                                 if layer_id == last_done_layer + 1 {
                                     inter_layer_ns += gap_ns;
                                     inter_layer_cnt += 1;
-                                } else if last_done_layer == num_layers - 1 && layer_id == 0 {
+                                } else if last_done_layer >= 20 && layer_id == first_routed_layer {
                                     inter_step_ns += gap_ns;
                                     inter_step_cnt += 1;
                                 }
@@ -4780,6 +4839,9 @@ impl HostExpertEngine {
                         if us > decode_max_us {
                             decode_max_us = us;
                         }
+                        if layer_id > max_seen_layer {
+                            max_seen_layer = layer_id;
+                        }
                         // Phase 3.5: Observe GPU hot hits + CPU misses (post-done_seq -> 0 us latency penalty!)
                         if swapper.is_enabled() && layer_id < mailbox::MAX_HOT_LAYERS {
                             swapper.observe_layer_cpu_us(layer_id, us as f32);
@@ -4793,7 +4855,12 @@ impl HostExpertEngine {
                                 &hot_hits_snap,
                                 &miss_local_eids[..miss_local_cnt],
                             );
-                            if layer_id == num_layers - 1 {
+                            let trigger_swap = if max_seen_layer >= 20 {
+                                layer_id == max_seen_layer
+                            } else {
+                                layer_id == num_layers - 1
+                            };
+                            if trigger_swap {
                                 self.complete_cold_lookahead_if_any();
                                 // Run pipelined async DMA swaps strictly inside the inter-step draft window!
                                 // Split borrow via raw pointer (only one closure runs at any instant on this single thread!).
@@ -4820,7 +4887,14 @@ impl HostExpertEngine {
                         }
                         // Phase 2: Interruptible attention-window L3 pre-stash for Layer (L+1)!
                         if cfg.prestash_k > 0 {
-                            let next_l = (layer_id + 1) % num_layers;
+                            let fl = if first_routed_layer < num_layers { first_routed_layer } else { 0 };
+                            let next_l = if max_seen_layer >= 20 && layer_id == max_seen_layer {
+                                fl
+                            } else if layer_id + 1 < num_layers {
+                                layer_id + 1
+                            } else {
+                                fl
+                            };
                             let k = cfg.prestash_k.min(16);
                             let scores = &miss_scores[next_l];
                             // Fast O(E * K) top-K selection (E=384, K=5..8 -> < 0.3 us!)
@@ -5051,15 +5125,28 @@ impl HostExpertEngine {
             );
         }
         if let Some(ref dump_path) = cfg.dump_profile_path {
+            let layer_ids: Vec<usize> = (0..num_layers).collect();
+            let counts: Vec<Vec<u64>> = if swapper.total_hot_hits + swapper.total_cold_misses > 0 {
+                swapper.total_route_counts()
+            } else {
+                miss_counts.clone()
+            };
             let payload = serde_json::json!({
                 "num_layers": num_layers,
                 "num_experts": num_experts,
                 "decode_calls": decode_calls,
+                "total_hot_hits": swapper.total_hot_hits,
+                "total_cold_misses": swapper.total_cold_misses,
+                "layer_ids": layer_ids,
+                "counts": counts,
                 "miss_counts": miss_counts,
             });
             if let Ok(s) = serde_json::to_string(&payload) {
                 let _ = std::fs::write(dump_path, s);
-                eprintln!("[xflare-cpu] Dumped 40-layer miss histogram -> {:?}", dump_path);
+                eprintln!(
+                    "[xflare-cpu] Dumped {} layers (hot_hits={}, cold_misses={}) -> {:?}",
+                    num_layers, swapper.total_hot_hits, swapper.total_cold_misses, dump_path
+                );
             }
         }
     }
@@ -5263,6 +5350,10 @@ impl Drop for HostExpertEngine {
             self.exec.smt_futex.0.fetch_add(1, Ordering::SeqCst);
             futex_wake_all(&self.exec.smt_futex);
         }
+        {
+            let _guard = self.exec.wake_mu.lock().unwrap();
+            self.exec.wake_cv.notify_all();
+        }
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
@@ -5454,8 +5545,9 @@ mod p64_tests {
 
     #[test]
     fn test_mailbox_abi_v9_and_2048_routes() {
-        assert_eq!(mailbox::MAILBOX_ABI_VERSION, 9);
-        assert_eq!(std::mem::offset_of!(mailbox::XFlareMailbox, routes_ext), 5_327_872);
+        assert_eq!(mailbox::MAILBOX_ABI_VERSION, 10);
+        assert_eq!(std::mem::offset_of!(mailbox::XFlareMailbox, routes_ext), 6_377_984);
+        assert_eq!(mailbox::XFlareMailbox::byte_size(), 6_431_872);
         assert!(mailbox::XFlareMailbox::byte_size() <= mailbox::MAILBOX_ALLOC_BYTES);
 
         let geom = MoeGeometry {
@@ -6317,5 +6409,64 @@ mod p64_tests {
             }
             println!("{line}");
         }
+    }
+
+    #[test]
+    fn test_idle_park_wake_and_shutdown() {
+        let geom = MoeGeometry {
+            hidden: 512,
+            inter: 256,
+            num_experts: 8,
+            act: GatedAct::ClampedSwiGlu { limit: 7.0 },
+        };
+        let mut engine = HostExpertEngine::new_synthetic(geom, 8, 4, false, false).unwrap();
+
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            engine.exec.sleeping_workers.load(Ordering::Acquire),
+            engine.exec.num_nodes * engine.exec.lanes_per_node - 1
+        );
+
+        engine.empty_ping();
+
+        let num_tokens = 4usize;
+        let h_blks = geom.hidden / 32;
+        let mut x_mxfp8 = vec![0u8; num_tokens * geom.hidden];
+        let x_scales = vec![125u8; num_tokens * h_blks];
+        let mut rng: u64 = 0x0BAD_F00D_DEAD_BEEF;
+        for b in x_mxfp8.iter_mut() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = ((rng >> 32) as u8) & 0xBF;
+        }
+        let routes = vec![
+            CpuRoute { expert_id: 0, token_id: 0, flags: 0, weight: 1.0 },
+            CpuRoute { expert_id: 1, token_id: 1, flags: 0, weight: 1.0 },
+            CpuRoute { expert_id: 2, token_id: 2, flags: 0, weight: 1.0 },
+            CpuRoute { expert_id: 3, token_id: 3, flags: 0, weight: 1.0 },
+        ];
+
+        let ref_out = engine.forward_scalar_ref(&x_mxfp8, &x_scales, &routes, num_tokens);
+        let mut simd_out = vec![0.0f32; num_tokens * geom.hidden];
+        engine.forward_mxfp8(num_tokens, &x_mxfp8, &x_scales, &routes, &mut simd_out);
+        let mut sum_sq_err = 0.0f64;
+        let mut sum_sq_ref = 0.0f64;
+        for (&a, &b) in ref_out.iter().zip(simd_out.iter()) {
+            let d = (a - b) as f64;
+            sum_sq_err += d * d;
+            sum_sq_ref += (a as f64) * (a as f64);
+        }
+        let rel_l2 = (sum_sq_err / sum_sq_ref.max(1e-30)).sqrt();
+        assert!(rel_l2 < 1e-5, "idle wake parity failed: rel_l2={rel_l2}");
+
+        let mut x_bf16 = vec![0u16; num_tokens * geom.hidden];
+        for (i, w) in x_bf16.iter_mut().enumerate() {
+            let v = ((i % 29) as f32 - 14.0) * 0.0625;
+            *w = f32_to_bf16(v);
+        }
+        let mut out_bf16 = vec![0.0f32; num_tokens * geom.hidden];
+        engine.forward_bf16(num_tokens, &x_bf16, &routes, &mut out_bf16);
+        assert!(out_bf16.iter().all(|v| v.is_finite()));
+
+        drop(engine);
     }
 }
