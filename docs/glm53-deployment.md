@@ -30,7 +30,7 @@ numactl --hardware
 
 ## 2. 软件环境与源码准备
 
-> 说明：GLM-5.3 的原生 DSA 稀疏注意力、Triton 融合算子及 Layer 78 Option B MTP 编译期配方位于配套的 `hyperflare-recipes` 补丁中（`recipes/glm_moe_dsa`、`components/fp8_indexer.py` 扩展 `output_index_space` 契约，以及 `tests/recipes/test_glm_moe_dsa.py` 单测）。上游 `hyperflare-inference`（`ignition`）**无需打本地补丁**：若 Core 导出为未命名 `host-0`，`xflare-serve` 会自动回退绑定。
+> 说明：GLM-5.3 的原生 DSA 稀疏注意力、Triton 融合算子及 Layer 78 Option B MTP 编译期配方随 XFlare 仓库提供：`python/xflare_recipes/glm_moe_dsa/`（14 个文件）与 `python/xflare_recipes/fp8_indexer.py`（`output_index_space` 扩展）。`$HFR_DIR` 仍用于上游 `hyperflare_recipes.components`（`vocabulary`、`indexer` 等），无需再对 recipes 仓库打补丁。上游 `hyperflare-inference`（`ignition`）**无需打本地补丁**：若 Core 导出为未命名 `host-0`，`xflare-serve` 会自动回退绑定。
 
 ### 2.1 基础工具链版本（已验证）
 - CUDA Toolkit：`13.2+`（确保 `nvcc` 与 `/usr/local/cuda` 可用）
@@ -42,7 +42,7 @@ numactl --hardware
   - `flashinfer-python` / `b12x`（`1.5.1`）
   - `hyperflare-inference`（`ignition`）与 `hyperflare-recipes`
 
-### 2.2 拉取源码并应用配套配方补丁
+### 2.2 拉取源码并准备配方
 假设工作目录为 `/opt/llm`（请按实际路径替换；后文统一以 `/opt/llm` 为例，**不要混入不相关的 `/tmp` 硬编码**）：
 
 ```bash
@@ -51,8 +51,7 @@ export HFR_DIR=/opt/llm/hyperflare-recipes
 export HFI_DIR=/opt/llm/hyperflare-inference
 export FL_INF_DIR=/opt/llm/flashinfer
 
-# 应用配套的 hyperflare-recipes GLM-5.3 配方补丁（若已从带补丁仓库拉取可跳过）
-git -C "$HFR_DIR" am /path/to/hyperflare-recipes-glm-moe-dsa.patch
+# GLM-5.3 配方已在 $XFLARE_DIR/python/xflare_recipes/glm_moe_dsa/ 内，无需额外补丁。
 
 # 注：当前 crates/xflare-runtime/Cargo.toml 通过 /data/fast/nvme1/xflare-env/src/hyperflare-inference
 # 引用 Helios 依赖；全新机器若使用其它路径，可建软链或改 Cargo.toml 中 flare-helios path
@@ -234,8 +233,8 @@ python3 "$XFLARE_DIR/tools/verify_glm_c2_mtp.py" \
 
 ## 8. 常见问题排查
 
-1. **新机器导出时出现 `hyperflare_recipes.recipes.glm_moe_dsa` 找不到**
-   - 检查是否执行了 `2.2` 中的 `hyperflare-recipes-glm-moe-dsa.patch`，且 `PYTHONPATH` 包含 `$HFR_DIR` 与 `$XFLARE_DIR/python`。
+1. **新机器导出时出现 `xflare_recipes.glm_moe_dsa` 找不到**
+   - 确认 `PYTHONPATH` 包含 `$XFLARE_DIR/python`（配方在 `python/xflare_recipes/glm_moe_dsa/`），并确认 `$HFR_DIR` 仍指向 `hyperflare-recipes`（上游 `components` 仍从这里加载）。
 2. **启动报 `Incompatible Core mailbox ABI`、`xflare_mailbox too small` 或 CUDA 扩展结构不一致**
    - `crates/xflare-cpu/src/mailbox.rs` 与 `csrc/hybrid_moe/xflare_hybrid_ops.cu` 必须同为 `MAILBOX_ABI_VERSION = 10`（`struct = 6431872 B`、`MAX_HOT_LAYERS = 80`）。清理 `$XFLARE_EXT_BUILD_DIR` 与 `~/.cache/torch_extensions/` 后重新导出 Core（会更新 `<core_dir>/xflare_hot_init.json` 的 ABI v10 元数据）并重新编译 `xflare-serve`。
 3. **显存不足 512K 上下文（`max_ctx < 524288`）**
