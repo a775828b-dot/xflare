@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 alin899992
 # SPDX-License-Identifier: Apache-2.0
 
 """XFlare's single-GPU SM120 path for GLM-5.3: routed experts on the CPU engine.
