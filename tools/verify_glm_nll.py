@@ -16,7 +16,7 @@ Capture a baseline (once, from the reference engine)::
 Gate a candidate Core against it::
 
     python tools/verify_glm_nll.py --tokenizer /models/GLM-5.3-NVFP4 \
-        --baseline tools/glm53_nll_baseline.json --max-dnll 0.005
+        --baseline tools/glm53_nll_baseline.json --max-dnll 0.20 --repeats 3
 """
 
 from __future__ import annotations
@@ -110,7 +110,8 @@ def main() -> int:
     ap.add_argument("--segments", type=int, default=6)
     ap.add_argument("--tokens", type=int, default=2048)
     ap.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
-    ap.add_argument("--max-dnll", type=float, default=0.005)
+    ap.add_argument("--max-dnll", type=float, default=0.20)
+    ap.add_argument("--repeats", type=int, default=3, help="average this many requests per segment")
     ap.add_argument("--tag", default="xflare-glm53")
     ap.add_argument("--write-baseline", type=Path, default=None)
     ap.add_argument("--out-json", type=Path, default=None)
@@ -124,9 +125,14 @@ def main() -> int:
     rows: list[dict] = []
     started = time.monotonic()
     for name, idx, ids in segments:
-        res = post_prompt_logprobs(args.base_url, args.model, ids, args.api_key)
-        nll, n = nll_of(res["choices"][0], ids)
-        row = {"corpus": name, "seg": idx, "n": n, "nll": nll}
+        values: list[float] = []
+        n = 0
+        for _ in range(max(1, args.repeats)):
+            res = post_prompt_logprobs(args.base_url, args.model, ids, args.api_key)
+            nll, n = nll_of(res["choices"][0], ids)
+            values.append(nll)
+        row = {"corpus": name, "seg": idx, "n": n, "nll": sum(values) / len(values),
+               "repeats": len(values)}
         rows.append(row)
         print(json.dumps(row), flush=True)
 

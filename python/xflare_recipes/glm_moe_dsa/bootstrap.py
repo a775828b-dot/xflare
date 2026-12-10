@@ -41,7 +41,11 @@ from hyperflare_recipes.components.collectives import create_all_gather_runtime
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.components.prompt_logprobs import PromptScoring, prefill_modes
+from hyperflare_recipes.components.prompt_logprobs import (
+    PreparedScoredPrefill,
+    PromptScoring,
+    prefill_modes,
+)
 
 from .config import ModelConfig
 from .contract import prepare as prepare_contract
@@ -195,6 +199,21 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         if mailbox is not None:
             buffers["xflare_mailbox"] = mailbox
 
+        # ``--prompt-logprobs`` adds scored_prefill graphs and their prompt-target/output buffers.
+        scoring = PromptScoring.allocate(
+            config, device, buffers, frame=frame, group=None, ipc=None,
+            runtime=None, coordinator=None,
+        )
+        if scoring is not None:
+            buffers.update(scoring.outputs.buffers())
+            with core_storage.scratch_pool():
+                scored_storage = Scratch.allocate(
+                    config_model, config.prefill_chunk_size, device,
+                    samples=1, buffers=graph_buffers.cursor(),
+                )
+        else:
+            scored_storage = None
+
     # TP1: PreparedAllGather/PreparedBroadcast treat runtime=None as a single-rank copy, so the
     # collectives need no channel (and create_all_gather_runtime requires world_size >= 2).
     vocabulary_runtime = None
@@ -223,20 +242,25 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     else:
         forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
 
-    def build(mode, capacity, rows, name, private, feedback=None):
+    def build(mode, capacity, rows, name, private, feedback=None, *, scored=False):
         """One prepared model instance per (mode, capacity); the layer stack is rebuilt per graph."""
         if name in model_cache:
             return model_cache[name]
         m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device, buffers=private)
-        scratch = (prefill_storage if mode == "prefill" else decode_storage).rows(capacity, samples=rows)
+        storage = scored_storage if scored else (prefill_storage if mode == "prefill" else decode_storage)
+        scratch = storage.rows(capacity, samples=rows)
         model = PreparedGlmModel(weights, scratch, m, pool, mode=mode, session=session, name=name,
                                  workspace=arena, buffers=private, caps=None,
-                                 capacity=rows, context=config.context, feedback=feedback)
+                                 capacity=rows, context=config.context, feedback=feedback,
+                                 scoring=scoring if scored else None)
         model_cache[name] = model
         return model
 
     with phase(progress, "Construct graph catalog"):
         def add(name, forward, kind, rows, token_rows, fields, *, enabled=None):
+            if kind == "scored_prefill":
+                forward = PreparedScoredPrefill(forward, requests, inputs)
+                fields = (*fields, "prompt_target_tokens")
             forwards[name] = forward
             signatures[name] = GraphSignature(kind, rows, token_rows, tuple(fields),
                                               speculation_enabled=enabled)
@@ -245,14 +269,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             suffix = "-no-mtp" if config.mtp and not enabled else ""
             mode_inputs = tuple(f for f in forward_inputs
                                 if enabled or f != "draft_page_tables")
-            for kind, mode, sizes in prefill_modes(prefills, () if enabled else batches, None):
+            for kind, mode, sizes in prefill_modes(prefills, () if enabled else batches, scoring):
                 for capacity in sizes:
                     rows = 1 if mode == "prefill" else capacity
                     name = f"{kind}{capacity}{suffix}"
                     private = private_buffers.cursor()
                     feedback = (prefill_feedback[:capacity]
-                                if (enabled and mode == "prefill") else None)
-                    model = build(mode, capacity, rows, name, private, feedback=feedback)
+                                if (enabled and mode == "prefill" and kind != "scored_prefill") else None)
+                    model = build(mode, capacity, rows, name, private, feedback=feedback,
+                                  scored=kind == "scored_prefill")
                     batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard,
                                           pool=pool, page_tokens=PAGE_TOKENS)
                     forward = PreparedGeneration(model, batch, completion, frame, sequence,
@@ -320,7 +345,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         collective=None, coordinator=None, compile_decoder=config.compile_decoder, progress=progress,
         cache_root=config.kernel_cache, retain_graphs=config.retain_graphs, materialize=materialize,
         warmup_storage=core_storage,
-        compile_kinds=("prefill", "decode", "resume", "speculative"))
+        compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative"))
     session.freeze()
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)

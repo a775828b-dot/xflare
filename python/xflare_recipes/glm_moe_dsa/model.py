@@ -47,7 +47,8 @@ class PreparedGlmModel:
 
     def __init__(self, weights, scratch: Scratch, metadata, pool, *,
                  mode: str, session, name: str, workspace, buffers, caps, capacity=1, context=524288,
-                 vocabulary_runtime=None, feedback: torch.Tensor | None = None):
+                 vocabulary_runtime=None, feedback: torch.Tensor | None = None,
+                 scoring=None):
         config = weights.config
         self.config, self.weights, self.scratch, self.metadata = config, weights, scratch, metadata
         self.feedback = feedback
@@ -78,6 +79,14 @@ class PreparedGlmModel:
             scratch.sample_source, weights.head, scratch.local_logits, scratch.logits,
             runtime=vocabulary_runtime, session=session, coordinator=None,
             name=name + ".head", gather=True)
+        # Prompt scoring reuses the final normalized buffer: every decoder layer has consumed it
+        # by the time __call__ copies the last hidden state there.
+        self.scoring = None
+        if scoring is not None:
+            self.scoring = scoring.prepare(
+                scratch.normalized, weights.head, vocabulary=config.vocabulary,
+                session=session, coordinator=None, name=name + ".prompt",
+            )
         self.layers = tuple(
             PreparedGlmDecoderLayer(
                 config, weights.layers[i], i, scratch, pool.cache(i),
@@ -127,6 +136,9 @@ class PreparedGlmModel:
                 row_selected_lengths=row_selected_lengths,
             )
         hidden = rms_norm(hidden, self.norm, self.eps)
+        if self.scoring is not None:
+            scratch.normalized[:tokens].copy_(hidden)
+            self.scoring(scratch.normalized[:tokens])
         if self.feedback is not None:
             self.feedback[:tokens].copy_(hidden)
         # The generation forward samples from ``scratch.logits``; gather the rows it asks for.
