@@ -176,7 +176,7 @@ class PreparedGlmRouter:
         scratch.router.selected_logits.copy_(selected_logits)
 
 
-class PreparedSharedeXpert:
+class PreparedSharedExpert:
     """The always-on BF16/BlockFP8 expert of a routed layer."""
 
     def __init__(self, config: ModelConfig, weights, scratch: Scratch, *, session, name, workspace):
@@ -270,7 +270,7 @@ class PreparedMoe:
             scratch.expert_source, weights.experts, scratch.router.ids, scratch.router.weights, scratch.down,
             session=session, name=name + ".experts", workspace=workspace,
         ).functional(session=session)
-        self.shared = PreparedSharedeXpert(config, weights, scratch, session=session, name=name + ".shared",
+        self.shared = PreparedSharedExpert(config, weights, scratch, session=session, name=name + ".shared",
                                           workspace=workspace)
 
     def __call__(self, normalized: torch.Tensor, positions: torch.Tensor | None = None) -> torch.Tensor:

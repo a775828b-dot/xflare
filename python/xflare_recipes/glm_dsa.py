@@ -6,7 +6,8 @@
 
 ``prepare_rank_tp1`` keeps the upstream recipe in charge of the graph catalog and only swaps the
 routed experts for ``HybridMoeRuntime``: each layer keeps ``hot_slots`` experts in VRAM and the
-rest of its 380 GiB live in the XFW1 pool that ``xflare_pack`` writes and ``xflare-serve`` maps.
+remaining ~364 GiB of MXFP4 experts live in the XFW1 pool that ``xflare_pack_glm`` writes and
+``xflare-serve`` maps.
 """
 
 from __future__ import annotations

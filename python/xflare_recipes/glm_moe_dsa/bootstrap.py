@@ -345,6 +345,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         collective=None, coordinator=None, compile_decoder=config.compile_decoder, progress=progress,
         cache_root=config.kernel_cache, retain_graphs=config.retain_graphs, materialize=materialize,
         warmup_storage=core_storage,
+        # Mirrors the DS4.1 recipe's kind list; kinds without captured forwards
+        # (scored_prefill without --prompt-logprobs) are skipped by the capture.
         compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative"))
     session.freeze()
     pool.clear_for_preparation()
@@ -388,6 +390,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
 
     disposable = [prefill_storage, decode_storage, arena.tensor, metadata, graph_buffers.chunks,
                   private_buffers.chunks]
+    if scored_storage is not None:
+        disposable.append(scored_storage)
     if speculation is not None:
         disposable.append(speculation.scratch_tensors())
     if prefill_feedback is not None:

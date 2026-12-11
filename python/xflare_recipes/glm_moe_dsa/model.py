@@ -46,7 +46,7 @@ class PreparedGlmModel:
         )
 
     def __init__(self, weights, scratch: Scratch, metadata, pool, *,
-                 mode: str, session, name: str, workspace, buffers, caps, capacity=1, context=524288,
+                 mode: str, session, name: str, workspace, buffers, caps, capacity=1, context: int,
                  vocabulary_runtime=None, feedback: torch.Tensor | None = None,
                  scoring=None):
         config = weights.config

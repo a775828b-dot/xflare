@@ -1,7 +1,12 @@
+#!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 alin899992
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure-CPU contract tests for the GLM-5.3 (``glm_moe_dsa``) recipe."""
+"""Contract tests for the GLM-5.3 (``glm_moe_dsa``) recipe.
+
+CPU-only assertions (no GPU or checkpoint needed); importing the recipe modules
+still requires the export environment (torch / ignition / hyperflare-recipes).
+"""
 
 from __future__ import annotations
 

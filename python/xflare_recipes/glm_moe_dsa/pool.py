@@ -40,8 +40,7 @@ def page_specs(config, shard, *, mtp: bool = False):
     """Yield one packed native GLM-NSA latent plane per layer and indexer planes."""
     for layer in range(config.layers):
         geometry = config.attention(layer)
-        if geometry.local(shard) is not None:
-            pass  # keeps the shard validation honest
+        geometry.local(shard)  # validate the shard; latent planes are shard-independent
         yield f"layer{layer}.latent", (PAGE_TOKENS * KV_RECORD_BYTES,)
 
     for layer in config.indexer_full_layers:
@@ -60,7 +59,6 @@ def continuation_layout(
     config,
     shard,
     *,
-    dflash: bool = True,
     mtp: bool = False,
 ) -> StateLayout:
     """Resident continuation row: paged latents/index keys plus carried hidden state."""
@@ -102,10 +100,9 @@ class ContinuationPool(PagedStateStorage):
         maximum_pages=None,
         maximum_rows=None,
         backed_slots=None,
-        dflash=True,
         mtp=False,
     ):
-        layout = continuation_layout(config, shard, dflash=dflash, mtp=mtp)
+        layout = continuation_layout(config, shard, mtp=mtp)
         backing = PagedStateStorage.allocate(
             layout,
             page_specs(config, shard, mtp=mtp),
