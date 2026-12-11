@@ -1,4 +1,4 @@
-# GLM-5.3（完整版 NVFP4 + Option B MTP）从零部署指南
+# GLM-5.3（完整版 NVFP4 + NextN MTP）从零部署指南
 
 本文档面向 **全新机器**，说明如何基于原版 **GLM-5.3 NVFP4** 权重（`GlmMoeDsaForCausalLM`，78 层目标模型 + Layer 78 BF16 NextN/MTP），在单张 **96 GB SM120/Blackwell GPU + 多核 AVX-512 (DDR5) 主机** 上，从零完成 XFlare 编译、4 分片 XFW1 混合专家池打包、静态 CUDA Graph Core 导出、纯 Rust 服务拉起与 512K+ 长上下文验收。
 
@@ -30,7 +30,7 @@ numactl --hardware
 
 ## 2. 软件环境与源码准备
 
-> 说明：GLM-5.3 的原生 DSA 稀疏注意力、Triton 融合算子及 Layer 78 Option B MTP 编译期配方随 XFlare 仓库提供：`python/xflare_recipes/glm_moe_dsa/`（14 个文件）与 `python/xflare_recipes/fp8_indexer.py`（`output_index_space` 扩展）。`$HFR_DIR` 仍用于上游 `hyperflare_recipes.components`（`vocabulary`、`indexer` 等），无需再对 recipes 仓库打补丁。上游 `hyperflare-inference`（`ignition`）**无需打本地补丁**：若 Core 导出为未命名 `host-0`，`xflare-serve` 会自动回退绑定。
+> 说明：GLM-5.3 的原生 DSA 稀疏注意力、Triton 融合算子及 Layer 78 NextN/MTP 编译期配方随 XFlare 仓库提供：`python/xflare_recipes/glm_moe_dsa/`（14 个文件）与 `python/xflare_recipes/fp8_indexer.py`（`output_index_space` 扩展）。`$HFR_DIR` 仍用于上游 `hyperflare_recipes.components`（`vocabulary`、`indexer` 等），无需再对 recipes 仓库打补丁。上游 `hyperflare-inference`（`ignition`）**无需打本地补丁**：若 Core 导出为未命名 `host-0`，`xflare-serve` 会自动回退绑定。
 
 ### 2.1 基础工具链版本（已验证）
 - CUDA Toolkit：`13.2+`（确保 `nvcc` 与 `/usr/local/cuda` 可用）
@@ -43,7 +43,7 @@ numactl --hardware
   - `hyperflare-inference`（`ignition`）与 `hyperflare-recipes`
 
 ### 2.2 拉取源码并准备配方
-假设工作目录为 `/opt/llm`（请按实际路径替换；后文统一以 `/opt/llm` 为例，**不要混入不相关的 `/tmp` 硬编码**）：
+假设工作目录为 `/opt/llm`（请按实际路径替换；后文统一以 `/opt/llm` 为例）：
 
 ```bash
 export XFLARE_DIR=/opt/llm/xflare
@@ -92,7 +92,7 @@ rm -rf "${XFLARE_EXT_BUILD_DIR:-$XFLARE_ENV_ROOT/ext/hybrid_moe}" ~/.cache/torch
 
 ## 4. 打包 79 层 XFW1 混合专家池（NVFP4 + Layer 78 MTP）
 
-原版 checkpoint 中的 0..2 层为稠密 MLP，3..77 层（共 75 层 × 256 专家）为 ModelOpt **NVFP4**，Layer 78（MTP）为 **BF16**。XFlare 运行时通过两步无损转码生成 4 分片 **MXFP4** XFW1 池（总计约 `364 GiB`，`79` 层）：
+原版 checkpoint 中的 0..2 层为稠密 MLP，3..77 层（共 75 层 × 256 专家）为 ModelOpt **NVFP4**，Layer 78（MTP）为 **BF16**。XFlare 运行时通过两步转码生成 4 分片 **MXFP4** XFW1 池（NVFP4→MXFP4 为重量化、误差有界；总计约 `364 GiB`，`79` 层）：
 
 ```bash
 export POOL_DIR=/opt/llm/xflare-pools/GLM-5.3-NVFP4
@@ -167,14 +167,14 @@ export CORE_DIR=/opt/llm/xflare-cores/glm-dsa-mtp
 ## 6. 启动纯 Rust 推理服务（OpenAI 兼容 API）
 
 根据宿主机 `numactl --hardware` 计算最佳工作线程参数：
-`--lanes-per-node ≈ (可用物理总核数) / 4`。例如双路 80 核 EPYC（共 160 物理核）设为 `--lanes-per-node 40`；64 物理核主机设为 `--lanes-per-node 16`。
+`--lanes-per-node ≈ 可用物理总核数 / NUMA 节点数`（本文示例主机为 4 NUMA）。例如双路 80 核 EPYC（共 160 物理核 / 4 NUMA）设为 `--lanes-per-node 40`；64 物理核 / 4 NUMA 主机设为 `--lanes-per-node 16`。
 
 ```bash
 nohup "$XFLARE_DIR/target/release/xflare-serve" \
   --core /opt/llm/xflare-cores/glm-dsa-mtp \
   --pool /opt/llm/xflare-pools/GLM-5.3-NVFP4/manifest.json \
   --served-model-name GLM-5.3 \
-  --bind 0.0.0.0:30000 \
+  --bind 127.0.0.1:30000 \
   --hot-slots 24 \
   --lanes-per-node 40 \
   --engram-cache-gib 0 \
@@ -188,12 +188,20 @@ nohup "$XFLARE_DIR/target/release/xflare-serve" \
 ### 启动成功标志
 查看 `/var/log/xflare-glm53.log` 出现类似日志即就绪（注：首次全冷盘加载约需 **3–6 分钟** 从 NVMe 读取 `364 GiB` XFW1 池；OS 页缓存热身后仅需 **~65–130 秒**）：
 
-> 也可直接运行 `scripts/run-xflare-glm53.sh`：用 `XFLARE_CORE` / `XFLARE_POOL` / `PORT` / `XFLARE_LANES_PER_NODE` / `XFLARE_MTP_DRAFT_TOKENS` 覆盖默认值，脚本会检查二进制、Core 与 pool manifest，再 `exec xflare-serve`。
+> 也可直接运行 `scripts/run-xflare-glm53.sh`：脚本默认按 `${XFLARE_ENV_ROOT}` 布局（`target/release/`、`cores/`、`pools/`）查找二进制、Core 与 pool manifest，检查三者存在后再 `exec xflare-serve`。按本文路径部署时覆盖对应变量即可：
+>
+> ```bash
+> XFLARE_BIN="$XFLARE_DIR/target/release/xflare-serve" \
+> XFLARE_CORE="/opt/llm/xflare-cores/glm-dsa-mtp" \
+> XFLARE_POOL="/opt/llm/xflare-pools/GLM-5.3-NVFP4/manifest.json" \
+> XFLARE_LANES_PER_NODE=40 \
+> ./scripts/run-xflare-glm53.sh
+> ```
 ```text
 [xflare-serve] Mapped `xflare_mailbox` (`xflare_mailbox`) at UVA=0x... (8388608 B, ABI v10, struct=6431872 B) · 25 graphs loaded ...
 [xflare-serve] Loaded 8-NUMA XFW1 pool 'GLM-5.3-NVFP4' (79L x 256E, lanes=40/node, nta=true, prestash_k=0) ...
 [    OK    ] Allocate cache.  28.1 GiB · 549824 KV tokens · 7992 shared snapshot slots ...
-[xflare-serve] READY on http://0.0.0.0:30000 (max_ctx=549760 tok, ...)
+[xflare-serve] READY on http://127.0.0.1:30000 (max_ctx=549760 tok, ...)
 ```
 
 > 停服请务必使用 `pkill -TERM -x xflare-serve`（优雅停止并清空资源；若带 `--dump-profile` 则在退出时写入画像文件）。
