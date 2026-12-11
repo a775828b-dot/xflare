@@ -264,6 +264,6 @@ python tools/verify_glm_nll.py \
 2. **启动报 `Incompatible Core mailbox ABI`、`xflare_mailbox too small` 或 CUDA 扩展结构不一致**
    - `crates/xflare-cpu/src/mailbox.rs` 与 `csrc/hybrid_moe/xflare_hybrid_ops.cu` 必须同为 `MAILBOX_ABI_VERSION = 10`（`struct = 6431872 B`、`MAX_HOT_LAYERS = 80`）。清理 `$XFLARE_EXT_BUILD_DIR` 与 `~/.cache/torch_extensions/` 后重新导出 Core（会更新 `<core_dir>/xflare_hot_init.json` 的 ABI v10 元数据）并重新编译 `xflare-serve`。
 3. **显存不足 512K 上下文（`max_ctx < 524288`）**
-   - 检查导出参数是否遗漏 `--mtp-only`、`--max-draft-tokens 3`（勿用 7）或 `--snapshot-budget-mib 256`；确保没有其它进程占用 GPU 显存。如果物理总显存略低于 96 GiB（或想留更多余量），可将 `--hot-slots` 从 `24` 调整为 `20` 导出，同时启动时保持 `--hot-slots 20`。
+   - 检查导出参数是否遗漏 `--mtp-only`、`--max-draft-tokens 3`（验证配置为 3；更宽的 draft 会加大 draft snapshot 显存占用，且未在 549K 配置下验证过）或 `--snapshot-budget-mib 256`；确保没有其它进程占用 GPU 显存。如果物理总显存略低于 96 GiB（或想留更多余量），可将 `--hot-slots` 从 `24` 调整为 `20` 导出，同时启动时保持 `--hot-slots 20`。
 4. **32K/64K Prefill 突然很慢（~300 tok/s）**
    - 确认导出命令中**没有**传入 `--cpushare-prefill`。

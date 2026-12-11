@@ -276,7 +276,7 @@ python tools/t06b_glm_dsa_tp1.py \
 
 ## 更新记录
 
-- **2026-12-10（`feat/glm53-dsa-mtp` · GLM-5.3 单卡 + ABI v10）**：新增 `glm_moe_dsa` 模型包与 `glm_dsa` TP1 绑定（78L 共享 DSA + L78 NextN MTP），79 层 744B 在 96 GB SM120 单卡上跑通 `549,760` 上下文，短流 decode `34.1–38.5`、`c=2` `46.33`、532K prefill `1,258 tok/s`，532K Needle PASS；`ScoredPrefill` 已接入 GLM 配方，固定语料 `ΔNLL = +0.1712`（跨引擎阈值 `0.20`）PASS；mailbox 升至 **ABI v10**（hidden 6144 / 80 热层 / struct `6,431,872 B`，破坏性变更，旧 Core 必须重导出），新增 `scripts/run-xflare-glm53.sh` 与 `tools/verify_glm_nll.py`。
+- **2026-12-11（`feat/glm53-dsa-mtp` · GLM-5.3 单卡 + ABI v10）**：新增 `glm_moe_dsa` 模型包与 `glm_dsa` TP1 绑定（78L 共享 DSA + L78 NextN MTP），79 层 744B 在 96 GB SM120 单卡上跑通 `549,760` 上下文，短流 decode `34.1–38.5`、`c=2` `46.33`、532K prefill `1,258 tok/s`，532K Needle PASS；`ScoredPrefill` 已接入 GLM 配方，固定语料 `ΔNLL = +0.1712`（跨引擎阈值 `0.20`）PASS；mailbox 升至 **ABI v10**（hidden 6144 / 80 热层 / struct `6,431,872 B`，破坏性变更，旧 Core 必须重导出），新增 `scripts/run-xflare-glm53.sh` 与 `tools/verify_glm_nll.py`。
 - **2026-12-09（`main` · `v2.6-ds41` 弹性多核与双卡上线）**：落地宽 `M=1..12`、`64↔112` 弹性 SMT、W-TinyLFU 换槽与 Recall v3.5，无限制 `speed4 c=4` 达 `199.4`（官方 `207.2`），WebUI 上线官方+无限制双卡并清理旧 Core，具体见 [交接报告](docs/HANDOVER.md)。
 - **2026-12-09（`main` · `v2.5-ds41` 无损提速）**：DS4.1 默认 Core 升至 `S=61`（38L 无限制叠加、`1.53M` 显存 + `8G` DDR5 KV），落地核内 `gpu_wait_cpu` 遥测、`0xEF` `127 µs` 重排、`ds=4` 影子窗（`4.07 ms`）与 `agent_bench`/`speed4` 实测；沉淀 [混合推理方法论](docs/HYBRID_MOE_METHODOLOGY.md)，具体见 [交接报告](docs/HANDOVER.md)。
 - **2026-12-08（`main` · 启动台精简与存储整理）**：DS4.1 无限制版归口单卡 `XFLARE-DS41-U`，`Inkling-2-Small` 验证结项归档并下线启动卡；收紧 WebUI 卡片高度并去底部裁切，具体见 [交接报告](docs/HANDOVER.md)。

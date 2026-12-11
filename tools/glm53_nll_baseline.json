@@ -1,6 +1,7 @@
 {
   "tag": "glm53-xtier-nll-8192",
   "source": "XTier v0.1.15 + SGLang 4f705e, GLM-5.3-NVFP4, FP8 KV, context=8192, MEM_FRACTION=0.85",
+  "note": "summary uses the corpus-keyed schema of the capture-era tool; verify_glm_nll.py reads rows and tag only",
   "tokenizer": "GLM-5.3-NVFP4",
   "corpus": "tools/data/glm53_nll_corpus.txt",
   "segments": 6,
