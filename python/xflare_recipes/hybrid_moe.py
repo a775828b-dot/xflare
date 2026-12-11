@@ -1133,6 +1133,10 @@ class PreparedHybridRoutedExperts:
         elastic_invalidated: bool = False,
     ) -> torch.Tensor:
         del router_logits, selected_logits, image_mask, num_valid_tokens
+        if shared_fn is not None and out_chunks is not None and len(out_chunks) == self.moe_split:
+            # Chunked accumulation has no shared-expert fusion point; the shared
+            # output would be dropped silently, so refuse the combination.
+            raise ValueError("shared experts cannot be fused with chunked outputs yet")
         if self.host_mode == "mailbox" and self.tokens <= MAX_SINGLE_SHOT_TOKENS:
             # Concurrent GPU-hot (+ optional read-only Elastic hot) + CPU-miss execution (T <= 256):
             # 1. Dispatch partitions hot vs miss, sends misses + BF16 activations to Node-0 mailbox, rings doorbell.
