@@ -222,8 +222,8 @@ static_assert(sizeof(LayerHotDescV9) == 128, "LayerHotDescV9 must be 128B");
 static_assert(sizeof(StageBufDescV9) == 128, "StageBufDescV9 must be 128B");
 static_assert(sizeof(ElasticCtrlLine) == 64, "ElasticCtrlLine must be 64B");
 static_assert(sizeof(StageRingDescV9) == 448, "StageRingDescV9 must be 448B");
-static_assert(offsetof(XFlareMailbox, routes_ext) == 6377984u, "ABI v4..v8 offsets must not shift");
-static_assert(offsetof(XFlareMailbox, elastic_ctrl) == 6421120u, "ABI v9.1 elastic_ctrl offset mismatch");
+static_assert(offsetof(XFlareMailbox, routes_ext) == 6377984u, "ABI v10 routes_ext offset");
+static_assert(offsetof(XFlareMailbox, elastic_ctrl) == 6421120u, "ABI v10 elastic_ctrl offset");
 static_assert(sizeof(XFlareMailbox) == 6431872u, "XFlareMailbox ABI v10 size mismatch");
 static_assert(sizeof(XFlareMailbox) <= 8 * 1024 * 1024, "XFlareMailbox must fit 8 MiB");
 

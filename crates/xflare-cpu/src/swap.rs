@@ -549,7 +549,7 @@ struct LayerState {
     slot_cooldown: Vec<u16>,
     slot_in_flight: Vec<bool>,
     cand_in_flight: Vec<bool>,
-    pub total_hits: Vec<u64>,
+    pub total_routes: Vec<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -670,7 +670,7 @@ impl DynamicHotSwapper {
                 slot_cooldown: Vec::new(),
                 slot_in_flight: Vec::new(),
                 cand_in_flight: vec![false; num_experts],
-                total_hits: vec![0u64; num_experts],
+                total_routes: vec![0u64; num_experts],
             })
             .collect();
         Self {
@@ -1029,7 +1029,7 @@ impl DynamicHotSwapper {
                             c as f32
                         };
                         st.ema[eu] += inc;
-                        st.total_hits[eu] += c as u64;
+                        st.total_routes[eu] += c as u64;
                         if self.use_doorkeeper {
                             st.doorkeeper[eu >> 6] |= 1u64 << (eu & 63);
                             st.lfu_sketch[eu] = st.lfu_sketch[eu].saturating_add(1).min(7);
@@ -1065,7 +1065,7 @@ impl DynamicHotSwapper {
                 let ei = e as usize;
                 if ei < self.num_experts {
                     self.total_cold_misses += 1;
-                    st.total_hits[ei] += 1;
+                    st.total_routes[ei] += 1;
                     if ei < 512 {
                         if step_cnt[ei] == 0 {
                             touched[n_touched] = ei as u16;
@@ -1089,7 +1089,7 @@ impl DynamicHotSwapper {
                 let ei = e as usize;
                 if ei < self.num_experts {
                     self.total_cold_misses += 1;
-                    st.total_hits[ei] += 1;
+                    st.total_routes[ei] += 1;
                     st.ema[ei] += 1.0;
                     st.cold_recent_steps[ei] |= 1;
                 }
@@ -1098,7 +1098,7 @@ impl DynamicHotSwapper {
     }
 
     pub fn total_route_counts(&self) -> Vec<Vec<u64>> {
-        self.layers.iter().map(|st| st.total_hits.clone()).collect()
+        self.layers.iter().map(|st| st.total_routes.clone()).collect()
     }
 
     pub fn try_flush_pending(&mut self, sync_wait: bool, _miss_scores: Option<&mut [Vec<f32>]>) {
