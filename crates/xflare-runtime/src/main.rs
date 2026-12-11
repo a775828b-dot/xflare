@@ -15,7 +15,7 @@ use flare_helios::startup::StartupProgress;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
@@ -122,6 +122,98 @@ fn load_publishers(paths: &[PathBuf]) -> Result<Vec<Publisher>, Box<dyn std::err
         out.extend(parsed);
     }
     Ok(out)
+}
+
+fn find_mailbox_buffer_index(
+    buffers: &[(&str, usize)],
+    min_bytes: usize,
+    alloc_bytes: usize,
+) -> Result<(usize, bool), String> {
+    for (idx, (name, _)) in buffers.iter().enumerate() {
+        if *name == "xflare_mailbox" {
+            return Ok((idx, false));
+        }
+    }
+    for (idx, (name, nbytes)) in buffers.iter().enumerate() {
+        if *name == "host-0" && *nbytes >= min_bytes {
+            return Ok((idx, true));
+        }
+    }
+    for (idx, (name, nbytes)) in buffers.iter().enumerate() {
+        if name.starts_with("host-") && *nbytes == alloc_bytes {
+            return Ok((idx, true));
+        }
+    }
+    for (idx, (name, nbytes)) in buffers.iter().enumerate() {
+        if name.starts_with("host-") && *nbytes >= min_bytes {
+            return Ok((idx, true));
+        }
+    }
+    Err(format!(
+        "Core manifest missing required `xflare_mailbox` Mapped-Host buffer and no compatible `host-0` fallback (need >= {min_bytes} B, alloc={alloc_bytes} B)"
+    ))
+}
+
+fn find_stage_slab_buffer_index(
+    buffers: &[(&str, usize)],
+    mailbox_used_fallback: bool,
+) -> Option<usize> {
+    for (idx, (name, _)) in buffers.iter().enumerate() {
+        if *name == "xflare_stage_slab" {
+            return Some(idx);
+        }
+    }
+    if mailbox_used_fallback {
+        for (idx, (name, _)) in buffers.iter().enumerate() {
+            if *name == "host-1" {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn validate_core_mailbox_abi(path: &Path) -> Result<(), String> {
+    let txt = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "Missing or unreadable `{}`: {e}. This Core was exported without mailbox ABI v{} metadata; please re-export the Core.",
+            path.display(),
+            MAILBOX_ABI_VERSION
+        )
+    })?;
+    let val: serde_json::Value = serde_json::from_str(&txt).map_err(|e| {
+        format!("Invalid JSON in `{}`: {e}. Please re-export the Core.", path.display())
+    })?;
+    let abi = val
+        .get("mailbox_abi_version")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| {
+            format!(
+                "Incompatible pre-v{} Core: `{}` is missing `mailbox_abi_version`. Please re-export the Core.",
+                MAILBOX_ABI_VERSION,
+                path.display()
+            )
+        })?;
+    if abi != MAILBOX_ABI_VERSION as u64 {
+        return Err(format!(
+            "Incompatible Core mailbox ABI version (expected v{}): `{}` declares v{}. Please re-export the Core.",
+            MAILBOX_ABI_VERSION,
+            path.display(),
+            abi
+        ));
+    }
+    if let Some(bytes) = val.get("mailbox_struct_bytes").and_then(|v| v.as_u64()) {
+        let expected = XFlareMailbox::byte_size() as u64;
+        if bytes != expected {
+            return Err(format!(
+                "Incompatible Core XFlareMailbox struct size: `{}` declares {} B, runtime expects {} B. Please re-export the Core.",
+                path.display(),
+                bytes,
+                expected
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -452,20 +544,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("[{}] KV Cache is allocated (native paged KV)", local_timestamp());
         eprintln!("[{}] CUDA graph begin (static Ignition Core mapped)", local_timestamp());
     }
+    struct CpuThreadGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+    impl CpuThreadGuard {
+        fn stop_and_join(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    impl Drop for CpuThreadGuard {
+        fn drop(&mut self) {
+            self.stop_and_join();
+        }
+    }
+
+    // Declared after `owner`, so reverse drop order stops/joins the CPU
+    // responder before `owner` destroys the CUDA context and unmaps the mailbox.
+    let mut cpu_guard = CpuThreadGuard {
+        stop: Arc::clone(&cpu_stop),
+        handle: cpu_thread.take(),
+    };
+
     let mut manifests = owner.manifests()?;
     let mut manifest = manifests.remove(0);
 
-    let mb_desc = manifest
+    let buffer_refs: Vec<(&str, usize)> = manifest
         .buffers
         .iter()
-        .find(|b| b.name == "xflare_mailbox")
-        .ok_or("Core manifest missing required `xflare_mailbox` Mapped-Host buffer")?;
+        .map(|b| (b.name.as_str(), b.nbytes))
+        .collect();
+    let (mb_idx, mailbox_used_fallback) = find_mailbox_buffer_index(
+        &buffer_refs,
+        XFlareMailbox::byte_size(),
+        MAILBOX_ALLOC_BYTES,
+    )?;
+    let mb_desc = &manifest.buffers[mb_idx];
     eprintln!(
-        "[xflare-serve] Mapped `xflare_mailbox` at UVA=0x{:x} ({} B, ABI v{}, struct={} B) · {} graphs loaded in {:.2}s",
+        "[xflare-serve] Mapped `xflare_mailbox` (`{}`) at UVA=0x{:x} ({} B, ABI v{}, struct={} B){} · {} graphs loaded in {:.2}s",
+        mb_desc.name,
         mb_desc.address,
         mb_desc.nbytes,
         MAILBOX_ABI_VERSION,
         XFlareMailbox::byte_size(),
+        if mailbox_used_fallback { " [host-0 fallback]" } else { "" },
         manifest.graphs.len(),
         t_boot.elapsed().as_secs_f64()
     );
@@ -480,11 +605,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if pool_manifest.is_some() {
+        validate_core_mailbox_abi(&core_path.join("xflare_hot_init.json"))?;
         if mb_desc.nbytes < XFlareMailbox::byte_size() {
-            cpu_stop.store(true, Ordering::SeqCst);
-            if let Some(h) = cpu_thread.take() {
-                let _ = h.join();
-            }
             return Err(format!(
                 "xflare_mailbox too small: {} B < required {} B (alloc={})",
                 mb_desc.nbytes,
@@ -496,17 +618,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Wait for parallel XFW1 pool loader to finish before exposing HTTP server
         while !pool_ready.load(Ordering::Acquire) {
             if pool_failed.load(Ordering::Acquire) {
-                if let Some(h) = cpu_thread.take() {
-                    let _ = h.join();
-                }
                 return Err("XFW1 CPU pool load failed".into());
             }
             thread::sleep(Duration::from_millis(20));
         }
         // Publish optional Phase 3 `xflare_stage_slab` Mapped-Host UVA before waking CPU responder
-        if let Some(stg_desc) = manifest.buffers.iter().find(|b| b.name == "xflare_stage_slab") {
+        if let Some(stg_idx) = find_stage_slab_buffer_index(&buffer_refs, mailbox_used_fallback) {
+            let stg_desc = &manifest.buffers[stg_idx];
             eprintln!(
-                "[xflare-serve] Mapped Phase 3 `xflare_stage_slab` at UVA=0x{:x} ({:.2} MiB)",
+                "[xflare-serve] Mapped Phase 3 `xflare_stage_slab` (`{}`) at UVA=0x{:x} ({:.2} MiB)",
+                stg_desc.name,
                 stg_desc.address,
                 stg_desc.nbytes as f64 / (1024.0 * 1024.0)
             );
@@ -699,10 +820,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s
         }
         Err(err) => {
-            cpu_stop.store(true, Ordering::SeqCst);
-            if let Some(h) = cpu_thread.take() {
-                let _ = h.join();
-            }
+            cpu_guard.stop_and_join();
             if !err.drained {
                 std::mem::forget(owner);
             }
@@ -808,14 +926,93 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = th.join();
     }
     let shutdown = server.close();
-    cpu_stop.store(true, Ordering::SeqCst);
-    if let Some(h) = cpu_thread.take() {
-        let _ = h.join();
-    }
+    cpu_guard.stop_and_join();
     if !shutdown.drained {
         eprintln!("[xflare-serve] Warning: GPU drain incomplete; exiting without freeing GPU owner");
         std::mem::forget(owner);
     }
     eprintln!("[xflare-serve] Clean exit.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_hot_init(name: &str, json: &str) -> PathBuf {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let mut p = std::env::temp_dir();
+        p.push(format!("xflare_hot_init_{}_{}_{}.json", name, std::process::id(), stamp));
+        fs::write(&p, json).unwrap();
+        p
+    }
+
+    #[test]
+    fn mailbox_prefers_exact_xflare_mailbox() {
+        let buffers = [("host-0", 1024usize), ("xflare_mailbox", 64usize), ("host-1", 2048usize)];
+        assert_eq!(find_mailbox_buffer_index(&buffers, 128, 1024).unwrap(), (1, false));
+    }
+
+    #[test]
+    fn mailbox_falls_back_to_exact_host_0() {
+        let buffers = [("host-0", 1024usize), ("host-1", 2048usize)];
+        assert_eq!(find_mailbox_buffer_index(&buffers, 128, 4096).unwrap(), (0, true));
+    }
+
+    #[test]
+    fn mailbox_falls_back_to_host_alloc_size_then_min_size() {
+        let buffers = [("host-0", 64usize), ("host-2", 1024usize), ("host-3", 512usize)];
+        assert_eq!(find_mailbox_buffer_index(&buffers, 128, 1024).unwrap(), (1, true));
+        let buffers2 = [("host-0", 64usize), ("host-3", 512usize)];
+        assert_eq!(find_mailbox_buffer_index(&buffers2, 128, 1024).unwrap(), (1, true));
+    }
+
+    #[test]
+    fn mailbox_missing_or_too_small_errors() {
+        let buffers = [("host-0", 64usize), ("host-1", 128usize)];
+        let err = find_mailbox_buffer_index(&buffers, 256, 1024).unwrap_err();
+        assert!(err.contains("no compatible `host-0` fallback"), "{err}");
+    }
+
+    #[test]
+    fn stage_slab_prefers_named_slab_then_host_1_on_fallback() {
+        let buffers = [("host-1", 1024usize), ("xflare_stage_slab", 2048usize)];
+        assert_eq!(find_stage_slab_buffer_index(&buffers, true), Some(1));
+        let buffers2 = [("host-1", 1024usize)];
+        assert_eq!(find_stage_slab_buffer_index(&buffers2, false), None);
+        assert_eq!(find_stage_slab_buffer_index(&buffers2, true), Some(0));
+    }
+
+    #[test]
+    fn core_abi_validation_enforces_v10_and_struct_bytes() {
+        let p_ok = temp_hot_init(
+            "valid_v10",
+            &format!(r#"{{"mailbox_abi_version": {}, "mailbox_struct_bytes": {}}}"#, MAILBOX_ABI_VERSION, XFlareMailbox::byte_size()),
+        );
+        assert!(validate_core_mailbox_abi(&p_ok).is_ok());
+        let _ = fs::remove_file(p_ok);
+
+        let p_v9 = temp_hot_init(
+            "stale_v9",
+            &format!(r#"{{"mailbox_abi_version": 9, "mailbox_struct_bytes": {}}}"#, XFlareMailbox::byte_size()),
+        );
+        assert!(validate_core_mailbox_abi(&p_v9).unwrap_err().contains("expected v10"));
+        let _ = fs::remove_file(p_v9);
+
+        let p_unver = temp_hot_init(
+            "missing_ver",
+            &format!(r#"{{"mailbox_struct_bytes": {}}}"#, XFlareMailbox::byte_size()),
+        );
+        assert!(validate_core_mailbox_abi(&p_unver).unwrap_err().contains("missing `mailbox_abi_version`"));
+        let _ = fs::remove_file(p_unver);
+
+        let p_sz = temp_hot_init(
+            "wrong_sz",
+            &format!(r#"{{"mailbox_abi_version": {}, "mailbox_struct_bytes": {}}}"#, MAILBOX_ABI_VERSION, XFlareMailbox::byte_size() + 1),
+        );
+        assert!(validate_core_mailbox_abi(&p_sz).unwrap_err().contains("XFlareMailbox struct size"));
+        let _ = fs::remove_file(p_sz);
+    }
 }
