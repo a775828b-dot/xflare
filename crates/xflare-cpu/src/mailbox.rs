@@ -16,12 +16,12 @@ use crate::CpuRoute;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const MAILBOX_MAGIC: u32 = 0x5846_4C52; // "XFLR"
-pub const MAILBOX_ABI_VERSION: u32 = 9;
+pub const MAILBOX_ABI_VERSION: u32 = 10;
 pub const MAX_MAILBOX_TOKENS: usize = 256;
-pub const MAX_MAILBOX_HIDDEN: usize = 5120;
+pub const MAX_MAILBOX_HIDDEN: usize = 6144;
 pub const MAX_MAILBOX_ROUTES: usize = 1536;
 pub const MAX_MAILBOX_ROUTES_V9: usize = 4096;
-pub const MAX_HOT_LAYERS: usize = 64;
+pub const MAX_HOT_LAYERS: usize = 80;
 pub const MAX_HOT_SLOTS_TRACKED: usize = 128;
 pub const MAILBOX_ALLOC_BYTES: usize = 8 * 1024 * 1024; // 8 MiB (4 THP pages on Node 0; 4x faster prefill chunks!)
 
@@ -299,7 +299,8 @@ const _: () = {
     assert!(std::mem::size_of::<StageBufDescV9>() == 128);
     assert!(std::mem::size_of::<ElasticCtrlLine>() == 64);
     assert!(std::mem::size_of::<StageRingDescV9>() == 448);
-    assert!(std::mem::offset_of!(XFlareMailbox, routes_ext) == 5_327_872);
-    assert!(std::mem::offset_of!(XFlareMailbox, elastic_ctrl) == 5_368_960);
+    assert!(std::mem::offset_of!(XFlareMailbox, routes_ext) == 6_377_984);
+    assert!(std::mem::offset_of!(XFlareMailbox, elastic_ctrl) == 6_421_120);
+    assert!(std::mem::size_of::<XFlareMailbox>() == 6_431_872);
     assert!(std::mem::size_of::<XFlareMailbox>() <= MAILBOX_ALLOC_BYTES);
 };

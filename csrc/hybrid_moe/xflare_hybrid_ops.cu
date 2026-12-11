@@ -28,12 +28,12 @@
 namespace xflare {
 
 constexpr uint32_t MAILBOX_MAGIC = 0x58464C52u;
-constexpr uint32_t MAILBOX_ABI_VERSION = 9u;
+constexpr uint32_t MAILBOX_ABI_VERSION = 10u;
 constexpr uint32_t MAX_MAILBOX_TOKENS = 256u;
-constexpr uint32_t MAX_MAILBOX_HIDDEN = 5120u;
+constexpr uint32_t MAX_MAILBOX_HIDDEN = 6144u;
 constexpr uint32_t MAX_MAILBOX_ROUTES = 1536u;
 constexpr uint32_t MAX_MAILBOX_ROUTES_V9 = 4096u;
-constexpr uint32_t MAX_HOT_LAYERS = 64u;
+constexpr uint32_t MAX_HOT_LAYERS = 80u;
 constexpr uint32_t MAX_HOT_SLOTS_TRACKED = 128u;
 constexpr uint32_t MAILBOX_FLAG_HOT_HITS = 1u << 0;
 constexpr uint32_t MAILBOX_FLAG_ACTIVE_TOK_MASK = 1u << 1;
@@ -222,8 +222,9 @@ static_assert(sizeof(LayerHotDescV9) == 128, "LayerHotDescV9 must be 128B");
 static_assert(sizeof(StageBufDescV9) == 128, "StageBufDescV9 must be 128B");
 static_assert(sizeof(ElasticCtrlLine) == 64, "ElasticCtrlLine must be 64B");
 static_assert(sizeof(StageRingDescV9) == 448, "StageRingDescV9 must be 448B");
-static_assert(offsetof(XFlareMailbox, routes_ext) == 5327872u, "ABI v4..v8 offsets must not shift");
-static_assert(offsetof(XFlareMailbox, elastic_ctrl) == 5368960u, "ABI v9.1 elastic_ctrl offset mismatch");
+static_assert(offsetof(XFlareMailbox, routes_ext) == 6377984u, "ABI v10 routes_ext offset");
+static_assert(offsetof(XFlareMailbox, elastic_ctrl) == 6421120u, "ABI v10 elastic_ctrl offset");
+static_assert(sizeof(XFlareMailbox) == 6431872u, "XFlareMailbox ABI v10 size mismatch");
 static_assert(sizeof(XFlareMailbox) <= 8 * 1024 * 1024, "XFlareMailbox must fit 8 MiB");
 
 __device__ __forceinline__ uint64_t read_globaltimer_ns() {
@@ -236,6 +237,11 @@ __device__ __forceinline__ uint32_t ld_acq_sys_u32(const uint32_t* ptr) {
     uint32_t val;
     asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr));
     return val;
+}
+
+__device__ __forceinline__ bool mailbox_is_ready(const XFlareMailbox* mb) {
+    return ld_acq_sys_u32(&mb->abort.magic) == MAILBOX_MAGIC
+        && ld_acq_sys_u32(&mb->abort.abi_version) == MAILBOX_ABI_VERSION;
 }
 
 __device__ __forceinline__ uint64_t ld_acq_sys_u64(const uint64_t* ptr) {
@@ -306,7 +312,7 @@ __global__ void hybrid_moe_dispatch_kernel(
     __syncthreads();
 
     const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES);
-    if (n_cpu == 0 || ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) {
+    if (n_cpu == 0 || !mailbox_is_ready(mb)) {
         if (tid == 0) dev_seq_state[1] = 0ULL;
         return;
     }
@@ -437,7 +443,7 @@ __global__ void hybrid_moe_chunked_cpu_kernel(
     __shared__ uint32_t s_cpu_count;
     __shared__ int s_ok;
 
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) return;
+    if (!mailbox_is_ready(mb)) return;
 
     for (int32_t t0 = 0; t0 < T; t0 += static_cast<int32_t>(MAX_MAILBOX_TOKENS)) {
         const int32_t chunk_t = min(static_cast<int32_t>(MAX_MAILBOX_TOKENS), T - t0);
@@ -548,7 +554,7 @@ __global__ void hybrid_moe_dispatch_v4_kernel(
         s_cpu_count = 0;
         if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)
             && mb->layer_hot[layer_id].initialized == 0u
-            && ld_acq_sys_u32(&mb->abort.magic) == MAILBOX_MAGIC) {
+            && mailbox_is_ready(mb)) {
             mb->layer_hot[layer_id].hot_slot_map_ptr = reinterpret_cast<uint64_t>(hot_slot_map);
             mb->layer_hot[layer_id].w1_fp4_ptr = reinterpret_cast<uint64_t>(w1_fp4_ptr);
             mb->layer_hot[layer_id].w1_bs_ptr = reinterpret_cast<uint64_t>(w1_bs_ptr);
@@ -599,7 +605,7 @@ __global__ void hybrid_moe_dispatch_v4_kernel(
     __syncthreads();
 
     const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES);
-    if (n_cpu == 0 || ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) {
+    if (n_cpu == 0 || !mailbox_is_ready(mb)) {
         if (tid == 0) dev_seq_state[1] = 0ULL;
         return;
     }
@@ -723,7 +729,7 @@ __global__ void hybrid_stage_request_kernel(
     int32_t slab_id
 ) {
     if (threadIdx.x != 0) return;
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC || n_experts <= 0) {
+    if (!mailbox_is_ready(mb) || n_experts <= 0) {
         dev_seq_state[1] = 0ULL;
         return;
     }
@@ -961,7 +967,7 @@ __global__ void hybrid_publish_tiles_kernel(
     if (threadIdx.x != 0) return;
     if (layer_id < 0 || layer_id >= static_cast<int32_t>(MAX_HOT_LAYERS)) return;
     if (mb->layer_tiles[layer_id].initialized != 0u) return;
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) return;
+    if (!mailbox_is_ready(mb)) return;
     mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
     mb->layer_tiles[layer_id].tile_maps_ptr = reinterpret_cast<uint64_t>(tile_maps_2d);
     mb->layer_tiles[layer_id].num_tiles = static_cast<uint32_t>(num_tiles);
@@ -1008,7 +1014,7 @@ __global__ void hybrid_moe_dispatch_v5_kernel(
         if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)) {
             const bool need_hot = (mb->layer_hot[layer_id].initialized == 0u);
             const bool need_tiles = (mb->layer_tiles[layer_id].initialized == 0u);
-            if ((need_hot || need_tiles) && ld_acq_sys_u32(&mb->abort.magic) == MAILBOX_MAGIC) {
+            if ((need_hot || need_tiles) && mailbox_is_ready(mb)) {
                 if (need_tiles) {
                     mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
                     mb->layer_tiles[layer_id].tile_maps_ptr = reinterpret_cast<uint64_t>(tile_maps_2d);
@@ -1073,7 +1079,7 @@ __global__ void hybrid_moe_dispatch_v5_kernel(
     __syncthreads();
 
     const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES);
-    if (n_cpu == 0 || ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) {
+    if (n_cpu == 0 || !mailbox_is_ready(mb)) {
         if (tid == 0) dev_seq_state[1] = 0ULL;
         return;
     }
@@ -1180,7 +1186,7 @@ __global__ void hybrid_stage_dma_request_kernel(
     int32_t buf_id
 ) {
     if (threadIdx.x != 0) return;
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC || n_experts <= 0) {
+    if (!mailbox_is_ready(mb) || n_experts <= 0) {
         dev_seq_state[1] = 0ULL;
         return;
     }
@@ -1446,7 +1452,7 @@ __global__ void hybrid_cpushare_start_kernel(
     uint64_t timeout_ns
 ) {
     if (threadIdx.x != 0) return;
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) {
+    if (!mailbox_is_ready(mb)) {
         dev_seq_state[1] = 0ULL;
         return;
     }
@@ -1504,7 +1510,7 @@ __global__ void hybrid_cpushare_request_batch_kernel(
     uint64_t timeout_ns
 ) {
     if (threadIdx.x != 0) return;
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) {
+    if (!mailbox_is_ready(mb)) {
         mb->cpushare.batch_rows = 0u;
         return;
     }
@@ -1699,7 +1705,7 @@ __global__ void hybrid_cpushare_ring_mxfp8_kernel(
     uint64_t timeout_ns
 ) {
     if (threadIdx.x != 0) return;
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) {
+    if (!mailbox_is_ready(mb)) {
         dev_seq_state[1] = 0ULL;
         return;
     }
@@ -2679,7 +2685,7 @@ __global__ void hybrid_moe_dispatch_v9_kernel(
         if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)) {
             const bool need_hot = (mb->layer_hot_v9[layer_id].initialized == 0u);
             const bool need_tiles = (num_tiles > 0 && mb->layer_tiles[layer_id].initialized == 0u);
-            if ((need_hot || need_tiles) && ld_acq_sys_u32(&mb->abort.magic) == MAILBOX_MAGIC) {
+            if ((need_hot || need_tiles) && mailbox_is_ready(mb)) {
                 if (need_tiles) {
                     mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
                     mb->layer_tiles[layer_id].tile_maps_ptr = reinterpret_cast<uint64_t>(tile_maps_2d);
@@ -2748,7 +2754,7 @@ __global__ void hybrid_moe_dispatch_v9_kernel(
     __syncthreads();
 
     const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES_V9);
-    if (n_cpu == 0 || ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) {
+    if (n_cpu == 0 || !mailbox_is_ready(mb)) {
         if (tid == 0) dev_seq_state[1] = 0ULL;
         return;
     }
@@ -2810,7 +2816,7 @@ __global__ void hybrid_moe_chunked_cpu_v9_kernel(
     __shared__ uint32_t s_cpu_count;
     __shared__ int s_ok;
 
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) return;
+    if (!mailbox_is_ready(mb)) return;
 
     for (int32_t t0 = 0; t0 < T; t0 += static_cast<int32_t>(MAX_MAILBOX_TOKENS)) {
         const int32_t chunk_t = min(static_cast<int32_t>(MAX_MAILBOX_TOKENS), T - t0);
@@ -2908,7 +2914,7 @@ __global__ void hybrid_stage_dma_request_v9_kernel(
     int32_t buf_id
 ) {
     if (threadIdx.x != 0) return;
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC || n_experts <= 0) {
+    if (!mailbox_is_ready(mb) || n_experts <= 0) {
         dev_seq_state[1] = 0ULL;
         return;
     }
@@ -3144,7 +3150,7 @@ __global__ void hybrid_moe_dispatch_v9_elastic_kernel(
             const bool need_hot = (mb->layer_hot_v9[layer_id].initialized == 0u);
             const bool need_elas = (elastic_slots > 0 && mb->layer_elastic_v9[layer_id].initialized == 0u);
             const bool need_tiles = (num_tiles > 0 && mb->layer_tiles[layer_id].initialized == 0u);
-            if ((need_hot || need_elas || need_tiles) && ld_acq_sys_u32(&mb->abort.magic) == MAILBOX_MAGIC) {
+            if ((need_hot || need_elas || need_tiles) && mailbox_is_ready(mb)) {
                 if (need_tiles) {
                     mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
                     mb->layer_tiles[layer_id].tile_maps_ptr = reinterpret_cast<uint64_t>(tile_maps_2d);
@@ -3227,7 +3233,7 @@ __global__ void hybrid_moe_dispatch_v9_elastic_kernel(
     __syncthreads();
 
     const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES_V9);
-    if (n_cpu == 0 || ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) {
+    if (n_cpu == 0 || !mailbox_is_ready(mb)) {
         if (tid == 0) dev_seq_state[1] = 0ULL;
         return;
     }
@@ -3322,7 +3328,7 @@ __global__ void hybrid_moe_dispatch_v9_elastic_split_kernel(
             const bool need_hot = (mb->layer_hot_v9[layer_id].initialized == 0u);
             const bool need_elas = (elastic_slots > 0 && mb->layer_elastic_v9[layer_id].initialized == 0u);
             const bool need_tiles = (num_tiles > 0 && mb->layer_tiles[layer_id].initialized == 0u);
-            if ((need_hot || need_elas || need_tiles) && ld_acq_sys_u32(&mb->abort.magic) == MAILBOX_MAGIC) {
+            if ((need_hot || need_elas || need_tiles) && mailbox_is_ready(mb)) {
                 if (need_tiles) {
                     mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
                     mb->layer_tiles[layer_id].tile_maps_ptr = reinterpret_cast<uint64_t>(tile_maps_2d);
@@ -3417,7 +3423,7 @@ __global__ void hybrid_moe_dispatch_v9_elastic_split_kernel(
     __syncthreads();
 
     const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES_V9);
-    if (n_cpu == 0 || ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) {
+    if (n_cpu == 0 || !mailbox_is_ready(mb)) {
         if (tid == 0) dev_seq_state[1] = 0ULL;
         return;
     }
@@ -3556,7 +3562,7 @@ __global__ void hybrid_elastic_clear_maps_kernel(
     const uint8_t* __restrict__ arena_base_ptr,
     uint64_t used_bytes
 ) {
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) return;
+    if (!mailbox_is_ready(mb)) return;
     if (ld_acq_sys_u32(&mb->elastic_ctrl.active_elastic_count) == 0u) return;
     const uint32_t l = blockIdx.x;
     if (l >= MAX_HOT_LAYERS) return;
@@ -3587,7 +3593,7 @@ __global__ void hybrid_elastic_invalidate_handshake_kernel(
     uint64_t timeout_ns
 ) {
     if (threadIdx.x != 0) return;
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) return;
+    if (!mailbox_is_ready(mb)) return;
     if (ld_acq_sys_u32(&mb->elastic_ctrl.active_elastic_count) == 0u) return;
 
     const uint64_t used_end_ptr =
@@ -3671,7 +3677,7 @@ __global__ void hybrid_stage_ring_prefetch_v9_kernel(
     uint32_t stream_all_tiles
 ) {
     if (threadIdx.x != 0) return;
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC || num_prefetch == 0u || stage_arena_ptr == nullptr) {
+    if (!mailbox_is_ready(mb) || num_prefetch == 0u || stage_arena_ptr == nullptr) {
         dev_seq_state[1] = 0ULL;
         return;
     }
@@ -3726,7 +3732,7 @@ __global__ void hybrid_stage_ring_wait_tile_v9_kernel(
     uint64_t timeout_ns
 ) {
     if (threadIdx.x != 0) return;
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) return;
+    if (!mailbox_is_ready(mb)) return;
     const uint64_t t0 = read_globaltimer_ns();
     while (ld_acq_sys_u32(&mb->stage_ring_v9.cpu_ready_tiles) < target_ready_tiles) {
         if ((read_globaltimer_ns() - t0) > timeout_ns) {
@@ -3742,7 +3748,7 @@ __global__ void hybrid_stage_ring_mark_consumed_v9_kernel(
     uint32_t consumed_tiles
 ) {
     if (threadIdx.x != 0) return;
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC) return;
+    if (!mailbox_is_ready(mb)) return;
     __threadfence_system();
     st_rel_sys_u32(&mb->stage_ring_v9.gpu_consumed_tiles, consumed_tiles);
 }
@@ -3767,7 +3773,7 @@ __global__ void hybrid_stage_ring_tile_v9_kernel(
     int32_t ring_buf_id
 ) {
     if (threadIdx.x != 0) return;
-    if (ld_acq_sys_u32(&mb->abort.magic) != MAILBOX_MAGIC || n_experts <= 0 || stage_arena_ptr == nullptr) {
+    if (!mailbox_is_ready(mb) || n_experts <= 0 || stage_arena_ptr == nullptr) {
         dev_seq_state[1] = 0ULL;
         return;
     }
