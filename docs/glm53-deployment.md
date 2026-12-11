@@ -85,6 +85,10 @@ cargo build --release -p xflare-cpu \
 export XFLARE_ENV_ROOT=/opt/llm/xflare-env
 mkdir -p "$XFLARE_ENV_ROOT"
 rm -rf "${XFLARE_EXT_BUILD_DIR:-$XFLARE_ENV_ROOT/ext/hybrid_moe}" ~/.cache/torch_extensions/
+
+# 4. 从旧版本 xflare 升级（配方类名已变更，如 6fc9253 的内部清理提交）时，一并清空导出 kernel 缓存，
+#    避免陈旧 pickle 触发 `AttributeError: Can't get attribute ...`：
+rm -rf "$XFLARE_ENV_ROOT/kernel-cache"
 ```
 
 ---
