@@ -102,7 +102,6 @@ impl XfwHeader {
 
 #[derive(Debug)]
 struct ManifestInfo {
-    manifest_path: PathBuf,
     shard_files: Vec<PathBuf>,
     num_nodes: usize,
 }
@@ -157,7 +156,6 @@ fn parse_manifest(path: &Path) -> io::Result<ManifestInfo> {
     }
 
     Ok(ManifestInfo {
-        manifest_path: path.to_path_buf(),
         shard_files,
         num_nodes,
     })

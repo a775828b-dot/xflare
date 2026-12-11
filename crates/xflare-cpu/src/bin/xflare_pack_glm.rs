@@ -339,7 +339,7 @@ fn main() -> io::Result<()> {
                 }
                 let (l, e) = tasks[ti];
                 let p = format!("model.layers.{l}.mlp.experts.{e}");
-                let mut read = |suf: &str, dst: &mut [u8]| -> io::Result<()> {
+                let read = |suf: &str, dst: &mut [u8]| -> io::Result<()> {
                     let key = format!("{p}.{suf}");
                     let sh = &wm[&key];
                     shards[sh].read_into(&key, dst)
