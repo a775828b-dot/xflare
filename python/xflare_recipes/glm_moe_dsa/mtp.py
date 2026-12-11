@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 alin899992
 # SPDX-License-Identifier: Apache-2.0
 
-"""Option B MTP: the Layer 78 NextN predictor.
+"""MTP: the Layer 78 NextN predictor.
 
 The predictor consumes the final hidden state of the main model plus the next token
 embedding, projects them through ``eh_proj`` (BlockFP8), runs one full decoder layer

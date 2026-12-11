@@ -1,4 +1,3 @@
-# hyperflare_recipes/recipes/glm_moe_dsa/pool.py
 # SPDX-FileCopyrightText: Copyright (c) 2026 alin899992
 # SPDX-License-Identifier: Apache-2.0
 
@@ -17,7 +16,7 @@ that own an indexer:
     [0:128]   128 E4M3 index-key values
     [128:132] 1 FP32 scale
 
-Option B MTP adds a Layer 78 NextN draft cache with its own paged latent and
+The NextN/MTP layer adds a Layer 78 draft cache with its own paged latent and
 indexer planes.  The draft planes are trailing two-page regions in the
 continuation layout, while the backing page specs remain single-page entries.
 """

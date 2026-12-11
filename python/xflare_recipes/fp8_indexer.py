@@ -1,5 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
+#
+# Vendored from local-inference-lab/hyperflare-recipes
+# (hyperflare_recipes/components/fp8_indexer.py), with one local extension: the
+# ``output_index_space`` keyword threads logical-vs-physical block-table index
+# selection into ``dsa_indexer.Caps``.  Once that extension lands upstream,
+# import the component again instead of this copy.
 
 """FP8 sparse selection with prepared quantization and caller-owned pages."""
 

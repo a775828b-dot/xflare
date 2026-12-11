@@ -51,10 +51,14 @@ class XFlareGlmTP1Config(glm_bootstrap.PreparationConfig):
     include_vision: bool = False
 
 
-def load_hot_expert_profile(profile_path, *, num_layers: int, num_experts: int,
-                            hot_slots: int, weighted_knapsack: bool = False,
-                            first_routed_layer: int = 3) -> list[list[int]]:
+def load_glm_hot_expert_profile(profile_path, *, num_layers: int, num_experts: int,
+                                hot_slots: int, weighted_knapsack: bool = False,
+                                first_routed_layer: int = 3) -> list[list[int]]:
     """Per-layer hot expert ids from a profile, with optional greedy knapsack allocation.
+
+    GLM-specific counterpart of :func:`xflare_recipes.common.load_hot_expert_profile`
+    (which reads ``.safetensors`` knapsack profiles); understands the JSON shapes
+    below plus the greedy per-layer knapsack redistribution.
 
     Supported JSON shapes:
 
@@ -171,8 +175,12 @@ def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
     import torch.distributed as dist
 
     started = False
+    pg_dir = None
     if not dist.is_initialized():
-        dist.init_process_group("gloo", init_method="file:///tmp/xflare-pg-glm53",
+        import tempfile
+
+        pg_dir = tempfile.mkdtemp(prefix="xflare-pg-glm53-")
+        dist.init_process_group("gloo", init_method=f"file://{pg_dir}/store",
                                 rank=0, world_size=1)
         started = True
 
@@ -196,7 +204,7 @@ def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
         cpushare_prefill=config.cpushare_prefill,
     )
     runtime = HybridMoeRuntime(hybrid, device=device, core_storage=core_storage)
-    hot = load_hot_expert_profile(
+    hot = load_glm_hot_expert_profile(
         config.hot_profile_path,
         num_layers=routed_layers,
         num_experts=model.experts,
@@ -224,3 +232,7 @@ def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
         glm_weights.install_hybrid_experts(None, hot_ids=[])
         if started:
             dist.destroy_process_group()
+        if pg_dir is not None:
+            import shutil
+
+            shutil.rmtree(pg_dir, ignore_errors=True)

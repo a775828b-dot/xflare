@@ -18,6 +18,10 @@
 #   XFLARE_ENV_ROOT           Toolchain/runtime root (default /opt/llm/xflare-env)
 #   XFLARE_CONSOLE_TELEMETRY  1 = add --console-telemetry for the WebUI launchpad
 #   XFLARE_NO_WARMUP          1 = skip boot warmup (default 1, as in the deployment guide)
+#
+# All defaults follow the ${XFLARE_ENV_ROOT} layout (target/release/, cores/, pools/);
+# set XFLARE_BIN / XFLARE_CORE / XFLARE_POOL when the binary, Core, or pool live
+# elsewhere (docs/glm53-deployment.md has a worked example).
 
 set -euo pipefail
 
