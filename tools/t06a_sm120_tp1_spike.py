@@ -30,9 +30,10 @@ from ignition.parameters import PromptLogprobsParameters, SpeculationParameters
 from ignition.preparation.core_snapshot import export_options
 from ignition.preparation.model_core import export_core
 from ignition.preparation.module_images import ModuleImages
+from ignition.preparation.rank_group import prepare_group
 from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, RECIPE
 from xflare_recipes.common import write_hot_init_manifest
-from xflare_recipes.deepseek41 import XFlareTP1Config, prepare_rank_tp1
+from xflare_recipes.deepseek41 import XFlareTP1Config, prepare_rank, prepare_rank_tp1
 from xflare_recipes.storage import XFlareCoreStorage
 
 
@@ -56,6 +57,7 @@ def main() -> int:
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--env-root", default=default_env_root, help="Toolchain/runtime root directory")
+    ap.add_argument("--devices", default="0", help="Comma-separated CUDA device ordinals (e.g. 0 or 0,1)")
     ap.add_argument("--mode", choices=("spike", "full"), default="spike")
     ap.add_argument("--model", default=default_model_dir)
     ap.add_argument("--weight-overlay", default=None, help="Optional safetensors overlay file overriding matching checkpoint tensors (e.g. 38 Uncensored wo_b weights)")
@@ -99,6 +101,10 @@ def main() -> int:
     ap.add_argument("--skip-export", action="store_true", help="Only run prepare_rank_tp1 + memory_report")
     args = ap.parse_args()
 
+    devices = tuple(int(x.strip()) for x in args.devices.split(",") if x.strip())
+    if len(devices) not in (1, 2) or len(set(devices)) != len(devices):
+        raise SystemExit(f"Unsupported --devices={args.devices!r}: expected 1 or 2 unique GPU ordinals")
+    tp_world = len(devices)
     is_spike = args.mode == "spike"
     hot_slots = args.hot_slots if args.hot_slots is not None else (8 if is_spike else 60)
     context = args.context if args.context is not None else (4096 if is_spike else 524288)
@@ -152,7 +158,7 @@ def main() -> int:
     )
     cfg = XFlareTP1Config(
         parameters=params,
-        devices=(0,),
+        devices=devices,
         context=context,
         minimum_pages=8,
         kv_pages=args.kv_pages,
@@ -168,7 +174,7 @@ def main() -> int:
         stage_dma=not args.no_stage_dma,
         stage_tile_experts=int(args.stage_tile_experts),
         max_moe_chunk_tokens=int(args.max_moe_chunk),
-        layer_major_prefill=args.layer_major_prefill,
+        layer_major_prefill=bool(args.layer_major_prefill and tp_world == 1),
         lm_sub_chunk=args.lm_sub_chunk,
         dynamic_hot_swap=args.dynamic_hot_swap,
         cpushare_prefill=args.cpushare_prefill,
@@ -189,15 +195,26 @@ def main() -> int:
     def progress(msg):
         print(f"  [{time.monotonic() - t0:6.1f}s] {msg}", flush=True)
 
+    py_root = str(Path(__file__).resolve().parent.parent / "python")
+    cur_pp = os.environ.get("PYTHONPATH", "")
+    if py_root not in cur_pp.split(os.pathsep):
+        os.environ["PYTHONPATH"] = f"{py_root}{os.pathsep}{cur_pp}" if cur_pp else py_root
+
     recorder = ModuleImages()
-    torch.cuda.set_device(0)
-    storage = XFlareCoreStorage(world=1, local_ranks=1)
+    torch.cuda.set_device(devices[0])
+    storage = XFlareCoreStorage(rank=0, world=tp_world, device=devices[0], local_ranks=tp_world)
     with recorder:
         with storage:
-            prepared = prepare_rank_tp1(args.model, cfg, progress=progress, core_storage=storage)
+            if tp_world == 1:
+                prepared = prepare_rank_tp1(args.model, cfg, progress=progress, core_storage=storage)
+            else:
+                prepared = prepare_group(args.model, cfg, prepare_rank, progress=progress, core_storage=storage)
 
     prep_s = round(time.monotonic() - t0, 2)
-    report = dict(prepared.memory_report)
+    raw_report = prepared.memory_report
+    report = dict(raw_report["ranks"][0]) if tp_world > 1 else dict(raw_report)
+    if tp_world > 1:
+        report["ranks"] = raw_report["ranks"]
     report["prepare_elapsed_s"] = prep_s
     print(f"\n[T0.6a] PREPARE_OK in {prep_s}s!", flush=True)
     for k in (
@@ -227,10 +244,10 @@ def main() -> int:
             "queue_capacity": 4 * max_active,
             "frontend_workers": max_active,
             "max_body_bytes": 64 << 20,
-            "context_hint": "XFlare SM120 TP1",
-            "capacity_hint": "XFlare SM120 TP1",
+            "context_hint": f"XFlare SM120 TP{tp_world}",
+            "capacity_hint": f"XFlare SM120 TP{tp_world}",
         }
-        hot_ids_export = getattr(prepared, "xflare_hot_ids", None)
+        hot_ids_export = getattr(getattr(prepared, "model", prepared), "xflare_hot_ids", None)
         eff_elas_export = int(report.get("elastic_hot_slots", 0) or 0)
         with export_options(core_cache, kernel_cache=kernel_cache):
             with prepared:

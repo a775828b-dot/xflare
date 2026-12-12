@@ -81,6 +81,7 @@ class HybridMoeConfig:
     dynamic_hot_swap: bool = False  # Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swap
     cpushare_prefill: bool = False  # v2.3 zero-VRAM cooperative Prefill CPU-Share (offload last 2 cold tiles)
     elastic_hot_slots: int = 0  # Read-only DDR5-backed elastic GPU hot slots sharing the prefill/stage arena
+    reserve_sms: int = 0  # SMs reserved when running alongside concurrent TP collectives
 
     def resolved_stage_layer_end(self) -> int:
         return self.num_layers if self.stage_layer_end is None else int(self.stage_layer_end)
@@ -830,6 +831,7 @@ class PreparedHybridRoutedExperts:
         a_scales: Any = None,
         reserve_sms: int = 0,
     ) -> PreparedHybridRoutedExperts:
+        eff_reserve_sms = max(int(reserve_sms), int(getattr(experts.runtime.config, "reserve_sms", 0)))
         return cls(
             source,
             experts,
@@ -846,7 +848,7 @@ class PreparedHybridRoutedExperts:
             route_output=route_output,
             activation_mode=activation_mode,
             a_scales=a_scales,
-            reserve_sms=reserve_sms,
+            reserve_sms=eff_reserve_sms,
         )
 
     def __init__(
@@ -1849,6 +1851,7 @@ class PreparedHybridRoutedExperts:
 
 _HOOK_INSTALLED = False
 _SITU_HOOK_INSTALLED = False
+_FUSED_MHC_HOOK_INSTALLED = False
 
 import triton
 import triton.language as tl
@@ -3333,3 +3336,14 @@ def install_prepared_situ_experts_hook() -> None:
 
     PreparedSiTUExperts.__new__ = staticmethod(_xflare_situ_new)  # type: ignore[method-assign]
     _SITU_HOOK_INSTALLED = True
+
+
+def install_disable_fused_mhc_hook() -> None:
+    """Idempotently disable `PreparedFusedMhcAllReducePostYNorm` without modifying upstream files."""
+    global _FUSED_MHC_HOOK_INSTALLED
+    if _FUSED_MHC_HOOK_INSTALLED:
+        return
+    from hyperflare_recipes.components.mhc_overlap import PreparedFusedMhcAllReducePostYNorm
+
+    PreparedFusedMhcAllReducePostYNorm.fits = staticmethod(lambda *args, **kwargs: False)  # type: ignore[method-assign]
+    _FUSED_MHC_HOOK_INSTALLED = True

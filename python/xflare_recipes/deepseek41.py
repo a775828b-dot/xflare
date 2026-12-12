@@ -47,8 +47,11 @@ from hyperflare_recipes.recipes.deepseek41.attention import (
     HIERARCHICAL_INDEXER_QUERY_ROWS,
     INDEXER_QUERY_ROWS,
 )
+from functools import partial
 from hyperflare_recipes.recipes.deepseek41.bootstrap import (
     _CONTEXT,
+    _collective_runtimes,
+    _context_gather_runtime,
     _forward_factories,
     _prepare_speculation_catalog,
 )
@@ -104,6 +107,7 @@ from .hybrid_moe import (
     HybridLayerExperts,
     HybridMoeConfig,
     HybridMoeRuntime,
+    install_disable_fused_mhc_hook,
     install_prepared_routed_experts_hook,
 )
 from .layer_major import LayerMajorPreparedDecoder, SUB_CHUNK_TOKENS
@@ -132,6 +136,7 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
         include_vision: bool = True,
         weight_overlay_path: str | None = None,
         use_shared_arena: bool = False,
+        engram_full_projection: bool = False,
     ) -> None:
         self.hot_ids_per_layer = hot_ids_per_layer
         self.cold_order_per_layer = cold_order_per_layer
@@ -165,7 +170,7 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
             progress=progress,
             dspark=dspark,
             expert_scale_compression=None,
-            engram_full_projection=False,
+            engram_full_projection=engram_full_projection,
             tiered_packer=None,
         )
 
@@ -320,13 +325,22 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
             engram = {
                 "projection": self.load_linear_columns(
                     prefix + ".engram.wkv",
-                    ((head * 256, (head + 1) * 256) for head in range(0, 24)),
+                    ((head * 256, (head + 1) * 256) for head in range(shard.rank, 24, shard.world_size)),
                 ),
                 "weight": persistent_copy(
                     self.load_tensor(prefix + ".engram.q_weight", dtype=torch.float32, temporary=True)
                     * self.load_tensor(prefix + ".engram.k_weight", dtype=torch.float32, temporary=True)
                 ),
             }
+            if self.engram_full_projection:
+                engram["projection_full"] = self.load_linear_columns(
+                    prefix + ".engram.wkv",
+                    (
+                        (head * 256, (head + 1) * 256)
+                        for r in range(shard.world_size)
+                        for head in range(r, 24, shard.world_size)
+                    ),
+                )
         return LayerWeights(result, routed, residual, engram)
 
 
@@ -346,6 +360,7 @@ def load_tp1_model_weights(
     include_vision: bool = False,
     weight_overlay_path: str | None = None,
     use_shared_arena: bool = False,
+    engram_full_projection: bool = False,
 ) -> ModelWeights:
     config = ModelConfig.load(manifest.metadata_path)
     before = allocated_tensor_bytes(device)
@@ -361,6 +376,7 @@ def load_tp1_model_weights(
         include_vision=include_vision,
         weight_overlay_path=weight_overlay_path,
         use_shared_arena=use_shared_arena,
+        engram_full_projection=engram_full_projection,
     ) as loader:
         embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
         head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
@@ -571,28 +587,69 @@ class XFlareTP1Config(BasePreparationConfig):
         )
 
     @property
+    def all_reduce_tokens(self) -> int:
+        return max(
+            self.decode_tokens,
+            self.request_capacity * (self.draft_block_size if self.dspark else 1),
+            *(capacity for capacity in self.prefill_capacities if capacity < 512),
+        )
+
+    @property
+    def pcie_all_reduce_tokens(self) -> int:
+        return max(self.all_reduce_tokens, 5 * self.decode_tokens)
+
+    @property
     def completion_token_capacity(self) -> int:
         return max(self.speculative_widths) if self.dspark else 1
 
 
+XFlareDeepSeek41Config = XFlareTP1Config
+
+
 @torch.no_grad()
 @with_autotune_effort
-def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_storage=None) -> PreparedModel:
-    """Prepare a single-GPU SM120 TP1 DeepSeek-V4.1-Flash Core using standard b12x + HybridMoE."""
+def prepare_rank(
+    snapshot,
+    config: XFlareTP1Config,
+    *,
+    rank: int = 0,
+    group=None,
+    progress=None,
+    core_storage=None,
+) -> PreparedModel:
+    """Prepare rank `rank` of an SM120 TP1 or TP2 DeepSeek-V4.1-Flash Core using b12x + HybridMoE."""
     install_prepared_routed_experts_hook()
     install_fast_ngram_copy_hook()
     if core_storage is None:
-        raise ValueError("XFlare TP1 preparation requires core_storage")
-    if len(config.devices) != 1:
-        raise ValueError(f"XFlare TP1 expects exactly 1 GPU, got {config.devices}")
+        raise ValueError("XFlare preparation requires core_storage")
+    from .storage import XFlareCoreStorage
+
+    if not isinstance(core_storage, XFlareCoreStorage):
+        orig_transient = core_storage.transient
+
+        def _xflare_transient(*, allow_pinned: bool | None = None):
+            if allow_pinned is None:
+                allow_pinned = not bool(getattr(core_storage, "_retention_scope", False))
+            return orig_transient(allow_pinned=allow_pinned)
+
+        core_storage.transient = _xflare_transient
+    world_size = len(config.devices)
+    if world_size not in (1, 2):
+        raise ValueError(f"XFlare DeepSeek-V4.1 supports TP=1 or TP=2, got devices={config.devices}")
+    if not 0 <= rank < world_size:
+        raise ValueError(f"Invalid rank {rank} for devices={config.devices}")
+    if world_size > 1:
+        if group is None:
+            raise ValueError("XFlare TP=2 preparation requires a distributed process group")
+        install_disable_fused_mhc_hook()
 
     snapshot = Path(snapshot).resolve()
-    shard = TensorParallelShard(0, 1)
-    device = torch.device("cuda", config.devices[0])
+    shard = TensorParallelShard(rank, world_size)
+    device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
     cap = torch.cuda.get_device_capability(device)
     if cap == (10, 3):
-        raise ValueError("XFlare SM120 TP1 path targets SM120/SM121 (b12x), not SM103")
+        raise ValueError("XFlare SM120 path targets SM120/SM121 (b12x), not SM103")
 
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
@@ -600,26 +657,31 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
 
-    coordinator = None
+    coordinator = CollectivePreparation(group) if world_size > 1 else None
+    use_layer_major = bool(config.layer_major_prefill and shard.world_size == 1)
+    load_engram_full = (
+        shard.world_size > 1
+        and max(config.prefill_capacities, default=0) >= 512
+        and coordinator is not None
+        and (not coordinator.spans_hosts or config.row_shard_prefill)
+    )
     eff_elastic_slots = (
         max(0, int(config.elastic_hot_slots))
         if (config.hot_slots > 0 and config.dynamic_hot_swap and config.host_mode == "mailbox")
         else 0
     )
-    # Only allocate an isolated persistent Stage-DMA + LM scratch arena when elastic hot slots
-    # actually alias it during decode (`eff_elastic_slots > 0`). When `eff_elastic_slots == 0`,
-    # keeping LayerMajor scratch inside Ignition's shared `graph_pool` saves ~1.76 GiB VRAM!
     use_shared_arena = bool(
         config.host_mode == "mailbox"
         and config.stage_prefill
         and config.stage_dma
         and eff_elastic_slots > 0
     )
+    local_inter = 2304 // shard.world_size
     hybrid_cfg = HybridMoeConfig(
         num_layers=40,
         num_experts=384,
         hidden_size=5120,
-        intermediate_size=2304,
+        intermediate_size=local_inter,
         top_k=6,
         hot_slots=config.hot_slots,
         host_mode=config.host_mode,
@@ -630,6 +692,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         dynamic_hot_swap=config.dynamic_hot_swap,
         cpushare_prefill=config.cpushare_prefill,
         elastic_hot_slots=eff_elastic_slots,
+        reserve_sms=2 if shard.world_size > 1 else 0,
     )
     hybrid_rt = HybridMoeRuntime(hybrid_cfg, device=device, core_storage=core_storage)
     recall_state = (
@@ -652,7 +715,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         weighted_knapsack=False,
     )
 
-    with core_storage.transient():
+    with core_storage.transient(allow_pinned=True):
         weights = load_tp1_model_weights(
             manifest,
             device,
@@ -668,6 +731,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             include_vision=config.include_vision,
             weight_overlay_path=config.weight_overlay_path,
             use_shared_arena=use_shared_arena,
+            engram_full_projection=load_engram_full,
         )
         release_unused()
 
@@ -676,7 +740,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
     shared_arena_bytes = 0
     if use_shared_arena:
         lm_ws_bytes = 0
-        if config.layer_major_prefill and config.prefill_chunk_size > lm_sub_chunk:
+        if use_layer_major and config.prefill_chunk_size > lm_sub_chunk:
             eff_moe_chunk = min(config.prefill_chunk_size, int(config.max_moe_chunk_tokens))
             est_moe_ws = int(832 * 1024 * 1024 * eff_moe_chunk // 16384)
             lm_ws_bytes = LayerMajorPreparedDecoder.estimate_workspace_bytes(
@@ -736,7 +800,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         if config.kv_pages is not None:
             pages = config.kv_pages
         bytes_per_page = page_bytes(weights.config)
-        total_memory = virtual_device_memory(device, None, tuning_replica=config.tuning_replica)
+        total_memory = virtual_device_memory(device, group, tuning_replica=config.tuning_replica)
         pool = ContinuationPool.allocate(
             weights.config,
             state_rows + 1,
@@ -761,8 +825,29 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             if config.packed_verification
             else config.decode_tokens
         )
-        collective = prefill_collective = vocabulary_collective = result_collective = draft_vocabulary_collective = None
-        tables = replace(tables, readiness_runtime=None)
+        if shard.world_size > 1:
+            collective, prefill_collective, vocabulary_collective, result_collective, draft_vocabulary_collective = (
+                _collective_runtimes(
+                    config,
+                    group,
+                    device,
+                    coordinator=coordinator,
+                    core_storage=core_storage,
+                    verification_samples=verification_samples,
+                )
+            )
+            context_collective = _context_gather_runtime(
+                config,
+                group,
+                device,
+                coordinator=coordinator,
+                core_storage=core_storage,
+                collective=collective,
+            )
+        else:
+            collective = prefill_collective = vocabulary_collective = result_collective = draft_vocabulary_collective = None
+            context_collective = None
+        tables = replace(tables, readiness_runtime=collective)
 
         overlay_sha256 = None
         if config.weight_overlay_path:
@@ -779,8 +864,8 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             "config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards],
             "weight_overlay_sha256": overlay_sha256,
-            "world_size": 1,
-            "contract": "xflare.deepseek41.tp1.v1",
+            "world_size": shard.world_size,
+            "contract": "xflare.deepseek41.tp2.v1" if shard.world_size > 1 else "xflare.deepseek41.tp1.v1",
             "hot_slots": config.hot_slots,
             "elastic_hot_slots": eff_elastic_slots,
             "use_shared_arena": use_shared_arena,
@@ -838,17 +923,17 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         ):
             candidate_tokens = min(candidate_tokens, 128)
         standard_prefill_cap = (
-            min(config.prefill_chunk_size, lm_sub_chunk) if config.layer_major_prefill else config.prefill_chunk_size
+            min(config.prefill_chunk_size, lm_sub_chunk) if use_layer_major else config.prefill_chunk_size
         )
         prefill_storage = Scratch.allocate(
-            standard_prefill_cap, 1, 1, device, candidate_tokens=min(candidate_tokens, standard_prefill_cap)
+            standard_prefill_cap, 1, shard.world_size, device, candidate_tokens=min(candidate_tokens, standard_prefill_cap)
         )
         scored_storage = (
-            Scratch.allocate(config.prefill_chunk_size, 1, 1, device, candidate_tokens=config.prefill_chunk_size)
+            Scratch.allocate(config.prefill_chunk_size, 1, shard.world_size, device, candidate_tokens=config.prefill_chunk_size)
             if config.prompt_logprobs
             else None
         )
-        decoder_storage = Scratch.allocate(config.decode_tokens, verification_samples, 1, device)
+        decoder_storage = Scratch.allocate(config.decode_tokens, verification_samples, shard.world_size, device)
         vision_state = vision_inputs = vision_prefill = vision_max = vision_storage = feature_pool = None
         if weights.vision is not None:
             vision_inputs = VisionInputs.allocate(device, patches=max(PATCH_CAPACITIES))
@@ -877,12 +962,22 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         decoder_factory, draft_factory = _forward_factories(
             config.mla_compute_mode,
             vision=vision_state,
-            draft_vocabulary_runtime=None,
+            draft_vocabulary_runtime=draft_vocabulary_collective,
             kv_runtime=None,
             examples=examples,
             row_shard_prefill=False,
             row_shard_attention=False,
             dfly2=False,
+        )
+        context_factory = (
+            partial(_CONTEXT, runtime=context_collective, coordinator=coordinator)
+            if context_collective is not None
+            else _CONTEXT
+        )
+        scored_context_factory = (
+            partial(PreparedContext, runtime=context_collective, coordinator=coordinator)
+            if context_collective is not None
+            else PreparedContext
         )
         buffers = dict(
             inputs.buffers(),
@@ -925,24 +1020,31 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                 sequence=sequence,
                 session=session,
                 workspace=arena,
-                runtime=None,
-                vocabulary_runtime=None,
+                runtime=collective,
+                vocabulary_runtime=vocabulary_collective,
                 markov_runtime=None,
                 coordinator=coordinator,
-                result_runtime=None,
+                result_runtime=result_collective,
                 block_proposal_broadcast=True,
                 vocabulary_parallel_sampling=False,
                 sampling_runtime=None,
                 logprob_runtime=None,
                 forwards=DSparkForwards(
-                    decoder_factory, DraftScratch, _CONTEXT, draft_factory, PreparedMarkov
+                    decoder_factory, DraftScratch, context_factory, draft_factory, PreparedMarkov
                 ),
                 block_size=None,
                 logit_offset=0,
             )
 
     scoring = PromptScoring.allocate(
-        config, device, buffers, frame=frame, group=None, ipc=None, runtime=None, coordinator=coordinator
+        config,
+        device,
+        buffers,
+        frame=frame,
+        group=group,
+        ipc=None if world_size == 1 else core_storage.peer_storage,
+        runtime=collective,
+        coordinator=coordinator,
     )
     del manifest
     from ignition.preparation import runtime_core_pb2 as _pb2
@@ -1012,7 +1114,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                         use_lookahead = graph_kind == "prefill" and lookahead_inputs is not None
                         if (
                             mode == "prefill"
-                            and config.layer_major_prefill
+                            and use_layer_major
                             and capacity > lm_sub_chunk
                             and graph_kind != "scored_prefill"
                         ):
@@ -1047,9 +1149,9 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                                 pool,
                                 mode=mode,
                                 scoring=scoring if graph_kind == "scored_prefill" else None,
-                                runtime=None,
-                                suffix_runtime=None,
-                                vocabulary_runtime=None,
+                                runtime=prefill_collective if mode == "prefill" and capacity >= 512 else collective,
+                                suffix_runtime=collective if mode == "prefill" and capacity >= 512 else None,
+                                vocabulary_runtime=vocabulary_collective,
                                 coordinator=coordinator,
                                 session=session,
                                 name=name,
@@ -1077,12 +1179,12 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                             completion,
                             frame,
                             sequence,
-                            runtime=None,
+                            runtime=collective,
                             coordinator=coordinator,
                             session=session,
                             name=name + ".generation",
                             workspace=arena,
-                            context_factory=PreparedContext if graph_kind == "scored_prefill" else _CONTEXT,
+                            context_factory=scored_context_factory if graph_kind == "scored_prefill" else context_factory,
                             sample=sample,
                         )
                         forward = wrap_recall_prefill(forward, recall_state, graph_kind)
@@ -1133,7 +1235,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                 name = f"resume{capacity}" + suffix
                 forward = PreparedResume(
                     mode_weights, requests, pool, inputs, completion, frame, sequence,
-                    rows=capacity, runtime=None, vocabulary_runtime=None,
+                    rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator, session=session, name=name,
                     logits_dtype=torch.float32, workspace=arena,
                 )
@@ -1142,7 +1244,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(
                         mode, requests, pool, commands, inputs, completion, frame, sequence,
-                        runtime=None, coordinator=coordinator, session=session, name=name,
+                        runtime=collective, coordinator=coordinator, session=session, name=name,
                         capacity=capacity, admission_buffers=admission, draft_state=enabled,
                     )
                     fields = (
@@ -1169,7 +1271,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         lm_arena_pool.release_backing()
     try:
         with phase(progress, "Prepare and tune SM120 kernels") as stage, core_storage.transient(allow_pinned=True):
-            tuning = session.tune(show_progress=progress is not None, console=stage.console)
+            tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
         if speculation is not None:
             speculation.release_examples()
@@ -1199,7 +1301,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             device=device,
             stream=stream,
             pool=graph_pool,
-            collective=None,
+            collective=collective,
             coordinator=coordinator,
             compile_decoder=config.compile_decoder,
             progress=progress,
@@ -1209,7 +1311,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             warmup_storage=core_storage,
             compile_kinds=(
                 ("decode", "resume", "speculative", "vision")
-                if (config.layer_major_prefill or (config.stage_prefill and config.stage_dma))
+                if (use_layer_major or (config.stage_prefill and config.stage_dma))
                 else ("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision")
             ),
         )
@@ -1230,6 +1332,8 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     release_unused()
+    if group is not None:
+        torch.distributed.barrier(group=group)
     free, total = torch.cuda.mem_get_info(device)
 
     assets = {role: {"path": str(path)} for role, path in (("tokenizer", metadata_path / "tokenizer.json"),)}
@@ -1262,9 +1366,9 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         ),
     }
     memory = {
-        "rank": 0,
-        "world_size": 1,
-        "device": config.devices[0],
+        "rank": rank,
+        "world_size": shard.world_size,
+        "device": config.devices[rank],
         "sm_capability": list(cap),
         "hot_slots": config.hot_slots,
         "elastic_hot_slots": eff_elastic_slots,
@@ -1286,7 +1390,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         "dspark": config.dspark,
         "target_logits_dtype": "float32",
         "draft_logits_dtype": "bfloat16" if config.dspark else None,
-        "offloaded_bytes": sum(tables.partition(ordinal, 0).rows * 264 for ordinal in range(len(tables.sources))),
+        "offloaded_bytes": sum(tables.partition(ordinal, shard.rank).rows * 264 for ordinal in range(len(tables.sources))),
         "continuation_bytes": pool.backing.nbytes,
         "state_rows": state_rows,
         "pages": pages,
@@ -1331,7 +1435,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
     weight_components = ("embedding", "norm", "head", "vision", "draft")
     model = PreparedModel(
         rebuild_weights=declare_weights(weights, components=weight_components),
-        device=config.devices[0],
+        device=config.devices[rank],
         graphs=graphs,
         buffers=buffers,
         signatures=signatures,
@@ -1347,15 +1451,39 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         ),
         export_events=tables.events(),
         embedding_catalog=tables.resident_catalog(),
-        core_data=tables,
+        core_data=tables if rank == 0 else None,
         resources=(
             scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
-            compiled, stream, graph_pool, session, coordinator, speculation, confidence,
+            compiled, stream, graph_pool, session,
+            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective,
+            result_collective, context_collective, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, hybrid_rt, recall_state,
         ),
-        close_resources=tuple(c for c in (scoring, hybrid_rt) if c is not None),
+        close_resources=tuple(
+            dict.fromkeys(
+                c
+                for c in (
+                    scoring,
+                    result_collective,
+                    prefill_collective,
+                    context_collective,
+                    vocabulary_collective,
+                    draft_vocabulary_collective,
+                    collective,
+                    hybrid_rt,
+                )
+                if c is not None
+            )
+        ),
     )
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     model.xflare_hot_ids = hot_ids
     return model
+
+
+@torch.no_grad()
+@with_autotune_effort
+def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_storage=None) -> PreparedModel:
+    """Backward-compatible TP1 entrypoint delegating to `prepare_rank(..., rank=0, group=None)`."""
+    return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)

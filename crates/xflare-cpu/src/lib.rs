@@ -4369,6 +4369,56 @@ impl HostExpertEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_lockstep_sync_step<FAlloc, FFree>(
+        rank: usize,
+        coord: &lockstep_swap::LockstepSwapCoordinator,
+        swapper: &mut swap::DynamicHotSwapper,
+        lockstep_step: &mut u64,
+        lockstep_obs: &mut [Option<lockstep_swap::LayerObservation>],
+        lockstep_has_obs: &mut bool,
+        ready_to_swap: bool,
+        active_elastic_count: Option<&std::sync::atomic::AtomicU32>,
+        stop: &AtomicBool,
+        alloc_swap_ram_slot: FAlloc,
+        free_swap_ram_slot: FFree,
+    ) -> bool
+    where
+        FAlloc: FnMut(usize) -> Option<u16>,
+        FFree: FnMut(usize, u16),
+    {
+        let step_obs: Vec<lockstep_swap::LayerObservation> =
+            lockstep_obs.iter_mut().filter_map(Option::take).collect();
+        *lockstep_has_obs = false;
+        let step = *lockstep_step;
+        match coord.propose_and_wait_step(rank, step, &step_obs, ready_to_swap) {
+            Ok(plan) => {
+                if !plan.commands.is_empty() {
+                    swapper.enqueue_lockstep_stage1_cmds(
+                        &plan.commands,
+                        active_elastic_count,
+                        alloc_swap_ram_slot,
+                        free_swap_ram_slot,
+                    );
+                }
+                if let Err(e) = coord.barrier_step_done(rank, step) {
+                    if e.kind() != std::io::ErrorKind::Interrupted && !stop.load(Ordering::Relaxed) {
+                        eprintln!("[xflare-lockstep] rank={rank} barrier_step_done err: {e}");
+                    }
+                    return false;
+                }
+                *lockstep_step = step + 1;
+                true
+            }
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::Interrupted && !stop.load(Ordering::Relaxed) {
+                    eprintln!("[xflare-lockstep] rank={rank} propose_and_wait_step err: {e}");
+                }
+                false
+            }
+        }
+    }
+
     pub fn num_nodes(&self) -> usize {
         self.exec.num_nodes
     }
@@ -4519,6 +4569,14 @@ impl HostExpertEngine {
         let mut first_routed_layer: usize = usize::MAX;
         let mut step_max_layer: usize = 0;
         let mut last_routed_layer: Option<usize> = None;
+        let mut lockstep_step: u64 = 0;
+        let mut lockstep_obs: Vec<Option<lockstep_swap::LayerObservation>> =
+            if cfg.lockstep_swap.is_some() {
+                vec![None; num_layers]
+            } else {
+                Vec::new()
+            };
+        let mut lockstep_has_obs = false;
 
         while !stop.load(Ordering::Relaxed) {
             let seq = mb.door.doorbell_seq.load(Ordering::Acquire);
@@ -4923,6 +4981,7 @@ impl HostExpertEngine {
                 }
                 mailbox::MAILBOX_CMD_MOE_FORWARD => {
                     if layer_id < first_routed_layer { first_routed_layer = layer_id; }
+                    let prev_done_layer = last_done_layer;
                     let t0 = std::time::Instant::now();
                     if num_tokens <= 64 {
                         if last_done_layer != usize::MAX && layer_id < last_done_layer {
@@ -5058,6 +5117,26 @@ impl HostExpertEngine {
                         let swap_trigger_layer = last_routed_layer.unwrap_or(num_layers.saturating_sub(1));
                         // Phase 3.5: Observe GPU hot hits + CPU misses (post-done_seq -> 0 us latency penalty!)
                         if swapper.is_enabled() && layer_id < mailbox::MAX_HOT_LAYERS {
+                            if lockstep_has_obs && prev_done_layer != usize::MAX && layer_id < prev_done_layer {
+                                if let Some((rank, ref coord)) = cfg.lockstep_swap {
+                                    let eng_ptr: *mut HostExpertEngine = self;
+                                    if !Self::run_lockstep_sync_step(
+                                        rank,
+                                        coord.as_ref(),
+                                        &mut swapper,
+                                        &mut lockstep_step,
+                                        &mut lockstep_obs,
+                                        &mut lockstep_has_obs,
+                                        false,
+                                        Some(&mb.elastic_ctrl.active_elastic_count),
+                                        stop,
+                                        |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
+                                        |l, s| unsafe { (*eng_ptr).free_swap_ram_slot(l, s) },
+                                    ) {
+                                        break;
+                                    }
+                                }
+                            }
                             swapper.observe_layer_cpu_us(layer_id, us as f32);
                             swapper.observe_layer_auto_elastic(
                                 layer_id,
@@ -5069,29 +5148,97 @@ impl HostExpertEngine {
                                 &hot_hits_snap,
                                 &miss_local_eids[..miss_local_cnt],
                             );
+                            if cfg.lockstep_swap.is_some() && layer_id < lockstep_obs.len() {
+                                let hot_hit_eids = if (door_flags & 1) != 0 {
+                                    swapper.collect_hot_hit_eids(layer_id, &hot_hits_snap)
+                                } else {
+                                    Vec::new()
+                                };
+                                let ram_resident_mask = if self.cold_tier.is_some()
+                                    || self.tier_plan.as_ref().is_some_and(|p| p.vram_exclusive)
+                                {
+                                    Some(
+                                        (0..num_experts)
+                                            .map(|e| self.is_expert_ram_resident(layer_id, e))
+                                            .collect(),
+                                    )
+                                } else {
+                                    None
+                                };
+                                lockstep_obs[layer_id] = Some(lockstep_swap::LayerObservation {
+                                    layer: layer_id,
+                                    hot_hit_eids,
+                                    miss_eids: miss_local_eids[..miss_local_cnt].to_vec(),
+                                    cpu_us: us as f32,
+                                    ram_resident_mask,
+                                });
+                                lockstep_has_obs = true;
+                            }
                             if layer_id == swap_trigger_layer {
                                 self.complete_cold_lookahead_if_any();
-                                // Run pipelined async DMA swaps strictly inside the inter-step draft window!
                                 // Split borrow via raw pointer (only one closure runs at any instant on this single thread!).
                                 let eng_ptr: *mut HostExpertEngine = self;
-                                swapper.run_inter_step_swaps_tiered_with_elastic(
-                                    &mb.door.doorbell_seq,
-                                    last_seq,
-                                    Some(&mb.elastic_ctrl.active_elastic_count),
-                                    &mut miss_scores,
-                                    |global_eid, slab_ptr| unsafe {
-                                        (*eng_ptr).repack_single_expert_b12x(global_eid, slab_ptr);
-                                    },
-                                    |l, e| unsafe { (*eng_ptr).is_expert_ram_resident(l, e) },
-                                    |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
-                                    |l, s| unsafe { (*eng_ptr).free_swap_ram_slot(l, s) },
-                                    |l, old_e, ram_slot, d2h_ptr| unsafe {
-                                        (*eng_ptr).unpack_and_bind_expert(l, old_e, ram_slot, d2h_ptr);
-                                    },
-                                    |l, new_e| unsafe {
-                                        (*eng_ptr).unbind_and_reclaim_swap_expert(l, new_e);
-                                    },
-                                );
+                                if let Some((rank, ref coord)) = cfg.lockstep_swap {
+                                    let inflight_ok = swapper.advance_inflight_swaps_tiered_with_elastic(
+                                        &mb.door.doorbell_seq,
+                                        last_seq,
+                                        Some(&mb.elastic_ctrl.active_elastic_count),
+                                        &mut miss_scores,
+                                        false,
+                                        |global_eid, slab_ptr| unsafe {
+                                            (*eng_ptr).repack_single_expert_b12x(global_eid, slab_ptr);
+                                        },
+                                        |l, e| unsafe { (*eng_ptr).is_expert_ram_resident(l, e) },
+                                        |l, old_e, ram_slot, d2h_ptr| unsafe {
+                                            (*eng_ptr).unpack_and_bind_expert(l, old_e, ram_slot, d2h_ptr);
+                                        },
+                                        |l, new_e| unsafe {
+                                            (*eng_ptr).unbind_and_reclaim_swap_expert(l, new_e);
+                                        },
+                                    );
+                                    let ready_to_swap = inflight_ok
+                                        && swapper.all_queues_idle()
+                                        && lockstep_has_obs
+                                        && (0..num_layers).all(|l| {
+                                            lockstep_obs.get(l).is_none_or(Option::is_none)
+                                                || swapper.layer_initialized(l)
+                                        });
+                                    if !Self::run_lockstep_sync_step(
+                                        rank,
+                                        coord.as_ref(),
+                                        &mut swapper,
+                                        &mut lockstep_step,
+                                        &mut lockstep_obs,
+                                        &mut lockstep_has_obs,
+                                        ready_to_swap,
+                                        Some(&mb.elastic_ctrl.active_elastic_count),
+                                        stop,
+                                        |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
+                                        |l, s| unsafe { (*eng_ptr).free_swap_ram_slot(l, s) },
+                                    ) {
+                                        break;
+                                    }
+                                } else {
+                                    // Run pipelined async DMA swaps strictly inside the inter-step draft window!
+                                    swapper.run_inter_step_swaps_tiered_with_elastic(
+                                        &mb.door.doorbell_seq,
+                                        last_seq,
+                                        Some(&mb.elastic_ctrl.active_elastic_count),
+                                        &mut miss_scores,
+                                        |global_eid, slab_ptr| unsafe {
+                                            (*eng_ptr).repack_single_expert_b12x(global_eid, slab_ptr);
+                                        },
+                                        |l, e| unsafe { (*eng_ptr).is_expert_ram_resident(l, e) },
+                                        |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
+                                        |l, s| unsafe { (*eng_ptr).free_swap_ram_slot(l, s) },
+                                        |l, old_e, ram_slot, d2h_ptr| unsafe {
+                                            (*eng_ptr).unpack_and_bind_expert(l, old_e, ram_slot, d2h_ptr);
+                                        },
+                                        |l, new_e| unsafe {
+                                            (*eng_ptr).unbind_and_reclaim_swap_expert(l, new_e);
+                                        },
+                                    );
+                                }
                             }
                         }
                         // Phase 2: Interruptible attention-window L3 pre-stash for Layer (L+1)!
@@ -5200,6 +5347,35 @@ impl HostExpertEngine {
                 _ => {
                     mb.done.status.store(2, Ordering::Relaxed);
                     mb.done.done_seq.store(seq, Ordering::Release);
+                }
+            }
+            if lockstep_has_obs
+                && (matches!(
+                    cmd,
+                    mailbox::MAILBOX_CMD_STAGE_DMA_TILE
+                        | mailbox::MAILBOX_CMD_ELASTIC_INVALIDATE
+                        | mailbox::MAILBOX_CMD_STAGE_B12X_TILE
+                        | mailbox::MAILBOX_CMD_STAGE_PREFETCH_RING
+                        | mailbox::MAILBOX_CMD_CPUSHARE_START
+                ) || (cmd == mailbox::MAILBOX_CMD_MOE_FORWARD && num_tokens > 64))
+            {
+                if let Some((rank, ref coord)) = cfg.lockstep_swap {
+                    let eng_ptr: *mut HostExpertEngine = self;
+                    if !Self::run_lockstep_sync_step(
+                        rank,
+                        coord.as_ref(),
+                        &mut swapper,
+                        &mut lockstep_step,
+                        &mut lockstep_obs,
+                        &mut lockstep_has_obs,
+                        false,
+                        Some(&mb.elastic_ctrl.active_elastic_count),
+                        stop,
+                        |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
+                        |l, s| unsafe { (*eng_ptr).free_swap_ram_slot(l, s) },
+                    ) {
+                        break;
+                    }
                 }
             }
         }

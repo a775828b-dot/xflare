@@ -23,6 +23,7 @@ use crate::mailbox::{
     MAX_HOT_LAYERS, MAX_HOT_SLOTS_TRACKED, MAX_STAGE_RING_BUFS,
 };
 use crate::stage::{StageSlabLayout, STAGE_TILE_EXPERTS};
+use crate::lockstep_swap::LockstepSwapCmd;
 use crate::{CpuRoute, ExpertFormat, MoeGeometry};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -1285,32 +1286,71 @@ impl DynamicHotSwapper {
         );
     }
 
-    /// Zero-sync inter-step pipeline with read-only Elastic GPU Hot-Slot fast-fill & zero-D2H replacement.
-    pub fn run_inter_step_swaps_tiered_with_elastic<FRepack, FRes, FAlloc, FFree, FUnpack, FReclaim>(
+    /// Returns true if all 4 swap pipeline queues are empty.
+    #[inline]
+    pub fn all_queues_idle(&self) -> bool {
+        self.d2h_queue.is_empty()
+            && self.evicted_queue.is_empty()
+            && self.dma_queue.is_empty()
+            && self.reclaim_queue.is_empty()
+    }
+
+    /// Returns true once `layer`'s GPU hot-slot map has been bound to this swapper.
+    #[inline]
+    pub fn layer_initialized(&self, layer: usize) -> bool {
+        self.layers.get(layer).is_some_and(|st| st.desc.is_some())
+    }
+
+    /// Collects local expert IDs from base hot slots that recorded GPU hits in `hot_hits`.
+    pub fn collect_hot_hit_eids(
+        &self,
+        layer: usize,
+        hot_hits: &[u32; MAX_HOT_SLOTS_TRACKED],
+    ) -> Vec<u16> {
+        let Some(st) = self.layers.get(layer) else {
+            return Vec::new();
+        };
+        let n_slots = st.base_hot_slots.min(st.slot_to_eid.len()).min(hot_hits.len());
+        let mut out = Vec::new();
+        for (slot, &hits) in hot_hits[..n_slots].iter().enumerate() {
+            if hits > 0 {
+                let eid = st.slot_to_eid[slot];
+                if eid >= 0 && (eid as usize) < self.num_experts {
+                    out.push(eid as u16);
+                }
+            }
+        }
+        out
+    }
+
+    /// Advance in-flight async DMA swap pipeline stages (Stage 4 -> Stage 3 -> optional Fast-Fill
+    /// -> Stage 2b -> Stage 2a) without running Stage 1 candidate selection.
+    ///
+    /// Returns `true` when Stage 1 is unblocked (`!d2h_busy`, `!evicted_busy`, `!did_fast_fill`,
+    /// `driver.is_idle()`, and `doorbell_seq == last_seq`).
+    pub fn advance_inflight_swaps_tiered_with_elastic<FRepack, FRes, FUnpack, FReclaim>(
         &mut self,
         doorbell_seq: &AtomicU64,
         last_seq: u64,
         active_elastic_count: Option<&AtomicU32>,
         miss_scores: &mut [Vec<f32>],
+        allow_local_fast_fill: bool,
         mut repack_one_expert: FRepack,
         mut is_ram_resident: FRes,
-        mut alloc_swap_ram_slot: FAlloc,
-        mut free_swap_ram_slot: FFree,
         mut unpack_evicted_to_ram: FUnpack,
         mut reclaim_promoted_ram: FReclaim,
-    ) where
+    ) -> bool
+    where
         FRepack: FnMut(usize, *mut u8),
         FRes: FnMut(usize, usize) -> bool,
-        FAlloc: FnMut(usize) -> Option<u16>,
-        FFree: FnMut(usize, u16),
         FUnpack: FnMut(usize, usize, u16, *const u8),
         FReclaim: FnMut(usize, usize),
     {
         if !self.is_enabled() || self.driver.is_none() {
-            return;
+            return false;
         }
         if doorbell_seq.load(Ordering::Acquire) != last_seq || !self.driver.as_ref().unwrap().is_idle() {
-            return;
+            return false;
         }
         let d2h_base = MAX_SWAPS_PER_STEP / 2;
         let max_h2d_slabs = if self.vram_exclusive { d2h_base } else { MAX_SWAPS_PER_STEP };
@@ -1384,7 +1424,7 @@ impl DynamicHotSwapper {
         // --- FAST-FILL EMPTY ELASTIC SLOTS (1-step zero-eviction promotion straight into Stage 2b!) ---
         // Refill whenever ANY elastic slot is empty (`n_free > 0`) and `evicted_queue` has headroom,
         // and block Stage 1 steady-state eviction until 100% of empty elastic slots are filled!
-        if self.d2h_queue.is_empty() && doorbell_seq.load(Ordering::Acquire) == last_seq {
+        if allow_local_fast_fill && self.d2h_queue.is_empty() && doorbell_seq.load(Ordering::Acquire) == last_seq {
             let mut fill_cands: Vec<(f32, usize, usize, usize)> = Vec::new();
             for l in 0..self.num_layers {
                 let st = &self.layers[l];
@@ -1478,7 +1518,7 @@ impl DynamicHotSwapper {
                         self.total_aborts += 1;
                     }
                     self.evicted_queue.extend_from_slice(&items[i..]);
-                    return;
+                    return false;
                 }
                 let st_l = &self.layers[item.layer];
                 let (target_desc, local_slot) = if item.is_elastic {
@@ -1522,7 +1562,7 @@ impl DynamicHotSwapper {
                         self.total_aborts += 1;
                     }
                     self.d2h_queue.extend_from_slice(&items[i..]);
-                    return;
+                    return false;
                 }
                 let d2h_ptr = self.driver.as_ref().unwrap().slab_ptr(d2h_base + item.d2h_slab_idx as usize);
                 let t_r = std::time::Instant::now();
@@ -1555,11 +1595,171 @@ impl DynamicHotSwapper {
             }
         }
 
-        // --- STAGE 1: Pick next batch of replacement candidates ---
         let s1_busy = !self.d2h_queue.is_empty() || !self.evicted_queue.is_empty() || did_fast_fill;
-        if s1_busy || doorbell_seq.load(Ordering::Acquire) != last_seq {
+        !s1_busy && doorbell_seq.load(Ordering::Acquire) == last_seq
+    }
+
+    fn enqueue_stage1_entries<FAlloc, FFree>(
+        &mut self,
+        entries: &[(usize, usize, usize, usize)],
+        active_elastic_count: Option<&AtomicU32>,
+        mut alloc_swap_ram_slot: FAlloc,
+        mut free_swap_ram_slot: FFree,
+    ) where
+        FAlloc: FnMut(usize) -> Option<u16>,
+        FFree: FnMut(usize, u16),
+    {
+        if entries.is_empty() {
             return;
         }
+        let d2h_base = MAX_SWAPS_PER_STEP / 2;
+        let t_e = std::time::Instant::now();
+        let drv = self.driver.as_ref().unwrap();
+        let mut d2h_idx = 0u16;
+        for &(layer, victim_slot, old_eid, new_eid) in entries {
+            if layer >= self.num_layers || old_eid >= self.num_experts || new_eid >= self.num_experts {
+                continue;
+            }
+            let st = &mut self.layers[layer];
+            if victim_slot >= st.hot_slots {
+                continue;
+            }
+            let is_elas = victim_slot >= st.base_hot_slots && st.elastic_desc.is_some();
+            if let Some(ref desc) = st.desc {
+                if is_elas {
+                    // Read-only DDR5-backed elastic slot: zero D2H, zero tile_eids_2d edit, instant 1-write eviction!
+                    if let Some(flag) = active_elastic_count {
+                        flag.store(1, Ordering::Release);
+                    }
+                    if drv.enqueue_map_write(desc.hot_slot_map_ptr, old_eid, -1) {
+                        st.eid_to_slot[old_eid] = -1;
+                        st.slot_to_eid[victim_slot] = -1;
+                        st.slot_in_flight[victim_slot] = true;
+                        st.cand_in_flight[new_eid] = true;
+                        self.evicted_queue.push(SwapItem {
+                            layer,
+                            slot: victim_slot,
+                            old_eid,
+                            new_eid,
+                            is_elastic: true,
+                            spare: None,
+                            spare_ram_slot: u16::MAX,
+                            d2h_slab_idx: 0,
+                        });
+                    }
+                } else if self.vram_exclusive {
+                    if (d2h_idx as usize) >= d2h_base {
+                        break;
+                    }
+                    let Some(spare_ram_slot) = alloc_swap_ram_slot(layer) else { continue };
+                    if drv.enqueue_expert_d2h(desc, victim_slot, self.geom, d2h_base + d2h_idx as usize) {
+                        st.slot_in_flight[victim_slot] = true;
+                        st.cand_in_flight[new_eid] = true;
+                        self.d2h_queue.push(SwapItem {
+                            layer,
+                            slot: victim_slot,
+                            old_eid,
+                            new_eid,
+                            is_elastic: false,
+                            spare: None,
+                            spare_ram_slot,
+                            d2h_slab_idx: d2h_idx,
+                        });
+                        d2h_idx += 1;
+                    } else {
+                        free_swap_ram_slot(layer, spare_ram_slot);
+                    }
+                } else {
+                    let spare = if let Some(td) = st.tiles {
+                        let Some((sp_t, sp_p)) = st.spare_locs.pop() else { continue };
+                        let ts = td.tile_size as usize;
+                        let e_tot = self.num_experts;
+                        let _ = drv.enqueue_u32_write(td.tile_eids_ptr, (sp_t as usize) * ts + (sp_p as usize), old_eid as i32);
+                        let _ = drv.enqueue_u32_write(td.tile_maps_ptr, (sp_t as usize) * e_tot + old_eid, sp_p as i32);
+                        Some((sp_t, sp_p))
+                    } else {
+                        None
+                    };
+                    if drv.enqueue_map_write(desc.hot_slot_map_ptr, old_eid, -1) {
+                        st.eid_to_slot[old_eid] = -1;
+                        st.slot_to_eid[victim_slot] = -1;
+                        st.slot_in_flight[victim_slot] = true;
+                        st.cand_in_flight[new_eid] = true;
+                        self.evicted_queue.push(SwapItem {
+                            layer,
+                            slot: victim_slot,
+                            old_eid,
+                            new_eid,
+                            is_elastic: false,
+                            spare,
+                            spare_ram_slot: u16::MAX,
+                            d2h_slab_idx: 0,
+                        });
+                    } else if let Some(sp) = spare {
+                        st.spare_locs.push(sp);
+                    }
+                }
+            }
+        }
+        self.evict_ns += t_e.elapsed().as_nanos() as u64;
+    }
+
+    /// Deterministically enqueues lockstep Stage-1 evictions without doorbell gating.
+    pub fn enqueue_lockstep_stage1_cmds<FAlloc, FFree>(
+        &mut self,
+        cmds: &[LockstepSwapCmd],
+        active_elastic_count: Option<&AtomicU32>,
+        alloc_swap_ram_slot: FAlloc,
+        free_swap_ram_slot: FFree,
+    ) where
+        FAlloc: FnMut(usize) -> Option<u16>,
+        FFree: FnMut(usize, u16),
+    {
+        if !self.is_enabled() || self.driver.is_none() || cmds.is_empty() {
+            return;
+        }
+        let entries: Vec<(usize, usize, usize, usize)> = cmds
+            .iter()
+            .map(|c| (c.layer, c.slot, c.old_eid as usize, c.new_eid as usize))
+            .collect();
+        self.enqueue_stage1_entries(&entries, active_elastic_count, alloc_swap_ram_slot, free_swap_ram_slot);
+    }
+
+    /// Zero-sync inter-step pipeline with read-only Elastic GPU Hot-Slot fast-fill & zero-D2H replacement.
+    pub fn run_inter_step_swaps_tiered_with_elastic<FRepack, FRes, FAlloc, FFree, FUnpack, FReclaim>(
+        &mut self,
+        doorbell_seq: &AtomicU64,
+        last_seq: u64,
+        active_elastic_count: Option<&AtomicU32>,
+        miss_scores: &mut [Vec<f32>],
+        repack_one_expert: FRepack,
+        mut is_ram_resident: FRes,
+        alloc_swap_ram_slot: FAlloc,
+        free_swap_ram_slot: FFree,
+        unpack_evicted_to_ram: FUnpack,
+        reclaim_promoted_ram: FReclaim,
+    ) where
+        FRepack: FnMut(usize, *mut u8),
+        FRes: FnMut(usize, usize) -> bool,
+        FAlloc: FnMut(usize) -> Option<u16>,
+        FFree: FnMut(usize, u16),
+        FUnpack: FnMut(usize, usize, u16, *const u8),
+        FReclaim: FnMut(usize, usize),
+    {
+        if !self.advance_inflight_swaps_tiered_with_elastic(
+            doorbell_seq,
+            last_seq,
+            active_elastic_count,
+            miss_scores,
+            true,
+            repack_one_expert,
+            &mut is_ram_resident,
+            unpack_evicted_to_ram,
+            reclaim_promoted_ram,
+        ) {
+            return;
+        }
+        // --- STAGE 1: Pick next batch of replacement candidates ---
         let mut cands: Vec<(f32, usize, usize, usize, usize)> = Vec::with_capacity(self.num_layers * self.max_per_layer);
         let mut cold_top: Vec<(f32, usize)> = Vec::with_capacity(8);
         let mut hot_bot: Vec<(f32, usize, usize)> = Vec::with_capacity(8);
@@ -1643,89 +1843,11 @@ impl DynamicHotSwapper {
         cands.sort_by(|a, b| b.0.total_cmp(&a.0));
         cands.truncate(self.max_swaps_per_step);
 
-        let t_e = std::time::Instant::now();
-        let drv = self.driver.as_ref().unwrap();
-        let mut d2h_idx = 0u16;
-        for &(_gain, layer, victim_slot, old_eid, new_eid) in &cands {
-            let st = &mut self.layers[layer];
-            let is_elas = victim_slot >= st.base_hot_slots && st.elastic_desc.is_some();
-            if let Some(ref desc) = st.desc {
-                if is_elas {
-                    // Read-only DDR5-backed elastic slot: zero D2H, zero tile_eids_2d edit, instant 1-write eviction!
-                    if let Some(flag) = active_elastic_count {
-                        flag.store(1, Ordering::Release);
-                    }
-                    if drv.enqueue_map_write(desc.hot_slot_map_ptr, old_eid, -1) {
-                        st.eid_to_slot[old_eid] = -1;
-                        st.slot_to_eid[victim_slot] = -1;
-                        st.slot_in_flight[victim_slot] = true;
-                        st.cand_in_flight[new_eid] = true;
-                        self.evicted_queue.push(SwapItem {
-                            layer,
-                            slot: victim_slot,
-                            old_eid,
-                            new_eid,
-                            is_elastic: true,
-                            spare: None,
-                            spare_ram_slot: u16::MAX,
-                            d2h_slab_idx: 0,
-                        });
-                    }
-                } else if self.vram_exclusive {
-                    if (d2h_idx as usize) >= d2h_base {
-                        break;
-                    }
-                    let Some(spare_ram_slot) = alloc_swap_ram_slot(layer) else { continue };
-                    if drv.enqueue_expert_d2h(desc, victim_slot, self.geom, d2h_base + d2h_idx as usize) {
-                        st.slot_in_flight[victim_slot] = true;
-                        st.cand_in_flight[new_eid] = true;
-                        self.d2h_queue.push(SwapItem {
-                            layer,
-                            slot: victim_slot,
-                            old_eid,
-                            new_eid,
-                            is_elastic: false,
-                            spare: None,
-                            spare_ram_slot,
-                            d2h_slab_idx: d2h_idx,
-                        });
-                        d2h_idx += 1;
-                    } else {
-                        free_swap_ram_slot(layer, spare_ram_slot);
-                    }
-                } else {
-                    let spare = if let Some(td) = st.tiles {
-                        let Some((sp_t, sp_p)) = st.spare_locs.pop() else { continue };
-                        let ts = td.tile_size as usize;
-                        let e_tot = self.num_experts;
-                        let _ = drv.enqueue_u32_write(td.tile_eids_ptr, (sp_t as usize) * ts + (sp_p as usize), old_eid as i32);
-                        let _ = drv.enqueue_u32_write(td.tile_maps_ptr, (sp_t as usize) * e_tot + old_eid, sp_p as i32);
-                        Some((sp_t, sp_p))
-                    } else {
-                        None
-                    };
-                    if drv.enqueue_map_write(desc.hot_slot_map_ptr, old_eid, -1) {
-                        st.eid_to_slot[old_eid] = -1;
-                        st.slot_to_eid[victim_slot] = -1;
-                        st.slot_in_flight[victim_slot] = true;
-                        st.cand_in_flight[new_eid] = true;
-                        self.evicted_queue.push(SwapItem {
-                            layer,
-                            slot: victim_slot,
-                            old_eid,
-                            new_eid,
-                            is_elastic: false,
-                            spare,
-                            spare_ram_slot: u16::MAX,
-                            d2h_slab_idx: 0,
-                        });
-                    } else if let Some(sp) = spare {
-                        st.spare_locs.push(sp);
-                    }
-                }
-            }
-        }
-        self.evict_ns += t_e.elapsed().as_nanos() as u64;
+        let entries: Vec<(usize, usize, usize, usize)> = cands
+            .into_iter()
+            .map(|(_gain, layer, victim_slot, old_eid, new_eid)| (layer, victim_slot, old_eid, new_eid))
+            .collect();
+        self.enqueue_stage1_entries(&entries, active_elastic_count, alloc_swap_ram_slot, free_swap_ram_slot);
     }
 }
 
