@@ -43,7 +43,6 @@ def _resolve_ext_build_dir() -> Path:
     return Path("/data/fast/nvme1/xflare-env/ext/hybrid_moe")
 
 
-_DEFAULT_EXT_BUILD = _resolve_ext_build_dir()
 _CU_SOURCE = Path(__file__).resolve().parent.parent.parent / "csrc" / "hybrid_moe" / "xflare_hybrid_ops.cu"
 
 

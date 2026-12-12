@@ -658,7 +658,7 @@ def prepare_rank(
     validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
 
     coordinator = CollectivePreparation(group) if world_size > 1 else None
-    use_layer_major = bool(config.layer_major_prefill and shard.world_size == 1)
+    use_layer_major = bool(config.layer_major_prefill)
     load_engram_full = (
         shard.world_size > 1
         and max(config.prefill_capacities, default=0) >= 512
@@ -751,6 +751,7 @@ def prepare_rank(
                 moe_chunk_tokens=eff_moe_chunk,
                 max_moe_ws_bytes=est_moe_ws,
                 engram_enabled=True,
+                world_size=shard.world_size,
             )
         if core_storage is not None and lm_ws_bytes > 0:
             lm_arena_pool = core_storage.scratch_pool()
@@ -826,9 +827,14 @@ def prepare_rank(
             else config.decode_tokens
         )
         if shard.world_size > 1:
+            collective_cfg = (
+                replace(config, parameters=replace(config.parameters, prefill_chunk=lm_sub_chunk))
+                if (use_layer_major and not config.prompt_logprobs and config.prefill_chunk_size > lm_sub_chunk)
+                else config
+            )
             collective, prefill_collective, vocabulary_collective, result_collective, draft_vocabulary_collective = (
                 _collective_runtimes(
-                    config,
+                    collective_cfg,
                     group,
                     device,
                     coordinator=coordinator,
@@ -1135,6 +1141,10 @@ def prepare_rank(
                                 vision=vision_state,
                                 sub_chunk=lm_sub_chunk,
                                 max_capacity=max(config.prefill_capacities),
+                                runtime=prefill_collective if lm_sub_chunk >= 512 else collective,
+                                suffix_runtime=collective,
+                                vocabulary_runtime=vocabulary_collective,
+                                coordinator=coordinator,
                             )
                         else:
                             storage = prefill_storage if mode == "prefill" else decoder_storage

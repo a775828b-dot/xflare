@@ -39,7 +39,6 @@ pub const MAX_LANES_PER_NODE: usize = 64;
 /// Clamp requested base and elastic SMT lane counts against host node CPU capacity and `MAX_LANES_PER_NODE`.
 pub fn resolve_lane_plan(
     min_node_cpus: usize,
-    _phys_cores_per_node: usize,
     requested_lanes: usize,
     elastic_req: usize,
 ) -> (usize, usize) {
@@ -930,7 +929,7 @@ impl NodeWeightShard {
         let buf = NumaBuffer::alloc_on_node(node, total, use_hugetlb)?;
 
         unsafe {
-            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ ((node as u64 + 1) * 0xBF58_476D_1CE4_E5B9);
+            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ (node as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             let words = std::slice::from_raw_parts_mut(buf.ptr as *mut u64, total / 8);
             for w in words.iter_mut() {
                 rng ^= rng << 13;
@@ -3332,7 +3331,7 @@ impl HostExpertEngine {
         };
         let (manifest, geom, plan, shards) = xfw::load_pool_tiered_with_topology(manifest_path, tier_cfg, &topo)?;
         let cold_eng = if tier_cfg.cold_tail_experts > 0 {
-            Some(cold_tier::ColdTierEngine::open(&manifest, &plan)?)
+            Some(cold_tier::ColdTierEngine::open_for_manifest(manifest_path, &manifest, &plan)?)
         } else {
             None
         };
@@ -3389,7 +3388,6 @@ impl HostExpertEngine {
             .unwrap_or(0);
         let (lanes_per_node, max_lanes_per_node) = resolve_lane_plan(
             min_node_cpus,
-            phys_cores_per_node,
             lanes_per_node,
             elastic_req,
         );
@@ -4757,6 +4755,10 @@ impl HostExpertEngine {
                         let next_l = (layer_id + 1) % num_layers.max(1);
                         let next_fmt = self.exec.shards[0].expert_format(next_l * num_experts);
                         let eng_ptr: *mut HostExpertEngine = self;
+                        eng.update_layer_tiles_from_swapper(layer_id, &swapper);
+                        if num_layers > 1 {
+                            eng.update_layer_tiles_from_swapper((layer_id + 1) % num_layers, &swapper);
+                        }
                         let mut signaled = false;
                         let ok = eng.execute_prefetch_ring_v9(
                             layer_id,
@@ -4884,6 +4886,9 @@ impl HostExpertEngine {
                         };
                         let next_opt = if has_next { Some(&next_ids) } else { None };
                         let eng_ptr: *mut HostExpertEngine = self;
+                        if let Some(nl) = next_layer_hint {
+                            eng.update_layer_tiles_from_swapper(nl, &swapper);
+                        }
                         let mut signaled = false;
                         let ok = eng.execute_tile_planes(
                             layer_id,
@@ -6866,12 +6871,22 @@ mod t1_host_generalization_tests {
     #[test]
     fn test_max_lanes_per_node_is_64_and_static_partition_capacity() {
         assert!(MAX_LANES_PER_NODE >= 64, "MAX_LANES_PER_NODE={}", MAX_LANES_PER_NODE);
-        let (base, max_l) = resolve_lane_plan(64, 32, 24, 32);
-        assert_eq!((base, max_l), (24, 32));
-        let (base2, max_l2) = resolve_lane_plan(64, 32, 48, 64);
-        assert_eq!((base2, max_l2), (48, 64));
-        let (base3, max_l3) = resolve_lane_plan(64, 32, 80, 96);
-        assert_eq!((base3, max_l3), (64, 64));
+
+        let topo_2x64 = NumaTopology::synthetic_uniform(2, 64);
+        let min_2x64 = topo_2x64.node_cpus.iter().map(Vec::len).min().unwrap();
+        assert_eq!(resolve_lane_plan(min_2x64, 24, 32), (24, 32));
+        assert_eq!(resolve_lane_plan(min_2x64, 48, 64), (48, 64));
+        assert_eq!(resolve_lane_plan(min_2x64, 80, 96), (64, 64));
+
+        // 8-NUMA 16-CPU/node host topology clamps requested 48/24 lanes cleanly without panicking.
+        let topo_8x16 = NumaTopology::synthetic_uniform(8, 16);
+        let min_8x16 = topo_8x16.node_cpus.iter().map(Vec::len).min().unwrap();
+        assert_eq!(resolve_lane_plan(min_8x16, 48, 0), (16, 16));
+        assert_eq!(resolve_lane_plan(min_8x16, 24, 32), (16, 16));
+
+        let topo_1x64 = NumaTopology::synthetic_uniform(1, 64);
+        let min_1x64 = topo_1x64.node_cpus.iter().map(Vec::len).min().unwrap();
+        assert_eq!(resolve_lane_plan(min_1x64, 48, 0), (48, 48));
     }
 
     #[test]
@@ -6904,8 +6919,11 @@ mod t1_host_generalization_tests {
             num_experts: 8,
             act: GatedAct::ClampedSwiGlu { limit: 7.0 },
         };
+        let live_topo = NumaTopology::detect();
+        let live_min_cpus = live_topo.node_cpus.iter().map(Vec::len).min().unwrap_or(1).max(1);
+        let (expected_48, _) = resolve_lane_plan(live_min_cpus, 48, 0);
         let mut eng48 = HostExpertEngine::new_synthetic(geom, 8, 48, false, false).unwrap();
-        assert_eq!(eng48.exec.lanes_per_node, 48);
+        assert_eq!(eng48.exec.lanes_per_node, expected_48);
 
         let h_blks = geom.hidden / 32;
         let x_mxfp8 = vec![0x38u8; 4 * geom.hidden];
@@ -6929,15 +6947,16 @@ mod t1_host_generalization_tests {
         }
         assert!((sq_err / sq_ref.max(1e-30)).sqrt() < 1e-5);
 
-        let topo = NumaTopology::detect();
-        if topo.num_nodes >= 2 {
-            let sub = topo.subset(&[1]).unwrap();
+        if live_topo.num_nodes >= 2 {
+            let n1 = live_topo.node_ids[1];
+            let sub = live_topo.subset(&[n1]).unwrap();
+            let expected_24 = resolve_lane_plan(sub.node_cpus[0].len().max(1), 24, 0).0;
             let shard = NodeWeightShard::alloc_synthetic_with_formats_on_node(
-                geom, 1, 0, 1, &[ExpertFormat::Mxfp4Block32], 8, false,
+                geom, 1, 0, n1, &[ExpertFormat::Mxfp4Block32], 8, false,
             ).unwrap();
             let mut sub_eng = HostExpertEngine::from_shards_with_topology(geom, vec![shard], 24, false, &sub).unwrap();
             assert_eq!(sub_eng.exec.num_nodes, 1);
-            assert_eq!(sub_eng.exec.lanes_per_node, 24);
+            assert_eq!(sub_eng.exec.lanes_per_node, expected_24);
             let ref_s = sub_eng.forward_scalar_ref(&x_mxfp8, &x_scales, &routes, 4);
             let mut out_s = vec![0.0f32; 4 * geom.hidden];
             sub_eng.forward_mxfp8(4, &x_mxfp8, &x_scales, &routes, &mut out_s);

@@ -38,7 +38,14 @@ HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-6}"
 ENGRAM_STORAGE="${XFLARE_ENGRAM_STORAGE:-auto}"
 API_KEY_FILE="${XFLARE_API_KEY_FILE:-}"
 NUMA_NODES="${XFLARE_NUMA_NODES:-}"
-export XFLARE_HOST_NUMA_MASK="${XFLARE_HOST_NUMA_MASK:-0xEE}"
+if [[ -n "${XFLARE_HOST_NUMA_MASK:-}" ]]; then
+  export XFLARE_HOST_NUMA_MASK
+elif [[ -z "${NUMA_NODES}" ]]; then
+  HOST_NUMA_NODES="$(find /sys/devices/system/node -maxdepth 1 -type d -name 'node[0-9]*' 2>/dev/null | wc -l | tr -d ' ')"
+  if [[ "${HOST_NUMA_NODES:-0}" -ge 8 ]]; then
+    export XFLARE_HOST_NUMA_MASK="0xEE"
+  fi
+fi
 
 BIN="${ENV_ROOT}/target/release/xflare-serve"
 if [[ ! -x "${BIN}" ]]; then

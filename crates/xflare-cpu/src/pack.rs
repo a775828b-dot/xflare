@@ -997,10 +997,16 @@ pub fn pack_checkpoint(cfg: &PackConfig) -> io::Result<()> {
             total_bytes_all_shards += total_payload;
 
             let (p, shard_manifest_entry) = if cfg.tp_size == 1 {
-                let dir = &cfg.out_dirs[n % cfg.out_dirs.len()];
-                let p = dir.join(format!("node{n}.xfw"));
-                let s = p.to_string_lossy().to_string();
-                (p, s)
+                if cfg.out_dirs.len() == 1 {
+                    let fname = format!("node{n}.xfw");
+                    (cfg.out_dirs[0].join(&fname), fname)
+                } else {
+                    let dir = &cfg.out_dirs[n % cfg.out_dirs.len()];
+                    let abs_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                    let p = abs_dir.join(format!("node{n}.xfw"));
+                    let s = p.to_string_lossy().to_string();
+                    (p, s)
+                }
             } else {
                 let rank_dir = cfg.out_dirs[0].join(format!("rank{r}"));
                 if cfg.out_dirs.len() == 1 {
@@ -1011,7 +1017,8 @@ pub fn pack_checkpoint(cfg: &PackConfig) -> io::Result<()> {
                     let dir = &cfg.out_dirs[shard_idx % cfg.out_dirs.len()];
                     let r_sub = dir.join(format!("rank{r}"));
                     fs::create_dir_all(&r_sub)?;
-                    let p = r_sub.join(format!("node{n}.xfw"));
+                    let abs_r_sub = fs::canonicalize(&r_sub).unwrap_or(r_sub);
+                    let p = abs_r_sub.join(format!("node{n}.xfw"));
                     let s = p.to_string_lossy().to_string();
                     (p, s)
                 }
@@ -1497,19 +1504,19 @@ mod tests {
         )
         .unwrap();
 
-        let (r0_nodes, r1_nodes) = if host_nodes >= 2 { (Some(&[0usize][..]), Some(&[1usize][..])) } else { (None, None) };
+        let host_topo = NumaTopology::detect();
+        let n0 = [host_topo.node_ids[0]];
+        let n1 = [host_topo.node_ids[1 % host_topo.num_nodes]];
         let (_m_r0, mut eng_r0) = HostExpertEngine::from_tp_pool_rank(
-            &tp2_manifest_path, 0, 2, false, &PoolTierConfig::default(), r0_nodes,
+            &tp2_manifest_path, 0, 2, false, &PoolTierConfig::default(), Some(&n0[..]),
         )
         .unwrap();
         let (_m_r1, mut eng_r1) = HostExpertEngine::from_tp_pool_rank(
-            &tp2_manifest_path, 1, 2, false, &PoolTierConfig::default(), r1_nodes,
+            &tp2_manifest_path, 1, 2, false, &PoolTierConfig::default(), Some(&n1[..]),
         )
         .unwrap();
-        if host_nodes >= 2 {
-            assert_eq!(eng_r0.active_node_ids(), &[0]);
-            assert_eq!(eng_r1.active_node_ids(), &[1]);
-        }
+        assert_eq!(eng_r0.active_node_ids(), &n0);
+        assert_eq!(eng_r1.active_node_ids(), &n1);
 
         let num_tokens = 3;
         let x_mxfp8 = gen_bytes(0xCAFE, num_tokens * hidden, 0xBF, 0);
@@ -1703,12 +1710,15 @@ mod tests {
             &out_tp1.join("manifest.json"), 2, false, &PoolTierConfig::default(),
         )
         .unwrap();
+        let host_topo = NumaTopology::detect();
+        let n0 = [host_topo.node_ids[0]];
+        let n1 = [host_topo.node_ids[1 % host_topo.num_nodes]];
         let (_m0, mut eng_r0) = HostExpertEngine::from_tp_pool_rank(
-            &out_tp2.join("manifest.json"), 0, 2, false, &PoolTierConfig::default(), None,
+            &out_tp2.join("manifest.json"), 0, 2, false, &PoolTierConfig::default(), Some(&n0[..]),
         )
         .unwrap();
         let (_m2, mut eng_r1) = HostExpertEngine::from_tp_pool_rank(
-            &out_tp2.join("manifest.json"), 1, 2, false, &PoolTierConfig::default(), None,
+            &out_tp2.join("manifest.json"), 1, 2, false, &PoolTierConfig::default(), Some(&n1[..]),
         )
         .unwrap();
 
@@ -1732,5 +1742,212 @@ mod tests {
         assert!(rel_l2(&o1, &sum) < 1e-5);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_relative_out_dirs_and_tp2_cold_tier_open() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let hidden = 256;
+        let inter = 256;
+        let num_layers = 1;
+        let num_experts = 8;
+        let root = make_temp_dir("rel-cold-tier");
+        let _guard = TempDirGuard(root.clone());
+        let ckpt = root.join("ckpt");
+        fs::create_dir_all(&ckpt).unwrap();
+
+        let mut tensors = Vec::new();
+        let mut seed = 0x1357_9BDF_2468_ACE0u64;
+        for e in 0..num_experts {
+            seed = seed.wrapping_add(31);
+            tensors.push(TensorSpec {
+                name: Box::leak(format!("model.layers.0.ffn.experts.{e}.w1.weight").into_boxed_str()),
+                dtype: "U8",
+                shape: vec![inter, hidden / 2],
+                bytes: gen_bytes(seed + 1, inter * (hidden / 2), 0x77, 0x11),
+            });
+            tensors.push(TensorSpec {
+                name: Box::leak(format!("model.layers.0.ffn.experts.{e}.w1.scale").into_boxed_str()),
+                dtype: "U8",
+                shape: vec![inter, hidden / 32],
+                bytes: gen_bytes(seed + 2, inter * (hidden / 32), 0x07, 120),
+            });
+            tensors.push(TensorSpec {
+                name: Box::leak(format!("model.layers.0.ffn.experts.{e}.w3.weight").into_boxed_str()),
+                dtype: "U8",
+                shape: vec![inter, hidden / 2],
+                bytes: gen_bytes(seed + 3, inter * (hidden / 2), 0x77, 0x22),
+            });
+            tensors.push(TensorSpec {
+                name: Box::leak(format!("model.layers.0.ffn.experts.{e}.w3.scale").into_boxed_str()),
+                dtype: "U8",
+                shape: vec![inter, hidden / 32],
+                bytes: gen_bytes(seed + 4, inter * (hidden / 32), 0x07, 121),
+            });
+            tensors.push(TensorSpec {
+                name: Box::leak(format!("model.layers.0.ffn.experts.{e}.w2.weight").into_boxed_str()),
+                dtype: "U8",
+                shape: vec![hidden, inter / 2],
+                bytes: gen_bytes(seed + 5, hidden * (inter / 2), 0x77, 0x11),
+            });
+            tensors.push(TensorSpec {
+                name: Box::leak(format!("model.layers.0.ffn.experts.{e}.w2.scale").into_boxed_str()),
+                dtype: "U8",
+                shape: vec![hidden, inter / 32],
+                bytes: gen_bytes(seed + 6, hidden * (inter / 32), 0x07, 119),
+            });
+        }
+        write_safetensors_checkpoint(&ckpt, num_layers, num_experts, hidden, inter, "silu", &tensors);
+
+        let cwd_canon = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let root_canon = fs::canonicalize(&root).unwrap();
+        let up_count = cwd_canon
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::RootDir))
+            .count();
+        let mut rel_root = PathBuf::new();
+        for _ in 0..up_count {
+            rel_root.push("..");
+        }
+        for c in root_canon.components() {
+            if !matches!(c, std::path::Component::RootDir) {
+                rel_root.push(c.as_os_str());
+            }
+        }
+        assert!(rel_root.is_relative());
+
+        let host_topo = NumaTopology::detect();
+        let n0 = [host_topo.node_ids[0]];
+        let n1 = [host_topo.node_ids[1 % host_topo.num_nodes]];
+        let tp1_tier = PoolTierConfig {
+            vram_exclusive: false,
+            hot_slots: 0,
+            cold_tail_experts: 2,
+            ..Default::default()
+        };
+
+        // 1. Single relative out_dir TP=1: shard_files must be relative bare "node0.xfw" (no double-prefix).
+        let rel_tp1_single = rel_root.join("tp1-single");
+        pack_checkpoint(&PackConfig {
+            model_dir: ckpt.clone(),
+            out_dirs: vec![rel_tp1_single.clone()],
+            tp_size: 1,
+            num_nodes: 1,
+            workers: 2,
+            swiglu_limit: 7.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let tp1_single_m: XfwPoolManifest = serde_json::from_str(
+            &fs::read_to_string(rel_tp1_single.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tp1_single_m.shard_files, vec!["node0.xfw"]);
+
+        let (_m_s, mut eng_s) = HostExpertEngine::from_xfw_pool_tiered_on_nodes(
+            &rel_tp1_single.join("manifest.json"),
+            2,
+            false,
+            &tp1_tier,
+            Some(&n0[..]),
+        )
+        .unwrap();
+        assert!(eng_s.cold_tier.is_some());
+
+        // 2. Multi-dir relative out_dirs TP=1: entries canonicalized so neither manifest double-prefixes.
+        let rel_tp1_d0 = rel_root.join("tp1-multi-0");
+        let rel_tp1_d1 = rel_root.join("tp1-multi-1");
+        if host_topo.num_nodes >= 2 {
+            pack_checkpoint(&PackConfig {
+                model_dir: ckpt.clone(),
+                out_dirs: vec![rel_tp1_d0.clone(), rel_tp1_d1.clone()],
+                tp_size: 1,
+                num_nodes: 2,
+                workers: 2,
+                swiglu_limit: 7.0,
+                ..Default::default()
+            })
+            .unwrap();
+            let tp1_multi_m: XfwPoolManifest = serde_json::from_str(
+                &fs::read_to_string(rel_tp1_d1.join("manifest.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(Path::new(&tp1_multi_m.shard_files[0]).is_absolute());
+            let (_m_m, mut _eng_m) = HostExpertEngine::from_xfw_pool_tiered_on_nodes(
+                &rel_tp1_d1.join("manifest.json"),
+                2,
+                false,
+                &tp1_tier,
+                Some(&host_topo.node_ids[..2]),
+            )
+            .unwrap();
+        }
+
+        // 3. Relative single-dir TP=2 + cold_tail_experts > 0 opens both ranks without ENOENT!
+        let rel_tp2 = rel_root.join("tp2-single");
+        pack_checkpoint(&PackConfig {
+            model_dir: ckpt.clone(),
+            out_dirs: vec![rel_tp2.clone()],
+            tp_size: 2,
+            num_nodes: 1,
+            workers: 2,
+            swiglu_limit: 7.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let tp2_r0_m: XfwPoolManifest = serde_json::from_str(
+            &fs::read_to_string(rel_tp2.join("rank0/manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tp2_r0_m.shard_files, vec!["node0.xfw"]);
+
+        let tp2_tier = PoolTierConfig {
+            vram_exclusive: false,
+            hot_slots: 0,
+            cold_tail_experts: 2,
+            ..Default::default()
+        };
+        let (_m_r0, mut eng_r0) = HostExpertEngine::from_tp_pool_rank(
+            &rel_tp2.join("manifest.json"),
+            0,
+            2,
+            false,
+            &tp2_tier,
+            Some(&n0[..]),
+        )
+        .unwrap();
+        let (_m_r1, mut eng_r1) = HostExpertEngine::from_tp_pool_rank(
+            &rel_tp2.join("manifest.json"),
+            1,
+            2,
+            false,
+            &tp2_tier,
+            Some(&n1[..]),
+        )
+        .unwrap();
+        assert!(eng_r0.cold_tier.is_some());
+        assert!(eng_r1.cold_tier.is_some());
+
+        let x_bf16: Vec<u16> = (0..hidden)
+            .map(|i| crate::f32_to_bf16(((i % 13) as f32 - 6.0) * 0.05))
+            .collect();
+        let routes = vec![
+            CpuRoute { expert_id: 0, token_id: 0, flags: 0, weight: 0.4 },
+            CpuRoute { expert_id: 7, token_id: 0, flags: 0, weight: 0.6 },
+        ];
+        let mut o_s = vec![0.0f32; hidden];
+        let mut o_r0 = vec![0.0f32; hidden];
+        let mut o_r1 = vec![0.0f32; hidden];
+        eng_s.forward_bf16(1, &x_bf16, &routes, &mut o_s);
+        eng_r0.forward_bf16(1, &x_bf16, &routes, &mut o_r0);
+        eng_r1.forward_bf16(1, &x_bf16, &routes, &mut o_r1);
+        let sum: Vec<f32> = o_r0.iter().zip(&o_r1).map(|(a, b)| a + b).collect();
+        assert!(rel_l2(&o_s, &sum) < 1e-5);
     }
 }

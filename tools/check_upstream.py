@@ -263,6 +263,28 @@ PYTHON_SYMBOL_SPECS: list[dict[str, Any]] = [
         "symbol": "prepare_weights",
         "kind": "api",
     },
+    # --- TP=2 & rank-group upstream recipe hooks ---
+    {
+        "module": "hyperflare_recipes.recipes.deepseek41.bootstrap",
+        "symbol": "_collective_runtimes",
+        "kind": "hook_or_override",
+    },
+    {
+        "module": "hyperflare_recipes.recipes.deepseek41.bootstrap",
+        "symbol": "_context_gather_runtime",
+        "kind": "hook_or_override",
+    },
+    {
+        "module": "hyperflare_recipes.components.mhc_overlap",
+        "symbol": "PreparedFusedMhcAllReducePostYNorm",
+        "kind": "hook_or_override",
+        "required_attrs": ["fits"],
+    },
+    {
+        "module": "ignition.preparation.rank_group",
+        "symbol": "prepare_group",
+        "kind": "api",
+    },
 ]
 
 # Rust tokens expected inside `hyperflare-inference/helios` for `crates/xflare-runtime`
@@ -278,6 +300,8 @@ RUST_HELIOS_TOKENS: list[str] = [
     "embedding_table_workers",
     "prefix_cache",
     "mtp_draft_tokens",
+    "embedding_table_storage",
+    "RankPeers",
 ]
 
 
@@ -501,11 +525,22 @@ def main() -> int:
     current = inspect_current_upstream(env_root)
 
     if args.cargo_check:
-        rc_cargo = subprocess.run(
-            ["cargo", "check", "--manifest-path", str(REPO_ROOT / "crates" / "xflare-runtime" / "Cargo.toml")],
-            capture_output=True,
-            text=True,
-        )
+        runtime_manifest = REPO_ROOT / "crates" / "xflare-runtime" / "Cargo.toml"
+        lock_path = REPO_ROOT / "crates" / "xflare-runtime" / "Cargo.lock"
+        cmd = ["cargo", "check", "--manifest-path", str(runtime_manifest)]
+        helios_local = env_root / "src" / "hyperflare-inference" / "helios"
+        lock_bytes = lock_path.read_bytes() if lock_path.is_file() else None
+        if (helios_local / "Cargo.toml").is_file():
+            patch_arg = (
+                'patch."https://github.com/NVIDIA/hyperflare-inference.git".flare-helios.path='
+                + json.dumps(str(helios_local.resolve()))
+            )
+            cmd.extend(["--config", patch_arg])
+        try:
+            rc_cargo = subprocess.run(cmd, capture_output=True, text=True)
+        finally:
+            if lock_bytes is not None and lock_path.is_file() and lock_path.read_bytes() != lock_bytes:
+                lock_path.write_bytes(lock_bytes)
         current["cargo_check_rc"] = rc_cargo.returncode
         if rc_cargo.returncode != 0:
             current["errors"].append(f"cargo check xflare-runtime failed:\n{rc_cargo.stderr[-1200:]}")

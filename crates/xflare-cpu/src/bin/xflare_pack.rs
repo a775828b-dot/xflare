@@ -27,6 +27,19 @@ fn next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> &'a str {
         })
 }
 
+fn parse_arg<T: std::str::FromStr>(args: &[String], idx: &mut usize, flag: &str) -> io::Result<T>
+where
+    T::Err: std::fmt::Display,
+{
+    let raw = next_arg(args, idx, flag);
+    raw.parse::<T>().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid value '{raw}' for {flag}: {e}"),
+        )
+    })
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut cfg = PackConfig::default();
@@ -47,18 +60,18 @@ fn main() -> io::Result<()> {
                     .map(PathBuf::from)
                     .collect();
             }
-            "--layer-offset" => cfg.layer_offset = next_arg(&args, &mut i, flag).parse().unwrap(),
-            "--num-layers" => cfg.num_layers = next_arg(&args, &mut i, flag).parse().unwrap(),
-            "--num-experts" => cfg.num_experts = next_arg(&args, &mut i, flag).parse().unwrap(),
-            "--hidden" => cfg.hidden = next_arg(&args, &mut i, flag).parse().unwrap(),
-            "--inter" => cfg.inter = next_arg(&args, &mut i, flag).parse().unwrap(),
-            "--tp-size" => cfg.tp_size = next_arg(&args, &mut i, flag).parse().unwrap(),
-            "--num-nodes" => cfg.num_nodes = next_arg(&args, &mut i, flag).parse().unwrap(),
-            "--workers" => cfg.workers = next_arg(&args, &mut i, flag).parse().unwrap(),
+            "--layer-offset" => cfg.layer_offset = parse_arg(&args, &mut i, flag)?,
+            "--num-layers" => cfg.num_layers = parse_arg(&args, &mut i, flag)?,
+            "--num-experts" => cfg.num_experts = parse_arg(&args, &mut i, flag)?,
+            "--hidden" => cfg.hidden = parse_arg(&args, &mut i, flag)?,
+            "--inter" => cfg.inter = parse_arg(&args, &mut i, flag)?,
+            "--tp-size" => cfg.tp_size = parse_arg(&args, &mut i, flag)?,
+            "--num-nodes" => cfg.num_nodes = parse_arg(&args, &mut i, flag)?,
+            "--workers" => cfg.workers = parse_arg(&args, &mut i, flag)?,
             "--act" => cfg.act_mode = next_arg(&args, &mut i, flag).to_string(),
-            "--swiglu-limit" => cfg.swiglu_limit = next_arg(&args, &mut i, flag).parse().unwrap(),
-            "--situ-gate-cap" => cfg.situ_gate_cap = next_arg(&args, &mut i, flag).parse().unwrap(),
-            "--situ-up-cap" => cfg.situ_up_cap = next_arg(&args, &mut i, flag).parse().unwrap(),
+            "--swiglu-limit" => cfg.swiglu_limit = parse_arg(&args, &mut i, flag)?,
+            "--situ-gate-cap" => cfg.situ_gate_cap = parse_arg(&args, &mut i, flag)?,
+            "--situ-up-cap" => cfg.situ_up_cap = parse_arg(&args, &mut i, flag)?,
             "--inter-blocks" => {
                 cfg.inter_blocks = Some(parse_usize_csv(next_arg(&args, &mut i, flag), flag)?);
             }

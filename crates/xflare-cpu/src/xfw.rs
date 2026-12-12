@@ -265,13 +265,22 @@ pub fn resolve_rank_manifest_path(
             ),
         ));
     }
-    let raw = PathBuf::from(&m.rank_manifests[rank]);
-    let resolved = if raw.is_absolute() {
+    let resolved = resolve_shard_path(tp_manifest_path, &m.rank_manifests[rank]);
+    Ok((m, resolved))
+}
+
+/// Resolve a shard or sub-manifest entry relative to its parent manifest directory when relative.
+pub fn resolve_shard_path(manifest_path: &Path, shard_entry: &str) -> PathBuf {
+    let raw = PathBuf::from(shard_entry);
+    if raw.is_absolute() {
         raw
     } else {
-        tp_manifest_path.parent().map(|d| d.join(&raw)).unwrap_or(raw)
-    };
-    Ok((m, resolved))
+        manifest_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.join(&raw))
+            .unwrap_or(raw)
+    }
 }
 
 /// Configuration for tiered GPU-VRAM / Host-RAM / NVMe-Cold-Tail loading.
@@ -898,12 +907,7 @@ pub fn load_pool_tiered_with_topology(
 
     let mut handles = Vec::with_capacity(topo.num_nodes);
     for (n, p_str) in manifest.shard_files.iter().enumerate() {
-        let raw_path = PathBuf::from(p_str);
-        let path = if raw_path.is_absolute() {
-            raw_path
-        } else {
-            manifest_path.parent().map(|d| d.join(&raw_path)).unwrap_or(raw_path)
-        };
+        let path = resolve_shard_path(manifest_path, p_str);
         let phys_node = topo.node_ids[n];
         let cpus = topo.node_cpus[n].clone();
         let plan_n = Arc::clone(&plan);
@@ -978,7 +982,7 @@ mod t2_tp_manifest_tests {
 
         let tp = XfwTpPoolManifest {
             format: XFW_TP_FORMAT.to_string(),
-            model_name: "DeepSeek-V4.1-Flash".to_string(),
+            model_name: "synthetic-moe".to_string(),
             source_checkpoint: "/tmp/ckpt".to_string(),
             tp_size: 2,
             num_layers: 2,

@@ -174,7 +174,7 @@ def main() -> int:
         stage_dma=not args.no_stage_dma,
         stage_tile_experts=int(args.stage_tile_experts),
         max_moe_chunk_tokens=int(args.max_moe_chunk),
-        layer_major_prefill=bool(args.layer_major_prefill and tp_world == 1),
+        layer_major_prefill=bool(args.layer_major_prefill),
         lm_sub_chunk=args.lm_sub_chunk,
         dynamic_hot_swap=args.dynamic_hot_swap,
         cpushare_prefill=args.cpushare_prefill,

@@ -24,6 +24,7 @@ def verify_subpool(
     shard_cache: dict[str, object],
     idx: dict[str, str],
     model_dir: Path,
+    expected_act_limit: float | None = None,
 ) -> int:
     mf = json.loads(sub_manifest_path.read_text(encoding="utf-8"))
     fmt_name = mf["format"]
@@ -33,6 +34,10 @@ def verify_subpool(
     I = int(mf["inter"])
     N = int(mf["num_nodes"])
     act_limit = float(mf.get("act_limit", 10.0))
+    if expected_act_limit is not None:
+        assert abs(act_limit - expected_act_limit) < 1e-5, (
+            f"subpool act_limit {act_limit} != expected {expected_act_limit}"
+        )
 
     h_blks = H // 32
     i_blks_local = I // 32
@@ -219,7 +224,7 @@ def main() -> int:
             full_I = int(mf["full_inter"])
             local_I = int(mf["local_inter"])
             assert local_I * tp_size == full_I, f"{local_I} * {tp_size} != {full_I}"
-            assert abs(float(mf["act_limit"]) - 10.0) < 1e-5
+            expected_act_limit = float(mf["act_limit"]) if "act_limit" in mf else None
             total_checked = 0
             for rank, raw_rm in enumerate(mf["rank_manifests"]):
                 rm = Path(raw_rm)
@@ -233,6 +238,7 @@ def main() -> int:
                     shard_cache=shard_cache,
                     idx=idx,
                     model_dir=model_dir,
+                    expected_act_limit=expected_act_limit,
                 )
         else:
             total_checked = verify_subpool(

@@ -150,20 +150,37 @@ pub fn resolve_interleave_mask_with_env(
     default_mask
 }
 
+/// Look up the first valid hex NUMA mask env override for `purpose` using `get_env`.
+fn lookup_interleave_env<F: Fn(&str) -> Option<String>>(
+    purpose: InterleavePurpose,
+    get_env: F,
+) -> Option<String> {
+    let keys: &[&str] = match purpose {
+        InterleavePurpose::HostHeap => &["XFLARE_HOST_NUMA_MASK"],
+        InterleavePurpose::HotSwapSlab | InterleavePurpose::StageDmaSlab { .. } => {
+            &["XFLARE_SWAP_NUMA_MASK"]
+        }
+        InterleavePurpose::CpuShareSlab => {
+            &["XFLARE_CPUSHARE_NUMA_MASK", "XFLARE_SWAP_NUMA_MASK"]
+        }
+    };
+    for key in keys {
+        if let Some(val) = get_env(key) {
+            if parse_hex_nodemask(&val).is_some() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
 /// Resolve the active `MPOL_INTERLEAVE` mask for `purpose` using live env vars.
 pub fn resolve_interleave_mask(
     purpose: InterleavePurpose,
     host_nodes: usize,
     numa_nodes: Option<&[usize]>,
 ) -> u64 {
-    let env_name = match purpose {
-        InterleavePurpose::HostHeap => Some("XFLARE_HOST_NUMA_MASK"),
-        InterleavePurpose::HotSwapSlab | InterleavePurpose::StageDmaSlab { .. } => {
-            Some("XFLARE_SWAP_NUMA_MASK")
-        }
-        InterleavePurpose::CpuShareSlab => None,
-    };
-    let raw_env = env_name.and_then(|k| std::env::var(k).ok());
+    let raw_env = lookup_interleave_env(purpose, |k| std::env::var(k).ok());
     resolve_interleave_mask_with_env(purpose, host_nodes, numa_nodes, raw_env.as_deref())
 }
 
@@ -266,6 +283,40 @@ mod tests {
         );
         assert_eq!(
             resolve_interleave_mask_with_env(InterleavePurpose::HotSwapSlab, 2, None, Some("xyz")),
+            0x03
+        );
+    }
+
+    #[test]
+    fn test_lookup_interleave_env_cpushare_slab_override_and_fallback() {
+        let primary = lookup_interleave_env(InterleavePurpose::CpuShareSlab, |k| match k {
+            "XFLARE_CPUSHARE_NUMA_MASK" => Some("0x0E".to_string()),
+            "XFLARE_SWAP_NUMA_MASK" => Some("0x03".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            resolve_interleave_mask_with_env(InterleavePurpose::CpuShareSlab, 8, None, primary.as_deref()),
+            0x0E
+        );
+
+        let fallback = lookup_interleave_env(InterleavePurpose::CpuShareSlab, |k| match k {
+            "XFLARE_CPUSHARE_NUMA_MASK" => Some("invalid".to_string()),
+            "XFLARE_SWAP_NUMA_MASK" => Some("0x03".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            resolve_interleave_mask_with_env(InterleavePurpose::CpuShareSlab, 8, None, fallback.as_deref()),
+            0x03
+        );
+
+        let none = lookup_interleave_env(InterleavePurpose::CpuShareSlab, |_| None);
+        assert!(none.is_none());
+        assert_eq!(
+            resolve_interleave_mask_with_env(InterleavePurpose::CpuShareSlab, 8, None, none.as_deref()),
+            0xFF
+        );
+        assert_eq!(
+            resolve_interleave_mask_with_env(InterleavePurpose::CpuShareSlab, 2, None, none.as_deref()),
             0x03
         );
     }

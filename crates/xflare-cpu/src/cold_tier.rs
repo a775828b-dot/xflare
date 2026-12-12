@@ -25,7 +25,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
@@ -399,11 +399,19 @@ pub struct ColdTierEngine {
 
 impl ColdTierEngine {
     pub fn open(manifest: &XfwPoolManifest, plan: &TieredPoolPlan) -> io::Result<Self> {
+        Self::open_for_manifest(Path::new(""), manifest, plan)
+    }
+
+    pub fn open_for_manifest(
+        manifest_path: &Path,
+        manifest: &XfwPoolManifest,
+        plan: &TieredPoolPlan,
+    ) -> io::Result<Self> {
         let ring = RawIoUring::setup(RING_ENTRIES)?;
         let mut shard_files = Vec::with_capacity(manifest.shard_files.len());
         let mut all_direct = true;
         for p_str in &manifest.shard_files {
-            let p = PathBuf::from(p_str);
+            let p = crate::xfw::resolve_shard_path(manifest_path, p_str);
             match OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(&p) {
                 Ok(f) => shard_files.push(f),
                 Err(_) => {
