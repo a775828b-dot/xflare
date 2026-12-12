@@ -28,6 +28,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .common import (
     EXPERT_FMT_B12X_MXFP4,
+    EXPERT_FMT_B12X_NVFP4,
     EXPERT_FMT_ROW_MXFP8,
     EXPERT_FMT_ROW_NVFP4,
 )
@@ -45,7 +46,7 @@ DEFAULT_MAILBOX_BYTES = 8 * 1024 * 1024
 MAX_SINGLE_SHOT_TOKENS = 256
 STAGE_TILE_EXPERTS = 32
 STAGE_PREFILL_MIN_TOKENS = 2048
-DECODE_TIMEOUT_NS = 50_000_000      # 50 ms hardware %globaltimer guard
+DECODE_TIMEOUT_NS = 150_000_000     # 150 ms hardware %globaltimer guard (absorbs rare OS CFS ticks)
 PREFILL_TIMEOUT_NS = 4_000_000_000  # 4 s per prefill chunk/tile guard
 
 
@@ -120,6 +121,7 @@ class HybridMoeRuntime:
         self.stage_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self.stage_experts_pair: tuple[Any, Any] | None = None
         self.stage_tensors_pair: tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None = None
+        self.stage_tensors_pair_v9: tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None = None
         self.stage_experts_by_fmt: dict[int, tuple[Any, Any]] = {}
         self.stage_tensors_v9_by_fmt: dict[
             int,
@@ -213,6 +215,29 @@ class HybridMoeRuntime:
             )
             self.stage_experts_pair = (stage_experts, stage_experts_1)
             self.stage_tensors_pair = (t0, t1)
+            if (
+                hasattr(stage_experts, "w1_alphas")
+                and hasattr(stage_experts_1, "w1_alphas")
+                and stage_experts.w1_alphas is not None
+                and stage_experts.w1_alphas.ndim == 2
+            ):
+                t0_v9 = (
+                    stage_experts.w1_fp4,
+                    stage_experts.w1_blockscale,
+                    stage_experts.w1_alphas,
+                    stage_experts.w2_fp4,
+                    stage_experts.w2_blockscale,
+                    stage_experts.w2_alphas,
+                )
+                t1_v9 = (
+                    stage_experts_1.w1_fp4,
+                    stage_experts_1.w1_blockscale,
+                    stage_experts_1.w1_alphas,
+                    stage_experts_1.w2_fp4,
+                    stage_experts_1.w2_blockscale,
+                    stage_experts_1.w2_alphas,
+                )
+                self.stage_tensors_pair_v9 = (t0_v9, t1_v9)
 
     def get_v9_sentinels(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Lazily allocate non-empty recorded persistent 1-element sentinels for ABI v9 optional planes."""
@@ -261,6 +286,7 @@ class HybridMoeRuntime:
             return
         if self.config.dynamic_hot_swap and self.config.host_mode == "mailbox":
             if hasattr(hot_weights, "w1_fp4"):
+                fmt = self.config.format_for_layer(layer)
                 self.layer_hot_tensors[layer] = (
                     hot_weights.w1_fp4,
                     hot_weights.w1_blockscale,
@@ -268,13 +294,18 @@ class HybridMoeRuntime:
                     hot_weights.w2_blockscale,
                 )
                 _, sf32, _ = self.get_v9_sentinels()
+                has_b12x_alphas = (
+                    fmt == EXPERT_FMT_B12X_NVFP4
+                    and hasattr(hot_weights, "w1_alphas")
+                    and hot_weights.w1_alphas is not None
+                )
                 self.layer_hot_tensors_v9[layer] = (
                     hot_weights.w1_fp4,
                     hot_weights.w1_blockscale,
-                    sf32,
+                    hot_weights.w1_alphas if has_b12x_alphas else sf32,
                     hot_weights.w2_fp4,
                     hot_weights.w2_blockscale,
-                    sf32,
+                    hot_weights.w2_alphas if has_b12x_alphas else sf32,
                 )
             elif hasattr(hot_weights, "w13"):
                 _, sf32, _ = self.get_v9_sentinels()
@@ -932,6 +963,7 @@ class PreparedHybridRoutedExperts:
             not self.runtime.suppress_stage
             and self.layer < stage_end
             and self.host_mode == "mailbox"
+            and self.expert_format == EXPERT_FMT_B12X_MXFP4
             and self.runtime.config.stage_prefill
             and self.runtime.stage_experts_pair is not None
             and self.runtime.stage_tensors_pair is not None
@@ -993,6 +1025,7 @@ class PreparedHybridRoutedExperts:
         self.stage_slab_view: torch.Tensor | None = None
         self.stage_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self.stage_tensors_pair: tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None = None
+        self.stage_tensors_pair_v9: tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None = None
         self.tile_eids: list[torch.Tensor] = []
         self.tile_maps: list[torch.Tensor] = []
         self.next_layer_tile0: torch.Tensor | None = None
@@ -1031,6 +1064,7 @@ class PreparedHybridRoutedExperts:
                 self.runtime._shared_stage_moe_pairs[stage_key] = cached_pair
             self.stage_moe_pair = cached_pair
             self.stage_tensors_pair = self.runtime.stage_tensors_pair
+            self.stage_tensors_pair_v9 = self.runtime.stage_tensors_pair_v9
             self.tile_eids = self.runtime.layer_tile_eids[self.layer]
             self.tile_maps = self.runtime.layer_tile_maps[self.layer]
             # Cross-layer L+1 Tile 0 (and final stage layer -> first routed layer wrap-around) lookahead -> 99.9%+ hit rate!
@@ -1111,6 +1145,13 @@ class PreparedHybridRoutedExperts:
 
     supports_shared_overlap: ClassVar[bool] = True
 
+    @property
+    def uses_stage_dma_chunks(self) -> bool:
+        """True when ``__call__`` executes the Stage-DMA path that honors ``shared_into_chunks_fn``."""
+        if self._is_noop or self.stage_moe_pair is None or self.stage_tensors_pair is None:
+            return False
+        return not (self.host_mode == "mailbox" and self.tokens <= MAX_SINGLE_SHOT_TOKENS)
+
     def __call__(
         self,
         source: torch.Tensor,
@@ -1130,6 +1171,7 @@ class PreparedHybridRoutedExperts:
         shared_scratch_buf: torch.Tensor | None = None,
         stage_tmp_buf: torch.Tensor | None = None,
         shared_fn: Any = None,
+        shared_into_chunks_fn: Any = None,
         elastic_invalidated: bool = False,
     ) -> torch.Tensor:
         del router_logits, selected_logits, image_mask, num_valid_tokens
@@ -1138,6 +1180,8 @@ class PreparedHybridRoutedExperts:
             # output would be dropped silently, so refuse the combination.
             raise ValueError("shared experts cannot be fused with chunked outputs yet")
         if self.host_mode == "mailbox" and self.tokens <= MAX_SINGLE_SHOT_TOKENS:
+            if shared_into_chunks_fn is not None:
+                raise ValueError("shared_into_chunks_fn is only supported on the Stage-DMA prefill path")
             # Concurrent GPU-hot (+ optional read-only Elastic hot) + CPU-miss execution (T <= 256):
             # 1. Dispatch partitions hot vs miss, sends misses + BF16 activations to Node-0 mailbox, rings doorbell.
             local_ids = torch.empty_like(ids, dtype=torch.int32)
@@ -1268,8 +1312,13 @@ class PreparedHybridRoutedExperts:
                 )
                 return out + shared_out if shared_out is not None else out
             route_count = self.tokens * self.top_k
-            if self.hot_tensors_v9 is not None and route_count > 1536:
-                hw1, hs1, hg1, hw2, hs2, hg2 = self.hot_tensors_v9
+            if route_count > 1536 or (self.hot_tensors_v9 is not None and self.expert_format == EXPERT_FMT_B12X_NVFP4):
+                if self.hot_tensors_v9 is not None:
+                    hw1, hs1, hg1, hw2, hs2, hg2 = self.hot_tensors_v9
+                else:
+                    su8, sf32, _ = self.runtime.get_v9_sentinels()
+                    hw1 = hs1 = hw2 = hs2 = su8
+                    hg1 = hg2 = sf32
                 if self.tile_2d is not None:
                     te2d, tm2d = self.tile_2d
                 else:
@@ -1488,6 +1537,10 @@ class PreparedHybridRoutedExperts:
                     PREFILL_TIMEOUT_NS,
                 )
 
+            use_stage_v9 = (
+                self.expert_format == EXPERT_FMT_B12X_NVFP4
+                and self.stage_tensors_pair_v9 is not None
+            )
             if num_gpu_tiles > 0:
                 if num_gpu_tiles > 1:
                     nxt0, hn0 = self.tile_eids[1], 1
@@ -1495,12 +1548,28 @@ class PreparedHybridRoutedExperts:
                     nxt0, hn0 = self.next_layer_tile0, self.next_layer_flag
                 else:
                     nxt0, hn0 = self.tile_eids[0], 0
-                torch.ops.xflare.hybrid_stage_dma_request(
-                    self.mailbox_view, self.dev_seq_state,
-                    self.tile_eids[0], nxt0,
-                    s0_w1, s0_s1, s0_w2, s0_s2, s1_w1, s1_s1, s1_w2, s1_s2,
-                    hn0, self.layer, 0,
-                )
+                if use_stage_v9:
+                    v0_w1, v0_s1, v0_g1, v0_w2, v0_s2, v0_g2 = self.stage_tensors_pair_v9[0]
+                    v1_w1, v1_s1, v1_g1, v1_w2, v1_s2, v1_g2 = self.stage_tensors_pair_v9[1]
+                    torch.ops.xflare.hybrid_stage_dma_request_v9(
+                        self.mailbox_view, self.dev_seq_state,
+                        self.tile_eids[0], nxt0,
+                        v0_w1, v0_s1, v0_g1, v0_w2, v0_s2, v0_g2,
+                        v1_w1, v1_s1, v1_g1, v1_w2, v1_s2, v1_g2,
+                        self.expert_format, hn0, self.layer, 0,
+                    )
+                else:
+                    torch.ops.xflare.hybrid_stage_dma_request(
+                        self.mailbox_view, self.dev_seq_state,
+                        self.tile_eids[0], nxt0,
+                        s0_w1, s0_s1, s0_w2, s0_s2, s1_w1, s1_s1, s1_w2, s1_s2,
+                        hn0, self.layer, 0,
+                    )
+            if shared_into_chunks_fn is not None and out_chunks is not None and len(out_chunks) == self.moe_split:
+                # Overlap shared_experts behind Tile 0 PCIe DMA while writing directly into out_chunks
+                # (zero 384 MiB temp tensor, zero final scratch.down + shared HBM add!).
+                shared_into_chunks_fn()
+                accumulate_into_chunks = True
             use_mxfp8 = (
                 bool(getattr(self.hot, "prequantized_input", False))
                 and bool(getattr(self.stage_moe_pair[0], "prequantized_input", False))
@@ -1635,12 +1704,23 @@ class PreparedHybridRoutedExperts:
                         nxt, hn = self.next_layer_tile0, self.next_layer_flag
                     else:
                         nxt, hn = self.tile_eids[t + 1], 0
-                    torch.ops.xflare.hybrid_stage_dma_request(
-                        self.mailbox_view, self.dev_seq_state,
-                        self.tile_eids[t + 1], nxt,
-                        s0_w1, s0_s1, s0_w2, s0_s2, s1_w1, s1_s1, s1_w2, s1_s2,
-                        hn, self.layer, (t + 1) & 1,
-                    )
+                    if use_stage_v9:
+                        v0_w1, v0_s1, v0_g1, v0_w2, v0_s2, v0_g2 = self.stage_tensors_pair_v9[0]
+                        v1_w1, v1_s1, v1_g1, v1_w2, v1_s2, v1_g2 = self.stage_tensors_pair_v9[1]
+                        torch.ops.xflare.hybrid_stage_dma_request_v9(
+                            self.mailbox_view, self.dev_seq_state,
+                            self.tile_eids[t + 1], nxt,
+                            v0_w1, v0_s1, v0_g1, v0_w2, v0_s2, v0_g2,
+                            v1_w1, v1_s1, v1_g1, v1_w2, v1_s2, v1_g2,
+                            self.expert_format, hn, self.layer, (t + 1) & 1,
+                        )
+                    else:
+                        torch.ops.xflare.hybrid_stage_dma_request(
+                            self.mailbox_view, self.dev_seq_state,
+                            self.tile_eids[t + 1], nxt,
+                            s0_w1, s0_s1, s0_w2, s0_s2, s1_w1, s1_s1, s1_w2, s1_s2,
+                            hn, self.layer, (t + 1) & 1,
+                        )
                 torch.ops.xflare.hybrid_stage_remap(ids_i32, w_f32, self.tile_maps[t], stage_ids, stage_weights)
                 if direct_ok and shared_scratch is not None and stage_out_tmp is not None:
                     from b12x.moe.fused_moe import prepared_moe_mxfp8_out, prepared_moe_out
@@ -1806,7 +1886,7 @@ class PreparedHybridRoutedExperts:
             torch.ops.xflare.hybrid_elastic_invalidate_sync(
                 self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS
             )
-        if self.host_mode == "mailbox" and self.hot_tensors is not None:
+        if self.host_mode == "mailbox" and (self.hot_tensors is not None or self.hot_tensors_v9 is not None):
             # L2-coherent `__ldcg` remap so dynamic hot-slot swaps stay 100% consistent during chunked prefill too
             ids_i32 = ids.to(torch.int32)
             w_f32 = weights.to(torch.float32)
@@ -1830,18 +1910,33 @@ class PreparedHybridRoutedExperts:
             a_scales=a_scales,
         )
         if self.host_mode == "mailbox":
-            # Large prefill (T > 64): single static CUDA Graph kernel loops 64-token chunks over CPU misses.
-            torch.ops.xflare.hybrid_moe_chunked_cpu(
-                self.mailbox_view,
-                self.dev_seq_state,
-                source,
-                ids.to(torch.int32),
-                weights.to(torch.float32),
-                self.hot_slot_map,
-                out,
-                self.layer,
-                PREFILL_TIMEOUT_NS,
-            )
+            # Large prefill (256 < T < stage_min_tokens): use ABI v9 `routes_ext` (4096 routes/chunk)
+            # whenever `256 * top_k > 1536` (e.g. GLM-5.3 K=8 -> 2048 routes/chunk!), avoiding silent drops!
+            if MAX_SINGLE_SHOT_TOKENS * self.top_k > 1536 or self.expert_format == EXPERT_FMT_B12X_NVFP4:
+                torch.ops.xflare.hybrid_moe_chunked_cpu_v9(
+                    self.mailbox_view,
+                    self.dev_seq_state,
+                    source,
+                    ids.to(torch.int32),
+                    weights.to(torch.float32),
+                    self.hot_slot_map,
+                    out,
+                    self.layer,
+                    self.hot_slots,
+                    PREFILL_TIMEOUT_NS,
+                )
+            else:
+                torch.ops.xflare.hybrid_moe_chunked_cpu(
+                    self.mailbox_view,
+                    self.dev_seq_state,
+                    source,
+                    ids.to(torch.int32),
+                    weights.to(torch.float32),
+                    self.hot_slot_map,
+                    out,
+                    self.layer,
+                    PREFILL_TIMEOUT_NS,
+                )
         if shared_fn is not None:
             out = out + shared_fn()
         return out

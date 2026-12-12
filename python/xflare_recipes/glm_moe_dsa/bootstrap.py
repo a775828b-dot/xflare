@@ -67,6 +67,11 @@ class PreparationConfig(BasePreparationConfig):
     parameters: object = field(default_factory=_default_parameters)
     devices: tuple[int, ...] = (0,)
     stream_overlap: bool = True
+    kv_nvfp4: bool = False
+    host_embed: bool = False
+    head_quant: str | None = None
+    native_nvfp4: bool = False
+    shared_nvfp4: bool = False
 
     @property
     def native_dense_activations(self) -> bool:
@@ -131,7 +136,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="GLM-5.3")
 
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
-                                core_storage=core_storage, include_mtp=config.mtp)
+                                core_storage=core_storage, include_mtp=config.mtp,
+                                host_embed=config.host_embed, head_quant=config.head_quant,
+                                shared_nvfp4=config.shared_nvfp4)
     config_model = weights.config
     del manifest
     release_unused()
@@ -139,7 +146,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     # The hybrid expert runtime retains per-layer slot maps and mailbox views for serving, so this
     # path prepares outside CoreStorage's transient pool (the pool asserts on retained blocks).
     transient = contextlib.ExitStack()
-    layout = continuation_layout(config_model, shard, mtp=config.mtp)
+    kv_nvfp4 = bool(config.kv_nvfp4)
+    layout = continuation_layout(config_model, shard, mtp=config.mtp, kv_nvfp4=kv_nvfp4)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
         raise ValueError("snapshot budget must hold one complete GLM continuation")
@@ -151,11 +159,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     total_memory = minimum_across_ranks(torch.cuda.mem_get_info(device)[1], group)
 
     with phase(progress, "Allocate model state"):
+        p_bytes = page_bytes(config_model, shard, mtp=config.mtp, kv_nvfp4=kv_nvfp4)
         pool = ContinuationPool.allocate(
             config_model, shard, state_rows + 1, pages, device, storage=core_storage,
-            maximum_pages=total_memory // page_bytes(config_model, shard, mtp=config.mtp),
+            maximum_pages=total_memory // p_bytes,
             maximum_rows=total_memory // layout.row_bytes,
-            backed_slots=min(state_rows + 1, 1 + 2 * slots), mtp=config.mtp)
+            backed_slots=min(state_rows + 1, 1 + 2 * slots), mtp=config.mtp,
+            kv_nvfp4=kv_nvfp4)
         vocabulary = config_model.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
         inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots)
@@ -166,10 +176,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         completion = CompletionOutputs.allocate(
             (2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
 
+        kv_dtype_str = "nvfp4_e4m3_fp8rope" if kv_nvfp4 else "float8_e4m3fn"
+        use_context_recall = bool(getattr(config, "context_recall", False) and config.mtp)
         identity = hashlib.sha256(json.dumps(dict(
             config=config.text if hasattr(config, "text") else {},
-            geometry=config_model.text, kv_dtype="float8_e4m3fn", world_size=shard.world_size,
-            mtp=config.mtp, contract="glm_moe_dsa.text.v1"), sort_keys=True).encode()).hexdigest()
+            geometry=config_model.text, kv_dtype=kv_dtype_str, head_quant=config.head_quant,
+            native_nvfp4=bool(config.native_nvfp4), shared_nvfp4=bool(config.shared_nvfp4),
+            context_recall=use_context_recall,
+            world_size=shard.world_size, mtp=config.mtp, contract="glm_moe_dsa.text.v2"),
+            sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
             tuning_replica=config.tuning_replica, native_dense_activations=config.native_dense_activations,
@@ -224,15 +239,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
 
     speculation = None
     prefill_feedback = None
+    recall_state = None
     if config.mtp:
         from .speculative import PreparedPrefill, PreparedRound, SpeculativePreparation
 
+        if use_context_recall:
+            from ..recall import RecallState
+
+            recall_state = RecallState(device)
         speculation = SpeculativePreparation(
             weights, pool, requests, inputs, decode_storage, session=session,
             workspace=arena, completion=completion, frame=frame, sequence=sequence,
             context=config.context, graph_buffers=graph_buffers,
             private_buffers=private_buffers, prefill_tokens=config.prefill_chunk_size,
-            decode_tokens=config.decode_tokens)
+            decode_tokens=config.decode_tokens, recall_state=recall_state)
         buffers["draft_page_tables"] = speculation.draft_tables
         forward_inputs = (*inputs.buffers(), "sampling_grammar_mask", "draft_page_tables")
         with core_storage.scratch_pool():
@@ -284,6 +304,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                                  runtime=None, coordinator=None, session=session,
                                                  name=name + ".generation", workspace=arena,
                                                  context_factory=None)
+                    if recall_state is not None and enabled:
+                        from ..recall import wrap_recall_prefill
+
+                        forward = wrap_recall_prefill(forward, recall_state, kind)
                     if enabled and mode == "prefill":
                         forward = PreparedPrefill(speculation, forward, name)
                     if mode == "decode":
@@ -299,7 +323,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 name = f"resume{capacity}{suffix}"
                 forward = PreparedResume(weights, requests, pool, inputs, completion, frame, sequence,
                                          rows=capacity, runtime=None, vocabulary_runtime=None,
-                                         coordinator=None, session=session, name=name)
+                                         coordinator=None, session=session, name=name, workspace=arena)
                 add(name, forward, "resume", capacity, 1,
                     (*row_inputs, "sampling_grammar_mask"),
                     enabled=enabled if config.mtp else None)
@@ -350,6 +374,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative"))
     session.freeze()
     pool.clear_for_preparation()
+    if recall_state is not None:
+        recall_state.reset_for_export()
     torch.cuda.synchronize(device)
     release_unused()
 
@@ -374,14 +400,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     memory = dict(
         rank=rank, world_size=shard.world_size, device=config.devices[rank],
         weights_bytes=weights.allocated_bytes, mapped_host_bytes=hybrid_mailbox_bytes(),
-        offloaded_bytes=0,
+        offloaded_bytes=sum(r.extent for r in core_storage.host_regions if not r.closed),
         continuation_bytes=pool.backing.nbytes, state_rows=state_rows,
         preparation_state_rows=int(pool.memory_capacity[0].item()),
         preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes,
-        pages=pages, page_bytes=page_bytes(config_model, shard, mtp=config.mtp),
+        pages=pages, page_bytes=p_bytes,
         page_tokens=PAGE_TOKENS,
-        kv_bytes=pages * page_bytes(config_model, shard, mtp=config.mtp),
-        kv_dtype="float8_e4m3fn",
+        kv_bytes=pages * p_bytes,
+        kv_dtype=kv_dtype_str,
+        context_recall=recall_state is not None,
+        recall_bytes=0 if recall_state is None else recall_state.nbytes,
         completion_output_bytes=completion.nbytes, operator_scratch_bytes=arena.nbytes,
         graphs=len(graphs), graph_buffer_bytes=graph_buffers.nbytes,
         private_buffer_bytes=private_buffers.nbytes, prefill_capacities=prefills,
@@ -407,7 +435,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         max_active=config.max_active, session=session, server_config=server_config,
         memory_report=memory,
         export_zero_ranges=(*storage_ranges(disposable), *completion.zero_ranges()),
-        resources=(weights, pool, requests, inputs, admission, commands, speculation, arena, forwards,
+        resources=(weights, pool, requests, inputs, admission, commands, speculation, recall_state, arena, forwards,
                    prefill_storage, decode_storage, metadata, compiled, stream, graph_pool,
                    session, graph_buffers, private_buffers),
         close_resources=())

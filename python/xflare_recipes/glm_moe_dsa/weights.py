@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import cached_property
 import torch
 
 from hyperflare_recipes.components.weights import DirectWeightLoader
@@ -53,7 +54,7 @@ NEXTN_LAYER = 78
 class IndexerWeights:
     """The DSA indexer of one ``full`` layer; shared layers point at the same tensors."""
 
-    wq_b: torch.Tensor
+    wq_b: object
     wk: torch.Tensor
     k_norm_weight: torch.Tensor
     k_norm_bias: torch.Tensor
@@ -99,7 +100,7 @@ class ModelWeights:
     shard: object
     embedding: torch.Tensor
     norm: torch.Tensor
-    head: torch.Tensor
+    head: object
     layers: tuple[LayerWeights, ...]
     allocated_bytes: int
     #: This recipe serves no draft and no vision tower; the generation forward reads both.
@@ -109,22 +110,44 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, core_storage=None,
-             include_mtp: bool = False):
+             include_mtp: bool = False, host_embed: bool = False,
+             head_quant: str | None = None, shared_nvfp4: bool = False):
         before = torch.cuda.memory_allocated(device)
         # The hybrid path's expert tensors outlive preparation (hot slots are swapped at serve
         # time), so they must not be allocated from CoreStorage's transient pool.
         hybrid = _HYBRID.get("runtime") is not None
         loading = nullcontext if (core_storage is None or hybrid) else core_storage.transient
-        with loading(), GlmWeightLoader(manifest, device, shard=shard, progress=progress) as loader:
+        with loading(), GlmWeightLoader(manifest, device, shard=shard, progress=progress,
+                                        shared_nvfp4=shared_nvfp4) as loader:
             config = loader.config
             first, last = shard.partition(config.hidden)
-            embedding = loader.load_tensor(PREFIX + ".embed_tokens.weight",
-                                           extent=(slice(None), slice(first, last)))
+            if host_embed and core_storage is not None:
+                tmp_emb = loader.load_tensor(PREFIX + ".embed_tokens.weight",
+                                             extent=(slice(None), slice(first, last)),
+                                             temporary=True)
+                loader._session.flush()
+                embed_region = core_storage.host_allocate(
+                    "model.embed_tokens", (tmp_emb.numel(),), tmp_emb.dtype
+                )
+                embed_region.host_view.view(tmp_emb.shape).copy_(tmp_emb.cpu())
+                del tmp_emb
+                embedding = embed_region.device_view.view(config.vocabulary, last - first)
+                record_numeric_tensor(embedding)
+            else:
+                embedding = loader.load_tensor(PREFIX + ".embed_tokens.weight",
+                                               extent=(slice(None), slice(first, last)))
             norm = loader.load_tensor(PREFIX + ".norm.weight")
             head_first, head_last, width = config.vocabulary_partition(shard)
-            head = torch.zeros((width, config.hidden), dtype=torch.bfloat16, device=device)
-            loader._copy(head[:head_last - head_first], loader._sources["lm_head.weight"][head_first:head_last])
+            head_bf16 = torch.zeros((width, config.hidden), dtype=torch.bfloat16, device=device)
+            loader._copy(head_bf16[:head_last - head_first], loader._sources["lm_head.weight"][head_first:head_last])
             loader._session.flush()
+            if head_quant in ("mxfp8", "nvfp4"):
+                from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+
+                head = (mxfp8_draft_head if head_quant == "mxfp8" else nvfp4_draft_head)(head_bf16)
+                del head_bf16
+            else:
+                head = head_bf16
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
             mtp = loader.load_mtp(NEXTN_LAYER) if include_mtp else None
         return cls(config, shard, embedding, norm, head, layers,
@@ -229,14 +252,56 @@ def _bf16_to_mxfp4_gpu(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     return out_u8, s_byte.contiguous()
 
 
+def _bf16_to_nvfp4_gpu(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Quantize a BF16 ``[r, c]`` tensor to ModelOpt NVFP4 (packed u8, E4M3FN block-16 scales, FP32 scale_2).
+
+    Matches ``xflare_pack_glm.rs::quantize_bf16_matrix_to_nvfp4`` bit-for-bit.
+    """
+    r, c = w_bf16.shape
+    if c % 16 != 0:
+        raise ValueError("NVFP4 conversion requires the last dimension to be a multiple of 16")
+    w = w_bf16.float()
+    max_abs = float(w.abs().amax().item())
+    scale2 = max(max_abs / (6.0 * 448.0), 1e-30)
+    wb = w.reshape(r, c // 16, 16)
+    blk_amax = wb.abs().amax(dim=-1)
+    s_f8 = (blk_amax / (6.0 * scale2)).clamp(0.0, 448.0).to(torch.float8_e4m3fn)
+    eff_scale = s_f8.float() * scale2
+    x = torch.where(
+        eff_scale.unsqueeze(-1) > 0.0,
+        wb / eff_scale.unsqueeze(-1).clamp_min(1e-38),
+        torch.zeros_like(wb),
+    )
+    mag = x.abs()
+    code = ((mag >= 0.25).to(torch.uint8)
+            + (mag >= 0.75).to(torch.uint8)
+            + (mag >= 1.25).to(torch.uint8)
+            + (mag >= 1.75).to(torch.uint8)
+            + (mag >= 2.5).to(torch.uint8)
+            + (mag >= 3.5).to(torch.uint8)
+            + (mag >= 5.0).to(torch.uint8))
+    nib = torch.where((x < 0.0) & (code != 0), code | 0x8, code)
+    out_u8 = (nib[..., 0::2] | (nib[..., 1::2] << 4)).reshape(r, c // 2).contiguous()
+    return out_u8, s_f8.contiguous(), scale2
+
+
 class GlmWeightLoader(DirectWeightLoader):
     """Reads GLM-5.3's per-expert NVFP4 experts and shared DSA indexers."""
 
-    def __init__(self, manifest, device, *, shard, progress=None, prefixes=None):
+    def __init__(self, manifest, device, *, shard, progress=None, prefixes=None,
+                 shared_nvfp4: bool = False):
         super().__init__(manifest, device, progress=progress, prefixes=prefixes)
         self.config, self.shard = ModelConfig.load(manifest.snapshot), shard
         self.config.validate_shard(shard)
+        self.shared_nvfp4 = bool(shared_nvfp4)
         self._indexer_cache: dict[int, IndexerWeights] = {}
+
+    @cached_property
+    def quantization(self):
+        quant = self.config.quantization
+        if quant.get("quant_algo") == "MIXED_PRECISION" and isinstance(quant.get("quantized_layers"), dict):
+            return super().quantization
+        return {}
 
     def _selected_names(self):
         return {n for n in super()._selected_names()
@@ -252,7 +317,7 @@ class GlmWeightLoader(DirectWeightLoader):
 
         def tensor(name, *, fp32=False):
             value = self.load_tensor(name)
-            return value.float() if fp32 else value
+            return value.float() if (fp32 and value.dtype != torch.float32) else value
 
         q_a = self.load_linear(attn + ".q_a_proj",
                                rows=shard.partition(geometry.q_lora_rank, alignment=64),
@@ -285,15 +350,44 @@ class GlmWeightLoader(DirectWeightLoader):
         dense = layer < config.dense_layers
         if dense:
             dense_rows = shard.partition(config.dense_intermediate, alignment=64)
-            dense_gate_up = (self.load_linear(mlp + ".gate_proj", rows=dense_rows),
-                             self.load_linear(mlp + ".up_proj", rows=dense_rows))
-            dense_down = self.load_linear(mlp + ".down_proj",
-                                          columns=shard.partition(config.dense_intermediate, alignment=64))
+            use_dense_fp8 = use_fp8 and os.environ.get("GLM_DENSE_MLP_FP8", "1") != "0"
+            if use_dense_fp8:
+                dense_gate = self.load_linear(mlp + ".gate_proj", rows=dense_rows, temporary=True)
+                dense_up = self.load_linear(mlp + ".up_proj", rows=dense_rows, temporary=True)
+                dense_gate_up = _quantize_block_fp8(torch.cat((dense_gate, dense_up), dim=0))
+                del dense_gate, dense_up
+                dense_down = self.load_linear(
+                    mlp + ".down_proj",
+                    columns=shard.partition(config.dense_intermediate, alignment=64),
+                    temporary=True,
+                )
+                dense_down = _quantize_block_fp8(dense_down)
+            else:
+                dense_gate_up = (self.load_linear(mlp + ".gate_proj", rows=dense_rows),
+                                 self.load_linear(mlp + ".up_proj", rows=dense_rows))
+                dense_down = self.load_linear(mlp + ".down_proj",
+                                              columns=shard.partition(config.dense_intermediate, alignment=64))
             shared_gate_up = shared_down = None
             experts = None
         else:
             shared_rows = shard.partition(config.moe_intermediate, alignment=64)
-            if use_fp8:
+            if self.shared_nvfp4:
+                from hyperflare_recipes.components.vocabulary import nvfp4_draft_head
+
+                shared_gate = self.load_linear(mlp + ".shared_experts.gate_proj",
+                                               rows=shared_rows, temporary=True)
+                shared_up = self.load_linear(mlp + ".shared_experts.up_proj",
+                                             rows=shared_rows, temporary=True)
+                shared_gate_up = nvfp4_draft_head(torch.cat((shared_gate, shared_up), dim=0).contiguous())
+                del shared_gate, shared_up
+                shared_down_bf16 = self.load_linear(
+                    mlp + ".shared_experts.down_proj",
+                    columns=shard.partition(config.moe_intermediate, alignment=64),
+                    temporary=True,
+                )
+                shared_down = nvfp4_draft_head(shared_down_bf16.contiguous())
+                del shared_down_bf16
+            elif use_fp8:
                 shared_gate = self.load_linear(mlp + ".shared_experts.gate_proj",
                                                rows=shared_rows, temporary=True)
                 shared_up = self.load_linear(mlp + ".shared_experts.up_proj",
@@ -319,7 +413,7 @@ class GlmWeightLoader(DirectWeightLoader):
             post_attention_norm=tensor(prefix + ".post_attention_layernorm.weight"),
             q_a=q_a, q_a_norm=tensor(attn + ".q_a_layernorm.weight"), q_b=q_b,
             kv_a=kv_a, kv_a_norm=tensor(attn + ".kv_a_layernorm.weight"), kv_b=kv_b, o_proj=o_proj,
-            router=None if dense else tensor(mlp + ".gate.weight", fp32=True),
+            router=None if dense else tensor(mlp + ".gate.weight"),
             correction_bias=None if dense else tensor(mlp + ".gate.e_score_correction_bias", fp32=True),
             shared_gate_up=shared_gate_up, shared_down=shared_down,
             dense_gate_up=dense_gate_up, dense_down=dense_down, experts=experts,
@@ -506,8 +600,163 @@ class GlmWeightLoader(DirectWeightLoader):
                 record_numeric_tensor(t)
         return prepared
 
+    def _nvfp4_experts(self, prefix: str, ids: tuple[int, ...], first: int, last: int):
+        """Load native lossless ModelOpt NVFP4 routed experts (`w13_layout="w13"`, `a4`, `outer_scale="expert"`)."""
+        from b12x._lib.intrinsics.reference import swizzle_block_scale
+        from b12x.moe import fused_moe as moe
+
+        config = self.config
+        hidden = config.hidden
+        local = last - first
+        count = len(ids)
+        device = self.device
+
+        w13 = persistent_empty((count, 2 * local, hidden // 2), dtype=torch.uint8, device=device)
+        w2 = persistent_empty((count, hidden, local // 2), dtype=torch.uint8, device=device)
+        s13 = torch.empty((count, 2 * local, hidden // 16), dtype=torch.float8_e4m3fn, device=device)
+        s2 = torch.empty((count, hidden, local // 16), dtype=torch.float8_e4m3fn, device=device)
+
+        g13_rows: list[tuple[float, float]] = []
+        g2_rows: list[float] = []
+        a1_rows: list[float] = []
+        a2_rows: list[float] = []
+        for idx, expert_id in enumerate(ids):
+            ep = f"{prefix}.{expert_id}"
+            g13_rows.append((
+                float(self._sources[f"{ep}.up_proj.weight_scale_2"].item()),
+                float(self._sources[f"{ep}.gate_proj.weight_scale_2"].item()),
+            ))
+            g2_rows.append(float(self._sources[f"{ep}.down_proj.weight_scale_2"].item()))
+            a1_g = float(self._sources[f"{ep}.gate_proj.input_scale"].item())
+            a1_u = float(self._sources[f"{ep}.up_proj.input_scale"].item())
+            a2_d = float(self._sources[f"{ep}.down_proj.input_scale"].item())
+            a1_rows.append(1.0 / max(a1_g, a1_u))
+            a2_rows.append(1.0 / a2_d)
+
+            self._copy(w13[idx, :local], self._sources[f"{ep}.up_proj.weight"][first:last], numeric=False)
+            self._copy(s13[idx, :local], self._sources[f"{ep}.up_proj.weight_scale"][first:last], numeric=False)
+            self._copy(w13[idx, local:], self._sources[f"{ep}.gate_proj.weight"][first:last], numeric=False)
+            self._copy(s13[idx, local:], self._sources[f"{ep}.gate_proj.weight_scale"][first:last], numeric=False)
+            self._copy(w2[idx], self._sources[f"{ep}.down_proj.weight"][:, first // 2:last // 2], numeric=False)
+            self._copy(s2[idx], self._sources[f"{ep}.down_proj.weight_scale"][:, first // 16:last // 16], numeric=False)
+
+        self._session.flush()
+
+        s13_sw = swizzle_block_scale(s13, allocate=persistent_empty)
+        s2_sw = swizzle_block_scale(s2, allocate=persistent_empty)
+        del s13, s2
+
+        g13 = persistent_copy(torch.tensor(g13_rows, dtype=torch.float32, device=device))
+        g2 = persistent_copy(torch.tensor(g2_rows, dtype=torch.float32, device=device))
+        a1_inv = persistent_copy(torch.tensor(a1_rows, dtype=torch.float32, device=device))
+        a2_inv = persistent_copy(torch.tensor(a2_rows, dtype=torch.float32, device=device))
+
+        plan = moe.plan_weights(
+            source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+            activation=moe.ActivationSpec(
+                mode="a4", nonlinearity="silu", io_dtype=torch.bfloat16, outer_scale="expert"
+            ),
+            geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden, intermediate_size=local),
+            constraints=moe.WeightPlanConstraints(scale_compression=None),
+        )
+        packed = moe.PackedWeights(
+            w13=w13, w2=w2,
+            w13_block_scales=s13_sw, w2_block_scales=s2_sw,
+            w13_global_scales=g13, w2_global_scales=g2,
+            input_scale=a1_inv, intermediate_scale=a2_inv,
+            immutable_input_scales=True,
+        )
+        prepared = moe.prepare_weights(plan=plan, weights=packed, scale_scratch=None,
+                                       allocate=persistent_empty)
+        del packed
+        for attr in ("w1_fp4", "w1_blockscale", "w1_alphas", "a1_gscale",
+                     "w2_fp4", "w2_blockscale", "w2_alphas", "a2_gscale"):
+            t = getattr(prepared, attr, None)
+            if t is not None:
+                record_numeric_tensor(t)
+        return prepared
+
+    def _nvfp4_bf16_experts(self, prefix: str, ids: tuple[int, ...], first: int, last: int):
+        """Quantize BF16 (Layer 78 MTP) routed experts directly to ModelOpt NVFP4 matching ``xflare_pack_glm``."""
+        from b12x._lib.intrinsics.reference import swizzle_block_scale
+        from b12x.moe import fused_moe as moe
+
+        config = self.config
+        hidden = config.hidden
+        local = last - first
+        count = len(ids)
+        device = self.device
+
+        up_w = torch.empty((count, local, hidden), dtype=torch.bfloat16, device=device)
+        gate_w = torch.empty((count, local, hidden), dtype=torch.bfloat16, device=device)
+        down_w = torch.empty((count, hidden, local), dtype=torch.bfloat16, device=device)
+
+        for idx, expert_id in enumerate(ids):
+            ep = f"{prefix}.{expert_id}"
+            self._copy(up_w[idx], self._sources[f"{ep}.up_proj.weight"][first:last], numeric=False)
+            self._copy(gate_w[idx], self._sources[f"{ep}.gate_proj.weight"][first:last], numeric=False)
+            self._copy(down_w[idx], self._sources[f"{ep}.down_proj.weight"][:, first:last], numeric=False)
+
+        self._session.flush()
+
+        w13 = persistent_empty((count, 2 * local, hidden // 2), dtype=torch.uint8, device=device)
+        w2 = persistent_empty((count, hidden, local // 2), dtype=torch.uint8, device=device)
+        s13 = torch.empty((count, 2 * local, hidden // 16), dtype=torch.float8_e4m3fn, device=device)
+        s2 = torch.empty((count, hidden, local // 16), dtype=torch.float8_e4m3fn, device=device)
+
+        g13_rows: list[tuple[float, float]] = []
+        g2_rows: list[float] = []
+        for idx in range(count):
+            up_q, up_sb, up_s2 = _bf16_to_nvfp4_gpu(up_w[idx])
+            gate_q, gate_sb, gate_s2 = _bf16_to_nvfp4_gpu(gate_w[idx])
+            down_q, down_sb, down_s2 = _bf16_to_nvfp4_gpu(down_w[idx])
+            w13[idx, :local].copy_(up_q)
+            w13[idx, local:].copy_(gate_q)
+            w2[idx].copy_(down_q)
+            s13[idx, :local].copy_(up_sb)
+            s13[idx, local:].copy_(gate_sb)
+            s2[idx].copy_(down_sb)
+            g13_rows.append((up_s2, gate_s2))
+            g2_rows.append(down_s2)
+
+        del up_w, gate_w, down_w
+        s13_sw = swizzle_block_scale(s13, allocate=persistent_empty)
+        s2_sw = swizzle_block_scale(s2, allocate=persistent_empty)
+        del s13, s2
+
+        g13 = persistent_copy(torch.tensor(g13_rows, dtype=torch.float32, device=device))
+        g2 = persistent_copy(torch.tensor(g2_rows, dtype=torch.float32, device=device))
+        a1_inv = persistent_copy(torch.ones((count,), dtype=torch.float32, device=device))
+        a2_inv = persistent_copy(torch.ones((count,), dtype=torch.float32, device=device))
+
+        plan = moe.plan_weights(
+            source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+            activation=moe.ActivationSpec(
+                mode="a4", nonlinearity="silu", io_dtype=torch.bfloat16, outer_scale="expert"
+            ),
+            geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden, intermediate_size=local),
+            constraints=moe.WeightPlanConstraints(scale_compression=None),
+        )
+        packed = moe.PackedWeights(
+            w13=w13, w2=w2,
+            w13_block_scales=s13_sw, w2_block_scales=s2_sw,
+            w13_global_scales=g13, w2_global_scales=g2,
+            input_scale=a1_inv, intermediate_scale=a2_inv,
+            immutable_input_scales=True,
+        )
+        prepared = moe.prepare_weights(plan=plan, weights=packed, scale_scratch=None,
+                                       allocate=persistent_empty)
+        del packed
+        for attr in ("w1_fp4", "w1_blockscale", "w1_alphas", "a1_gscale",
+                     "w2_fp4", "w2_blockscale", "w2_alphas", "a2_gscale"):
+            t = getattr(prepared, attr, None)
+            if t is not None:
+                record_numeric_tensor(t)
+        return prepared
+
     def _load_hybrid_experts(self, layer: int, runtime, first: int, last: int):
-        """Load only this layer's GPU-hot experts; the cold ones stay in the XFW1 pool."""
+        """Load only this layer's GPU-hot experts; the cold ones stay in the XFW1/XFW2 pool."""
+        from xflare_recipes.common import EXPERT_FMT_B12X_NVFP4
         from xflare_recipes.hybrid_moe import HybridLayerExperts
 
         config = self.config
@@ -517,11 +766,18 @@ class GlmWeightLoader(DirectWeightLoader):
         if not 0 <= slot_layer < len(hot):
             raise ValueError(f"layer {layer} has no hot-expert row")
         ids = tuple(hot[slot_layer])
+        use_native_nvfp4 = runtime.config.format_for_layer(layer) == EXPERT_FMT_B12X_NVFP4
         src_w = self._sources[f"{prefix}.0.gate_proj.weight"]
-        if src_w.dtype == torch.uint8:
-            hot_weights = self._mxfp4_experts(prefix, ids, first, last)
+        if use_native_nvfp4:
+            if src_w.dtype == torch.uint8:
+                hot_weights = self._nvfp4_experts(prefix, ids, first, last)
+            else:
+                hot_weights = self._nvfp4_bf16_experts(prefix, ids, first, last)
         else:
-            hot_weights = self._mxfp4_bf16_experts(prefix, ids, first, last)
+            if src_w.dtype == torch.uint8:
+                hot_weights = self._mxfp4_experts(prefix, ids, first, last)
+            else:
+                hot_weights = self._mxfp4_bf16_experts(prefix, ids, first, last)
         staged = staged_1 = None
         if (layer == config.dense_layers and runtime.config.stage_prefill
                 and runtime.config.host_mode == "mailbox"):
@@ -529,8 +785,9 @@ class GlmWeightLoader(DirectWeightLoader):
             # needs one layer's tile experts registered up front (xflare's loader does this too).
             tile = min(runtime.config.stage_tile_experts, config.experts)
             stage_ids = tuple(range(tile))
-            staged = self._mxfp4_experts(prefix, stage_ids, first, last)
-            staged_1 = self._mxfp4_experts(prefix, stage_ids, first, last) if runtime.config.stage_dma else None
+            loader_fn = self._nvfp4_experts if use_native_nvfp4 else self._mxfp4_experts
+            staged = loader_fn(prefix, stage_ids, first, last)
+            staged_1 = loader_fn(prefix, stage_ids, first, last) if runtime.config.stage_dma else None
             runtime.register_stage_experts(staged, staged_1)
         slot_map = runtime.register_layer_map(layer, list(ids))
         if runtime.config.host_mode == "mailbox":
@@ -573,8 +830,13 @@ class GlmWeightLoader(DirectWeightLoader):
         if cached is not None:
             return cached
         attn = f"{PREFIX}.layers.{owner}.self_attn.indexer"
+        use_idx_fp8 = (os.environ.get("GLM_BLOCK_FP8", "1") != "0"
+                       and os.environ.get("GLM_INDEXER_WQ_FP8", "1") != "0")
+        wq_b = self.load_linear(attn + ".wq_b", temporary=use_idx_fp8)
+        if use_idx_fp8:
+            wq_b = _quantize_block_fp8(wq_b)
         weights = IndexerWeights(
-            wq_b=self.load_linear(attn + ".wq_b"),
+            wq_b=wq_b,
             wk=self.load_linear(attn + ".wk"),
             k_norm_weight=self.load_tensor(attn + ".k_norm.weight"),
             k_norm_bias=self.load_tensor(attn + ".k_norm.bias"),

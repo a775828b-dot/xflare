@@ -3,6 +3,7 @@
 Registers XFlare's pure-Rust SM120 hybrid MoE launch cards inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`):
   - `XFLARE-DS41` (`:39504`, `DeepSeek-V4.1-Flash-1017` Official, `order=28`; Core `v25-ds41-official-s61-lm2k-t32-d7-nvfp4-vl`)
   - `XFLARE-DS41-U` (`:39504`, `DeepSeek-V4.1-Flash-1017` Uncensored, `order=29`; Core `v26-ds41-s61-lm2k-t32-d7-nvfp4-vl`)
+  - `XFLARE-GLM53` (`:18087`, `GLM-5.3` Native-NVFP4 512K, `order=30`; Core `glm53-uncensored-512k-native-nvfp4-s20-v2-c1`)
   - Note (2026-12-08): `Inkling-2-Small` architecture/NVMe-cold-tier validation is complete (released in XFlare v0.2.0) and all
     Inkling-2-Small assets have been archived to FX700 (`/data/fast/ds41/models/Inkling-2-Small*`); retired from both XTier & XFlare WebUI.
 Shares `xtier-dev.scope`, `:8000` Usage Proxy, mutual exclusion with all production profiles and XTier cards, and power-save auto-stop/resume.
@@ -18,6 +19,8 @@ POOL_ROOT = Path("/data/fast/cold1/xflare-pools")
 SERVED_MODEL = "DeepSeek-V4.1-Flash-1017"
 INKLING2_SERVED_MODEL = "Inkling-2-Small"
 INKLING2_POOL = "Inkling-2-Small"
+GLM53_SERVED_MODEL = "GLM-5.3"
+GLM53_POOL = "GLM-5.3-UNCENSORED-NVFP4-NATIVE"
 
 # Official and Uncensored share 100% bit-identical routed experts (verified across 3,200 tensors / 40 layers)
 # and 188.8 GiB dual-Optane Engram tables; only 38 attn.wo_b.weight tensors differ, so XFlare Uncensored
@@ -50,6 +53,19 @@ INKLING2_CORES = {
         ENV_ROOT / "cores" / "inkling2-s31-lm67k-vl-dspark",
         "31",
         "v2.5 泛化多精度基础回滚版（S=31 热槽 · 561K 显存 KV · 67K 单趟 LM 预填 · 23L ViT 视觉并发=2 · 5L DSpark NVFP4 + Recall v3）",
+    ),
+}
+
+GLM53_CORES = {
+    "glm53-uncensored-512k-native-nvfp4-s20-v2-c1": (
+        ENV_ROOT / "cores" / "glm53-uncensored-512k-native-nvfp4-s20-v2-c1",
+        "20",
+        "v2.7 旗舰全能版（Native-NVFP4 + Shared-NVFP4 + NVFP4 KV · S=20 · 547K 纯显存 KV · Prefill split=2 + Tile0 隐藏 Shared + Context Recall + 新 Rust align=8 · 32K/64K/520K 预填 1,313/1,187/1,094 tok/s · 520K Needle PASS）",
+    ),
+    "glm53-uncensored-512k-native-nvfp4-s20-c1": (
+        ENV_ROOT / "cores" / "glm53-uncensored-512k-native-nvfp4-s20-c1",
+        "20",
+        "v2.7 短文极速版（Native-NVFP4 + Shared-NVFP4 + NVFP4 KV · S=20 · 无 Recall · 564K 纯显存 KV · 短文 Decode 30.54 / 峰值 34.57 tok/s · avg_cpu 715.8µs）",
     ),
 }
 
@@ -458,8 +474,155 @@ def _make_inkling2_card(model_id: str, name: str, code: str, order: int, core_ma
     }
 
 
+def _build_xflare_glm53(o: dict, port: int, core_map: dict, pool_name: str = GLM53_POOL):
+    for i in range(1, 5):
+        if not os.path.ismount(f"/data/fast/cold{i}"):
+            raise ValueError(f"9100 PRO /data/fast/cold{i} 未挂载，拒绝启动")
+
+    default_key = next(iter(core_map))
+    core_key = o.get("core", default_key)
+    if core_key not in core_map or not core_map[core_key][0].is_dir():
+        for k, (p, _, _) in core_map.items():
+            if p.is_dir():
+                core_key = k
+                break
+    core_dir, hot_slots, _ = core_map[core_key]
+    if not core_dir.is_dir():
+        raise ValueError(f"XFlare GLM-5.3 Core 不存在：{core_dir}")
+
+    pool_manifest = POOL_ROOT / pool_name / "manifest.json"
+    if not pool_manifest.is_file():
+        raise ValueError(f"GLM-5.3 Native-NVFP4 四盘条带池不存在：{pool_manifest}")
+
+    env = {
+        "PORT": str(port),
+        "XFLARE_SERVED_MODEL": GLM53_SERVED_MODEL,
+        "XFLARE_CORE": str(core_dir),
+        "XFLARE_POOL": str(pool_manifest),
+        "XFLARE_SEED_PROFILE": str(ENV_ROOT / "glm53-seed-79l.json"),
+        "XFLARE_HOT_SLOTS": hot_slots,
+        "XFLARE_LANES_PER_NODE": str(o.get("lanes", "16")),
+        "XFLARE_PRESTASH_K": str(o.get("prestash", "6")),
+        "XFLARE_DYN_SWAPS": str(o.get("dynswaps", "8")),
+        "XFLARE_VRAM_EXCLUSIVE": "1",
+        "XFLARE_COLD_TAIL_PCT": "0",
+        "XFLARE_SWAP_DOORKEEPER": "1",
+        "XFLARE_SWAP_MIN_STRIKES": "2",
+        "XFLARE_SWAP_RATIO": "1.5",
+        "XFLARE_SWAP_DECAY": "0.97",
+        "XFLARE_SWAP_COOLDOWN": "12",
+        "XFLARE_SWAP_SUBLINEAR": "1",
+        "XFLARE_CONSOLE_TELEMETRY": "1",
+        "XFLARE_NO_WARMUP": "0",
+        "XFLARE_DROP_CACHES": "1",
+        "XFLARE_ENV_ROOT": str(ENV_ROOT),
+    }
+    return env, [str(XFLARE_REPO / "scripts" / "run-xflare-glm53.sh")]
+
+
+def _tags_xflare_glm53(o: dict) -> list[str]:
+    core_key = o.get("core", next(iter(GLM53_CORES)))
+    is_v2 = "v2" in core_key
+    tags = [
+        "纯 Rust ABI v10 (v2.7)",
+        "原生 Native-NVFP4 + Shared-NVFP4",
+        "纯显存 NVFP4 KV (547K)" if is_v2 else "纯显存 NVFP4 KV (564K)",
+        "S=20 显存独占 · 0% 冷尾",
+        "L78 NextN MTP 自适应",
+        "W-TinyLFU 抗抖动换槽",
+    ]
+    if is_v2:
+        tags.append("Prefill split=2 + Context Recall")
+    pk = o.get("prestash", "6")
+    tags.append(f"L3 预取 K={pk}" if pk != "0" else "L3 预取关")
+    lanes = int(o.get("lanes", "16"))
+    tags.append(f"{lanes * 8} 线程 (align=8)")
+    return tags
+
+
+def _glm53_options(core_map: dict):
+    choices = _core_choices(core_map)
+    default_core = choices[0][0]
+    return [
+        {
+            "key": "core",
+            "label": "编译 Core 档位",
+            "default": default_core,
+            "choices": choices,
+            "unavailable": _core_unavailable(core_map),
+            "hint": "GLM-5.3 Uncensored 79L/256E 在 72 GB SM120 单卡上的原生无损方案：路由与共享专家全 NVFP4 + 纯显存 NVFP4 KV（≥547K）+ UVA Host Embed + NVFP4 LM Head，0% 冷尾零 Swap 增长。",
+        },
+        {
+            "key": "dynswaps",
+            "label": "抗抖动动态换槽",
+            "default": "8",
+            "choices": [
+                ["8", "8 专家/步 · W-TinyLFU Doorkeeper+次线性防抖（gpu_hit 23.2–24.4% · 推荐）"],
+                ["4", "4 专家/步 · 保守换槽"],
+                ["0", "关 · 纯静态热槽（gpu_hit 16.5%）"],
+            ],
+            "hint": "16-row 全 128 线程并发重排 + AVX-512 Unpack 将单次换槽压至 943 µs，搭配 Doorkeeper + strikes=2 + ratio=1.5 + cooldown=12，较静态热槽命中率提升 +7.9%。",
+        },
+        {
+            "key": "prestash",
+            "label": "闲窗 L3 预取 (K)",
+            "default": "6",
+            "choices": [
+                ["6", "K=6 · 16 KiB 条带预取（实测最优 · 推荐）"],
+                ["0", "关 · 纯按需 DDR5 读"],
+            ],
+            "hint": "实测 K=10/12 会引发 96%+ abort 并拖慢层间延迟，保持 K=6 最稳。",
+        },
+        {
+            "key": "lanes",
+            "label": "CPU 专家线程",
+            "default": "16",
+            "choices": [
+                ["16", "128 线程（16/NUMA · align=8 + NVFP4 校准划分 · 推荐）"],
+                ["12", "96 线程（12/NUMA）"],
+                ["8", "64 物理核（8/NUMA）"],
+            ],
+            "hint": "79L 256E 单路冷路由数 ~19–22，16/NUMA 搭配 align=8 与 M=5..6 寄存器提升将单层 CPU p50 压至 699.2 µs。",
+        },
+    ]
+
+
+def _make_glm53_card(model_id: str, name: str, code: str, order: int, core_map: dict) -> dict:
+    return {
+        "id": model_id,
+        "name": name,
+        "code": code,
+        "order": order,
+        "port": 18087,
+        "served": GLM53_SERVED_MODEL,
+        "spec": "MTP",
+        "arch": "79 层 · 256 专家 (L0–2 Dense + L3–77 Native-NVFP4 + L78 NextN MTP) · 纯显存 NVFP4 KV (547K) · 纯 Rust ABI v10 + 8-NUMA AVX-512 + Stage-DMA 52.9 GB/s + Context Recall",
+        "hardware": "RTX PRO 5000 72 GB · 2×EPYC 9334 NPS4 · :18087",
+        "ready_timeout": 240,
+        "guard_gib": 6,
+        "bench": {
+            "kind": "agent",
+            "dec": "29.6–30.5 (峰 34.6)",
+            "pre": "1313 / 1187 / 1094",
+            "title": (
+                "2026-12-13 XFlare v2.7 · GLM-5.3 Uncensored 72 GB SM120 单卡 Native-NVFP4 + NVFP4 KV 512K (c=1) 全套实测："
+                "旗舰 Core `glm53-uncensored-512k-native-nvfp4-s20-v2-c1`（54.13 GiB 加载 · 16.34 GiB 纯显存 NVFP4 KV = 547,072 tok · S=20 显存独占 0% 冷尾 · Prefill split=2 + Tile0 隐藏 Shared + Context Recall + 新 Rust align=8 + W-TinyLFU 抗抖动换槽）："
+                "32K/64K/520K 冷预填达 1,313.39 / 1,187.44 / 1,093.94 tok/s（520K 快 8.17s，Stage-DMA 52.9 GB/s，99.8% 跨层预读），"
+                "32K/64K Decode 28.64 / 29.13 tok/s（+3.1%/+2.2%），520K Needle Recall (ORBIT-9472-DELTA) PASS，CPU p50=699.2 µs，repack=943 µs，0 超时，Swap 仅 +1 MiB；"
+                "同二进制切无 Recall Core `s20-c1`（564K KV）短文 Decode 达 30.54（Math 34.57 / Code 33.30），avg_cpu=715.8 µs，gpu_hit=24.4%。"
+            ),
+        },
+        "options": _glm53_options(core_map),
+        "notes": [
+            {"when": {"dynswaps": "0"}, "warn": True, "text": "关闭动态换槽后 gpu_hit 会由 ~24% 回落至 16.5%，建议保持默认 8。"},
+        ],
+        "build": lambda o, port, cm=core_map: _build_xflare_glm53(o, port, cm, GLM53_POOL),
+        "tags": _tags_xflare_glm53,
+    }
+
+
 def configure(models: dict) -> dict:
-    """Inject XFlare pure-Rust Official (`XFLARE-DS41`) and Uncensored (`XFLARE-DS41-U`) cards into WebUI console."""
+    """Inject XFlare pure-Rust DS4.1 (`XFLARE-DS41`, `XFLARE-DS41-U`) and GLM-5.3 (`XFLARE-GLM53`) cards into WebUI console."""
     # Ensure archived Inkling-2-Small card is never registered
     models.pop("xflare_inkling2", None)
     if any(p.is_dir() for p, _, _ in OFFICIAL_CORES.values()):
@@ -484,4 +647,14 @@ def configure(models: dict) -> dict:
         )
     else:
         models.pop("xflare_ds41_uncensored", None)
+    if any(p.is_dir() for p, _, _ in GLM53_CORES.values()):
+        models["xflare_glm53"] = _make_glm53_card(
+            "xflare_glm53",
+            "XFlare v2.7 · GLM-5.3 Uncensored（72G 单卡 Native-NVFP4 512K）",
+            "XFLARE-GLM53",
+            30,
+            GLM53_CORES,
+        )
+    else:
+        models.pop("xflare_glm53", None)
     return models

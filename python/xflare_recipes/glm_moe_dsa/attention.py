@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import torch
 import triton
 import triton.language as tl
+import b12x.attention._shared.mla.kv_cache as _b12x_kv_cache  # noqa: F401 (registers b12x NVFP4 KV custom op)
 
 from ..fp8_indexer import PreparedFP8Indexer, write_fp8_index_keys
 from hyperflare_recipes.components.linear import (
@@ -29,7 +30,13 @@ from hyperflare_recipes.components.linear import (
 from hyperflare_recipes.components.sparse_mla import PreparedSparseMLA
 
 from .config import ModelConfig
-from .pool import INDEX_RECORD_BYTES, KV_DTYPE, KV_RECORD_BYTES, PAGE_TOKENS
+from .pool import (
+    INDEX_RECORD_BYTES,
+    KV_DTYPE,
+    KV_RECORD_BYTES_FP8,
+    KV_RECORD_BYTES_NVFP4,
+    PAGE_TOKENS,
+)
 
 ROPE_SCALE = 1.0
 ATTN_SUBCHUNK = 8192
@@ -354,6 +361,73 @@ def _triton_pack_write_glm_nsa_kv_kernel(
         )
 
 
+@triton.jit
+def _triton_interleaved_rope_k_kernel(
+    KRopeRaw,
+    COS,
+    SIN,
+    Out,
+    stride_in,
+    stride_out,
+):
+    row = tl.program_id(0)
+    d = tl.arange(0, 64)
+    even = (d % 2) == 0
+    k = d // 2
+    partner_d = tl.where(even, d + 1, d - 1)
+
+    x = tl.load(KRopeRaw + row * stride_in + d).to(tl.float32)
+    x_partner = tl.load(KRopeRaw + row * stride_in + partner_d).to(tl.float32)
+    cos = tl.load(COS + row * 32 + k)
+    sin = tl.load(SIN + row * 32 + k)
+    rotated = tl.where(
+        even,
+        x * cos - x_partner * sin,
+        x_partner * sin + x * cos,
+    )
+    tl.store(Out + row * stride_out + d, rotated.to(tl.bfloat16))
+
+
+def triton_interleaved_rope_k(
+    k_rope_raw: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Apply interleaved RoPE to ``[T, 64]`` decoupled key vectors."""
+    tokens = k_rope_raw.shape[0]
+    torch.library.wrap_triton(_triton_interleaved_rope_k_kernel)[(tokens,)](
+        k_rope_raw,
+        cos,
+        sin,
+        out,
+        k_rope_raw.stride(0),
+        out.stride(0),
+        num_warps=2,
+    )
+
+
+def pack_write_glm_nsa_nvfp4_kv(
+    latent: torch.Tensor,
+    k_rope_raw: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    slots: torch.Tensor,
+    cache_u8: torch.Tensor,
+    k_rope_out: torch.Tensor,
+) -> None:
+    """Rotate k_pe and pack into the 368-byte NVFP4 (per-token two-level scale + FP8 RoPE) cache."""
+    triton_interleaved_rope_k(k_rope_raw, cos, sin, k_rope_out)
+    # Invoke the registered custom op directly so TorchDynamo never hits Python data_ptr() guards.
+    torch.ops.b12x.concat_and_cache_nvfp4_mla_fp8_rope(
+        latent,
+        k_rope_out,
+        cache_u8,
+        slots.contiguous(),
+        True,
+    )
+
+
 def triton_pack_write_glm_nsa_kv(
     latent: torch.Tensor,
     k_rope_raw: torch.Tensor,
@@ -478,6 +552,7 @@ class AttentionScratch:
     q_lora: torch.Tensor
     q: torch.Tensor
     kv: torch.Tensor
+    k_rope_rot: torch.Tensor
     q_abs: torch.Tensor
     attended: torch.Tensor
     expanded: torch.Tensor
@@ -531,6 +606,7 @@ class AttentionScratch:
             q_lora=zero(sub, q_lora),
             q=zero(sub, heads, nope + rope),
             kv=zero(sub, config.kv_row_elements),
+            k_rope_rot=zero(sub, rope),
             q_abs=zero(sub, heads, kv_lora + rope),
             attended=zero(sub, heads, kv_lora),
             expanded=zero(sub, heads, v_head),
@@ -608,10 +684,25 @@ class PreparedGlmAttention:
             and weights.indexer is not None
         )
 
-        # Keep the byte plane for the Triton writer and expose the typed view to
+        # Keep the byte plane for the cache writer and expose the typed view to
         # the native sparse MLA operator.
+        self.kv_record_bytes = int(cache.shape[-1])
+        self.kv_nvfp4 = self.kv_record_bytes == KV_RECORD_BYTES_NVFP4
         self.cache_bytes = cache.view(torch.uint8) if cache.dtype == KV_DTYPE else cache
-        self.cache_u8 = self.cache_bytes.view(-1, PAGE_TOKENS, KV_RECORD_BYTES)
+        self.cache_u8 = self.cache_bytes.view(-1, PAGE_TOKENS, self.kv_record_bytes)
+        if self.kv_nvfp4:
+            # Pre-compile & record the b12x CuTeDSL NVFP4 cache writer inside ModuleImages
+            # BEFORE CUDA graph capture (slot=-1 writes zero bytes to the cache).
+            from b12x.attention._shared.mla.kv_cache import concat_and_cache_nvfp4_mla_fp8_rope
+
+            _dummy_slot = torch.full((1,), -1, dtype=torch.int64, device=self.cache_u8.device)
+            concat_and_cache_nvfp4_mla_fp8_rope(
+                scratch.kv[:1, : self.kv_lora],
+                scratch.k_rope_rot[:1],
+                self.cache_u8,
+                _dummy_slot,
+                per_token_scale=True,
+            )
 
         self.positions = positions
         self.page_table = page_table
@@ -745,13 +836,16 @@ class PreparedGlmAttention:
                 else (page_table[:1].expand(sub, -1) if mode != "decode" else page_table[:sub])
             )
 
-            self.idx_wq_b = UnquantizedProjection(
+            self.idx_wq_b = prepare_projection(
                 scratch.q_lora,
                 idx_weights.wq_b,
                 scratch.idx_q,
                 session=session,
                 name=name + ".indexer.wq_b",
-            ).functional(session=session)
+                workspace=workspace,
+            )
+            if hasattr(self.idx_wq_b, "functional"):
+                self.idx_wq_b = self.idx_wq_b.functional(session=session)
 
             self.idx_wk = UnquantizedProjection(
                 scratch.input,
@@ -829,14 +923,25 @@ class PreparedGlmAttention:
                 self.eps,
                 out=self.scratch.kv[:n, : self.kv_lora],
             )
-            triton_pack_write_glm_nsa_kv(
-                latent,
-                kv[:, self.kv_lora :],
-                cos_c,
-                sin_c,
-                slots_c,
-                self.cache_u8,
-            )
+            if self.kv_nvfp4:
+                pack_write_glm_nsa_nvfp4_kv(
+                    latent,
+                    kv[:, self.kv_lora :],
+                    cos_c,
+                    sin_c,
+                    slots_c,
+                    self.cache_u8,
+                    self.scratch.k_rope_rot[:n],
+                )
+            else:
+                triton_pack_write_glm_nsa_kv(
+                    latent,
+                    kv[:, self.kv_lora :],
+                    cos_c,
+                    sin_c,
+                    slots_c,
+                    self.cache_u8,
+                )
 
             if self.is_full:
                 triton_indexer_knorm_rope(
@@ -935,14 +1040,25 @@ class PreparedGlmAttention:
         else:
             sel_c = self.scratch.selected[chunk_offset : chunk_offset + tokens]
 
-        triton_pack_write_glm_nsa_kv(
-            latent,
-            k_rope_raw,
-            cos,
-            sin,
-            slots,
-            self.cache_u8,
-        )
+        if self.kv_nvfp4:
+            pack_write_glm_nsa_nvfp4_kv(
+                latent,
+                k_rope_raw,
+                cos,
+                sin,
+                slots,
+                self.cache_u8,
+                self.scratch.k_rope_rot[:tokens],
+            )
+        else:
+            triton_pack_write_glm_nsa_kv(
+                latent,
+                k_rope_raw,
+                cos,
+                sin,
+                slots,
+                self.cache_u8,
+            )
 
         self.absorb(q[:, :, : self.nope].transpose(0, 1))
         triton_interleaved_rope_q(
@@ -962,7 +1078,7 @@ class PreparedGlmAttention:
 
         if self.mode != "decode" or tokens > 1:
             live = (positions[:tokens] >= 0)[:, None, None]
-            expanded = torch.where(live, expanded, expanded.new_zeros(()))
+            expanded.masked_fill_(~live, 0)
 
         return self.o_proj(expanded.reshape(tokens, self.heads * self.v_head))
 

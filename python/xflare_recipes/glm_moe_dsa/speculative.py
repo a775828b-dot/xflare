@@ -45,6 +45,7 @@ class SpeculativePreparation:
         private_buffers,
         prefill_tokens=None,
         decode_tokens=None,
+        recall_state=None,
     ):
         self.weights = weights
         self.pool = pool
@@ -59,6 +60,7 @@ class SpeculativePreparation:
         self.context = context
         self.graph_buffers = graph_buffers
         self.private_buffers = private_buffers
+        self.recall_state = recall_state
 
         device = pool.backing.device
         self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity)
@@ -477,6 +479,27 @@ class PreparedRound:
         )
 
         candidates = torch.cat((pending[:, None], drafts), dim=1)
+        r = o.recall_state
+        if r is not None and w > 1:
+            recall_conf = torch.zeros((b, w - 1), dtype=torch.float32, device=device)
+            torch.ops.xflare.hybrid_recall_propose_override(
+                r.ring_tokens,
+                r.ring_meta,
+                r.ht_5gram,
+                r.ht_3gram,
+                r.slot_tail,
+                r.slot_meta,
+                o.inputs.row_slot_ids[:b],
+                o.inputs.row_generations[:b],
+                active,
+                candidates,
+                drafts,
+                valid,
+                probabilities,
+                recall_conf,
+            )
+            draft_positions = torch.arange(w - 1, device=device)
+            valid.logical_and_(draft_positions[None, :] < (limits[:, None] - 1))
         target_meta = Metadata.pack(
             before,
             torch.where(active, limits, 0),
@@ -501,6 +524,20 @@ class PreparedRound:
             draft_valid=valid,
         )
         committed = commit(logits, acceptance=acceptance, inputs=candidates)
+        if r is not None:
+            torch.ops.xflare.hybrid_recall_ingest_decode(
+                r.ring_tokens,
+                r.ring_meta,
+                r.ht_5gram,
+                r.ht_3gram,
+                r.slot_tail,
+                r.slot_meta,
+                o.inputs.row_slot_ids[:b],
+                o.inputs.row_generations[:b],
+                candidates,
+                committed.emitted_ids,
+                committed.emitted_count,
+            )
 
         starts_1d = target_meta.query_start_loc[:b].long()
         states = o.inputs.request_state_rows[safe, 0]

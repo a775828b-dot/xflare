@@ -212,6 +212,7 @@ def _minimal_attention_scratch(config: ModelConfig, tokens: int, sub: int, devic
     kv_template = getattr(template, "kv")
     idx_k_template = getattr(template, "idx_k")
     kv = _zeros(buffers, (sub, config.kv_row_elements), kv_template.dtype)
+    k_rope_rot = _zeros(buffers, (sub, rope_dim), torch.bfloat16)
     idx_k = _zeros(buffers, (sub, 128), idx_k_template.dtype)
 
     if not is_dataclass(AttentionScratch):
@@ -234,6 +235,8 @@ def _minimal_attention_scratch(config: ModelConfig, tokens: int, sub: int, devic
             values[name] = input_buf
         elif name == "kv":
             values[name] = kv
+        elif name == "k_rope_rot":
+            values[name] = k_rope_rot
         elif name == "idx_k":
             values[name] = idx_k
         elif name == "cos":
@@ -423,6 +426,7 @@ class PreparedGlmMTP:
                 session=session,
                 coordinator=None,
                 name=name + ".head",
+                workspace=workspace,
                 gather=True,
             )
 

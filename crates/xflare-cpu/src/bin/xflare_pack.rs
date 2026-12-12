@@ -637,7 +637,7 @@ fn main() -> io::Result<()> {
                         ..
                     } => {
                         match fmt {
-                            ExpertFormat::Nvfp4Block16 => {
+                            ExpertFormat::Nvfp4Block16 | ExpertFormat::Nvfp4B12xBlock16 => {
                                 w13_w.resize((2 * inter) * (hidden / 2), 0);
                                 w13_s.resize((2 * inter) * h_b16, 0);
                                 w2_w.resize(hidden * (inter / 2), 0);
@@ -653,7 +653,8 @@ fn main() -> io::Result<()> {
                                     w2_denom: d2,
                                     scale_gu: a13 / d13,
                                     scale_dn: a2 / d2,
-                                    _pad: [0; 10],
+                                    scale_up: 0.0,
+                                    _pad: [0; 9],
                                 };
                             }
                             ExpertFormat::Mxfp8Block32 => {
@@ -731,7 +732,7 @@ fn main() -> io::Result<()> {
                                     W13RowOrder::ConcatGateUp => (gr, inter + gr),
                                 };
                                 match fmt {
-                                    ExpertFormat::Nvfp4Block16 => {
+                                    ExpertFormat::Nvfp4Block16 | ExpertFormat::Nvfp4B12xBlock16 => {
                                         dst_row[0..h_b16].copy_from_slice(&w13_s[g_idx * h_b16..(g_idx + 1) * h_b16]);
                                         dst_row[h_b16..2 * h_b16].copy_from_slice(&w13_s[u_idx * h_b16..(u_idx + 1) * h_b16]);
                                         let dst_w = &mut dst_row[2 * h_b16..];
@@ -780,7 +781,7 @@ fn main() -> io::Result<()> {
                                 dst_row[i_b32..i_b32 + inter / 2]
                                     .copy_from_slice(&w2_w[gr * (inter / 2)..(gr + 1) * (inter / 2)]);
                             }
-                            ExpertFormat::Nvfp4Block16 => {
+                            ExpertFormat::Nvfp4Block16 | ExpertFormat::Nvfp4B12xBlock16 => {
                                 dst_row[0..i_b16].copy_from_slice(&w2_s[gr * i_b16..(gr + 1) * i_b16]);
                                 dst_row[i_b16..i_b16 + inter / 2]
                                     .copy_from_slice(&w2_w[gr * (inter / 2)..(gr + 1) * (inter / 2)]);
@@ -842,6 +843,7 @@ fn main() -> io::Result<()> {
             ExpertFormat::Mxfp4Block32 => "mxfp4".to_string(),
             ExpertFormat::Nvfp4Block16 => "nvfp4".to_string(),
             ExpertFormat::Mxfp8Block32 => "mxfp8".to_string(),
+            ExpertFormat::Nvfp4B12xBlock16 => "b12x_nvfp4".to_string(),
         })
         .collect();
 

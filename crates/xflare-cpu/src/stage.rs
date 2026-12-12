@@ -85,6 +85,14 @@ impl StageSlabLayout {
                 tile_experts * h * (inter / 32),
                 0,
             ),
+            ExpertFormat::Nvfp4B12xBlock16 => (
+                tile_experts * (2 * inter) * (h / 2),
+                tile_experts * (2 * inter) * (h / 16),
+                tile_experts * 2 * 4,
+                tile_experts * h * (inter / 2),
+                tile_experts * h * (inter / 16),
+                tile_experts * 4,
+            ),
         };
 
         let w1_fp4_off = 0;
@@ -391,7 +399,7 @@ unsafe fn repack_expert_node_range_row_mini_avx512(
     let (w1_row_bytes, s1_row_bytes, w2_row_bytes, s2_row_bytes, chunk_bytes) = match fmt {
         ExpertFormat::Nvfp4Block16 => (h / 2, h / 16, inter / 2, inter / 16, 16usize),
         ExpertFormat::Mxfp8Block32 => (h, h / 32, inter, inter / 32, 32usize),
-        ExpertFormat::Mxfp4Block32 => unreachable!(),
+        ExpertFormat::Mxfp4Block32 | ExpertFormat::Nvfp4B12xBlock16 => unreachable!(),
     };
 
     let w1_exp_bytes = (2 * inter) * w1_row_bytes;
@@ -520,7 +528,159 @@ unsafe fn repack_expert_node_range_row_mini_avx512(
     }
 }
 
-/// Unified multi-format 32-row-aligned repacker (`Mxfp4Block32`, `Nvfp4Block16`, `Mxfp8Block32`).
+/// Zero-RFO AVX-512 repacker for `ExpertFormat::Nvfp4B12xBlock16` (`b12x` `modelopt_nvfp4`, `w13_layout="w13"`):
+/// - `w1_fp4`: `[S, 2*I, H/2]` u8 plain row-major (`[up_0..I-1, gate_0..I-1]`)
+/// - `w1_blockscale`: `[S, 2*I, H/16]` E4M3FN CUTLASS 128x4 swizzled (`(tile_r, cg, r32, q, c4)`)
+/// - `w1_alphas` (`g1`): `[S, 2]` f32 (`[up_weight_scale_2, gate_weight_scale_2]`)
+/// - `w2_fp4`: `[S, H, I/2]` u8 plain row-major
+/// - `w2_blockscale`: `[S, H, I/16]` E4M3FN CUTLASS 128x4 swizzled
+/// - `w2_alphas` (`g2`): `[S]` f32 (`[down_weight_scale_2]`)
+#[inline(never)]
+#[target_feature(enable = "avx512f")]
+unsafe fn repack_expert_node_range_b12x_nvfp4_avx512(
+    shard: &NodeWeightShard,
+    geom: MoeGeometry,
+    layout: &StageSlabLayout,
+    node: usize,
+    global_eid: usize,
+    slot: usize,
+    slab_base: *mut u8,
+    gu_r0: usize,
+    gu_r1: usize,
+    dn_r0: usize,
+    dn_r1: usize,
+) {
+    let h = geom.hidden;
+    let inter = geom.inter;
+    let h_b32 = h / 32;
+    let gu_rb = ExpertFormat::Nvfp4B12xBlock16.gate_up_row_bytes(h);
+    let dn_rb = ExpertFormat::Nvfp4B12xBlock16.down_row_bytes(inter);
+
+    let w1_row_bytes = h / 2;
+    let s1_row_bytes = h / 16;
+    let w2_row_bytes = inter / 2;
+    let s2_row_bytes = inter / 16;
+    let cg_cnt1 = s1_row_bytes / 4;
+    let cg_cnt2 = s2_row_bytes / 4;
+
+    let w1_exp_bytes = (2 * inter) * w1_row_bytes;
+    let s1_exp_words = ((2 * inter) * s1_row_bytes) / 4;
+    let w2_exp_bytes = h * w2_row_bytes;
+    let s2_exp_words = (h * s2_row_bytes) / 4;
+
+    unsafe {
+        if node == 0 && gu_r0 == 0 && dn_r0 == 0 {
+            let meta = shard.nvfp4_meta(global_eid);
+            let g1_p = slab_base.add(layout.g1_off) as *mut f32;
+            let g2_p = slab_base.add(layout.g2_off) as *mut f32;
+            *g1_p.add(slot * 2) = meta.effective_scale_up();
+            *g1_p.add(slot * 2 + 1) = meta.scale_gu;
+            *g2_p.add(slot) = meta.scale_dn;
+        }
+
+        let w1_base = slab_base.add(layout.w1_fp4_off + slot * w1_exp_bytes);
+        let s1_u32 = (slab_base.add(layout.w1_bs_off) as *mut u32).add(slot * s1_exp_words);
+        let w2_base = slab_base.add(layout.w2_fp4_off + slot * w2_exp_bytes);
+        let s2_u32 = (slab_base.add(layout.w2_bs_off) as *mut u32).add(slot * s2_exp_words);
+
+        let gu_src_base = shard.gate_up_ptr(global_eid);
+        let i_col_off = shard.inter_col_offset;
+
+        for r in gu_r0..gu_r1 {
+            let up_row = i_col_off + r;
+            let gate_row = inter + up_row;
+            let src_row = gu_src_base.add(r * gu_rb);
+            let src_sg = src_row;
+            let src_su = src_row.add(s1_row_bytes);
+
+            // CUTLASS 128x4 swizzle for `up_row` and `gate_row` (aligned 4B writes: lock-free across 32-row NUMA splits!)
+            let tile_u = up_row >> 7;
+            let q_u = (up_row >> 5) & 3;
+            let r32_u = up_row & 31;
+            let base_u = (tile_u * cg_cnt1) * 128 + r32_u * 4 + q_u;
+
+            let tile_g = gate_row >> 7;
+            let q_g = (gate_row >> 5) & 3;
+            let r32_g = gate_row & 31;
+            let base_g = (tile_g * cg_cnt1) * 128 + r32_g * 4 + q_g;
+
+            for cg in 0..cg_cnt1 {
+                let wg = std::ptr::read_unaligned(src_sg.add(cg * 4) as *const u32);
+                let wu = std::ptr::read_unaligned(src_su.add(cg * 4) as *const u32);
+                *s1_u32.add(base_g + cg * 128) = wg;
+                *s1_u32.add(base_u + cg * 128) = wu;
+            }
+
+            // Plain row-major FP4 weights: `up_row` in `[0..I)`, `gate_row` in `[I..2*I)`
+            let src_w = src_row.add(2 * s1_row_bytes);
+            let dst_wu = w1_base.add(up_row * w1_row_bytes);
+            let dst_wg = w1_base.add(gate_row * w1_row_bytes);
+            let mut b = 0usize;
+            while b + 4 <= h_b32 {
+                let g0 = _mm_loadu_si128(src_w.add((b + 0) * 32) as *const __m128i);
+                let u0 = _mm_loadu_si128(src_w.add((b + 0) * 32 + 16) as *const __m128i);
+                let g1 = _mm_loadu_si128(src_w.add((b + 1) * 32) as *const __m128i);
+                let u1 = _mm_loadu_si128(src_w.add((b + 1) * 32 + 16) as *const __m128i);
+                let g2 = _mm_loadu_si128(src_w.add((b + 2) * 32) as *const __m128i);
+                let u2 = _mm_loadu_si128(src_w.add((b + 2) * 32 + 16) as *const __m128i);
+                let g3 = _mm_loadu_si128(src_w.add((b + 3) * 32) as *const __m128i);
+                let u3 = _mm_loadu_si128(src_w.add((b + 3) * 32 + 16) as *const __m128i);
+
+                let g512 = _mm512_inserti32x4::<3>(
+                    _mm512_inserti32x4::<2>(
+                        _mm512_inserti32x4::<1>(_mm512_castsi128_si512(g0), g1),
+                        g2,
+                    ),
+                    g3,
+                );
+                let u512 = _mm512_inserti32x4::<3>(
+                    _mm512_inserti32x4::<2>(
+                        _mm512_inserti32x4::<1>(_mm512_castsi128_si512(u0), u1),
+                        u2,
+                    ),
+                    u3,
+                );
+                let dg = dst_wg.add(b * 16);
+                let du = dst_wu.add(b * 16);
+                if ((dg as usize) & 63) == 0 {
+                    _mm512_stream_si512(dg as *mut __m512i, g512);
+                } else {
+                    _mm512_storeu_si512(dg as *mut __m512i, g512);
+                }
+                if ((du as usize) & 63) == 0 {
+                    _mm512_stream_si512(du as *mut __m512i, u512);
+                } else {
+                    _mm512_storeu_si512(du as *mut __m512i, u512);
+                }
+                b += 4;
+            }
+            while b < h_b32 {
+                std::ptr::copy_nonoverlapping(src_w.add(b * 32), dst_wg.add(b * 16), 16);
+                std::ptr::copy_nonoverlapping(src_w.add(b * 32 + 16), dst_wu.add(b * 16), 16);
+                b += 1;
+            }
+        }
+
+        let dn_src_base = shard.down_ptr(global_eid);
+        let h_col_off = shard.hidden_col_offset;
+        for r in dn_r0..dn_r1 {
+            let gr = h_col_off + r;
+            let src_row = dn_src_base.add(r * dn_rb);
+            let tile_d = gr >> 7;
+            let q_d = (gr >> 5) & 3;
+            let r32_d = gr & 31;
+            let base_d = (tile_d * cg_cnt2) * 128 + r32_d * 4 + q_d;
+            for cg in 0..cg_cnt2 {
+                let wd = std::ptr::read_unaligned(src_row.add(cg * 4) as *const u32);
+                *s2_u32.add(base_d + cg * 128) = wd;
+            }
+            stream_copy_bytes(w2_base.add(gr * w2_row_bytes), src_row.add(s2_row_bytes), w2_row_bytes);
+        }
+        _mm_sfence();
+    }
+}
+
+/// Unified multi-format 32-row-aligned repacker (`Mxfp4Block32`, `Nvfp4Block16`, `Mxfp8Block32`, `Nvfp4B12xBlock16`).
 #[inline(never)]
 pub unsafe fn repack_expert_node_range_to_b12x(
     shard: &NodeWeightShard,
@@ -550,6 +710,167 @@ pub unsafe fn repack_expert_node_range_to_b12x(
                 repack_expert_node_range_row_mini_avx512(
                     shard, geom, fmt, &eff_layout, node, global_eid, slot, slab_base, gu_r0, gu_r1, dn_r0, dn_r1,
                 )
+            }
+            ExpertFormat::Nvfp4B12xBlock16 => repack_expert_node_range_b12x_nvfp4_avx512(
+                shard, geom, &eff_layout, node, global_eid, slot, slab_base, gu_r0, gu_r1, dn_r0, dn_r1,
+            ),
+        }
+    }
+}
+
+/// Vectorized AVX-512 inverse of `repack_expert_node_range_b12x_nvfp4_avx512`:
+/// Unswizzles CUTLASS 128x4 scales and interleaves 16B gate + 16B up weights directly into 8-NUMA RAM.
+#[inline(never)]
+#[target_feature(enable = "avx512f")]
+unsafe fn unpack_expert_node_range_b12x_nvfp4_avx512(
+    shard: &NodeWeightShard,
+    geom: MoeGeometry,
+    layout: &StageSlabLayout,
+    slot: usize,
+    slab_base: *const u8,
+    dst_ram_off: usize,
+    gu_r0: usize,
+    gu_r1: usize,
+    dn_r0: usize,
+    dn_r1: usize,
+) {
+    let h = geom.hidden;
+    let inter = geom.inter;
+    let h_b32 = h / 32;
+    let meta_bytes = ExpertFormat::Nvfp4B12xBlock16.meta_bytes();
+    let gu_rb = ExpertFormat::Nvfp4B12xBlock16.gate_up_row_bytes(h);
+    let dn_rb = ExpertFormat::Nvfp4B12xBlock16.down_row_bytes(inter);
+    let gu_total_this_node = shard.inter_per_node * gu_rb;
+    let w1_rb = h / 2;
+    let s1_rb = h / 16;
+    let w2_rb = inter / 2;
+    let s2_rb = inter / 16;
+    let cg_cnt1 = s1_rb / 4;
+    let cg_cnt2 = s2_rb / 4;
+
+    unsafe {
+        let slot_dst = shard.buf.ptr.add(dst_ram_off);
+        let gu_dst_base = slot_dst.add(meta_bytes);
+        let dn_dst_base = gu_dst_base.add(gu_total_this_node);
+
+        if gu_r0 == 0 && dn_r0 == 0 {
+            let g1_p = slab_base.add(layout.g1_off) as *const f32;
+            let g2_p = slab_base.add(layout.g2_off) as *const f32;
+            let scale_up = *g1_p.add(slot * 2);
+            let scale_gu = *g1_p.add(slot * 2 + 1);
+            let scale_dn = *g2_p.add(slot);
+            *(slot_dst as *mut Nvfp4ExpertMeta) = Nvfp4ExpertMeta {
+                w13_amax: 0.0,
+                w13_denom: 0.0,
+                w2_amax: 0.0,
+                w2_denom: 0.0,
+                scale_gu,
+                scale_dn,
+                scale_up,
+                _pad: [0; 9],
+            };
+        }
+
+        let w1_base = slab_base.add(layout.w1_fp4_off + slot * (2 * inter) * w1_rb);
+        let s1_u32 = (slab_base.add(layout.w1_bs_off) as *const u32)
+            .add(slot * (((2 * inter) * s1_rb) / 4));
+        let w2_base = slab_base.add(layout.w2_fp4_off + slot * h * w2_rb);
+        let s2_u32 = (slab_base.add(layout.w2_bs_off) as *const u32)
+            .add(slot * ((h * s2_rb) / 4));
+
+        let i_col_off = shard.inter_col_offset;
+        for r in gu_r0..gu_r1 {
+            let up_row = i_col_off + r;
+            let gate_row = inter + up_row;
+            let dst_row = gu_dst_base.add(r * gu_rb);
+            let dst_sg = dst_row;
+            let dst_su = dst_row.add(s1_rb);
+
+            let tile_u = up_row >> 7;
+            let q_u = (up_row >> 5) & 3;
+            let r32_u = up_row & 31;
+            let base_u = (tile_u * cg_cnt1) * 128 + r32_u * 4 + q_u;
+
+            let tile_g = gate_row >> 7;
+            let q_g = (gate_row >> 5) & 3;
+            let r32_g = gate_row & 31;
+            let base_g = (tile_g * cg_cnt1) * 128 + r32_g * 4 + q_g;
+
+            for cg in 0..cg_cnt1 {
+                std::ptr::write_unaligned(
+                    dst_sg.add(cg * 4) as *mut u32,
+                    *s1_u32.add(base_g + cg * 128),
+                );
+                std::ptr::write_unaligned(
+                    dst_su.add(cg * 4) as *mut u32,
+                    *s1_u32.add(base_u + cg * 128),
+                );
+            }
+
+            let dst_w = dst_row.add(2 * s1_rb);
+            let src_wu = w1_base.add(up_row * w1_rb);
+            let src_wg = w1_base.add(gate_row * w1_rb);
+            let mut b = 0usize;
+            while b + 4 <= h_b32 {
+                let g0 = _mm_loadu_si128(src_wg.add((b + 0) * 16) as *const __m128i);
+                let u0 = _mm_loadu_si128(src_wu.add((b + 0) * 16) as *const __m128i);
+                let g1 = _mm_loadu_si128(src_wg.add((b + 1) * 16) as *const __m128i);
+                let u1 = _mm_loadu_si128(src_wu.add((b + 1) * 16) as *const __m128i);
+                let g2 = _mm_loadu_si128(src_wg.add((b + 2) * 16) as *const __m128i);
+                let u2 = _mm_loadu_si128(src_wu.add((b + 2) * 16) as *const __m128i);
+                let g3 = _mm_loadu_si128(src_wg.add((b + 3) * 16) as *const __m128i);
+                let u3 = _mm_loadu_si128(src_wu.add((b + 3) * 16) as *const __m128i);
+                let out0 = _mm512_inserti32x4::<3>(
+                    _mm512_inserti32x4::<2>(
+                        _mm512_inserti32x4::<1>(_mm512_castsi128_si512(g0), u0),
+                        g1,
+                    ),
+                    u1,
+                );
+                let out1 = _mm512_inserti32x4::<3>(
+                    _mm512_inserti32x4::<2>(
+                        _mm512_inserti32x4::<1>(_mm512_castsi128_si512(g2), u2),
+                        g3,
+                    ),
+                    u3,
+                );
+                _mm512_storeu_si512(dst_w.add(b * 32) as *mut __m512i, out0);
+                _mm512_storeu_si512(dst_w.add(b * 32 + 64) as *mut __m512i, out1);
+                b += 4;
+            }
+            while b < h_b32 {
+                std::ptr::copy_nonoverlapping(src_wg.add(b * 16), dst_w.add(b * 32), 16);
+                std::ptr::copy_nonoverlapping(src_wu.add(b * 16), dst_w.add(b * 32 + 16), 16);
+                b += 1;
+            }
+        }
+
+        let h_col_off = shard.hidden_col_offset;
+        for r in dn_r0..dn_r1 {
+            let gr = h_col_off + r;
+            let dst_row = dn_dst_base.add(r * dn_rb);
+            let tile_d = gr >> 7;
+            let q_d = (gr >> 5) & 3;
+            let r32_d = gr & 31;
+            let base_d = (tile_d * cg_cnt2) * 128 + r32_d * 4 + q_d;
+            for cg in 0..cg_cnt2 {
+                std::ptr::write_unaligned(
+                    dst_row.add(cg * 4) as *mut u32,
+                    *s2_u32.add(base_d + cg * 128),
+                );
+            }
+            let mut src_p = w2_base.add(gr * w2_rb);
+            let mut dst_p = dst_row.add(s2_rb);
+            let mut rem = w2_rb;
+            while rem >= 64 {
+                let v = _mm512_loadu_si512(src_p as *const __m512i);
+                _mm512_storeu_si512(dst_p as *mut __m512i, v);
+                src_p = src_p.add(64);
+                dst_p = dst_p.add(64);
+                rem -= 64;
+            }
+            if rem > 0 {
+                std::ptr::copy_nonoverlapping(src_p, dst_p, rem);
             }
         }
     }
@@ -608,7 +929,8 @@ pub unsafe fn unpack_expert_node_range_from_slab(
                         w2_denom: d2,
                         scale_gu: a13 / d13,
                         scale_dn: a2 / d2,
-                        _pad: [0; 10],
+                        scale_up: 0.0,
+                        _pad: [0; 9],
                     };
                 }
 
@@ -643,6 +965,11 @@ pub unsafe fn unpack_expert_node_range_from_slab(
                     std::ptr::copy_nonoverlapping(s2_base.add(gr * s2_rb), dst_row, s2_rb);
                     std::ptr::copy_nonoverlapping(w2_base.add(gr * w2_rb), dst_row.add(s2_rb), w2_rb);
                 }
+            }
+            ExpertFormat::Nvfp4B12xBlock16 => {
+                unpack_expert_node_range_b12x_nvfp4_avx512(
+                    shard, geom, &layout, slot, slab_base, dst_ram_off, gu_r0, gu_r1, dn_r0, dn_r1,
+                );
             }
             ExpertFormat::Mxfp4Block32 => {
                 let h_blks = h / 32;

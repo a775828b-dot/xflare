@@ -21,6 +21,7 @@ from .glm_moe_dsa import bootstrap as glm_bootstrap
 from .glm_moe_dsa import weights as glm_weights
 from .glm_moe_dsa.config import ModelConfig
 
+from .common import EXPERT_FMT_B12X_MXFP4, EXPERT_FMT_B12X_NVFP4
 from .hybrid_moe import (
     HybridMoeConfig,
     HybridMoeRuntime,
@@ -54,27 +55,20 @@ class XFlareGlmTP1Config(glm_bootstrap.PreparationConfig):
 
 def load_glm_hot_expert_profile(profile_path, *, num_layers: int, num_experts: int,
                                 hot_slots: int, weighted_knapsack: bool = False,
-                                first_routed_layer: int = 3) -> list[list[int]]:
+                                first_routed_layer: int = 3,
+                                include_mtp: bool = False,
+                                mtp_weight: float = 2.5) -> list[list[int]]:
     """Per-layer hot expert ids from a profile, with optional greedy knapsack allocation.
 
-    GLM-specific counterpart of :func:`xflare_recipes.common.load_hot_expert_profile`
-    (which reads ``.safetensors`` knapsack profiles); understands the JSON shapes
-    below plus the greedy per-layer knapsack redistribution.
-
-    Supported JSON shapes:
-
-    * ``{"layer_ids": [...], "counts": [[...], ...]}``: per-layer expert counts keyed by
-      ``layer_ids``.  Layer ids may be global (``first_routed_layer`` based) or already
-      0-based for the routed layers.
-    * ``{"miss_counts": [[...], ...]}``: rows are global layer ids, so rows
-      ``first_routed_layer : first_routed_layer + num_layers`` are used.
-    * ``{"layers": [[...], ...]}``: pre-ranked expert ids per routed layer.
-
-    Without a usable profile the default is ``[0 .. hot_slots-1]`` for every routed layer.
+    When ``include_mtp=True``, Layer 78 (the NextN/MTP routed layer at index
+    ``first_routed_layer + num_layers``) is included as row ``num_layers`` in the
+    returned list and participates in ``weighted_knapsack`` with call weight
+    ``mtp_weight`` (since MTP runs up to 3x per decode step).
     """
+    total_layers = num_layers + (1 if include_mtp else 0)
     default = list(range(min(hot_slots, num_experts)))
     if profile_path is None or not Path(profile_path).is_file():
-        return [list(default) for _ in range(num_layers)]
+        return [list(default) for _ in range(total_layers)]
 
     import json
 
@@ -83,34 +77,44 @@ def load_glm_hot_expert_profile(profile_path, *, num_layers: int, num_experts: i
     counts: list[list[float]] | None = None
 
     layers = data.get("layers")
-    if isinstance(layers, list) and len(layers) >= num_layers:
-        ranked = [[int(e) for e in row[:hot_slots]] for row in layers[:num_layers]]
+    if isinstance(layers, list) and len(layers) >= first_routed_layer + total_layers:
+        ranked = [
+            [int(e) for e in row[:hot_slots]]
+            for row in layers[first_routed_layer : first_routed_layer + total_layers]
+        ]
+    elif isinstance(layers, list) and len(layers) >= total_layers:
+        ranked = [[int(e) for e in row[:hot_slots]] for row in layers[:total_layers]]
 
     if ranked is None:
         layer_ids = data.get("layer_ids")
         raw_counts = data.get("counts")
         if isinstance(layer_ids, list) and isinstance(raw_counts, list) and raw_counts:
-            if layer_ids and max(int(x) for x in layer_ids) < num_layers:
-                # Already 0-based for the routed layers.
+            if layer_ids and max(int(x) for x in layer_ids) < total_layers:
                 by_id = {int(layer_id): row for layer_id, row in zip(layer_ids, raw_counts)}
-                rows = [by_id.get(i) for i in range(num_layers)]
+                rows = [by_id.get(i) for i in range(total_layers)]
             else:
-                # Global layer ids: map first_routed_layer .. first_routed_layer + num_layers - 1.
                 by_id = {int(layer_id): row for layer_id, row in zip(layer_ids, raw_counts)}
-                rows = [by_id.get(first_routed_layer + i) for i in range(num_layers)]
+                rows = [by_id.get(first_routed_layer + i) for i in range(total_layers)]
             if rows and all(row is not None for row in rows):
                 counts = [[float(v) for v in row[:num_experts]] for row in rows]
+        elif isinstance(raw_counts, list) and len(raw_counts) >= first_routed_layer + total_layers:
+            rows = raw_counts[first_routed_layer : first_routed_layer + total_layers]
+            counts = [[float(v) for v in row[:num_experts]] for row in rows]
 
     if counts is None:
         miss_counts = data.get("miss_counts")
-        if isinstance(miss_counts, list) and len(miss_counts) >= first_routed_layer + num_layers:
-            rows = miss_counts[first_routed_layer:first_routed_layer + num_layers]
+        if isinstance(miss_counts, list) and len(miss_counts) >= first_routed_layer + total_layers:
+            rows = miss_counts[first_routed_layer : first_routed_layer + total_layers]
             counts = [[float(v) for v in row[:num_experts]] for row in rows]
 
     if counts is not None and weighted_knapsack:
-        min_per_layer = min(12, hot_slots)
+        # b12x moe.decode enforces hot_slots >= top_k (8) on every routed layer.
+        # Quantize allocations in steps of 4 so b12x coalesces layers into <= 8 distinct shapes.
+        min_per_layer = 8 if hot_slots >= 8 else hot_slots
         max_per_layer = min(64, num_experts)
-        alloc = [min_per_layer] * num_layers
+        step = 4 if (hot_slots - min_per_layer) >= 4 else 1
+        alloc = [min_per_layer] * total_layers
+        layer_weights = [1.0] * num_layers + ([float(mtp_weight)] if include_mtp else [])
         ranked_counts: list[list[tuple[float, int]]] = []
         probabilities: list[list[float]] = []
         for row in counts:
@@ -120,30 +124,33 @@ def load_glm_hot_expert_profile(profile_path, *, num_layers: int, num_experts: i
             ranked_counts.append(pairs)
             probabilities.append([count / total for count, _ in pairs])
 
-        remaining = (hot_slots - min_per_layer) * num_layers
-        while remaining > 0:
+        remaining = (hot_slots - min_per_layer) * total_layers
+        while remaining >= step:
             best_layer = -1
             best_gain = float("-inf")
-            for layer in range(num_layers):
-                if alloc[layer] >= max_per_layer:
+            for layer in range(total_layers):
+                if alloc[layer] + step > max_per_layer:
                     continue
-                gain = probabilities[layer][alloc[layer]]
+                gain = layer_weights[layer] * sum(probabilities[layer][alloc[layer] : alloc[layer] + step]) / step
                 if gain > best_gain:
                     best_gain = gain
                     best_layer = layer
             if best_layer < 0:
                 break
-            alloc[best_layer] += 1
-            remaining -= 1
+            alloc[best_layer] += step
+            remaining -= step
 
-        hit = 0.0
-        for layer in range(num_layers):
-            hit += sum(probabilities[layer][:alloc[layer]])
-        hit = 100.0 * hit / max(num_layers, 1)
-        print(f"[xflare-knapsack] slots min/avg/max={min(alloc)}/{sum(alloc) / max(num_layers, 1):.1f}/"
-              f"{max(alloc)}, expected GPU hit={hit:.1f}%")
+        main_hit = sum(sum(probabilities[l][:alloc[l]]) for l in range(num_layers)) / max(num_layers, 1) * 100.0
+        mtp_str = (
+            f", L78_MTP slots={alloc[-1]} (hit={sum(probabilities[-1][:alloc[-1]]) * 100.0:.1f}%)"
+            if include_mtp
+            else ""
+        )
+        print(f"[xflare-knapsack] layers={total_layers} uniq_shapes={len(set(alloc))} "
+              f"slots min/avg/max={min(alloc)}/{sum(alloc) / max(total_layers, 1):.1f}/{max(alloc)}, "
+              f"main GPU hit={main_hit:.1f}%{mtp_str}")
         return [[int(expert) for _, expert in ranked_counts[layer][:alloc[layer]]]
-                for layer in range(num_layers)]
+                for layer in range(total_layers)]
 
     if counts is not None:
         return [[int(expert) for _, expert in sorted(
@@ -154,7 +161,7 @@ def load_glm_hot_expert_profile(profile_path, *, num_layers: int, num_experts: i
     if ranked is not None:
         return ranked
 
-    return [list(default) for _ in range(num_layers)]
+    return [list(default) for _ in range(total_layers)]
 
 
 def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
@@ -189,6 +196,7 @@ def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
     routed_layers = model.layers - model.dense_layers
     use_mtp = getattr(config, "mtp", False)
     hybrid_num_layers = model.layers + (1 if use_mtp else 0)
+    fmt_code = EXPERT_FMT_B12X_NVFP4 if getattr(config, "native_nvfp4", False) else EXPERT_FMT_B12X_MXFP4
     hybrid = HybridMoeConfig(
         num_layers=hybrid_num_layers,
         num_experts=model.experts,
@@ -200,7 +208,8 @@ def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
         stage_prefill=config.stage_prefill,
         stage_dma=config.stage_dma,
         stage_layer_end=None,
-        max_moe_chunk_tokens=8192,
+        max_moe_chunk_tokens=16384,
+        layer_formats=(fmt_code,) * hybrid_num_layers,
         dynamic_hot_swap=config.dynamic_hot_swap,
         cpushare_prefill=config.cpushare_prefill,
     )
@@ -212,19 +221,8 @@ def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
         hot_slots=config.hot_slots,
         weighted_knapsack=config.weighted_knapsack,
         first_routed_layer=model.dense_layers,
+        include_mtp=use_mtp,
     )
-    if use_mtp:
-        profile_layers = None
-        if config.hot_profile_path is not None and Path(config.hot_profile_path).is_file():
-            import json
-
-            data = json.loads(Path(config.hot_profile_path).read_text())
-            profile_layers = data.get("layers")
-        if isinstance(profile_layers, list) and len(profile_layers) > model.layers:
-            mtp_hot = [int(e) for e in profile_layers[model.layers][:config.hot_slots]]
-        else:
-            mtp_hot = list(range(min(config.hot_slots, model.experts)))
-        hot.append(mtp_hot)
     glm_weights.install_hybrid_experts(runtime, hot_ids=hot)
     try:
         return glm_bootstrap.prepare_rank(snapshot, config, rank=0, group=None,

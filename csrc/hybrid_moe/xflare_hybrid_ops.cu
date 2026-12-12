@@ -43,6 +43,7 @@ constexpr uint32_t MAILBOX_FLAG_STAGE_RING_V9 = 1u << 4;
 constexpr uint32_t EXPERT_FMT_B12X_MXFP4 = 0u;
 constexpr uint32_t EXPERT_FMT_ROW_NVFP4 = 1u;
 constexpr uint32_t EXPERT_FMT_ROW_MXFP8 = 2u;
+constexpr uint32_t EXPERT_FMT_B12X_NVFP4 = 3u;
 constexpr uint32_t MAILBOX_CMD_MOE_FORWARD = 1u;
 constexpr uint32_t MAILBOX_CMD_STAGE_B12X_TILE = 4u;
 constexpr uint32_t MAILBOX_CMD_STAGE_DMA_TILE = 5u;
@@ -3018,10 +3019,10 @@ void hybrid_moe_dispatch_v9(
         hot_slot_map.data_ptr<int32_t>(),
         (hot_slots > 0 && w1.numel() > 1) ? w1.data_ptr() : nullptr,
         (hot_slots > 0 && s1.numel() > 1) ? s1.data_ptr() : nullptr,
-        (hot_slots > 0 && expert_format == 1 && g1.numel() > 1) ? g1.data_ptr() : nullptr,
+        (hot_slots > 0 && (expert_format == 1 || expert_format == 3) && g1.numel() > 1) ? g1.data_ptr() : nullptr,
         (hot_slots > 0 && w2.numel() > 1) ? w2.data_ptr() : nullptr,
         (hot_slots > 0 && s2.numel() > 1) ? s2.data_ptr() : nullptr,
-        (hot_slots > 0 && expert_format == 1 && g2.numel() > 1) ? g2.data_ptr() : nullptr,
+        (hot_slots > 0 && (expert_format == 1 || expert_format == 3) && g2.numel() > 1) ? g2.data_ptr() : nullptr,
         num_tiles > 0 ? tile_eids_2d.data_ptr<int32_t>() : nullptr,
         num_tiles > 0 ? tile_maps_2d.data_ptr<int32_t>() : nullptr,
         num_tiles,
@@ -3087,10 +3088,10 @@ void hybrid_stage_dma_request_v9(
         reinterpret_cast<uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
         tile_expert_ids.data_ptr<int32_t>(),
         next_tile_expert_ids.data_ptr<int32_t>(),
-        s0_w1.data_ptr(), s0_s1.data_ptr(), (expert_format == 1 && s0_g1.numel() > 1) ? s0_g1.data_ptr() : nullptr,
-        s0_w2.data_ptr(), s0_s2.data_ptr(), (expert_format == 1 && s0_g2.numel() > 1) ? s0_g2.data_ptr() : nullptr,
-        s1_w1.data_ptr(), s1_s1.data_ptr(), (expert_format == 1 && s1_g1.numel() > 1) ? s1_g1.data_ptr() : nullptr,
-        s1_w2.data_ptr(), s1_s2.data_ptr(), (expert_format == 1 && s1_g2.numel() > 1) ? s1_g2.data_ptr() : nullptr,
+        s0_w1.data_ptr(), s0_s1.data_ptr(), ((expert_format == 1 || expert_format == 3) && s0_g1.numel() > 1) ? s0_g1.data_ptr() : nullptr,
+        s0_w2.data_ptr(), s0_s2.data_ptr(), ((expert_format == 1 || expert_format == 3) && s0_g2.numel() > 1) ? s0_g2.data_ptr() : nullptr,
+        s1_w1.data_ptr(), s1_s1.data_ptr(), ((expert_format == 1 || expert_format == 3) && s1_g1.numel() > 1) ? s1_g1.data_ptr() : nullptr,
+        s1_w2.data_ptr(), s1_s2.data_ptr(), ((expert_format == 1 || expert_format == 3) && s1_g2.numel() > 1) ? s1_g2.data_ptr() : nullptr,
         static_cast<uint32_t>(expert_format),
         static_cast<int32_t>(tile_expert_ids.numel()),
         static_cast<int32_t>(has_next),
@@ -3642,7 +3643,7 @@ __device__ __forceinline__ void populate_stage_ring_desc_v9(
 ) {
     const uint32_t nb = min(num_bufs, MAX_STAGE_RING_BUFS);
     const uint64_t base0 = reinterpret_cast<uint64_t>(stage_arena_ptr);
-    const bool has_gain = (expert_format == EXPERT_FMT_ROW_NVFP4);
+    const bool has_gain = (expert_format == EXPERT_FMT_ROW_NVFP4 || expert_format == EXPERT_FMT_B12X_NVFP4);
     for (uint32_t b = 0u; b < nb; ++b) {
         const uint64_t base = base0 + static_cast<uint64_t>(b) * buf_stride;
         mb->stage_ring_v9.w1_ptr[b] = base;
@@ -3865,16 +3866,16 @@ void hybrid_moe_dispatch_v9_elastic(
         hot_slot_map.data_ptr<int32_t>(),
         (base_hot_slots > 0 && w1.numel() > 1) ? w1.data_ptr() : nullptr,
         (base_hot_slots > 0 && s1.numel() > 1) ? s1.data_ptr() : nullptr,
-        (base_hot_slots > 0 && expert_format == 1 && g1.numel() > 1) ? g1.data_ptr() : nullptr,
+        (base_hot_slots > 0 && (expert_format == 1 || expert_format == 3) && g1.numel() > 1) ? g1.data_ptr() : nullptr,
         (base_hot_slots > 0 && w2.numel() > 1) ? w2.data_ptr() : nullptr,
         (base_hot_slots > 0 && s2.numel() > 1) ? s2.data_ptr() : nullptr,
-        (base_hot_slots > 0 && expert_format == 1 && g2.numel() > 1) ? g2.data_ptr() : nullptr,
+        (base_hot_slots > 0 && (expert_format == 1 || expert_format == 3) && g2.numel() > 1) ? g2.data_ptr() : nullptr,
         (elastic_slots > 0 && ew1.numel() > 1) ? ew1.data_ptr() : nullptr,
         (elastic_slots > 0 && es1.numel() > 1) ? es1.data_ptr() : nullptr,
-        (elastic_slots > 0 && expert_format == 1 && eg1.numel() > 1) ? eg1.data_ptr() : nullptr,
+        (elastic_slots > 0 && (expert_format == 1 || expert_format == 3) && eg1.numel() > 1) ? eg1.data_ptr() : nullptr,
         (elastic_slots > 0 && ew2.numel() > 1) ? ew2.data_ptr() : nullptr,
         (elastic_slots > 0 && es2.numel() > 1) ? es2.data_ptr() : nullptr,
-        (elastic_slots > 0 && expert_format == 1 && eg2.numel() > 1) ? eg2.data_ptr() : nullptr,
+        (elastic_slots > 0 && (expert_format == 1 || expert_format == 3) && eg2.numel() > 1) ? eg2.data_ptr() : nullptr,
         num_tiles > 0 ? tile_eids_2d.data_ptr<int32_t>() : nullptr,
         num_tiles > 0 ? tile_maps_2d.data_ptr<int32_t>() : nullptr,
         num_tiles,
@@ -3935,16 +3936,16 @@ void hybrid_moe_dispatch_v9_elastic_split(
         hot_slot_map.data_ptr<int32_t>(),
         (base_hot_slots > 0 && w1.numel() > 1) ? w1.data_ptr() : nullptr,
         (base_hot_slots > 0 && s1.numel() > 1) ? s1.data_ptr() : nullptr,
-        (base_hot_slots > 0 && expert_format == 1 && g1.numel() > 1) ? g1.data_ptr() : nullptr,
+        (base_hot_slots > 0 && (expert_format == 1 || expert_format == 3) && g1.numel() > 1) ? g1.data_ptr() : nullptr,
         (base_hot_slots > 0 && w2.numel() > 1) ? w2.data_ptr() : nullptr,
         (base_hot_slots > 0 && s2.numel() > 1) ? s2.data_ptr() : nullptr,
-        (base_hot_slots > 0 && expert_format == 1 && g2.numel() > 1) ? g2.data_ptr() : nullptr,
+        (base_hot_slots > 0 && (expert_format == 1 || expert_format == 3) && g2.numel() > 1) ? g2.data_ptr() : nullptr,
         (elastic_slots > 0 && ew1.numel() > 1) ? ew1.data_ptr() : nullptr,
         (elastic_slots > 0 && es1.numel() > 1) ? es1.data_ptr() : nullptr,
-        (elastic_slots > 0 && expert_format == 1 && eg1.numel() > 1) ? eg1.data_ptr() : nullptr,
+        (elastic_slots > 0 && (expert_format == 1 || expert_format == 3) && eg1.numel() > 1) ? eg1.data_ptr() : nullptr,
         (elastic_slots > 0 && ew2.numel() > 1) ? ew2.data_ptr() : nullptr,
         (elastic_slots > 0 && es2.numel() > 1) ? es2.data_ptr() : nullptr,
-        (elastic_slots > 0 && expert_format == 1 && eg2.numel() > 1) ? eg2.data_ptr() : nullptr,
+        (elastic_slots > 0 && (expert_format == 1 || expert_format == 3) && eg2.numel() > 1) ? eg2.data_ptr() : nullptr,
         num_tiles > 0 ? tile_eids_2d.data_ptr<int32_t>() : nullptr,
         num_tiles > 0 ? tile_maps_2d.data_ptr<int32_t>() : nullptr,
         num_tiles,

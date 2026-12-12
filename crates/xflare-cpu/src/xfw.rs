@@ -274,12 +274,12 @@ pub fn build_tier_plan(num_layers: usize, num_experts: usize, cfg: &PoolTierConf
     let max_cold = num_experts.saturating_sub(hot_excl);
     let cold_k = cfg.cold_tail_experts.min(max_cold);
     let spare_swap = if hot_excl > 0 {
-        cfg.spare_swap_slots_per_layer.max(2)
+        cfg.spare_swap_slots_per_layer.max(1)
     } else {
         0
     };
     let spare_cold = if cold_k > 0 {
-        cfg.spare_cold_slots_per_layer.max(4)
+        cfg.spare_cold_slots_per_layer.max(2).min(cold_k)
     } else {
         0
     };
@@ -307,7 +307,7 @@ pub fn build_tier_plan(num_layers: usize, num_experts: usize, cfg: &PoolTierConf
         if hot_excl > 0 {
             if let Some(ref exp_hot) = cfg.explicit_hot_eids {
                 if l < exp_hot.len() {
-                    for &e in exp_hot[l].iter().take(hot_excl) {
+                    for &e in exp_hot[l].iter() {
                         if (e as usize) < num_experts {
                             is_gpu_hot[e as usize] = true;
                         }
@@ -601,7 +601,7 @@ pub fn load_node_shard_xfw_tiered(
         for e in 0..num_experts {
             let d_off = l_file_off + (e * stride) as u64;
             let logical_slot = plan.ram_slot_of_eid[l][e];
-            let r_off = if logical_slot != u16::MAX {
+            let r_off = if stride > 0 && logical_slot != u16::MAX {
                 let ro = cur_ram_base + (logical_slot as usize) * stride;
                 if let Some(last) = runs.last_mut() {
                     if last.0 + (last.2 as u64) == d_off && last.1 + last.2 == ro && last.2 < (16 << 20) {

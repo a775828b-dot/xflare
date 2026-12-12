@@ -269,3 +269,69 @@ python tools/verify_glm_nll.py \
    - 检查导出参数是否遗漏 `--mtp-only`、`--max-draft-tokens 3`（验证配置为 3；更宽的 draft 会加大 draft snapshot 显存占用，且未在 549K 配置下验证过）或 `--snapshot-budget-mib 256`；确保没有其它进程占用 GPU 显存。如果物理总显存略低于 96 GiB（或想留更多余量），可将 `--hot-slots` 从 `24` 调整为 `20` 导出，同时启动时保持 `--hot-slots 20`。
 4. **32K/64K Prefill 突然很慢（~300 tok/s）**
    - 确认导出命令中**没有**传入 `--cpushare-prefill`。
+
+---
+
+## 9. 72 GB SM120 单卡原生 Native-NVFP4 + NVFP4 KV 512K 旗舰方案（`v2.7`，`c=1`）
+
+除上述 96 GB 单卡 `MXFP4 + FP8 KV` 方案外，XFlare `v2.7` 新增 **`EXPERT_FMT_B12X_NVFP4` (`b12x_nvfp4`) 原生无损量化全栈**，使 79 层 / 256 专家的完整版 GLM-5.3 可在 **单张 72 GB SM120 显卡（如 RTX PRO 5000 72 GB）+ 384 GiB 8-NUMA DDR5 + 4×NVMe** 上稳定承载 **`547,072`–`564,160` 纯显存 KV（>512K，`c=1`，`0%` 冷尾，零 Swap 增长）**。
+
+### 9.1 关键无损省显存与提速栈
+- **权重与 KV 显存优化（零精度损失）**：
+  - 路由专家（`L3..77` + `L78 MTP`）采用原生 ModelOpt **`b12x_nvfp4`**（`--native-nvfp4`，消除 NVFP4→MXFP4 二次重量化误差），8-NUMA `XFW2` 4 盘条带池直读；
+  - 共享专家（`L3..77` `shared_experts`）量化为 NVFP4-W4A16（`--shared-nvfp4`，省 `1.18 GiB`）；
+  - `embed_tokens` 零拷贝卸载至 UVA 宿主内存（`--host-embed`，省 `1.77 GiB`），`lm_head` 量化为 NVFP4（`--head-quant nvfp4`）；
+  - MLA KV Cache 采用原生 SM120 **NVFP4 KV**（`--kv-nvfp4`，`368 B/tok`，单页 `2,046,464 B`）；`S=20` 整模型加载仅 `54.13 GiB`，为 512K 纯显存 KV 留出 `16.34 GiB`（`8,548` 页 = `547,072` tokens）。
+- **Stage 2 Rust + Python 协同提速**：
+  - **Rust `xflare-cpu`**：`Phase A` 改用 `align=8` + NVFP4 实测代价模型（A/B 净降 `-32.5 µs/层`）；`RepackSingleExpert` / `UnpackSingleExpert` 切为 16-row 粒度打满 128 线程 + AVX-512 向量化解包（单次换槽重排 `1,045 → 943 µs`）；`run_down_tile_nvfp4` `M=5..6` `mv[M]` 寄存器提升；`PrestashL3` 条带收窄至 `16 KiB`；Decode 超时门槛 `150 ms`（彻底 `0` 超时）。
+  - **Python `glm_moe_dsa` + `hybrid_moe`**：`max_moe_chunk_tokens: 8192 → 16384`（`split: 4 → 2`，单 tile `b12x` 计算 `11.59 → 10.25 ms < 11.55 ms` PCIe DMA 线速，实现算力全隐藏）；`PreparedSharedExpert.run_into` 将 `shared_experts` 隐藏在 Tile 0 DMA 窗口并直写 `scratch.down`；`attention.py` 就地 `masked_fill_`；集成 100% 无损 `--context-recall` 并复用冻结 `ScratchArena`（`898 MiB`）承担 MoE workspace 与 `stage_tmp`。
+
+### 9.2 打包 8-NUMA 原生 `b12x_nvfp4` XFW2 池、导出与启动
+
+```bash
+# 1. 打包 79 层 8-NUMA 原生 b12x_nvfp4 XFW2 四盘条带池（无需 NVFP4→MXFP4 重编码）
+"$XFLARE_DIR/target/release/xflare_pack_glm" \
+  --model-dir "$MODEL_DIR" \
+  --out-dir /data/fast/cold1/xflare-pools/GLM-5.3-UNCENSORED-NVFP4-NATIVE \
+  --shard-dirs /data/fast/cold1/xflare-pools/GLM-5.3-UNCENSORED-NVFP4-NATIVE,/data/fast/cold2/xflare-pools/GLM-5.3-UNCENSORED-NVFP4-NATIVE,/data/fast/cold3/xflare-pools/GLM-5.3-UNCENSORED-NVFP4-NATIVE,/data/fast/cold4/xflare-pools/GLM-5.3-UNCENSORED-NVFP4-NATIVE \
+  --format b12x_nvfp4 --num-nodes 8 --include-mtp --workers 32
+
+# 2. 导出 72 GB 旗舰 Core（S=20 · 547,072 纯显存 NVFP4 KV · 含 Context Recall 与 Prefill v2）
+unset PYTORCH_CUDA_ALLOC_CONF
+python "$XFLARE_DIR/tools/t06b_glm_dsa_tp1.py" \
+  --mode full --model "$MODEL_DIR" \
+  --hot-slots 20 --hot-profile "$XFLARE_ENV_ROOT/glm53-seed-79l.json" \
+  --host-mode mailbox --context 524288 --prefill-chunk 32768 --max-active 1 \
+  --max-draft-tokens 4 --dspark --mtp-only --stage-prefill --dynamic-hot-swap \
+  --kv-nvfp4 --native-nvfp4 --shared-nvfp4 --host-embed --head-quant nvfp4 \
+  --context-recall --snapshot-budget-mib 64 --reserve-mib 256 \
+  --staging-dir /tmp/xflare-staging \
+  --export-dir "$XFLARE_ENV_ROOT/cores/glm53-uncensored-512k-native-nvfp4-s20-v2-c1"
+
+# 3. 启动纯 Rust 服务（带 W-TinyLFU 抗抖动换槽参数，或通过 scripts/run-xflare-glm53.sh）
+XFLARE_SWAP_DOORKEEPER=1 XFLARE_SWAP_MIN_STRIKES=2 XFLARE_SWAP_RATIO=1.5 \
+XFLARE_SWAP_DECAY=0.97 XFLARE_SWAP_COOLDOWN=12 XFLARE_SWAP_SUBLINEAR=1 \
+"$XFLARE_ENV_ROOT/target/release/xflare-serve" \
+  --core "$XFLARE_ENV_ROOT/cores/glm53-uncensored-512k-native-nvfp4-s20-v2-c1" \
+  --pool /data/fast/cold1/xflare-pools/GLM-5.3-UNCENSORED-NVFP4-NATIVE/manifest.json \
+  --seed-profile "$XFLARE_ENV_ROOT/glm53-seed-79l.json" \
+  --bind 127.0.0.1:18087 --served-model-name GLM-5.3 \
+  --lanes-per-node 16 --hot-slots 20 --vram-exclusive --cold-tail-pct 0 \
+  --prestash-k 6 --dyn-swaps 8 --engram-cache-gib 0
+```
+
+### 9.3 72 GB 单卡 520K 全套实测验收（RTX PRO 5000 72 GB + 2×EPYC 9334 8-NUMA）
+
+| 指标 | Baseline (`s20-c1` 旧引擎) | `s20-c1` + 新 Rust + 抗抖动 | 旗舰 v2 (`s20-v2-c1` 全套 520K) |
+|---|---:|---:|---:|
+| 加载显存 / 纯显存 NVFP4 KV | `53.35 GiB` / `564,160` tok | `53.35 GiB` / `564,160` tok | **`54.13 GiB` / `547,072` tok** |
+| **32K Prefill (`32,941` tok)** | `1,290.23 tok/s` (`25.53s`) | — | **`1,313.39 tok/s`** (`25.08s`, `+1.80%`) |
+| **64K Prefill (`66,223` tok)** | `1,165.49 tok/s` (`56.82s`) | — | **`1,187.44 tok/s`** (`55.77s`, `+1.88%`) |
+| **520K Prefill (`520,449` tok)** | `1,075.47 tok/s` (`483.93s`) | — | **`1,093.94 tok/s`** (`475.76s`, **`-8.17s`**) |
+| **32K / 64K / 520K Decode** | `27.77 / 28.50 / 28.71` | — | **`28.64 / 29.13 / 27.39`** |
+| **Short Decode mean / peak** | `30.44 / 32.88` | **`30.54`** (`Math 34.57` / `Code 33.30`) | `29.62 / 29.84` (`Chinese 31.94` / `Code 31.34`) |
+| **CPU `avg` / `p50` / `repack`** | `733.5 µs` / — / `~1050 µs` | **`715.8 µs`** / `760.8 µs` / `1030 µs` | `764.2 µs` / **`699.2 µs`** / **`943 µs`** |
+| **`gpu_hit` / Timeouts / Swap 增长** | `23.0%` / `>0` / `0` | **`24.4%`** / **`0`** / `0` | `23.2%` / **`0`** / `+1 MiB` |
+| **520K Needle (`ORBIT-9472-DELTA`)** | PASS | — | **PASS** |
+
+> 避坑结论：GLM-5.3 上**切勿**启用 `--adaptive-alpha 0.25`（反增 `avg_cpu → 1004 µs`）、`--prestash-k 10/12`（`96%+` abort 拖慢层间延迟）或强推 `S=21`（受 Attention `2,042 MiB` 捕获池所限，KV 会掉到 `495,744 < 524,288`）；短文极致速度可选 `s20-c1`，长文预填与检索优先选 `s20-v2-c1`。

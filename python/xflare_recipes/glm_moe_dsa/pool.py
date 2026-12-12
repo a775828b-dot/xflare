@@ -31,28 +31,35 @@ from hyperflare_recipes.components.paged_state import PagedStateStorage
 from ignition.components.state import StateLayout
 
 PAGE_TOKENS = 64
-KV_RECORD_BYTES = 656
+KV_RECORD_BYTES_FP8 = 656
+KV_RECORD_BYTES_NVFP4 = 368
+KV_RECORD_BYTES = KV_RECORD_BYTES_FP8
 INDEX_RECORD_BYTES = 132
 KV_DTYPE = torch.uint8
 
 
-def page_specs(config, shard, *, mtp: bool = False):
+def kv_record_bytes(kv_nvfp4: bool = False) -> int:
+    return KV_RECORD_BYTES_NVFP4 if kv_nvfp4 else KV_RECORD_BYTES_FP8
+
+
+def page_specs(config, shard, *, mtp: bool = False, kv_nvfp4: bool = False):
     """Yield one packed native GLM-NSA latent plane per layer and indexer planes."""
+    rec = kv_record_bytes(kv_nvfp4)
     for layer in range(config.layers):
         geometry = config.attention(layer)
         geometry.local(shard)  # validate the shard; latent planes are shard-independent
-        yield f"layer{layer}.latent", (PAGE_TOKENS * KV_RECORD_BYTES,)
+        yield f"layer{layer}.latent", (PAGE_TOKENS * rec,)
 
     for layer in config.indexer_full_layers:
         yield f"layer{layer}.index", (PAGE_TOKENS * INDEX_RECORD_BYTES,)
 
     if mtp:
-        yield "draft.latent", (PAGE_TOKENS * KV_RECORD_BYTES,)
+        yield "draft.latent", (PAGE_TOKENS * rec,)
         yield "draft.index", (PAGE_TOKENS * INDEX_RECORD_BYTES,)
 
 
-def page_bytes(config, shard, *, mtp: bool = False) -> int:
-    return sum(shape[0] for _, shape in page_specs(config, shard, mtp=mtp))
+def page_bytes(config, shard, *, mtp: bool = False, kv_nvfp4: bool = False) -> int:
+    return sum(shape[0] for _, shape in page_specs(config, shard, mtp=mtp, kv_nvfp4=kv_nvfp4))
 
 
 def continuation_layout(
@@ -60,16 +67,18 @@ def continuation_layout(
     shard,
     *,
     mtp: bool = False,
+    kv_nvfp4: bool = False,
 ) -> StateLayout:
     """Resident continuation row: paged latents/index keys plus carried hidden state."""
+    rec = kv_record_bytes(kv_nvfp4)
     regions = [
         (name, shape, torch.uint8)
-        for name, shape in page_specs(config, shard, mtp=False)
+        for name, shape in page_specs(config, shard, mtp=False, kv_nvfp4=kv_nvfp4)
     ]
     if mtp:
         regions.extend(
             (
-                ("draft.latent", (2, PAGE_TOKENS * KV_RECORD_BYTES), torch.uint8),
+                ("draft.latent", (2, PAGE_TOKENS * rec), torch.uint8),
                 ("draft.index", (2, PAGE_TOKENS * INDEX_RECORD_BYTES), torch.uint8),
             )
         )
@@ -86,6 +95,7 @@ def continuation_layout(
 class ContinuationPool(PagedStateStorage):
     config: object
     shard: object
+    kv_record_bytes: int = KV_RECORD_BYTES_FP8
 
     @classmethod
     def allocate(
@@ -101,11 +111,13 @@ class ContinuationPool(PagedStateStorage):
         maximum_rows=None,
         backed_slots=None,
         mtp=False,
+        kv_nvfp4: bool = False,
     ):
-        layout = continuation_layout(config, shard, mtp=mtp)
+        rec = kv_record_bytes(kv_nvfp4)
+        layout = continuation_layout(config, shard, mtp=mtp, kv_nvfp4=kv_nvfp4)
         backing = PagedStateStorage.allocate(
             layout,
-            page_specs(config, shard, mtp=mtp),
+            page_specs(config, shard, mtp=mtp, kv_nvfp4=kv_nvfp4),
             slots,
             pages,
             device,
@@ -122,11 +134,12 @@ class ContinuationPool(PagedStateStorage):
             backing.reserved_backing,
             config,
             shard,
+            rec,
         )
 
     def cache(self, layer: int) -> torch.Tensor:
-        """``[pages, PAGE_TOKENS, KV_RECORD_BYTES]`` uint8 view of one layer's latent cache."""
-        return self.pages[f"layer{layer}.latent"].view(-1, PAGE_TOKENS, KV_RECORD_BYTES)
+        """``[pages, PAGE_TOKENS, kv_record_bytes]`` uint8 view of one layer's latent cache."""
+        return self.pages[f"layer{layer}.latent"].view(-1, PAGE_TOKENS, self.kv_record_bytes)
 
     def index_cache(self, layer: int) -> torch.Tensor | None:
         """``[pages, PAGE_TOKENS * INDEX_RECORD_BYTES]`` uint8 view, or ``None``."""
@@ -146,7 +159,7 @@ class ContinuationPool(PagedStateStorage):
         )
 
     def draft_cache(self) -> torch.Tensor:
-        return self.pages["draft.latent"].view(-1, PAGE_TOKENS, KV_RECORD_BYTES)
+        return self.pages["draft.latent"].view(-1, PAGE_TOKENS, self.kv_record_bytes)
 
     def draft_index_cache(self) -> torch.Tensor:
         return self.pages["draft.index"].view(-1, PAGE_TOKENS * INDEX_RECORD_BYTES)
@@ -160,7 +173,7 @@ class ContinuationPool(PagedStateStorage):
         return int(next(iter(self.pages.values())).shape[0])
 
     def page_stride_records(self) -> int:
-        record = PAGE_TOKENS * KV_RECORD_BYTES
+        record = PAGE_TOKENS * self.kv_record_bytes
         if self.layout.row_bytes % record:
             raise ValueError("continuation rows must align to physical GLM-NSA pages")
         return self.layout.row_bytes // record

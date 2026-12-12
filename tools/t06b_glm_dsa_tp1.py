@@ -29,7 +29,7 @@ from ignition.cli.config import Configuration
 from ignition.development import publisher as dev_publisher
 from ignition.parameters import PromptLogprobsParameters, SpeculationParameters
 from ignition.preparation.core_snapshot import export_options
-from ignition.preparation.core_storage import CoreStorage
+from xflare_recipes.storage import XFlareCoreStorage as CoreStorage
 from ignition.preparation.model_core import export_core
 from ignition.preparation.module_images import ModuleImages
 from xflare_recipes.glm_moe_dsa.recipe import GlmMoeDsaParameters as DeepSeek41Parameters, RECIPE
@@ -56,6 +56,11 @@ def main() -> int:
     ap.add_argument("--report-out", default="./exports/glm-dsa-mtp-report.json")
     ap.add_argument("--autotune-effort", choices=("off", "default"), default="off")
     ap.add_argument("--headroom-mib", type=int, default=512, help="Tuning VRAM headroom in MiB (512 MiB for TP1; _TUNING_GROWTH_BYTES=1 GiB is added on top)")
+    ap.add_argument("--head-quant", choices=("none", "mxfp8", "nvfp4"), default="none", help="Quantize shared lm_head (mxfp8 saves 0.86 GiB VRAM)")
+    ap.add_argument("--host-embed", action="store_true", help="Offload embed_tokens to mapped Host-RAM UVA (lossless, saves 1.77 GiB VRAM)")
+    ap.add_argument("--kv-nvfp4", action="store_true", help="Use native SM120 NVFP4 MLA KV cache (368 B/tok, per-token two-level scale + FP8 RoPE)")
+    ap.add_argument("--native-nvfp4", action="store_true", help="Serve routed experts in lossless native ModelOpt NVFP4 (b12x a4_expert + XFW2 b12x_nvfp4)")
+    ap.add_argument("--shared-nvfp4", action="store_true", help="Quantize shared_experts gate/up/down projections to NVFP4 W4A16 (saves ~1.25 GiB VRAM)")
     ap.add_argument("--draft-head-quant", choices=("none", "nvfp4", "mxfp8"), default="none")
     ap.add_argument("--markov-head-quant", choices=("none", "nvfp4", "fp8"), default="none")
     ap.add_argument("--native-dense", action="store_true", help="Enable SM120 native FP8/MXFP8 dense activations")
@@ -146,6 +151,11 @@ def main() -> int:
         snapshot_budget_bytes=args.snapshot_budget_mib << 20,
         headroom_bytes=args.headroom_mib << 20,
         include_vision=bool(args.vision),
+        kv_nvfp4=bool(args.kv_nvfp4),
+        host_embed=bool(args.host_embed),
+        head_quant=None if args.head_quant == "none" else args.head_quant,
+        native_nvfp4=bool(args.native_nvfp4),
+        shared_nvfp4=bool(args.shared_nvfp4),
     )
 
     t0 = time.monotonic()
@@ -212,18 +222,23 @@ def main() -> int:
                     staging=staging_dir,
                     form="directory",
                 )
-        hot_ids_export = load_hot_expert_profile(
+        from xflare_recipes.glm_dsa import load_glm_hot_expert_profile
+        routed_hot = load_glm_hot_expert_profile(
             cfg.hot_profile_path,
-            num_layers=79,
+            num_layers=75,
             num_experts=256,
             hot_slots=hot_slots,
             weighted_knapsack=cfg.weighted_knapsack,
+            first_routed_layer=3,
+            include_mtp=use_dspark,
         )
+        hot_ids_export = [[], [], []] + routed_hot
+        exp_fmt_name = "b12x_nvfp4" if args.native_nvfp4 else "mxfp4"
         hot_manifest_p = write_hot_init_manifest(
             export_path,
             hot_ids_export,
             model_name=Path(args.model).name,
-            layer_formats=["mxfp4"] * len(hot_ids_export),
+            layer_formats=[exp_fmt_name] * len(hot_ids_export),
         )
         exp_s = round(time.monotonic() - t_exp, 2)
         export_info = {

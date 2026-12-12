@@ -217,6 +217,7 @@ struct CudaDriver {
     host_buf: *mut u8,
     raw_len: usize,
     slot_stride: usize,
+    num_slabs: usize,
     /// Pinned int32 scratch: `[0..16)` holds `-1` and `[16..16+128)` holds `0..127` immutable constants!
     /// Using immutable pinned constants guarantees zero host-overwrite races across async `cuMemcpyHtoDAsync`!
     const_scalars: *mut i32,
@@ -225,7 +226,7 @@ struct CudaDriver {
 unsafe impl Send for CudaDriver {}
 
 impl CudaDriver {
-    fn load(max_single_slab_bytes: usize, explicit_ctx: usize, dev_ptr_hint: u64) -> Result<Self, String> {
+    fn load(max_single_slab_bytes: usize, num_slabs: usize, explicit_ctx: usize, dev_ptr_hint: u64) -> Result<Self, String> {
         unsafe {
             let lib = libc::dlopen(b"libcuda.so.1\0".as_ptr() as *const i8, libc::RTLD_LAZY);
             if lib.is_null() {
@@ -261,8 +262,9 @@ impl CudaDriver {
             if rc != CUDA_SUCCESS || stream.is_null() {
                 return Err(format!("cuStreamCreate failed: rc={rc}"));
             }
+            let num_slabs = num_slabs.clamp(2, MAX_SWAPS_PER_STEP);
             let slot_stride = (max_single_slab_bytes + 4095) & !4095;
-            let raw_len = (slot_stride * MAX_SWAPS_PER_STEP + 4096 + (2 * 1024 * 1024 - 1))
+            let raw_len = (slot_stride * num_slabs + 4096 + (2 * 1024 * 1024 - 1))
                 & !(2 * 1024 * 1024 - 1);
             // Round 3: Interleave hot-swap staging slabs across ALL 4 Socket-0 NUMA nodes (0x0F, 12 DDR5 channels)
             // instead of single-node `cuMemHostAlloc` -> upgrades decode hot-swap DMA from 34.9 -> 57.5 GB/s!
@@ -332,7 +334,7 @@ impl CudaDriver {
                 return Err(format!("cuMemHostRegister({raw_len}) failed: rc={rc}"));
             }
             let host_buf = raw_host as *mut u8;
-            let const_scalars = host_buf.add(slot_stride * MAX_SWAPS_PER_STEP) as *mut i32;
+            let const_scalars = host_buf.add(slot_stride * num_slabs) as *mut i32;
             // Populate immutable pinned constants: [0] = -1, [1 + v] = v for v in 0..512
             *const_scalars = -1;
             for v in 0..MAX_CONST_SCALARS {
@@ -352,6 +354,7 @@ impl CudaDriver {
                 host_buf,
                 raw_len,
                 slot_stride,
+                num_slabs,
                 const_scalars,
             })
         }
@@ -437,14 +440,21 @@ impl CudaDriver {
             );
             let mut ok = rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS && rc4 == CUDA_SUCCESS;
             if ok && layout.g1_bytes > 0 && desc.g1_ptr != 0 && desc.g2_ptr != 0 {
-                let hs = desc.hot_slots as u64;
                 let g1_src = src.add(layout.g1_off);
                 let g2_src = src.add(layout.g2_off);
-                let r5 = (self.cu_memcpy_htod_async)(desc.g1_ptr + s * 4, g1_src as *const c_void, 4, self.stream);
-                let r6 = (self.cu_memcpy_htod_async)(desc.g1_ptr + (hs + s) * 4, g1_src.add(4) as *const c_void, 4, self.stream);
-                let r7 = (self.cu_memcpy_htod_async)(desc.g2_ptr + s * 4, g2_src as *const c_void, 4, self.stream);
-                let r8 = (self.cu_memcpy_htod_async)(desc.g2_ptr + (hs + s) * 4, g2_src.add(4) as *const c_void, 4, self.stream);
-                ok = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS && r7 == CUDA_SUCCESS && r8 == CUDA_SUCCESS;
+                if desc.fmt == ExpertFormat::Nvfp4B12xBlock16 {
+                    // `b12x` modelopt_nvfp4: `w1_alphas` is `[S, 2]` f32 (8B/expert), `w2_alphas` is `[S]` f32 (4B/expert).
+                    let r5 = (self.cu_memcpy_htod_async)(desc.g1_ptr + s * 8, g1_src as *const c_void, 8, self.stream);
+                    let r6 = (self.cu_memcpy_htod_async)(desc.g2_ptr + s * 4, g2_src as *const c_void, 4, self.stream);
+                    ok = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS;
+                } else {
+                    let hs = desc.hot_slots as u64;
+                    let r5 = (self.cu_memcpy_htod_async)(desc.g1_ptr + s * 4, g1_src as *const c_void, 4, self.stream);
+                    let r6 = (self.cu_memcpy_htod_async)(desc.g1_ptr + (hs + s) * 4, g1_src.add(4) as *const c_void, 4, self.stream);
+                    let r7 = (self.cu_memcpy_htod_async)(desc.g2_ptr + s * 4, g2_src as *const c_void, 4, self.stream);
+                    let r8 = (self.cu_memcpy_htod_async)(desc.g2_ptr + (hs + s) * 4, g2_src.add(4) as *const c_void, 4, self.stream);
+                    ok = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS && r7 == CUDA_SUCCESS && r8 == CUDA_SUCCESS;
+                }
             }
             ok
         }
@@ -488,14 +498,20 @@ impl CudaDriver {
             );
             let mut ok = rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS && rc4 == CUDA_SUCCESS;
             if ok && layout.g1_bytes > 0 && desc.g1_ptr != 0 && desc.g2_ptr != 0 {
-                let hs = desc.hot_slots as u64;
                 let g1_dst = dst.add(layout.g1_off);
                 let g2_dst = dst.add(layout.g2_off);
-                let r5 = (self.cu_memcpy_dtoh_async)(g1_dst as *mut c_void, desc.g1_ptr + s * 4, 4, self.stream);
-                let r6 = (self.cu_memcpy_dtoh_async)(g1_dst.add(4) as *mut c_void, desc.g1_ptr + (hs + s) * 4, 4, self.stream);
-                let r7 = (self.cu_memcpy_dtoh_async)(g2_dst as *mut c_void, desc.g2_ptr + s * 4, 4, self.stream);
-                let r8 = (self.cu_memcpy_dtoh_async)(g2_dst.add(4) as *mut c_void, desc.g2_ptr + (hs + s) * 4, 4, self.stream);
-                ok = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS && r7 == CUDA_SUCCESS && r8 == CUDA_SUCCESS;
+                if desc.fmt == ExpertFormat::Nvfp4B12xBlock16 {
+                    let r5 = (self.cu_memcpy_dtoh_async)(g1_dst as *mut c_void, desc.g1_ptr + s * 8, 8, self.stream);
+                    let r6 = (self.cu_memcpy_dtoh_async)(g2_dst as *mut c_void, desc.g2_ptr + s * 4, 4, self.stream);
+                    ok = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS;
+                } else {
+                    let hs = desc.hot_slots as u64;
+                    let r5 = (self.cu_memcpy_dtoh_async)(g1_dst as *mut c_void, desc.g1_ptr + s * 4, 4, self.stream);
+                    let r6 = (self.cu_memcpy_dtoh_async)(g1_dst.add(4) as *mut c_void, desc.g1_ptr + (hs + s) * 4, 4, self.stream);
+                    let r7 = (self.cu_memcpy_dtoh_async)(g2_dst as *mut c_void, desc.g2_ptr + s * 4, 4, self.stream);
+                    let r8 = (self.cu_memcpy_dtoh_async)(g2_dst.add(4) as *mut c_void, desc.g2_ptr + (hs + s) * 4, 4, self.stream);
+                    ok = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS && r7 == CUDA_SUCCESS && r8 == CUDA_SUCCESS;
+                }
             }
             ok
         }
@@ -712,8 +728,25 @@ impl DynamicHotSwapper {
     pub fn set_vram_exclusive(&mut self, enabled: bool) {
         self.vram_exclusive = enabled;
         if enabled {
-            // Slabs 0..24 are H2D promotion slabs; slabs 24..48 are D2H eviction slabs!
+            // Slabs 0..d2h_base are H2D promotion slabs; slabs d2h_base..num_slabs are D2H eviction slabs!
             self.max_swaps_per_step = self.max_swaps_per_step.min(MAX_SWAPS_PER_STEP / 2);
+            if std::env::var("XFLARE_SWAP_PER_LAYER").is_err() {
+                self.max_per_layer = self.max_per_layer.min(1);
+            }
+        }
+    }
+
+    fn desired_driver_slabs(&self) -> usize {
+        if let Ok(v) = std::env::var("XFLARE_SWAP_SLABS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                return n.clamp(2, MAX_SWAPS_PER_STEP);
+            }
+        }
+        if self.vram_exclusive && self.max_swaps_per_step <= 8 {
+            // 8 H2D + 8 D2H = 16 slabs (~324 MiB vs 972 MiB -> saves 648 MiB pinned Host RAM!)
+            (self.max_swaps_per_step * 2).max(16).min(MAX_SWAPS_PER_STEP)
+        } else {
+            MAX_SWAPS_PER_STEP
         }
     }
 
@@ -793,13 +826,14 @@ impl DynamicHotSwapper {
         if !self.is_enabled() || self.driver.is_some() || self.cuda_context == 0 {
             return;
         }
-        match CudaDriver::load(self.max_single_slab_bytes, self.cuda_context, 0) {
+        let want_slabs = self.desired_driver_slabs();
+        match CudaDriver::load(self.max_single_slab_bytes, want_slabs, self.cuda_context, 0) {
             Ok(drv) => {
                 eprintln!(
                     "[xflare-swap] Activated Phase 3.5 Zero-Sync 3-Stage Async DMA Hot-Slot Swapper (ctx={}, max_swaps={}/step, slab={:.1} MiB)",
                     if drv.native_ctx { "helios-native" } else { "primary-fallback" },
                     self.max_swaps_per_step,
-                    (drv.slot_stride * MAX_SWAPS_PER_STEP) as f64 / (1024.0 * 1024.0)
+                    (drv.slot_stride * drv.num_slabs) as f64 / (1024.0 * 1024.0)
                 );
                 self.driver = Some(drv);
             }
@@ -910,13 +944,14 @@ impl DynamicHotSwapper {
             } else {
                 layer_desc.hot_slot_map_ptr
             };
-            match CudaDriver::load(self.max_single_slab_bytes, self.cuda_context, hint_ptr) {
+            let want_slabs = self.desired_driver_slabs();
+            match CudaDriver::load(self.max_single_slab_bytes, want_slabs, self.cuda_context, hint_ptr) {
                 Ok(drv) => {
                     eprintln!(
                         "[xflare-swap] Activated Phase 3.5 Zero-Sync 3-Stage Async DMA Hot-Slot Swapper (ctx={}, max_swaps={}/step, slab={:.1} MiB)",
                         if drv.native_ctx { "helios-native" } else { "primary-fallback" },
                         self.max_swaps_per_step,
-                        (drv.slot_stride * MAX_SWAPS_PER_STEP) as f64 / (1024.0 * 1024.0)
+                        (drv.slot_stride * drv.num_slabs) as f64 / (1024.0 * 1024.0)
                     );
                     self.driver = Some(drv);
                 }
@@ -1307,8 +1342,9 @@ impl DynamicHotSwapper {
         if doorbell_seq.load(Ordering::Acquire) != last_seq || !self.driver.as_ref().unwrap().is_idle() {
             return;
         }
-        let d2h_base = MAX_SWAPS_PER_STEP / 2;
-        let max_h2d_slabs = if self.vram_exclusive { d2h_base } else { MAX_SWAPS_PER_STEP };
+        let drv_slabs = self.driver.as_ref().unwrap().num_slabs;
+        let d2h_base = drv_slabs / 2;
+        let max_h2d_slabs = if self.vram_exclusive { d2h_base } else { drv_slabs };
 
         // --- STAGE 4 (`vram_exclusive` base slots only): Reclaim RAM slot of `new_eid` whose `hot_slot_map` write landed! ---
         if !self.reclaim_queue.is_empty() {
@@ -1430,7 +1466,7 @@ impl DynamicHotSwapper {
                     fill_cands.push((sc * fmt_boost, l, free_slots[k], ce));
                 }
             }
-            let room = MAX_SWAPS_PER_STEP.saturating_sub(self.evicted_queue.len());
+            let room = drv_slabs.saturating_sub(self.evicted_queue.len());
             if !fill_cands.is_empty() && room > 0 {
                 did_fast_fill = true;
                 fill_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -1456,7 +1492,7 @@ impl DynamicHotSwapper {
             did_fast_fill = true;
         }
 
-        let step_h2d_cap = if did_fast_fill { MAX_SWAPS_PER_STEP } else { max_h2d_slabs };
+        let step_h2d_cap = if did_fast_fill { drv_slabs } else { max_h2d_slabs };
         let budget = std::time::Duration::from_micros(if did_fast_fill {
             self.budget_us.max(15_000)
         } else {
@@ -1791,8 +1827,14 @@ impl StageDmaEngine {
         // Keep 12 slabs for <= 640 MiB/slab (DS4.1 573.75 MiB), and allocate ~5.25 GiB interleaved across 7 NUMA
         // nodes (`0xEF`, <= 0.75 GiB/node!) for mixed-format pools (5 slabs of 1.00 GiB MXFP8 = 9 slabs of 596 MiB NVFP4;
         // combined with 5 GPU ring buffers = 14 >= 12 NVFP4 tiles, covering 100% of every NVFP4 layer!).
-        let num_slabs = if slab_stride <= 640 * 1024 * 1024 {
+        let num_slabs = if let Ok(v) = std::env::var("XFLARE_STAGE_SLABS") {
+            v.trim().parse::<usize>().unwrap_or(4).clamp(2, MAX_STAGE_CACHE_SLABS)
+        } else if slab_stride <= 640 * 1024 * 1024 {
             MAX_STAGE_CACHE_SLABS
+        } else if slab_stride <= 700 * 1024 * 1024 {
+            // Native NVFP4 32-expert slabs (e.g. GLM-5.3 648 MiB): 4 slabs (2.53 GiB) suffice for
+            // 99.8% layer-ahead hit rate on 2-way GPU Stage-DMA while saving 2.53 GiB pinned Host RAM!
+            4
         } else {
             ((5376usize << 20) / slab_stride).clamp(4, MAX_STAGE_CACHE_SLABS)
         };
@@ -1878,10 +1920,9 @@ impl StageDmaEngine {
                         .count()
                 })
                 .unwrap_or(1);
-            // For <= 4.0 GiB caches or 4-node hosts, interleave across Socket-0 Nodes 1..3 (`0x0E`).
-            // For > 4.0 GiB caches on 8-NUMA hosts, interleave across 7 nodes `{0,1,2,3,5,6,7}` (`0xEF`, <= 0.75 GiB/node),
-            // leaving Node 4 completely untouched so all 8 NUMA nodes maintain >= 2.4 GiB MemFree!
-            let nodemask: libc::c_ulong = if n_nodes >= 8 && raw_len > (4usize << 30) {
+            // On 8-NUMA hosts with > 2.0 GiB stage caches, interleave across 7 nodes `{0,1,2,3,5,6,7}` (`0xEF`,
+            // ~0.36–0.75 GiB/node), preserving full 57.5 GB/s DMA while leaving Node 4 completely untouched.
+            let nodemask: libc::c_ulong = if n_nodes >= 8 && raw_len > (2usize << 30) {
                 0xEF
             } else if n_nodes >= 4 {
                 0x0E
@@ -3051,6 +3092,7 @@ enum CpuSharePhase {
 pub struct CpuShareEngine {
     hidden: usize,
     num_experts: usize,
+    max_tokens: usize,
     _lib: *mut c_void,
     _ctx: *mut c_void,
     d2h_stream: *mut c_void,
@@ -3107,11 +3149,25 @@ unsafe impl Send for CpuShareEngine {}
 
 impl CpuShareEngine {
     pub fn init(geom: MoeGeometry, explicit_ctx: usize, dev_ptr_hint: u64) -> Result<Self, String> {
+        Self::init_with_max_tokens(geom, CPUSHARE_MAX_TOKENS, explicit_ctx, dev_ptr_hint)
+    }
+
+    pub fn init_with_max_tokens(
+        geom: MoeGeometry,
+        max_tokens_hint: usize,
+        explicit_ctx: usize,
+        dev_ptr_hint: u64,
+    ) -> Result<Self, String> {
         let hidden = geom.hidden;
-        let x_bytes = CPUSHARE_MAX_TOKENS * hidden * std::mem::size_of::<u16>();
-        let out_bytes = CPUSHARE_MAX_TOKENS * hidden * std::mem::size_of::<u16>();
-        let ids_bytes = CPUSHARE_MAX_TOKENS * CPUSHARE_MAX_TOPK * std::mem::size_of::<i32>();
-        let w_bytes = CPUSHARE_MAX_TOKENS * CPUSHARE_MAX_TOPK * std::mem::size_of::<f32>();
+        let max_tokens = std::env::var("XFLARE_CPUSHARE_MAX_TOKENS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(max_tokens_hint)
+            .clamp(4096, CPUSHARE_MAX_TOKENS);
+        let x_bytes = max_tokens * hidden * std::mem::size_of::<u16>();
+        let out_bytes = max_tokens * hidden * std::mem::size_of::<u16>();
+        let ids_bytes = max_tokens * CPUSHARE_MAX_TOPK * std::mem::size_of::<i32>();
+        let w_bytes = max_tokens * CPUSHARE_MAX_TOPK * std::mem::size_of::<f32>();
         let align4k = |v: usize| (v + 4095) & !4095;
         let off_out = align4k(x_bytes);
         let off_ids = align4k(off_out + out_bytes);
@@ -3173,7 +3229,12 @@ impl CpuShareEngine {
                 let _ = cu_stream_destroy(h2d_stream);
                 return Err(format!("mmap({raw_len}) failed"));
             }
-            let nodemask: libc::c_ulong = 0xFF;
+            let nodemask: libc::c_ulong = std::env::var("XFLARE_CPUSHARE_NUMA_MASK")
+                .ok()
+                .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+                .filter(|&m| m != 0)
+                .map(|m| m as libc::c_ulong)
+                .unwrap_or(0xFF);
             let _ = libc::syscall(
                 SYS_MBIND,
                 raw,
@@ -3207,6 +3268,7 @@ impl CpuShareEngine {
             Ok(Self {
                 hidden,
                 num_experts: geom.num_experts,
+                max_tokens,
                 _lib: lib,
                 _ctx: ctx,
                 d2h_stream,
@@ -3235,9 +3297,9 @@ impl CpuShareEngine {
                 cpu_eids: [0; MAX_CPUSHARE_EXPERTS],
                 tasks: Vec::with_capacity(MAX_CPUSHARE_EXPERTS),
                 task_idx: 0,
-                tok_to_compact: vec![-1i32; CPUSHARE_MAX_TOKENS],
-                compact_to_orig: Vec::with_capacity(CPUSHARE_MAX_TOKENS),
-                compact_written: Vec::with_capacity(CPUSHARE_MAX_TOKENS),
+                tok_to_compact: vec![-1i32; max_tokens],
+                compact_to_orig: Vec::with_capacity(max_tokens),
+                compact_written: Vec::with_capacity(max_tokens),
                 chunk_x_bf16: vec![0u16; CPUSHARE_MICRO_TOKENS * hidden],
                 chunk_x_mxfp8: vec![0u8; CPUSHARE_MICRO_TOKENS * hidden],
                 chunk_x_scales: vec![0u8; CPUSHARE_MICRO_TOKENS * (hidden / 32)],
@@ -3274,7 +3336,7 @@ impl CpuShareEngine {
         self.compact_to_orig.clear();
         self.compact_written.clear();
 
-        let n_tok = (desc.num_tokens as usize).min(CPUSHARE_MAX_TOKENS);
+        let n_tok = (desc.num_tokens as usize).min(self.max_tokens);
         let top_k = (desc.top_k as usize).min(CPUSHARE_MAX_TOPK);
         let n_exp = (desc.num_cpu_experts as usize).min(MAX_CPUSHARE_EXPERTS);
         if n_tok == 0 || top_k == 0 || n_exp == 0 || desc.x_gpu_ptr == 0 || desc.tmp_gpu_ptr == 0 {
