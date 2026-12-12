@@ -24,7 +24,7 @@
 
 set -euo pipefail
 
-ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
+ENV_ROOT="${XFLARE_ENV_ROOT:-${XFLARE_ENV:-/data/fast/nvme1/xflare-env}}"
 PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1017}"
 CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v26-ds41-s61-lm2k-t32-d7-nvfp4-vl}"
@@ -43,6 +43,9 @@ ADAPTIVE_ALPHA="${XFLARE_ADAPTIVE_ALPHA:-}"
 ENGRAM_GIB="${XFLARE_ENGRAM_CACHE_GIB:-16}"
 ENGRAM_WORKERS="${XFLARE_ENGRAM_WORKERS:-0}"
 HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-8}"
+ENGRAM_STORAGE="${XFLARE_ENGRAM_STORAGE:-auto}"
+API_KEY_FILE="${XFLARE_API_KEY_FILE:-}"
+NUMA_NODES="${XFLARE_NUMA_NODES:-}"
 
 BIN="${ENV_ROOT}/target/release/xflare-serve"
 if [[ ! -x "${BIN}" ]]; then
@@ -57,19 +60,25 @@ fi
 # Prevent multi-hundred-GB core dumps on fatal signals (SIGKILL-safe THP cleanup)
 ulimit -c 0 || true
 
-# Verify required NVMe mounts exist before starting
-for i in 1 2 3 4; do
-  if ! mountpoint -q "/data/fast/cold${i}"; then
-    echo "[xflare] FATAL: 9100 PRO /data/fast/cold${i} not mounted" >&2
-    exit 1
+# Verify legacy /data/fast NVMe mounts when running against /data/fast storage paths
+if [[ "${XFLARE_SKIP_STORAGE_CHECK:-0}" != "1" ]]; then
+  if [[ "${POOL}" == /data/fast/* ]]; then
+    for i in 1 2 3 4; do
+      if ! mountpoint -q "/data/fast/cold${i}"; then
+        echo "[xflare] FATAL: 9100 PRO /data/fast/cold${i} not mounted" >&2
+        exit 1
+      fi
+    done
   fi
-done
-for i in 1 2; do
-  if ! mountpoint -q "/data/fast/p5800x${i}"; then
-    echo "[xflare] FATAL: Optane /data/fast/p5800x${i} not mounted" >&2
-    exit 1
+  if [[ "${ENGRAM_STORAGE}" != "ram" && "${CORE}" == /data/fast/* ]]; then
+    for i in 1 2; do
+      if ! mountpoint -q "/data/fast/p5800x${i}"; then
+        echo "[xflare] FATAL: Optane /data/fast/p5800x${i} not mounted" >&2
+        exit 1
+      fi
+    done
   fi
-done
+fi
 
 if [[ -f "${ENV_ROOT}/env.sh" ]]; then
   # shellcheck disable=SC1090
@@ -82,7 +91,7 @@ if sudo -n true 2>/dev/null; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -x "${SCRIPT_DIR}/bind-engram-optane.sh" ]]; then
+if [[ "${ENGRAM_STORAGE}" != "ram" && "${CORE}" == /data/fast/* && -x "${SCRIPT_DIR}/bind-engram-optane.sh" ]]; then
   "${SCRIPT_DIR}/bind-engram-optane.sh" --ensure "${CORE}" || true
 fi
 
@@ -99,6 +108,18 @@ fi
 if [[ -n "${ADAPTIVE_ALPHA}" ]]; then
   EXTRA_ARGS+=(--adaptive-alpha "${ADAPTIVE_ALPHA}")
 fi
+if [[ "${ENGRAM_STORAGE}" != "auto" ]]; then
+  EXTRA_ARGS+=(--engram-storage "${ENGRAM_STORAGE}")
+fi
+if [[ "${ENGRAM_STORAGE}" != "ram" && "${ENGRAM_GIB}" != "0" ]]; then
+  EXTRA_ARGS+=(--engram-cache-gib "${ENGRAM_GIB}")
+fi
+if [[ -n "${API_KEY_FILE}" ]]; then
+  EXTRA_ARGS+=(--api-key-file "${API_KEY_FILE}")
+fi
+if [[ -n "${NUMA_NODES}" ]]; then
+  EXTRA_ARGS+=(--numa-nodes "${NUMA_NODES}")
+fi
 
 echo "[xflare] Starting pure-Rust xflare-serve on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}->${XFLARE_ELASTIC_SMT_LANES}/node[th=${XFLARE_SMT_ROUTE_THRESH},park=${XFLARE_SMT_PARK_MS}ms], prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}[dk=${XFLARE_SWAP_DOORKEEPER},guard=${XFLARE_SWAP_GPU_GUARD_US}us], alpha=${ADAPTIVE_ALPHA:-auto(1.0)}, engram=${ENGRAM_GIB} GiB/${ENGRAM_WORKERS}w, host_kv=${HOST_KV_GIB} GiB)"
 exec "${BIN}" \
@@ -110,7 +131,6 @@ exec "${BIN}" \
   --hot-slots "${HOT_SLOTS}" \
   --prestash-k "${PRESTASH_K}" \
   --dyn-swaps "${DYN_SWAPS}" \
-  --engram-cache-gib "${ENGRAM_GIB}" \
   --no-nta \
   --console-telemetry \
   "${EXTRA_ARGS[@]}"

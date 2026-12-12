@@ -175,6 +175,114 @@ pub struct XfwPoolManifest {
     pub shard_files: Vec<String>,
 }
 
+
+pub const XFW_TP_FORMAT: &str = "XFW_TP";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct XfwTpPoolManifest {
+    pub format: String,
+    pub model_name: String,
+    pub source_checkpoint: String,
+    pub tp_size: usize,
+    pub num_layers: usize,
+    pub num_experts: usize,
+    pub hidden: usize,
+    pub full_inter: usize,
+    pub local_inter: usize,
+    pub nodes_per_rank: usize,
+    pub act_kind: String,
+    pub act_limit: f32,
+    #[serde(default)]
+    pub act_up_cap: f32,
+    pub rank_manifests: Vec<String>,
+    #[serde(default)]
+    pub default_numa_nodes: Vec<Vec<usize>>,
+}
+
+/// Partition `host_nodes` evenly across `tp_size` ranks in contiguous blocks.
+pub fn default_numa_partition(host_nodes: usize, tp_size: usize) -> io::Result<Vec<Vec<usize>>> {
+    if tp_size == 0 || host_nodes == 0 || host_nodes < tp_size || host_nodes % tp_size != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Cannot evenly partition {host_nodes} NUMA nodes across tp_size={tp_size}"),
+        ));
+    }
+    let per_rank = host_nodes / tp_size;
+    Ok((0..tp_size)
+        .map(|r| ((r * per_rank)..((r + 1) * per_rank)).collect())
+        .collect())
+}
+
+/// Return `true` when `path` is a top-level `XFW_TP` multi-rank manifest.
+pub fn is_tp_pool_manifest(path: &Path) -> io::Result<bool> {
+    let text = std::fs::read_to_string(path)?;
+    let val: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let is_tp_fmt = val.get("format").and_then(|v| v.as_str()) == Some(XFW_TP_FORMAT);
+    let has_ranks = val.get("rank_manifests").and_then(|v| v.as_array()).is_some();
+    Ok(is_tp_fmt || has_ranks)
+}
+
+/// Parse a top-level `XFW_TP` manifest and resolve the sub-manifest path for `rank`.
+pub fn resolve_rank_manifest_path(
+    tp_manifest_path: &Path,
+    rank: usize,
+) -> io::Result<(XfwTpPoolManifest, PathBuf)> {
+    let text = std::fs::read_to_string(tp_manifest_path)?;
+    let m: XfwTpPoolManifest = serde_json::from_str(&text)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if m.format != XFW_TP_FORMAT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Expected manifest format {XFW_TP_FORMAT}, got {:?}", m.format),
+        ));
+    }
+    if m.tp_size == 0 || m.rank_manifests.len() != m.tp_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Invalid TP manifest: tp_size={} rank_manifests={}",
+                m.tp_size,
+                m.rank_manifests.len()
+            ),
+        ));
+    }
+    if rank >= m.tp_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Rank {rank} out of bounds for tp_size={}", m.tp_size),
+        ));
+    }
+    if m.local_inter == 0
+        || m.local_inter % 32 != 0
+        || m.local_inter.checked_mul(m.tp_size) != Some(m.full_inter)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Invalid TP intermediate split: local_inter={} * tp_size={} != full_inter={}",
+                m.local_inter, m.tp_size, m.full_inter
+            ),
+        ));
+    }
+    let resolved = resolve_shard_path(tp_manifest_path, &m.rank_manifests[rank]);
+    Ok((m, resolved))
+}
+
+/// Resolve a shard or sub-manifest entry relative to its parent manifest directory when relative.
+pub fn resolve_shard_path(manifest_path: &Path, shard_entry: &str) -> PathBuf {
+    let raw = PathBuf::from(shard_entry);
+    if raw.is_absolute() {
+        raw
+    } else {
+        manifest_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.join(&raw))
+            .unwrap_or(raw)
+    }
+}
+
 /// Configuration for tiered GPU-VRAM / Host-RAM / NVMe-Cold-Tail loading.
 #[derive(Clone, Debug, Default)]
 pub struct PoolTierConfig {
@@ -376,10 +484,11 @@ pub fn build_tier_plan(num_layers: usize, num_experts: usize, cfg: &PoolTierConf
     }
 }
 
-/// Load one NUMA node's `.xfw` shard (v1 or v2) with optional VRAM-exclusive / NVMe-cold-tail tiering.
-pub fn load_node_shard_xfw_tiered(
+/// Load one logical shard (`expected_shard_id`) onto physical Linux NUMA node `phys_numa_node`.
+pub fn load_node_shard_xfw_tiered_on_node(
     path: &Path,
-    expected_node: usize,
+    expected_shard_id: usize,
+    phys_numa_node: usize,
     node_cpus: &[usize],
     plan: Option<&TieredPoolPlan>,
 ) -> io::Result<(XfwHeader, Option<XfwHeaderV2Ext>, NodeWeightShard)> {
@@ -387,10 +496,10 @@ pub fn load_node_shard_xfw_tiered(
     let mut page = [0u8; XFW_HEADER_BYTES];
     f_hdr.read_exact(&mut page)?;
     let (hdr, ext_opt) = XfwHeader::from_page_bytes(&page)?;
-    if hdr.node_id as usize != expected_node {
+    if hdr.node_id as usize != expected_shard_id {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Shard {:?} has node_id={}, expected {}", path, hdr.node_id, expected_node),
+            format!("Shard {:?} has node_id={}, expected {}", path, hdr.node_id, expected_shard_id),
         ));
     }
     drop(f_hdr);
@@ -410,7 +519,7 @@ pub fn load_node_shard_xfw_tiered(
         } else {
             let i_n = (hdr.inter / hdr.num_nodes) as usize;
             let h_n = (hdr.hidden / hdr.num_nodes) as usize;
-            (expected_node * i_n, i_n, expected_node * h_n, h_n)
+            (expected_shard_id * i_n, i_n, expected_shard_id * h_n, h_n)
         };
 
     // Fast legacy full-file sequential path when no experts are skipped
@@ -421,7 +530,7 @@ pub fn load_node_shard_xfw_tiered(
     if !is_tiered {
         let total_payload = hdr.total_payload_bytes as usize;
         let payload_off = hdr.payload_offset as i64;
-        let buf = NumaBuffer::alloc_on_node_unfaulted(expected_node, total_payload)?;
+        let buf = NumaBuffer::alloc_on_node_unfaulted(phys_numa_node, total_payload)?;
 
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -627,7 +736,7 @@ pub fn load_node_shard_xfw_tiered(
     }
 
     let total_ram_bytes = cur_ram_base.max(4096);
-    let buf = NumaBuffer::alloc_on_node_unfaulted(expected_node, total_ram_bytes)?;
+    let buf = NumaBuffer::alloc_on_node_unfaulted(phys_numa_node, total_ram_bytes)?;
 
     let can_direct = runs.iter().all(|&(d, r, len)| (d & 4095) == 0 && (r & 4095) == 0 && (len & 4095) == 0);
     let file = if can_direct {
@@ -745,6 +854,16 @@ pub fn load_node_shard_xfw_tiered(
     Ok((hdr, ext_opt, shard))
 }
 
+/// Load one NUMA node's `.xfw` shard (v1 or v2) onto `expected_node`.
+pub fn load_node_shard_xfw_tiered(
+    path: &Path,
+    expected_node: usize,
+    node_cpus: &[usize],
+    plan: Option<&TieredPoolPlan>,
+) -> io::Result<(XfwHeader, Option<XfwHeaderV2Ext>, NodeWeightShard)> {
+    load_node_shard_xfw_tiered_on_node(path, expected_node, expected_node, node_cpus, plan)
+}
+
 pub fn load_node_shard_xfw(
     path: &Path,
     expected_node: usize,
@@ -753,19 +872,33 @@ pub fn load_node_shard_xfw(
     load_node_shard_xfw_tiered(path, expected_node, node_cpus, None)
 }
 
-/// Load all 8 NUMA shards in parallel with an optional `PoolTierConfig` (Scheme A + Stage 1.5).
+/// Load pool shards in parallel onto host NUMA nodes.
 pub fn load_pool_tiered(
     manifest_path: &Path,
     tier_cfg: &PoolTierConfig,
 ) -> io::Result<(XfwPoolManifest, MoeGeometry, TieredPoolPlan, Vec<NodeWeightShard>)> {
+    let topo = NumaTopology::detect();
+    load_pool_tiered_with_topology(manifest_path, tier_cfg, &topo)
+}
+
+/// Load pool shards in parallel onto an explicit `NumaTopology` (full host or subset).
+pub fn load_pool_tiered_with_topology(
+    manifest_path: &Path,
+    tier_cfg: &PoolTierConfig,
+    topo: &NumaTopology,
+) -> io::Result<(XfwPoolManifest, MoeGeometry, TieredPoolPlan, Vec<NodeWeightShard>)> {
     let text = std::fs::read_to_string(manifest_path)?;
     let manifest: XfwPoolManifest = serde_json::from_str(&text)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let topo = NumaTopology::detect();
     if manifest.shard_files.len() != topo.num_nodes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Manifest has {} shards, host has {} NUMA nodes", manifest.shard_files.len(), topo.num_nodes),
+            format!(
+                "Manifest has {} shards, active NUMA topology has {} nodes (node_ids={:?})",
+                manifest.shard_files.len(),
+                topo.num_nodes,
+                topo.node_ids
+            ),
         ));
     }
 
@@ -774,12 +907,19 @@ pub fn load_pool_tiered(
 
     let mut handles = Vec::with_capacity(topo.num_nodes);
     for (n, p_str) in manifest.shard_files.iter().enumerate() {
-        let path = PathBuf::from(p_str);
+        let path = resolve_shard_path(manifest_path, p_str);
+        let phys_node = topo.node_ids[n];
         let cpus = topo.node_cpus[n].clone();
         let plan_n = Arc::clone(&plan);
         handles.push(thread::spawn(move || {
             crate::pin_current_thread(cpus[0]);
-            load_node_shard_xfw_tiered(&path, n, &cpus, if use_plan { Some(&plan_n) } else { None })
+            load_node_shard_xfw_tiered_on_node(
+                &path,
+                n,
+                phys_node,
+                &cpus,
+                if use_plan { Some(&plan_n) } else { None },
+            )
         }));
     }
 
@@ -810,4 +950,78 @@ pub fn write_xfw_header(file: &mut File, hdr: &XfwHeader) -> io::Result<()> {
 pub fn write_xfw_header_v2(file: &mut File, hdr: &XfwHeader, ext: &XfwHeaderV2Ext) -> io::Result<()> {
     let page = hdr.to_page_bytes_v2(ext);
     file.write_all(&page)
+}
+
+
+#[cfg(test)]
+mod t2_tp_manifest_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_default_numa_partition_valid_and_invalid() {
+        assert_eq!(default_numa_partition(2, 2).unwrap(), vec![vec![0], vec![1]]);
+        assert_eq!(
+            default_numa_partition(8, 2).unwrap(),
+            vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]
+        );
+        assert_eq!(default_numa_partition(2, 1).unwrap(), vec![vec![0, 1]]);
+        assert!(default_numa_partition(3, 2).is_err());
+        assert!(default_numa_partition(1, 2).is_err());
+        assert!(default_numa_partition(2, 0).is_err());
+    }
+
+    #[test]
+    fn test_tp_pool_manifest_roundtrip_and_resolution() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("xflare-tp-manifest-{nanos}"));
+        std::fs::create_dir_all(dir.join("rank0")).unwrap();
+        std::fs::create_dir_all(dir.join("rank1")).unwrap();
+        std::fs::write(dir.join("rank0/manifest.json"), "{}").unwrap();
+        std::fs::write(dir.join("rank1/manifest.json"), "{}").unwrap();
+
+        let tp = XfwTpPoolManifest {
+            format: XFW_TP_FORMAT.to_string(),
+            model_name: "synthetic-moe".to_string(),
+            source_checkpoint: "/tmp/ckpt".to_string(),
+            tp_size: 2,
+            num_layers: 2,
+            num_experts: 8,
+            hidden: 256,
+            full_inter: 256,
+            local_inter: 128,
+            nodes_per_rank: 1,
+            act_kind: "clamped_swiglu".to_string(),
+            act_limit: 7.0,
+            act_up_cap: 0.0,
+            rank_manifests: vec![
+                "rank0/manifest.json".to_string(),
+                "rank1/manifest.json".to_string(),
+            ],
+            default_numa_nodes: vec![vec![0], vec![1]],
+        };
+        let tp_path = dir.join("manifest.json");
+        std::fs::write(&tp_path, serde_json::to_string_pretty(&tp).unwrap()).unwrap();
+
+        assert!(is_tp_pool_manifest(&tp_path).unwrap());
+        let (parsed0, path0) = resolve_rank_manifest_path(&tp_path, 0).unwrap();
+        let (_, path1) = resolve_rank_manifest_path(&tp_path, 1).unwrap();
+        assert_eq!(parsed0, tp);
+        assert_eq!(path0, dir.join("rank0/manifest.json"));
+        assert_eq!(path1, dir.join("rank1/manifest.json"));
+        assert!(resolve_rank_manifest_path(&tp_path, 2).is_err());
+
+        // Reject invalid local_inter * tp_size != full_inter
+        let bad = XfwTpPoolManifest { local_inter: 96, ..tp.clone() };
+        let bad_path = dir.join("bad-manifest.json");
+        std::fs::write(&bad_path, serde_json::to_string_pretty(&bad).unwrap()).unwrap();
+        assert!(resolve_rank_manifest_path(&bad_path, 0).is_err());
+
+        // Non-TP manifest returns false on is_tp_pool_manifest
+        let v1_path = dir.join("rank0/single.json");
+        std::fs::write(&v1_path, r#"{"format":"XFW2","shard_files":[]}"#).unwrap();
+        assert!(!is_tp_pool_manifest(&v1_path).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

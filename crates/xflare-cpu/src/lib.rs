@@ -15,9 +15,12 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod cold_tier;
+pub mod lockstep_swap;
 pub mod mailbox;
 pub mod stage;
 pub mod swap;
+pub mod numa;
+pub mod pack;
 pub mod xfw;
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +34,23 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const MAX_NODES: usize = 16;
+pub const MAX_LANES_PER_NODE: usize = 64;
+
+/// Clamp requested base and elastic SMT lane counts against host node CPU capacity and `MAX_LANES_PER_NODE`.
+pub fn resolve_lane_plan(
+    min_node_cpus: usize,
+    requested_lanes: usize,
+    elastic_req: usize,
+) -> (usize, usize) {
+    let cap = min_node_cpus.max(1).min(MAX_LANES_PER_NODE);
+    let base = requested_lanes.clamp(1, cap);
+    let max_lanes = if elastic_req > base {
+        elastic_req.min(cap).max(base)
+    } else {
+        base
+    };
+    (base, max_lanes)
+}
 pub const MAX_TOKENS: usize = 256;
 pub const MAX_ROUTES: usize = 4096; // 256 tokens * 16 top_k max (ABI v9 `routes_ext`)
 
@@ -556,10 +576,11 @@ pub unsafe fn unpack_mxfp8_32_to_bf16(p: *const u8, scale: u8, dst: *mut u16) {
     }
 }
 
-/// NUMA topology detected from `/sys/devices/system/node`.
+/// NUMA topology detected from `/sys/devices/system/node` or constructed for tests/subsets.
 #[derive(Clone, Debug)]
 pub struct NumaTopology {
     pub num_nodes: usize,
+    pub node_ids: Vec<usize>,
     pub node_cpus: Vec<Vec<usize>>, // physical cores first, then SMT siblings
 }
 
@@ -597,7 +618,52 @@ impl NumaTopology {
             node_cpus.push(cpus);
         }
         assert!(!node_cpus.is_empty(), "No NUMA nodes detected");
-        Self { num_nodes: node_cpus.len(), node_cpus }
+        let node_ids = (0..node_cpus.len()).collect();
+        Self { num_nodes: node_cpus.len(), node_ids, node_cpus }
+    }
+
+    /// Pure-data uniform topology constructor for unit tests.
+    pub fn synthetic_uniform(num_nodes: usize, cpus_per_node: usize) -> Self {
+        assert!(num_nodes > 0 && cpus_per_node > 0);
+        let node_ids = (0..num_nodes).collect();
+        let node_cpus = (0..num_nodes)
+            .map(|n| ((n * cpus_per_node)..((n + 1) * cpus_per_node)).collect())
+            .collect();
+        Self { num_nodes, node_ids, node_cpus }
+    }
+
+    /// Return a restricted topology containing only `target_nodes` in the requested order.
+    pub fn subset(&self, target_nodes: &[usize]) -> std::io::Result<Self> {
+        if target_nodes.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "NUMA node subset cannot be empty",
+            ));
+        }
+        let mut node_ids = Vec::with_capacity(target_nodes.len());
+        let mut node_cpus = Vec::with_capacity(target_nodes.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for &nid in target_nodes {
+            if !seen.insert(nid) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Duplicate NUMA node ID {nid} in subset"),
+                ));
+            }
+            let pos = self.node_ids.iter().position(|&id| id == nid).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Requested NUMA node {nid} not present on host (available={:?})", self.node_ids),
+                )
+            })?;
+            node_ids.push(nid);
+            node_cpus.push(self.node_cpus[pos].clone());
+        }
+        Ok(Self {
+            num_nodes: node_ids.len(),
+            node_ids,
+            node_cpus,
+        })
     }
 }
 
@@ -762,6 +828,30 @@ impl NodeWeightShard {
         )
     }
 
+    pub fn alloc_synthetic_with_formats_on_node(
+        geom: MoeGeometry,
+        num_shards: usize,
+        shard_idx: usize,
+        phys_numa_node: usize,
+        layer_formats: &[ExpertFormat],
+        experts_per_layer: usize,
+        use_hugetlb: bool,
+    ) -> std::io::Result<Self> {
+        let inter_per_node = geom.inter / num_shards;
+        let hidden_per_node = geom.hidden / num_shards;
+        Self::alloc_synthetic_nonuniform(
+            geom,
+            phys_numa_node,
+            shard_idx * inter_per_node,
+            inter_per_node,
+            shard_idx * hidden_per_node,
+            hidden_per_node,
+            layer_formats,
+            experts_per_layer,
+            use_hugetlb,
+        )
+    }
+
     pub fn alloc_synthetic_with_formats(
         geom: MoeGeometry,
         num_nodes: usize,
@@ -770,15 +860,11 @@ impl NodeWeightShard {
         experts_per_layer: usize,
         use_hugetlb: bool,
     ) -> std::io::Result<Self> {
-        let inter_per_node = geom.inter / num_nodes;
-        let hidden_per_node = geom.hidden / num_nodes;
-        Self::alloc_synthetic_nonuniform(
+        Self::alloc_synthetic_with_formats_on_node(
             geom,
+            num_nodes,
             node,
-            node * inter_per_node,
-            inter_per_node,
-            node * hidden_per_node,
-            hidden_per_node,
+            node,
             layer_formats,
             experts_per_layer,
             use_hugetlb,
@@ -843,7 +929,7 @@ impl NodeWeightShard {
         let buf = NumaBuffer::alloc_on_node(node, total, use_hugetlb)?;
 
         unsafe {
-            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ ((node as u64 + 1) * 0xBF58_476D_1CE4_E5B9);
+            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ (node as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             let words = std::slice::from_raw_parts_mut(buf.ptr as *mut u64, total / 8);
             for w in words.iter_mut() {
                 rng ^= rng << 13;
@@ -1016,6 +1102,7 @@ enum TaskKind {
 struct SharedExec {
     geom: MoeGeometry,
     num_nodes: usize,
+    node_ids: Vec<usize>,
     lanes_per_node: usize,
     max_lanes_per_node: usize,
     phys_cores_per_node: usize,
@@ -1058,8 +1145,8 @@ struct SharedExec {
     active_tok_mask: [AtomicU64; 4],
     skip_inactive_zero: AtomicBool,
     use_static_partition: AtomicBool,
-    phase_a_lane_q: [[AtomicU32; 17]; MAX_NODES],
-    phase_b_lane_r: [[AtomicU32; 17]; MAX_NODES],
+    phase_a_lane_q: [[AtomicU32; MAX_LANES_PER_NODE + 1]; MAX_NODES],
+    phase_b_lane_r: [[AtomicU32; MAX_LANES_PER_NODE + 1]; MAX_NODES],
     mid_bf16: *mut u16,
     // Output pointers (disjoint H/num_nodes slices per node!)
     out_f32: AtomicU64,
@@ -3015,6 +3102,10 @@ pub struct MailboxServeConfig {
     pub cuda_context: usize,
     /// Optional flag signaled once eager CUDA stream/slab initialization completes before serving.
     pub cuda_ready: Option<Arc<AtomicBool>>,
+    /// Optional explicit NUMA node subset bound to this worker rank (`--numa-nodes`).
+    pub numa_nodes: Option<Vec<usize>>,
+    /// Optional multi-rank lockstep hot-slot coordinator `(rank, coordinator)` for `TP > 1`.
+    pub lockstep_swap: Option<(usize, Arc<lockstep_swap::LockstepSwapCoordinator>)>,
 }
 
 impl Default for MailboxServeConfig {
@@ -3030,6 +3121,8 @@ impl Default for MailboxServeConfig {
             dyn_swaps_per_step: 4,
             cuda_context: 0,
             cuda_ready: None,
+            numa_nodes: None,
+            lockstep_swap: None,
         }
     }
 }
@@ -3175,13 +3268,74 @@ impl HostExpertEngine {
         use_nta_for_cold: bool,
         tier_cfg: &xfw::PoolTierConfig,
     ) -> std::io::Result<(xfw::XfwPoolManifest, Self)> {
-        let (manifest, geom, plan, shards) = xfw::load_pool_tiered(manifest_path, tier_cfg)?;
+        Self::from_xfw_pool_tiered_on_nodes(manifest_path, lanes_per_node, use_nta_for_cold, tier_cfg, None)
+    }
+
+    /// Active physical Linux NUMA node IDs bound to this engine.
+    pub fn active_node_ids(&self) -> &[usize] {
+        &self.exec.node_ids
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_shard_for_test(&self, idx: usize) -> &NodeWeightShard {
+        &self.exec.shards[idx]
+    }
+
+    /// Load one rank's half-width sub-pool from a top-level `XFW_TP` manifest onto its local NUMA subset.
+    pub fn from_tp_pool_rank(
+        tp_manifest_path: &std::path::Path,
+        rank: usize,
+        lanes_per_node: usize,
+        use_nta_for_cold: bool,
+        tier_cfg: &xfw::PoolTierConfig,
+        target_nodes: Option<&[usize]>,
+    ) -> std::io::Result<(xfw::XfwPoolManifest, Self)> {
+        let (tp_manifest, rank_manifest_path) =
+            xfw::resolve_rank_manifest_path(tp_manifest_path, rank)?;
+        let host_topo = NumaTopology::detect();
+        let active_nodes = if let Some(explicit) = target_nodes {
+            explicit.to_vec()
+        } else if let Some(preset) = tp_manifest.default_numa_nodes.get(rank) {
+            if !preset.is_empty()
+                && preset.len() == tp_manifest.nodes_per_rank
+                && host_topo.subset(preset).is_ok()
+            {
+                preset.clone()
+            } else {
+                xfw::default_numa_partition(host_topo.num_nodes, tp_manifest.tp_size)?.swap_remove(rank)
+            }
+        } else {
+            xfw::default_numa_partition(host_topo.num_nodes, tp_manifest.tp_size)?.swap_remove(rank)
+        };
+        Self::from_xfw_pool_tiered_on_nodes(
+            &rank_manifest_path,
+            lanes_per_node,
+            use_nta_for_cold,
+            tier_cfg,
+            Some(&active_nodes),
+        )
+    }
+
+    /// Load a tiered XFW pool constrained to an optional subset of physical Linux NUMA node IDs.
+    pub fn from_xfw_pool_tiered_on_nodes(
+        manifest_path: &std::path::Path,
+        lanes_per_node: usize,
+        use_nta_for_cold: bool,
+        tier_cfg: &xfw::PoolTierConfig,
+        target_nodes: Option<&[usize]>,
+    ) -> std::io::Result<(xfw::XfwPoolManifest, Self)> {
+        let host_topo = NumaTopology::detect();
+        let topo = match target_nodes {
+            Some(nodes) => host_topo.subset(nodes)?,
+            None => host_topo,
+        };
+        let (manifest, geom, plan, shards) = xfw::load_pool_tiered_with_topology(manifest_path, tier_cfg, &topo)?;
         let cold_eng = if tier_cfg.cold_tail_experts > 0 {
-            Some(cold_tier::ColdTierEngine::open(&manifest, &plan)?)
+            Some(cold_tier::ColdTierEngine::open_for_manifest(manifest_path, &manifest, &plan)?)
         } else {
             None
         };
-        let mut engine = Self::from_shards(geom, shards, lanes_per_node, use_nta_for_cold)?;
+        let mut engine = Self::from_shards_with_topology(geom, shards, lanes_per_node, use_nta_for_cold, &topo)?;
         engine.tier_plan = Some(plan);
         engine.cold_tier = cold_eng;
         Ok((manifest, engine))
@@ -3195,6 +3349,17 @@ impl HostExpertEngine {
         use_nta_for_cold: bool,
     ) -> std::io::Result<Self> {
         let topo = NumaTopology::detect();
+        Self::from_shards_with_topology(geom, shards, lanes_per_node, use_nta_for_cold, &topo)
+    }
+
+    /// Construct a `HostExpertEngine` with an explicit host or subset `NumaTopology`.
+    pub fn from_shards_with_topology(
+        geom: MoeGeometry,
+        shards: Vec<NodeWeightShard>,
+        lanes_per_node: usize,
+        use_nta_for_cold: bool,
+        topo: &NumaTopology,
+    ) -> std::io::Result<Self> {
         let num_nodes = topo.num_nodes;
         assert_eq!(shards.len(), num_nodes);
         let mut sum_i = 0usize;
@@ -3221,11 +3386,11 @@ impl HostExpertEngine {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0);
-        let max_lanes_per_node = if elastic_req > lanes_per_node {
-            elastic_req.min(min_node_cpus).min(16).max(lanes_per_node)
-        } else {
-            lanes_per_node
-        };
+        let (lanes_per_node, max_lanes_per_node) = resolve_lane_plan(
+            min_node_cpus,
+            lanes_per_node,
+            elastic_req,
+        );
         let smt_route_thresh: usize = std::env::var("XFLARE_SMT_ROUTE_THRESH")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -3244,6 +3409,7 @@ impl HostExpertEngine {
         let exec = Arc::new(SharedExec {
             geom,
             num_nodes,
+            node_ids: topo.node_ids.clone(),
             lanes_per_node,
             max_lanes_per_node,
             phys_cores_per_node,
@@ -4082,10 +4248,10 @@ impl HostExpertEngine {
         };
         self.exec.active_lanes_per_node.store(lanes as u32, Ordering::Relaxed);
         let phys = self.exec.phys_cores_per_node;
-        let static_part = n_groups <= 128 && lanes <= 16;
+        let static_part = n_groups <= 128 && lanes <= MAX_LANES_PER_NODE;
         self.exec.use_static_partition.store(static_part, Ordering::Relaxed);
         if static_part {
-            let mut w_cum = [0usize; 17];
+            let mut w_cum = [0usize; MAX_LANES_PER_NODE + 1];
             let paired = if lanes > phys { (lanes - phys).min(phys) } else { 0 };
             for l in 0..lanes {
                 let lw = if lanes <= phys || (l >= paired && l < phys) {
@@ -4201,6 +4367,56 @@ impl HostExpertEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_lockstep_sync_step<FAlloc, FFree>(
+        rank: usize,
+        coord: &lockstep_swap::LockstepSwapCoordinator,
+        swapper: &mut swap::DynamicHotSwapper,
+        lockstep_step: &mut u64,
+        lockstep_obs: &mut [Option<lockstep_swap::LayerObservation>],
+        lockstep_has_obs: &mut bool,
+        ready_to_swap: bool,
+        active_elastic_count: Option<&std::sync::atomic::AtomicU32>,
+        stop: &AtomicBool,
+        alloc_swap_ram_slot: FAlloc,
+        free_swap_ram_slot: FFree,
+    ) -> bool
+    where
+        FAlloc: FnMut(usize) -> Option<u16>,
+        FFree: FnMut(usize, u16),
+    {
+        let step_obs: Vec<lockstep_swap::LayerObservation> =
+            lockstep_obs.iter_mut().filter_map(Option::take).collect();
+        *lockstep_has_obs = false;
+        let step = *lockstep_step;
+        match coord.propose_and_wait_step(rank, step, &step_obs, ready_to_swap) {
+            Ok(plan) => {
+                if !plan.commands.is_empty() {
+                    swapper.enqueue_lockstep_stage1_cmds(
+                        &plan.commands,
+                        active_elastic_count,
+                        alloc_swap_ram_slot,
+                        free_swap_ram_slot,
+                    );
+                }
+                if let Err(e) = coord.barrier_step_done(rank, step) {
+                    if e.kind() != std::io::ErrorKind::Interrupted && !stop.load(Ordering::Relaxed) {
+                        eprintln!("[xflare-lockstep] rank={rank} barrier_step_done err: {e}");
+                    }
+                    return false;
+                }
+                *lockstep_step = step + 1;
+                true
+            }
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::Interrupted && !stop.load(Ordering::Relaxed) {
+                    eprintln!("[xflare-lockstep] rank={rank} propose_and_wait_step err: {e}");
+                }
+                false
+            }
+        }
+    }
+
     pub fn num_nodes(&self) -> usize {
         self.exec.num_nodes
     }
@@ -4311,13 +4527,14 @@ impl HostExpertEngine {
                 max_tile_slab_bytes = st;
             }
         }
-        let mut swapper = swap::DynamicHotSwapper::new_with_max_slab(
+        let mut swapper = swap::DynamicHotSwapper::new_with_max_slab_on_nodes(
             self.exec.geom,
             max_single_slab_bytes,
             num_layers,
             num_experts,
             cfg.dyn_swaps_per_step,
             cfg.cuda_context,
+            cfg.numa_nodes.as_deref(),
         );
         if self.tier_plan.as_ref().is_some_and(|p| p.vram_exclusive) {
             swapper.set_vram_exclusive(true);
@@ -4329,7 +4546,7 @@ impl HostExpertEngine {
         let mut cpushare_failed = false;
         if cfg.cuda_context != 0 {
             swapper.eager_init();
-            match swap::StageDmaEngine::init_with_max_slab(self.exec.geom, max_tile_slab_bytes, cfg.cuda_context, 0) {
+            match swap::StageDmaEngine::init_with_max_slab_on_nodes(self.exec.geom, max_tile_slab_bytes, cfg.cuda_context, 0, cfg.numa_nodes.as_deref()) {
                 Ok(eng) => stage_dma = Some(eng),
                 Err(e) => {
                     eprintln!("[xflare-stage-dma] WARNING: eager init failed ({e})");
@@ -4350,6 +4567,14 @@ impl HostExpertEngine {
         let mut first_routed_layer: usize = usize::MAX;
         let mut step_max_layer: usize = 0;
         let mut last_routed_layer: Option<usize> = None;
+        let mut lockstep_step: u64 = 0;
+        let mut lockstep_obs: Vec<Option<lockstep_swap::LayerObservation>> =
+            if cfg.lockstep_swap.is_some() {
+                vec![None; num_layers]
+            } else {
+                Vec::new()
+            };
+        let mut lockstep_has_obs = false;
 
         while !stop.load(Ordering::Relaxed) {
             let seq = mb.door.doorbell_seq.load(Ordering::Acquire);
@@ -4503,11 +4728,12 @@ impl HostExpertEngine {
                     }
                     if stage_dma.is_none() && !stage_dma_failed {
                         let hint_ptr = mb.stage_ring_v9.w1_ptr[0];
-                        match swap::StageDmaEngine::init_with_max_slab(
+                        match swap::StageDmaEngine::init_with_max_slab_on_nodes(
                             self.exec.geom,
                             max_tile_slab_bytes,
                             cfg.cuda_context,
                             hint_ptr,
+                            cfg.numa_nodes.as_deref(),
                         ) {
                             Ok(eng) => stage_dma = Some(eng),
                             Err(e) => {
@@ -4529,6 +4755,10 @@ impl HostExpertEngine {
                         let next_l = (layer_id + 1) % num_layers.max(1);
                         let next_fmt = self.exec.shards[0].expert_format(next_l * num_experts);
                         let eng_ptr: *mut HostExpertEngine = self;
+                        eng.update_layer_tiles_from_swapper(layer_id, &swapper);
+                        if num_layers > 1 {
+                            eng.update_layer_tiles_from_swapper((layer_id + 1) % num_layers, &swapper);
+                        }
                         let mut signaled = false;
                         let ok = eng.execute_prefetch_ring_v9(
                             layer_id,
@@ -4604,11 +4834,12 @@ impl HostExpertEngine {
                         } else {
                             mb.stage_bufs.w1_fp4_ptr[0]
                         };
-                        match swap::StageDmaEngine::init_with_max_slab(
+                        match swap::StageDmaEngine::init_with_max_slab_on_nodes(
                             self.exec.geom,
                             max_tile_slab_bytes,
                             cfg.cuda_context,
                             hint_ptr,
+                            cfg.numa_nodes.as_deref(),
                         ) {
                             Ok(eng) => stage_dma = Some(eng),
                             Err(e) => {
@@ -4655,6 +4886,9 @@ impl HostExpertEngine {
                         };
                         let next_opt = if has_next { Some(&next_ids) } else { None };
                         let eng_ptr: *mut HostExpertEngine = self;
+                        if let Some(nl) = next_layer_hint {
+                            eng.update_layer_tiles_from_swapper(nl, &swapper);
+                        }
                         let mut signaled = false;
                         let ok = eng.execute_tile_planes(
                             layer_id,
@@ -4712,7 +4946,7 @@ impl HostExpertEngine {
             }
                     }
                     if cpushare.is_none() && !cpushare_failed {
-                        match swap::CpuShareEngine::init(self.exec.geom, cfg.cuda_context, mb.cpushare.x_gpu_ptr) {
+                        match swap::CpuShareEngine::init_on_nodes(self.exec.geom, cfg.cuda_context, mb.cpushare.x_gpu_ptr, cfg.numa_nodes.as_deref()) {
                             Ok(eng) => cpushare = Some(eng),
                             Err(e) => {
                                 eprintln!("[xflare-cpushare] WARNING: disabled ({e})");
@@ -4752,6 +4986,7 @@ impl HostExpertEngine {
                 }
                 mailbox::MAILBOX_CMD_MOE_FORWARD => {
                     if layer_id < first_routed_layer { first_routed_layer = layer_id; }
+                    let prev_done_layer = last_done_layer;
                     let t0 = std::time::Instant::now();
                     if num_tokens <= 64 {
                         if last_done_layer != usize::MAX && layer_id < last_done_layer {
@@ -4887,6 +5122,26 @@ impl HostExpertEngine {
                         let swap_trigger_layer = last_routed_layer.unwrap_or(num_layers.saturating_sub(1));
                         // Phase 3.5: Observe GPU hot hits + CPU misses (post-done_seq -> 0 us latency penalty!)
                         if swapper.is_enabled() && layer_id < mailbox::MAX_HOT_LAYERS {
+                            if lockstep_has_obs && prev_done_layer != usize::MAX && layer_id < prev_done_layer {
+                                if let Some((rank, ref coord)) = cfg.lockstep_swap {
+                                    let eng_ptr: *mut HostExpertEngine = self;
+                                    if !Self::run_lockstep_sync_step(
+                                        rank,
+                                        coord.as_ref(),
+                                        &mut swapper,
+                                        &mut lockstep_step,
+                                        &mut lockstep_obs,
+                                        &mut lockstep_has_obs,
+                                        false,
+                                        Some(&mb.elastic_ctrl.active_elastic_count),
+                                        stop,
+                                        |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
+                                        |l, s| unsafe { (*eng_ptr).free_swap_ram_slot(l, s) },
+                                    ) {
+                                        break;
+                                    }
+                                }
+                            }
                             swapper.observe_layer_cpu_us(layer_id, us as f32);
                             swapper.observe_layer_auto_elastic(
                                 layer_id,
@@ -4898,29 +5153,97 @@ impl HostExpertEngine {
                                 &hot_hits_snap,
                                 &miss_local_eids[..miss_local_cnt],
                             );
+                            if cfg.lockstep_swap.is_some() && layer_id < lockstep_obs.len() {
+                                let hot_hit_eids = if (door_flags & 1) != 0 {
+                                    swapper.collect_hot_hit_eids(layer_id, &hot_hits_snap)
+                                } else {
+                                    Vec::new()
+                                };
+                                let ram_resident_mask = if self.cold_tier.is_some()
+                                    || self.tier_plan.as_ref().is_some_and(|p| p.vram_exclusive)
+                                {
+                                    Some(
+                                        (0..num_experts)
+                                            .map(|e| self.is_expert_ram_resident(layer_id, e))
+                                            .collect(),
+                                    )
+                                } else {
+                                    None
+                                };
+                                lockstep_obs[layer_id] = Some(lockstep_swap::LayerObservation {
+                                    layer: layer_id,
+                                    hot_hit_eids,
+                                    miss_eids: miss_local_eids[..miss_local_cnt].to_vec(),
+                                    cpu_us: us as f32,
+                                    ram_resident_mask,
+                                });
+                                lockstep_has_obs = true;
+                            }
                             if layer_id == swap_trigger_layer {
                                 self.complete_cold_lookahead_if_any();
-                                // Run pipelined async DMA swaps strictly inside the inter-step draft window!
                                 // Split borrow via raw pointer (only one closure runs at any instant on this single thread!).
                                 let eng_ptr: *mut HostExpertEngine = self;
-                                swapper.run_inter_step_swaps_tiered_with_elastic(
-                                    &mb.door.doorbell_seq,
-                                    last_seq,
-                                    Some(&mb.elastic_ctrl.active_elastic_count),
-                                    &mut miss_scores,
-                                    |global_eid, slab_ptr| unsafe {
-                                        (*eng_ptr).repack_single_expert_b12x(global_eid, slab_ptr);
-                                    },
-                                    |l, e| unsafe { (*eng_ptr).is_expert_ram_resident(l, e) },
-                                    |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
-                                    |l, s| unsafe { (*eng_ptr).free_swap_ram_slot(l, s) },
-                                    |l, old_e, ram_slot, d2h_ptr| unsafe {
-                                        (*eng_ptr).unpack_and_bind_expert(l, old_e, ram_slot, d2h_ptr);
-                                    },
-                                    |l, new_e| unsafe {
-                                        (*eng_ptr).unbind_and_reclaim_swap_expert(l, new_e);
-                                    },
-                                );
+                                if let Some((rank, ref coord)) = cfg.lockstep_swap {
+                                    let inflight_ok = swapper.advance_inflight_swaps_tiered_with_elastic(
+                                        &mb.door.doorbell_seq,
+                                        last_seq,
+                                        Some(&mb.elastic_ctrl.active_elastic_count),
+                                        &mut miss_scores,
+                                        false,
+                                        |global_eid, slab_ptr| unsafe {
+                                            (*eng_ptr).repack_single_expert_b12x(global_eid, slab_ptr);
+                                        },
+                                        |l, e| unsafe { (*eng_ptr).is_expert_ram_resident(l, e) },
+                                        |l, old_e, ram_slot, d2h_ptr| unsafe {
+                                            (*eng_ptr).unpack_and_bind_expert(l, old_e, ram_slot, d2h_ptr);
+                                        },
+                                        |l, new_e| unsafe {
+                                            (*eng_ptr).unbind_and_reclaim_swap_expert(l, new_e);
+                                        },
+                                    );
+                                    let ready_to_swap = inflight_ok
+                                        && swapper.all_queues_idle()
+                                        && lockstep_has_obs
+                                        && (0..num_layers).all(|l| {
+                                            lockstep_obs.get(l).is_none_or(Option::is_none)
+                                                || swapper.layer_initialized(l)
+                                        });
+                                    if !Self::run_lockstep_sync_step(
+                                        rank,
+                                        coord.as_ref(),
+                                        &mut swapper,
+                                        &mut lockstep_step,
+                                        &mut lockstep_obs,
+                                        &mut lockstep_has_obs,
+                                        ready_to_swap,
+                                        Some(&mb.elastic_ctrl.active_elastic_count),
+                                        stop,
+                                        |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
+                                        |l, s| unsafe { (*eng_ptr).free_swap_ram_slot(l, s) },
+                                    ) {
+                                        break;
+                                    }
+                                } else {
+                                    // Run pipelined async DMA swaps strictly inside the inter-step draft window!
+                                    swapper.run_inter_step_swaps_tiered_with_elastic(
+                                        &mb.door.doorbell_seq,
+                                        last_seq,
+                                        Some(&mb.elastic_ctrl.active_elastic_count),
+                                        &mut miss_scores,
+                                        |global_eid, slab_ptr| unsafe {
+                                            (*eng_ptr).repack_single_expert_b12x(global_eid, slab_ptr);
+                                        },
+                                        |l, e| unsafe { (*eng_ptr).is_expert_ram_resident(l, e) },
+                                        |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
+                                        |l, s| unsafe { (*eng_ptr).free_swap_ram_slot(l, s) },
+                                        |l, old_e, ram_slot, d2h_ptr| unsafe {
+                                            (*eng_ptr).unpack_and_bind_expert(l, old_e, ram_slot, d2h_ptr);
+                                        },
+                                        |l, new_e| unsafe {
+                                            (*eng_ptr).unbind_and_reclaim_swap_expert(l, new_e);
+                                        },
+                                    );
+                                }
                             }
                         }
                         // Phase 2: Interruptible attention-window L3 pre-stash for Layer (L+1)!
@@ -5029,6 +5352,35 @@ impl HostExpertEngine {
                 _ => {
                     mb.done.status.store(2, Ordering::Relaxed);
                     mb.done.done_seq.store(seq, Ordering::Release);
+                }
+            }
+            if lockstep_has_obs
+                && (matches!(
+                    cmd,
+                    mailbox::MAILBOX_CMD_STAGE_DMA_TILE
+                        | mailbox::MAILBOX_CMD_ELASTIC_INVALIDATE
+                        | mailbox::MAILBOX_CMD_STAGE_B12X_TILE
+                        | mailbox::MAILBOX_CMD_STAGE_PREFETCH_RING
+                        | mailbox::MAILBOX_CMD_CPUSHARE_START
+                ) || (cmd == mailbox::MAILBOX_CMD_MOE_FORWARD && num_tokens > 64))
+            {
+                if let Some((rank, ref coord)) = cfg.lockstep_swap {
+                    let eng_ptr: *mut HostExpertEngine = self;
+                    if !Self::run_lockstep_sync_step(
+                        rank,
+                        coord.as_ref(),
+                        &mut swapper,
+                        &mut lockstep_step,
+                        &mut lockstep_obs,
+                        &mut lockstep_has_obs,
+                        false,
+                        Some(&mb.elastic_ctrl.active_elastic_count),
+                        stop,
+                        |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
+                        |l, s| unsafe { (*eng_ptr).free_swap_ram_slot(l, s) },
+                    ) {
+                        break;
+                    }
                 }
             }
         }
@@ -6508,5 +6860,146 @@ mod p64_tests {
         assert!(out_bf16.iter().all(|v| v.is_finite()));
 
         drop(engine);
+    }
+}
+
+
+#[cfg(test)]
+mod t1_host_generalization_tests {
+    use super::*;
+
+    #[test]
+    fn test_max_lanes_per_node_is_64_and_static_partition_capacity() {
+        assert!(MAX_LANES_PER_NODE >= 64, "MAX_LANES_PER_NODE={}", MAX_LANES_PER_NODE);
+
+        let topo_2x64 = NumaTopology::synthetic_uniform(2, 64);
+        let min_2x64 = topo_2x64.node_cpus.iter().map(Vec::len).min().unwrap();
+        assert_eq!(resolve_lane_plan(min_2x64, 24, 32), (24, 32));
+        assert_eq!(resolve_lane_plan(min_2x64, 48, 64), (48, 64));
+        assert_eq!(resolve_lane_plan(min_2x64, 80, 96), (64, 64));
+
+        // 8-NUMA 16-CPU/node host topology clamps requested 48/24 lanes cleanly without panicking.
+        let topo_8x16 = NumaTopology::synthetic_uniform(8, 16);
+        let min_8x16 = topo_8x16.node_cpus.iter().map(Vec::len).min().unwrap();
+        assert_eq!(resolve_lane_plan(min_8x16, 48, 0), (16, 16));
+        assert_eq!(resolve_lane_plan(min_8x16, 24, 32), (16, 16));
+
+        let topo_1x64 = NumaTopology::synthetic_uniform(1, 64);
+        let min_1x64 = topo_1x64.node_cpus.iter().map(Vec::len).min().unwrap();
+        assert_eq!(resolve_lane_plan(min_1x64, 48, 0), (48, 48));
+    }
+
+    #[test]
+    fn test_synthetic_numa_topology_and_subset() {
+        let t2 = NumaTopology::synthetic_uniform(2, 64);
+        assert_eq!(t2.num_nodes, 2);
+        assert_eq!(t2.node_ids, vec![0, 1]);
+        assert_eq!(t2.node_cpus[1].len(), 64);
+
+        let sub1 = t2.subset(&[1]).unwrap();
+        assert_eq!(sub1.num_nodes, 1);
+        assert_eq!(sub1.node_ids, vec![1]);
+        assert_eq!(sub1.node_cpus[0], t2.node_cpus[1]);
+
+        let t8 = NumaTopology::synthetic_uniform(8, 16);
+        let sub8 = t8.subset(&[4, 5, 6, 7]).unwrap();
+        assert_eq!(sub8.num_nodes, 4);
+        assert_eq!(sub8.node_ids, vec![4, 5, 6, 7]);
+
+        assert!(t2.subset(&[]).is_err());
+        assert!(t2.subset(&[0, 0]).is_err());
+        assert!(t2.subset(&[99]).is_err());
+    }
+
+    #[test]
+    fn test_48_lanes_and_node1_subset_engine_parity() {
+        let geom = MoeGeometry {
+            hidden: 256,
+            inter: 256,
+            num_experts: 8,
+            act: GatedAct::ClampedSwiGlu { limit: 7.0 },
+        };
+        let live_topo = NumaTopology::detect();
+        let live_min_cpus = live_topo.node_cpus.iter().map(Vec::len).min().unwrap_or(1).max(1);
+        let (expected_48, _) = resolve_lane_plan(live_min_cpus, 48, 0);
+        let mut eng48 = HostExpertEngine::new_synthetic(geom, 8, 48, false, false).unwrap();
+        assert_eq!(eng48.exec.lanes_per_node, expected_48);
+
+        let h_blks = geom.hidden / 32;
+        let x_mxfp8 = vec![0x38u8; 4 * geom.hidden];
+        let x_scales = vec![125u8; 4 * h_blks];
+        let routes = vec![
+            CpuRoute { expert_id: 0, token_id: 0, flags: 0, weight: 0.5 },
+            CpuRoute { expert_id: 1, token_id: 1, flags: 0, weight: 0.5 },
+            CpuRoute { expert_id: 2, token_id: 2, flags: 0, weight: 0.5 },
+            CpuRoute { expert_id: 3, token_id: 3, flags: 0, weight: 0.5 },
+        ];
+        let ref48 = eng48.forward_scalar_ref(&x_mxfp8, &x_scales, &routes, 4);
+        let mut out48 = vec![0.0f32; 4 * geom.hidden];
+        eng48.forward_mxfp8(4, &x_mxfp8, &x_scales, &routes, &mut out48);
+        assert!(eng48.exec.use_static_partition.load(Ordering::Relaxed));
+        let mut sq_err = 0.0f64;
+        let mut sq_ref = 0.0f64;
+        for (&a, &b) in ref48.iter().zip(out48.iter()) {
+            let d = (a - b) as f64;
+            sq_err += d * d;
+            sq_ref += (a as f64) * (a as f64);
+        }
+        assert!((sq_err / sq_ref.max(1e-30)).sqrt() < 1e-5);
+
+        if live_topo.num_nodes >= 2 {
+            let n1 = live_topo.node_ids[1];
+            let sub = live_topo.subset(&[n1]).unwrap();
+            let expected_24 = resolve_lane_plan(sub.node_cpus[0].len().max(1), 24, 0).0;
+            let shard = NodeWeightShard::alloc_synthetic_with_formats_on_node(
+                geom, 1, 0, n1, &[ExpertFormat::Mxfp4Block32], 8, false,
+            ).unwrap();
+            let mut sub_eng = HostExpertEngine::from_shards_with_topology(geom, vec![shard], 24, false, &sub).unwrap();
+            assert_eq!(sub_eng.exec.num_nodes, 1);
+            assert_eq!(sub_eng.exec.lanes_per_node, expected_24);
+            let ref_s = sub_eng.forward_scalar_ref(&x_mxfp8, &x_scales, &routes, 4);
+            let mut out_s = vec![0.0f32; 4 * geom.hidden];
+            sub_eng.forward_mxfp8(4, &x_mxfp8, &x_scales, &routes, &mut out_s);
+            let mut s_err = 0.0f64;
+            let mut s_ref = 0.0f64;
+            for (&a, &b) in ref_s.iter().zip(out_s.iter()) {
+                let d = (a - b) as f64;
+                s_err += d * d;
+                s_ref += (a as f64) * (a as f64);
+            }
+            assert!((s_err / s_ref.max(1e-30)).sqrt() < 1e-5);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod t2_subset_loader_tests {
+    use super::*;
+
+    #[test]
+    fn test_engine_active_node_ids_reports_bound_nodes() {
+        let geom = MoeGeometry {
+            hidden: 256,
+            inter: 256,
+            num_experts: 8,
+            act: GatedAct::ClampedSwiGlu { limit: 7.0 },
+        };
+        let topo = NumaTopology::detect();
+        if topo.num_nodes >= 2 {
+            let sub0 = topo.subset(&[0]).unwrap();
+            let shard0 = NodeWeightShard::alloc_synthetic_with_formats_on_node(
+                geom, 1, 0, 0, &[ExpertFormat::Mxfp4Block32], 8, false,
+            ).unwrap();
+            let eng0 = HostExpertEngine::from_shards_with_topology(geom, vec![shard0], 8, false, &sub0).unwrap();
+            assert_eq!(eng0.active_node_ids(), &[0]);
+
+            let sub1 = topo.subset(&[1]).unwrap();
+            let shard1 = NodeWeightShard::alloc_synthetic_with_formats_on_node(
+                geom, 1, 0, 1, &[ExpertFormat::Mxfp4Block32], 8, false,
+            ).unwrap();
+            let eng1 = HostExpertEngine::from_shards_with_topology(geom, vec![shard1], 8, false, &sub1).unwrap();
+            assert_eq!(eng1.active_node_ids(), &[1]);
+        }
     }
 }

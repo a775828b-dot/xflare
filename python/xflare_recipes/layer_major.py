@@ -271,6 +271,7 @@ class LayerMajorPreparedDecoder:
         moe_chunk_tokens: int = 16384,
         max_moe_ws_bytes: int = 832 * 1024 * 1024,
         engram_enabled: bool = True,
+        world_size: int = 1,
     ) -> int:
         def _add(cur: int, nbytes: int) -> int:
             return ((cur + 255) & ~255) + int(nbytes)
@@ -292,7 +293,7 @@ class LayerMajorPreparedDecoder:
         cur = _add(cur, T * H)  # a_fp8_all fp8
         cur = _add(cur, T * (H // 32))  # a_sc_all u8
         cur = _add(cur, B * H * 2)  # ffn_norm_tmp bf16
-        engram_b = (T * 6144 * 2) if engram_enabled else 0
+        engram_b = (T * (6144 // max(1, int(world_size))) * 2) if engram_enabled else 0
         work_b = max(engram_b, int(max_moe_ws_bytes))
         if work_b > 0:
             cur = _add(cur, work_b)  # shared_work_buf u8
@@ -318,6 +319,10 @@ class LayerMajorPreparedDecoder:
         vision: Any = None,
         sub_chunk: int = SUB_CHUNK_TOKENS,
         max_capacity: int | None = None,
+        runtime: Any = None,
+        suffix_runtime: Any = None,
+        vocabulary_runtime: Any = None,
+        coordinator: Any = None,
     ) -> None:
         total_tokens = int(metadata.positions.numel())
         if total_tokens <= sub_chunk or total_tokens % sub_chunk != 0:
@@ -327,8 +332,15 @@ class LayerMajorPreparedDecoder:
         decoder_start = weights.config.decoder_start
         if decoder_start is None:
             raise ValueError("LayerMajorPreparedDecoder requires a model with decoder_start")
-        if weights.shard.world_size != 1:
-            raise ValueError("LayerMajorPreparedDecoder targets single-GPU TP1")
+        world_size = int(weights.shard.world_size)
+        if world_size not in (1, 2):
+            raise ValueError(f"LayerMajorPreparedDecoder supports TP=1 or TP=2, got world_size={world_size}")
+        if world_size > 1:
+            if runtime is None or coordinator is None:
+                raise ValueError("LayerMajorPreparedDecoder TP>1 requires collective runtime and coordinator")
+            if not encoder_only and vocabulary_runtime is None:
+                raise ValueError("LayerMajorPreparedDecoder TP>1 terminal_prefill requires vocabulary_runtime")
+        eff_suffix_runtime = runtime if suffix_runtime is None else suffix_runtime
 
         self.weights = weights
         self.pool = pool
@@ -361,11 +373,11 @@ class LayerMajorPreparedDecoder:
         if self.packing is None:
             self.output_scratch = sub_scratch
         else:
-            out_key = ("lm.output_scratch", 1, 1, device)
+            out_key = ("lm.output_scratch", 1, world_size, device)
             if examples is not None and out_key in examples:
                 self.output_scratch = examples[out_key]
             else:
-                self.output_scratch = Scratch.allocate(128, 1, 1, device)
+                self.output_scratch = Scratch.allocate(128, 1, world_size, device)
                 if examples is not None:
                     examples[out_key] = self.output_scratch
         # `PreparedGeneration` reads `decoder.scratch.logits` (shape [1, 129280] fp32)
@@ -396,9 +408,16 @@ class LayerMajorPreparedDecoder:
         # Shared max-capacity declaration tensors across ALL Layer-Major graphs (8K..64K) — total 1.36 GiB!
         # `engram_full` [max_cap, 6144], `moe_norm_full` [max_cap, 5120], and `embed_buf` share one 768 MiB buffer
         # (never aliased inside any single op); `moe_out_full` gets its own 625 MiB buffer.
+        engram_cols = 6144 // world_size
+        for index in range(self.decoder_start):
+            if weights.layers[index].engram is not None:
+                hashes = getattr(tables.inputs[index], "hashes", None)
+                if hashes is not None:
+                    engram_cols = int(hashes.shape[1]) * 256
+                    break
+        self.engram_cols = engram_cols
         max_cap = max(int(max_capacity or 65536), total_tokens)
         shared_in = declaration_tensor(examples, f"lm.shared_in.{max_cap}", (max_cap * 6144,), torch.bfloat16, device)
-        engram_full = shared_in.view(max_cap, 6144)
         moe_norm_full = shared_in[: max_cap * 5120].view(max_cap, 5120)
         # Round 4: `PreparedHybridRoutedExperts` only benchmarks `ex_src = source[:<=16384]` (elements [0..83.9M)),
         # so alias `moe_out_full` onto the 100% disjoint slice [83.9M..167.8M) inside `shared_in` -> saves 160 MiB
@@ -472,11 +491,11 @@ class LayerMajorPreparedDecoder:
 
         moe_norm_buf = moe_norm_full[:total_tokens]
         moe_out_buf = moe_out_full[: min(total_tokens, 16384)]
-        engram_buf = engram_full[:total_tokens]
+        engram_buf = shared_in[: total_tokens * engram_cols].view(total_tokens, engram_cols)
 
         # Share stateless `sub_layers[0..19]` & `sub_encoder_boundary` across ALL Layer-Major capacities
         # (`8K..64K` prefill & terminal_prefill -> 20 PreparedLayers instead of 320, saving ~3+ GiB VRAM!)
-        sub_bundle_key = ("lm.sub_bundle", id(weights), self.sub_chunk, mla_compute_mode, device)
+        sub_bundle_key = ("lm.sub_bundle", id(weights), self.sub_chunk, mla_compute_mode, world_size, id(runtime), device)
         if examples is not None and sub_bundle_key in examples:
             self.sub_layers, self.sub_encoder_boundary = examples[sub_bundle_key]
         else:
@@ -497,8 +516,8 @@ class LayerMajorPreparedDecoder:
                         self.rotary,
                         shard=weights.shard,
                         mode="prefill",
-                        runtime=None,
-                        coordinator=None,
+                        runtime=runtime,
+                        coordinator=coordinator,
                         session=session,
                         name=f"lm.shared.sub.layer{index}",
                         workspace=workspace,
@@ -530,8 +549,8 @@ class LayerMajorPreparedDecoder:
                 window_metadata=None,
                 source_indices=self.sub_window_metadata,
                 shard=weights.shard,
-                runtime=None,
-                coordinator=None,
+                runtime=runtime,
+                coordinator=coordinator,
                 examples=examples,
             )
             self.sub_layers = sub_layers
@@ -540,7 +559,7 @@ class LayerMajorPreparedDecoder:
                 examples[sub_bundle_key] = (sub_layers, sub_boundary)
 
         # Share `full_experts[0..19]` & `full_engram_lookups` between `prefill{T}` and `terminal_prefill{T}`!
-        cap_bundle_key = ("lm.cap_bundle", id(weights), total_tokens, device)
+        cap_bundle_key = ("lm.cap_bundle", id(weights), total_tokens, world_size, device)
         if examples is not None and cap_bundle_key in examples:
             self.full_experts, self.full_engram_lookups = examples[cap_bundle_key]
         else:
@@ -577,10 +596,10 @@ class LayerMajorPreparedDecoder:
                             device,
                             runtime=tables.readiness_runtime,
                             session=session,
-                            coordinator=None,
+                            coordinator=coordinator,
                             name=f"lm.t{total_tokens}.layer{index}.full_engram.readiness",
                         ),
-                        world_size=1,
+                        world_size=world_size,
                     ).functional(session=session)
             self.full_experts = full_experts
             self.full_engram_lookups = full_engram_lookups
@@ -593,7 +612,15 @@ class LayerMajorPreparedDecoder:
         self.head_hidden = None
         self.local_logits = None
         if not self.encoder_only:
-            suf_bundle_key = ("lm.suffix_bundle", id(weights), mla_compute_mode, device)
+            suf_bundle_key = (
+                "lm.suffix_bundle",
+                id(weights),
+                mla_compute_mode,
+                world_size,
+                id(eff_suffix_runtime),
+                id(vocabulary_runtime),
+                device,
+            )
             if examples is not None and suf_bundle_key in examples:
                 self.suffix_layers, self.head, self.head_hidden, self.local_logits = examples[suf_bundle_key]
             else:
@@ -626,8 +653,8 @@ class LayerMajorPreparedDecoder:
                         self.rotary,
                         shard=weights.shard,
                         mode="prefill",
-                        runtime=None,
-                        coordinator=None,
+                        runtime=eff_suffix_runtime,
+                        coordinator=coordinator,
                         session=session,
                         name=f"lm.shared.suffix.layer{index}",
                         workspace=workspace,
@@ -650,8 +677,8 @@ class LayerMajorPreparedDecoder:
                     weights.head,
                     self.output_scratch.local_logits[:head_rows],
                     self.output_scratch.logits,
-                    runtime=None,
-                    coordinator=None,
+                    runtime=vocabulary_runtime,
+                    coordinator=coordinator,
                     session=session,
                     name="lm.shared.suffix.head",
                     row_indices=None,
@@ -733,7 +760,7 @@ class LayerMajorPreparedDecoder:
                     int(getattr(smp[1], "workspace_nbytes", 0)),
                 )
         n_moe_chunks = T // moe_chunk_t
-        engram_bytes = (T * 6144 * 2) if self.full_engram_lookups else 0
+        engram_bytes = (T * self.engram_cols * 2) if self.full_engram_lookups else 0
         work_bytes = max(engram_bytes, max_moe_ws)
 
         rt = getattr(self.full_experts[0], "runtime", None) if self.full_experts else None
@@ -754,6 +781,7 @@ class LayerMajorPreparedDecoder:
                     moe_chunk_tokens=moe_chunk_t,
                     max_moe_ws_bytes=max_moe_ws,
                     engram_enabled=bool(self.full_engram_lookups),
+                    world_size=self.weights.shard.world_size,
                 )
                 enc_end = int(getattr(rt, "elastic_layer_end_bytes", {}).get(self.decoder_start - 1, 0))
                 used_arena_b = max(int(getattr(rt, "stage_ring_bytes", 0)) + ws_need, enc_end)
@@ -866,7 +894,7 @@ class LayerMajorPreparedDecoder:
         # (160 MiB) ONCE before the 20-layer loop (carved from `lm_workspace_u8` when shared arena is active!).
         shared_work_buf = _carve((work_bytes,), torch.uint8) if work_bytes > 0 else None
         engram_step_view = (
-            shared_work_buf[:engram_bytes].view(torch.bfloat16).view(T, 6144)
+            shared_work_buf[:engram_bytes].view(torch.bfloat16).view(T, self.engram_cols)
             if engram_bytes > 0 and shared_work_buf is not None
             else None
         )
@@ -893,10 +921,24 @@ class LayerMajorPreparedDecoder:
                     engram_full = lookup(res_all, metadata.live_counts[:1])
                 finally:
                     lookup.output = None
+                eng = sub_layer.engram
                 for m in range(M):
                     s0, s1 = m * B, (m + 1) * B
-                    proj_m = sub_layer.engram.projection(engram_full[s0:s1])
-                    res_all[s0:s1].copy_(sub_layer.engram.mix(res_all[s0:s1], proj_m, sub_metas[m]))
+                    local_m = engram_full[s0:s1]
+                    if eng.sharded and not getattr(eng, "compact_lookup", False):
+                        local_m = torch.index_select(local_m, 1, eng.columns)
+                    if getattr(eng, "use_all_gather", False):
+                        chunks = [
+                            part(eng.slice_exchange_chunk(local_m, begin, end))
+                            for (begin, end), part in zip(eng.gather_bounds, eng.gather_parts, strict=True)
+                        ]
+                        proj_m = eng.project_gathered(chunks)
+                        del chunks
+                    else:
+                        proj_m = eng.projection(local_m)
+                        if eng.sharded:
+                            proj_m = eng.reduce(proj_m.view(-1, 5120)).view(B, 25600)
+                    res_all[s0:s1].copy_(eng.mix(res_all[s0:s1], proj_m, sub_metas[m]))
                     del proj_m
                 del engram_full
 

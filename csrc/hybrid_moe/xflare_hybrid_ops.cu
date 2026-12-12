@@ -2013,28 +2013,14 @@ __global__ void hybrid_recall_prefill_index_kernel(
                 const int32_t p1 = ring_tokens[recall_prefill_idx(pos - 4u)];
                 const int32_t p2 = ring_tokens[recall_prefill_idx(pos - 5u)];
                 uint32_t* bkt4 = ht_3gram + (b4 << 3);
-                bool placed4 = false;
-                for (uint32_t w = 0u; w < 7u; ++w) {
-                    if (bkt4[w] == 0u && atomicCAS(&bkt4[w], 0u, pos) == 0u) {
-                        placed4 = true;
-                        break;
-                    }
-                }
-                if (!placed4) bkt4[recall_way7(p1, p2)] = pos;
+                atomicMax(&bkt4[recall_way7(p1, p2)], pos);
                 atomicMax(&bkt4[7], pos);
                 if (p1 >= 0) {
                     const uint32_t h5 = recall_hash5(p1, t0, t1, t2, t3);
                     const uint32_t b5 = h5 & RECALL_HT5_MASK;
                     const int32_t p3 = ring_tokens[recall_prefill_idx(pos - 6u)];
                     uint32_t* bkt5 = ht_5gram + (b5 << 3);
-                    bool placed5 = false;
-                    for (uint32_t w = 0u; w < 7u; ++w) {
-                        if (bkt5[w] == 0u && atomicCAS(&bkt5[w], 0u, pos) == 0u) {
-                            placed5 = true;
-                            break;
-                        }
-                    }
-                    if (!placed5) bkt5[recall_way7(p2, p3)] = pos;
+                    atomicMax(&bkt5[recall_way7(p2, p3)], pos);
                     atomicMax(&bkt5[7], pos);
                 }
             }

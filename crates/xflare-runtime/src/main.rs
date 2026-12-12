@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+use xflare_cpu::lockstep_swap::{LockstepSwapConfig, LockstepSwapCoordinator};
 use xflare_cpu::mailbox::{MAILBOX_ABI_VERSION, MAILBOX_ALLOC_BYTES, XFlareMailbox};
 use xflare_cpu::{HostExpertEngine, MailboxServeConfig};
 
@@ -211,13 +212,250 @@ fn validate_core_mailbox_abi(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+struct CliConfig {
+    core_path: PathBuf,
+    pool_manifest: Option<PathBuf>,
+    bind: String,
+    served_name: Option<String>,
+    api_key: Option<String>,
+    api_key_file: Option<PathBuf>,
+    lanes_per_node: usize,
+    hot_slots: usize,
+    prestash_k: usize,
+    dyn_swaps: usize,
+    seed_profile: Option<PathBuf>,
+    dump_profile: Option<PathBuf>,
+    use_nta: bool,
+    verify_weights: bool,
+    inspect_only: bool,
+    console_telemetry: bool,
+    boot_warmup: bool,
+    engram_cache_gib: f64,
+    engram_workers: Option<usize>,
+    engram_storage: Option<flare_helios::engram::Storage>,
+    host_kv_gib: f64,
+    mtp_draft_tokens: Option<usize>,
+    scheduler_policy: Option<String>,
+    spec_fixed_width: Option<usize>,
+    adaptive_alpha: Option<f64>,
+    vram_exclusive: bool,
+    cold_tail_pct: f64,
+    publisher_keys: Vec<PathBuf>,
+    numa_nodes: Option<Vec<usize>>,
+    devices: Vec<usize>,
+}
+
+impl std::fmt::Debug for CliConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliConfig")
+            .field("core_path", &self.core_path)
+            .field("pool_manifest", &self.pool_manifest)
+            .field("bind", &self.bind)
+            .field("served_name", &self.served_name)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key_file", &self.api_key_file)
+            .field("lanes_per_node", &self.lanes_per_node)
+            .field("hot_slots", &self.hot_slots)
+            .field("prestash_k", &self.prestash_k)
+            .field("dyn_swaps", &self.dyn_swaps)
+            .field("engram_storage", &self.engram_storage)
+            .field("engram_cache_gib", &self.engram_cache_gib)
+            .field("numa_nodes", &self.numa_nodes)
+            .field("devices", &self.devices)
+            .finish()
+    }
+}
+
+fn parse_devices_csv(raw: &str) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    for tok in raw.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let dev: usize = t
+            .parse()
+            .map_err(|e| format!("Invalid --devices entry '{t}': {e}"))?;
+        if out.contains(&dev) {
+            return Err(format!("Duplicate device ordinal {dev} in --devices '{raw}'").into());
+        }
+        out.push(dev);
+    }
+    if out.is_empty() {
+        return Err("Empty --devices list".into());
+    }
+    Ok(out)
+}
+
+fn resolve_rank_numa_nodes(
+    host_numa_nodes: usize,
+    tp_size: usize,
+    cli_numa_nodes: Option<&[usize]>,
+) -> Result<Vec<Option<Vec<usize>>>, Box<dyn std::error::Error>> {
+    if tp_size <= 1 {
+        return Ok(vec![cli_numa_nodes.map(|s| s.to_vec())]);
+    }
+    if let Some(nodes) = cli_numa_nodes {
+        if nodes.len() < tp_size || nodes.len() % tp_size != 0 {
+            return Err(format!(
+                "--numa-nodes count ({}) must be a positive multiple of TP world size ({tp_size})",
+                nodes.len()
+            )
+            .into());
+        }
+        let per_rank = nodes.len() / tp_size;
+        return Ok(nodes.chunks(per_rank).map(|c| Some(c.to_vec())).collect());
+    }
+    let parts = xflare_cpu::xfw::default_numa_partition(host_numa_nodes, tp_size)?;
+    Ok(parts.into_iter().map(Some).collect())
+}
+
+fn parse_hot_init_meta(core_path: &Path) -> (usize, Option<Vec<Vec<u16>>>) {
+    let hot_init_path = core_path.join("xflare_hot_init.json");
+    let Ok(txt) = std::fs::read_to_string(&hot_init_path) else {
+        return (0, None);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
+        return (0, None);
+    };
+    let elastic = val
+        .get("elastic_hot_slots")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let hot_eids = val.get("hot_eids").and_then(|v| v.as_array()).and_then(|rows| {
+        let parsed: Vec<Vec<u16>> = rows
+            .iter()
+            .map(|r| {
+                r.as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_u64().map(|u| u as u16))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        if parsed.is_empty() { None } else { Some(parsed) }
+    });
+    (elastic, hot_eids)
+}
+
+fn parse_engram_storage(
+    raw: &str,
+) -> Result<Option<flare_helios::engram::Storage>, Box<dyn std::error::Error>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(None),
+        "ram" => Ok(Some(flare_helios::engram::Storage::Ram)),
+        "disk" => Ok(Some(flare_helios::engram::Storage::Disk)),
+        other => Err(format!(
+            "Invalid --engram-storage '{other}' (expected auto, ram, or disk)"
+        )
+        .into()),
+    }
+}
+
+fn resolve_api_key(
+    api_key: Option<String>,
+    api_key_file: Option<&std::path::Path>,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    if api_key.is_some() && api_key_file.is_some() {
+        return Err("Conflicting --api-key and --api-key-file; specify at most one".into());
+    }
+    if let Some(path) = api_key_file {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            format!("Failed to read --api-key-file '{}': {e}", path.display())
+        })?;
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "--api-key-file '{}' is empty or whitespace-only; refusing fail-open auth",
+                path.display()
+            )
+            .into());
+        }
+        return Ok(Some(trimmed));
+    }
+    if let Some(inline) = api_key {
+        let trimmed = inline.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err("--api-key must be non-empty; refusing fail-open auth".into());
+        }
+        return Ok(Some(trimmed));
+    }
+    Ok(None)
+}
+
+fn build_lockstep_swap_config(
+    tp_world: usize,
+    num_layers: usize,
+    num_experts: usize,
+    hot_slots_per_layer: Vec<usize>,
+    dyn_swaps: usize,
+    vram_exclusive: bool,
+) -> LockstepSwapConfig {
+    let capped_swaps = if vram_exclusive {
+        // Under `--vram-exclusive`, Stage 1/2a share half of `MAX_SWAPS_PER_STEP` slabs for D2H
+        // and Stage 2b uses the other half; keep coordinator budget aligned so ranks never desync.
+        dyn_swaps.min(xflare_cpu::swap::MAX_SWAPS_PER_STEP / 2)
+    } else {
+        dyn_swaps.min(xflare_cpu::swap::MAX_SWAPS_PER_STEP)
+    };
+    let mut ls_cfg = LockstepSwapConfig::with_uniform_hot_slots(
+        tp_world,
+        num_layers,
+        num_experts,
+        0,
+        capped_swaps,
+    );
+    ls_cfg.hot_slots_per_layer = hot_slots_per_layer;
+    if vram_exclusive {
+        ls_cfg.max_per_layer = ls_cfg.max_per_layer.min(2);
+    }
+    ls_cfg
+}
+
+fn apply_engram_load_options(
+    opts: &mut LoadOptions,
+    storage: Option<flare_helios::engram::Storage>,
+    cache_gib: f64,
+    workers: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if storage == Some(flare_helios::engram::Storage::Ram) && cache_gib > 0.0 {
+        return Err(
+            "--engram-storage ram cannot be combined with --engram-cache-gib > 0 (RAM storage loads full Engram tables without disk row cache)"
+                .into(),
+        );
+    }
+    if storage.is_some() {
+        opts.embedding_table_storage = storage;
+    }
+    if cache_gib > 0.0 {
+        opts.embedding_table_cache_bytes = Some((cache_gib * (1u64 << 30) as f64) as u64);
+    }
+    if let Some(w) = workers {
+        opts.embedding_table_workers = Some(w);
+    }
+    Ok(())
+}
+
+fn next_arg<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<&'a str, Box<dyn std::error::Error>> {
+    *idx += 1;
+    args.get(*idx)
+        .map(String::as_str)
+        .ok_or_else(|| format!("Missing value for {flag}").into())
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliConfig, Box<dyn std::error::Error>> {
     let mut core_path: Option<PathBuf> = None;
     let mut pool_manifest: Option<PathBuf> = None;
     let mut bind = String::from("127.0.0.1:39504");
     let mut served_name: Option<String> = None;
     let mut api_key: Option<String> = None;
+    let mut api_key_file: Option<PathBuf> = None;
     let mut lanes_per_node: usize = 8;
     let mut hot_slots: usize = 60;
     let mut prestash_k: usize = 6;
@@ -231,6 +469,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut boot_warmup = true;
     let mut engram_cache_gib: f64 = 0.0;
     let mut engram_workers: Option<usize> = None;
+    let mut engram_storage: Option<flare_helios::engram::Storage> = None;
     let mut host_kv_gib: f64 = 0.0;
     let mut mtp_draft_tokens: Option<usize> = None;
     let mut scheduler_policy: Option<String> = None;
@@ -239,54 +478,140 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut vram_exclusive = false;
     let mut cold_tail_pct: f64 = 0.0;
     let mut publisher_keys: Vec<PathBuf> = Vec::new();
+    let mut numa_nodes: Option<Vec<usize>> = None;
+    let mut devices: Vec<usize> = vec![0];
 
     let mut i = 1;
     while i < args.len() {
-        match args[i].as_str() {
-            "--core" => { i += 1; core_path = Some(PathBuf::from(&args[i])); }
-            "--pool" => { i += 1; pool_manifest = Some(PathBuf::from(&args[i])); }
-            "--bind" => { i += 1; bind = args[i].clone(); }
-            "--served-model-name" => { i += 1; served_name = Some(args[i].clone()); }
-            "--api-key" => { i += 1; api_key = Some(args[i].clone()); }
-            "--lanes-per-node" => { i += 1; lanes_per_node = args[i].parse()?; }
-            "--hot-slots" => { i += 1; hot_slots = args[i].parse()?; }
-            "--prestash-k" => { i += 1; prestash_k = args[i].parse()?; }
-            "--dyn-swaps" => { i += 1; dyn_swaps = args[i].parse()?; }
-            "--seed-profile" => { i += 1; seed_profile = Some(PathBuf::from(&args[i])); }
-            "--dump-profile" => { i += 1; dump_profile = Some(PathBuf::from(&args[i])); }
-            "--engram-cache-gib" => { i += 1; engram_cache_gib = args[i].parse()?; }
-            "--engram-workers" => { i += 1; engram_workers = Some(args[i].parse()?); }
-            "--host-kv-gib" => { i += 1; host_kv_gib = args[i].parse()?; }
-            "--mtp-draft-tokens" => { i += 1; mtp_draft_tokens = Some(args[i].parse()?); }
-            "--scheduler-policy" => { i += 1; scheduler_policy = Some(args[i].clone()); }
-            "--spec-fixed-width" => { i += 1; spec_fixed_width = Some(args[i].parse()?); }
-            "--adaptive-alpha" => { i += 1; adaptive_alpha = Some(args[i].parse()?); }
+        let flag = args[i].as_str();
+        match flag {
+            "--core" => { core_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?)); }
+            "--pool" => { pool_manifest = Some(PathBuf::from(next_arg(args, &mut i, flag)?)); }
+            "--bind" => { bind = next_arg(args, &mut i, flag)?.to_owned(); }
+            "--served-model-name" => { served_name = Some(next_arg(args, &mut i, flag)?.to_owned()); }
+            "--api-key" => { api_key = Some(next_arg(args, &mut i, flag)?.to_owned()); }
+            "--api-key-file" => { api_key_file = Some(PathBuf::from(next_arg(args, &mut i, flag)?)); }
+            "--lanes-per-node" => { lanes_per_node = next_arg(args, &mut i, flag)?.parse()?; }
+            "--hot-slots" => { hot_slots = next_arg(args, &mut i, flag)?.parse()?; }
+            "--prestash-k" => { prestash_k = next_arg(args, &mut i, flag)?.parse()?; }
+            "--dyn-swaps" => { dyn_swaps = next_arg(args, &mut i, flag)?.parse()?; }
+            "--seed-profile" => { seed_profile = Some(PathBuf::from(next_arg(args, &mut i, flag)?)); }
+            "--dump-profile" => { dump_profile = Some(PathBuf::from(next_arg(args, &mut i, flag)?)); }
+            "--engram-cache-gib" => { engram_cache_gib = next_arg(args, &mut i, flag)?.parse()?; }
+            "--engram-workers" => { engram_workers = Some(next_arg(args, &mut i, flag)?.parse()?); }
+            "--engram-storage" => { engram_storage = parse_engram_storage(next_arg(args, &mut i, flag)?)?; }
+            "--numa-nodes" => { numa_nodes = Some(xflare_cpu::numa::parse_numa_nodes_csv(next_arg(args, &mut i, flag)?)?); }
+            "--devices" => { devices = parse_devices_csv(next_arg(args, &mut i, flag)?)?; }
+            "--host-kv-gib" => { host_kv_gib = next_arg(args, &mut i, flag)?.parse()?; }
+            "--mtp-draft-tokens" => { mtp_draft_tokens = Some(next_arg(args, &mut i, flag)?.parse()?); }
+            "--scheduler-policy" => { scheduler_policy = Some(next_arg(args, &mut i, flag)?.to_owned()); }
+            "--spec-fixed-width" => { spec_fixed_width = Some(next_arg(args, &mut i, flag)?.parse()?); }
+            "--adaptive-alpha" => { adaptive_alpha = Some(next_arg(args, &mut i, flag)?.parse()?); }
             "--vram-exclusive" => { vram_exclusive = true; }
-            "--cold-tail-pct" => { i += 1; cold_tail_pct = args[i].parse()?; }
-            "--publisher-keys" => { i += 1; publisher_keys.push(PathBuf::from(&args[i])); }
+            "--cold-tail-pct" => { cold_tail_pct = next_arg(args, &mut i, flag)?.parse()?; }
+            "--publisher-keys" => { publisher_keys.push(PathBuf::from(next_arg(args, &mut i, flag)?)); }
             "--no-nta" => { use_nta = false; }
             "--verify-weights" => { verify_weights = true; }
             "--inspect-only" => { inspect_only = true; }
             "--console-telemetry" => { console_telemetry = true; }
             "--no-warmup" => { boot_warmup = false; }
             other => {
-                eprintln!("Unknown argument: {other}");
-                std::process::exit(2);
+                return Err(format!("Unknown argument: {other}").into());
             }
         }
         i += 1;
     }
 
+    if api_key.is_some() && api_key_file.is_some() {
+        return Err("Conflicting --api-key and --api-key-file; specify at most one".into());
+    }
     let core_path = core_path.ok_or("Missing required --core <PATH>")?;
+    Ok(CliConfig {
+        core_path,
+        pool_manifest,
+        bind,
+        served_name,
+        api_key,
+        api_key_file,
+        lanes_per_node,
+        hot_slots,
+        prestash_k,
+        dyn_swaps,
+        seed_profile,
+        dump_profile,
+        use_nta,
+        verify_weights,
+        inspect_only,
+        console_telemetry,
+        boot_warmup,
+        engram_cache_gib,
+        engram_workers,
+        engram_storage,
+        host_kv_gib,
+        mtp_draft_tokens,
+        scheduler_policy,
+        spec_fixed_width,
+        adaptive_alpha,
+        vram_exclusive,
+        cold_tail_pct,
+        publisher_keys,
+        numa_nodes,
+        devices,
+    })
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let cli = parse_cli_args(&args)?;
+    let core_path = cli.core_path;
+    let pool_manifest = cli.pool_manifest;
+    let bind = cli.bind;
+    let served_name = cli.served_name;
+    let auth_source = if cli.api_key_file.is_some() {
+        "api-key-file"
+    } else if cli.api_key.is_some() {
+        "inline-api-key"
+    } else {
+        "disabled"
+    };
+    let cli_api_key = cli.api_key;
+    let cli_api_key_file = cli.api_key_file;
+    let lanes_per_node = cli.lanes_per_node;
+    let hot_slots = cli.hot_slots;
+    let prestash_k = cli.prestash_k;
+    let dyn_swaps = cli.dyn_swaps;
+    let seed_profile = cli.seed_profile;
+    let dump_profile = cli.dump_profile;
+    let use_nta = cli.use_nta;
+    let verify_weights = cli.verify_weights;
+    let inspect_only = cli.inspect_only;
+    let console_telemetry = cli.console_telemetry;
+    let boot_warmup = cli.boot_warmup;
+    let engram_cache_gib = cli.engram_cache_gib;
+    let engram_workers = cli.engram_workers;
+    let engram_storage = cli.engram_storage;
+    let host_kv_gib = cli.host_kv_gib;
+    let mtp_draft_tokens = cli.mtp_draft_tokens;
+    let scheduler_policy = cli.scheduler_policy;
+    let spec_fixed_width = cli.spec_fixed_width;
+    let adaptive_alpha = cli.adaptive_alpha;
+    let vram_exclusive = cli.vram_exclusive;
+    let cold_tail_pct = cli.cold_tail_pct;
+    let publisher_keys = cli.publisher_keys;
+    let cli_numa_nodes = cli.numa_nodes;
+    let devices = cli.devices;
+    let tp_world = devices.len();
     let t_boot = Instant::now();
     let publishers = load_publishers(&publisher_keys)?;
     eprintln!(
-        "[xflare-serve] Opening Core {:?} ({} publisher profiles loaded)",
+        "[xflare-serve] Opening Core {:?} ({} publisher profiles loaded, devices={:?})",
         core_path,
-        publishers.len()
+        publishers.len(),
+        devices
     );
 
-    let verified = VerifiedCore::open(&core_path, &publishers, Some(0))?;
+    let open_rank = if tp_world == 1 { Some(0) } else { None };
+    let verified = VerifiedCore::open(&core_path, &publishers, open_rank)?;
     let ns = verified.publisher().namespace.clone();
     eprintln!(
         "[xflare-serve] Verified Core publisher={} (fingerprint={}, ranks={})",
@@ -294,36 +619,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         verified.publisher().fingerprint(),
         verified.rank_count()
     );
+    if verified.rank_count() != tp_world {
+        return Err(format!(
+            "Core has {} rank(s) but --devices specifies {} device(s) ({:?})",
+            verified.rank_count(),
+            tp_world,
+            devices
+        )
+        .into());
+    }
     let authorized = verified.authorize(&ns, verify_weights)?;
 
     // Interleave host heap allocations (`cpu_thread` + Helios Host-RAM KV Offload + Frontend/Vision)
     // across NUMA Nodes 1..7 (`0xFE` or `XFLARE_HOST_NUMA_MASK`) BEFORE spawning threads, while every
     // per-node `NumaBuffer` weight shard still binds strictly to its own node via `SYS_mbind(MPOL_BIND)`!
-    let numa_nodes = std::fs::read_dir("/sys/devices/system/node")
-        .ok()
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter(|e| {
-                    e.file_name()
-                        .to_str()
-                        .is_some_and(|s| s.starts_with("node") && s[4..].chars().all(|c| c.is_ascii_digit()))
-                })
-                .count()
-        })
-        .unwrap_or(1);
+    let host_numa_nodes = xflare_cpu::numa::detect_numa_nodes_count();
+    let set_host_policy = host_numa_nodes >= 2 || cli_numa_nodes.is_some();
     const MPOL_DEFAULT: libc::c_int = 0;
     const MPOL_INTERLEAVE: libc::c_int = 3;
     const SYS_SET_MEMPOLICY: libc::c_long = 238;
-    if numa_nodes >= 2 {
-        // Interleave Helios heap, Host-RAM KV, and Engram cache across all non-Node-0 NUMA nodes
-        // (`0xFE` on 8-NUMA) to maximize aggregate DDR5 channel bandwidth while keeping Node 0
-        // clean for CUDA driver + mapped-host mailbox (empirically beats 3-node `0x0E` on c=1/c=4).
-        let default_mask: u64 = ((1u64 << numa_nodes.min(64)) - 1) & !1u64;
-        let mask: u64 = std::env::var("XFLARE_HOST_NUMA_MASK")
-            .ok()
-            .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
-            .filter(|&m| m != 0)
-            .unwrap_or(default_mask);
+    if set_host_policy {
+        let mask = xflare_cpu::numa::resolve_interleave_mask(
+            xflare_cpu::numa::InterleavePurpose::HostHeap,
+            host_numa_nodes,
+            cli_numa_nodes.as_deref(),
+        );
         let rc = unsafe {
             libc::syscall(
                 SYS_SET_MEMPOLICY,
@@ -341,180 +661,273 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Launch 4x9100 PRO O_DIRECT XFW1 pool loader IN PARALLEL with GPU Core loading!
+    #[derive(Clone)]
+    struct RankSlots {
+        mb_addr: Arc<AtomicUsize>,
+        stage_addr: Arc<AtomicUsize>,
+        stage_nbytes: Arc<AtomicUsize>,
+        cuda_ctx: Arc<AtomicUsize>,
+        cuda_ready: Arc<AtomicBool>,
+        pool_ready: Arc<AtomicBool>,
+        pool_failed: Arc<AtomicBool>,
+    }
+    impl RankSlots {
+        fn new() -> Self {
+            Self {
+                mb_addr: Arc::new(AtomicUsize::new(0)),
+                stage_addr: Arc::new(AtomicUsize::new(0)),
+                stage_nbytes: Arc::new(AtomicUsize::new(0)),
+                cuda_ctx: Arc::new(AtomicUsize::new(0)),
+                cuda_ready: Arc::new(AtomicBool::new(false)),
+                pool_ready: Arc::new(AtomicBool::new(false)),
+                pool_failed: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    // Launch per-rank O_DIRECT XFW pool loader(s) IN PARALLEL with GPU Core loading!
     let cpu_stop = Arc::new(AtomicBool::new(false));
-    let mb_addr_slot = Arc::new(AtomicUsize::new(0));
-    let stage_addr_slot = Arc::new(AtomicUsize::new(0));
-    let stage_nbytes_slot = Arc::new(AtomicUsize::new(0));
-    let cuda_ctx_slot = Arc::new(AtomicUsize::new(0));
-    let cuda_ready_flag = Arc::new(AtomicBool::new(false));
-    let pool_ready = Arc::new(AtomicBool::new(false));
-    let pool_failed = Arc::new(AtomicBool::new(false));
+    let rank_slots: Vec<RankSlots> = (0..tp_world).map(|_| RankSlots::new()).collect();
     let prior_fixed_ns_slot = Arc::new(AtomicUsize::new(14_000_000));
     let prior_ezeff_slot = Arc::new(AtomicUsize::new(65));
     let prior_kmiss_x100_slot = Arc::new(AtomicUsize::new(336));
     let prior_exp_layer_ns_slot = Arc::new(AtomicUsize::new(1_800_000));
-    let mut cpu_thread: Option<thread::JoinHandle<()>> = None;
+    let api_key = if inspect_only {
+        None
+    } else {
+        let k = resolve_api_key(cli_api_key, cli_api_key_file.as_deref())?;
+        eprintln!("[xflare-serve] HTTP Bearer auth mode: {}", auth_source);
+        k
+    };
+
+    let mut cpu_threads: Vec<thread::JoinHandle<()>> = Vec::new();
+    let mut lockstep_coord: Option<Arc<LockstepSwapCoordinator>> = None;
 
     if !inspect_only {
         if let Some(pool_path) = pool_manifest.clone() {
-            let stop_flag = Arc::clone(&cpu_stop);
-            let mb_slot = Arc::clone(&mb_addr_slot);
-            let stg_addr_slot = Arc::clone(&stage_addr_slot);
-            let stg_len_slot = Arc::clone(&stage_nbytes_slot);
-            let ctx_slot = Arc::clone(&cuda_ctx_slot);
-            let ctx_ready = Arc::clone(&cuda_ready_flag);
-            let ready_flag = Arc::clone(&pool_ready);
-            let fail_flag = Arc::clone(&pool_failed);
-            let p_fixed_slot = Arc::clone(&prior_fixed_ns_slot);
-            let p_ezeff_slot = Arc::clone(&prior_ezeff_slot);
-            let p_kmiss_slot = Arc::clone(&prior_kmiss_x100_slot);
-            let p_explayer_slot = Arc::clone(&prior_exp_layer_ns_slot);
-            let dump_p = dump_profile.clone();
-            let seed_p = seed_profile.clone();
-            let core_for_tier = core_path.clone();
-            cpu_thread = Some(thread::spawn(move || {
-                let t_pool = Instant::now();
-                let mut explicit_hot: Option<Vec<Vec<u16>>> = None;
-                let mut elastic_slots_meta: usize = 0;
-                let hot_init_path = core_for_tier.join("xflare_hot_init.json");
-                if hot_init_path.is_file() {
-                    if let Ok(txt) = std::fs::read_to_string(&hot_init_path) {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                            elastic_slots_meta = val
-                                .get("elastic_hot_slots")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0) as usize;
-                            if vram_exclusive {
-                                if let Some(rows) = val.get("hot_eids").and_then(|v| v.as_array()) {
-                                    let parsed: Vec<Vec<u16>> = rows
-                                        .iter()
-                                        .map(|r| {
-                                            r.as_array()
-                                                .map(|a| {
-                                                    a.iter()
-                                                        .filter_map(|x| x.as_u64().map(|u| u as u16))
-                                                        .collect()
-                                                })
-                                                .unwrap_or_default()
-                                        })
-                                        .collect();
-                                    if !parsed.is_empty() {
-                                        explicit_hot = Some(parsed);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let cold_k = if cold_tail_pct > 0.0 {
-                    // Read num_experts from manifest JSON to convert pct -> count
-                    std::fs::read_to_string(&pool_path)
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                        .and_then(|v| v.get("num_experts").and_then(|e| e.as_u64()))
-                        .map(|ne| ((ne as f64) * (cold_tail_pct / 100.0)).round() as usize)
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                let tier_cfg = xflare_cpu::xfw::PoolTierConfig {
-                    vram_exclusive,
-                    hot_slots,
-                    seed_profile_path: seed_p.clone(),
-                    explicit_hot_eids: explicit_hot,
-                    cold_tail_experts: cold_k,
-                    spare_swap_slots_per_layer: if vram_exclusive { 2 } else { 0 },
-                    spare_cold_slots_per_layer: if cold_k > 0 { cold_k.min(5) } else { 0 },
-                };
-                match HostExpertEngine::from_xfw_pool_tiered(&pool_path, lanes_per_node, use_nta, &tier_cfg) {
-                    Ok((xfw_manifest, mut engine)) => {
-                        let ram_slots_l0 = engine
-                            .tier_plan
-                            .as_ref()
-                            .and_then(|p| p.layer_ram_slots.first().copied())
-                            .unwrap_or(xfw_manifest.num_experts as u16);
-                        let nl = (xfw_manifest.num_layers.max(1)) as f64;
-                        let ne = (xfw_manifest.num_experts.max(1)) as f64;
-                        let eff_hot = ((hot_slots + elastic_slots_meta) as f64).min(ne);
-                        let miss_frac = ((ne - eff_hot) / ne).clamp(0.05, 1.0);
-                        let hi_prod = (xfw_manifest.hidden * xfw_manifest.inter) as f64;
-                        let avg_exp_bytes = if !xfw_manifest.layer_formats.is_empty() {
-                            let sum_b: f64 = xfw_manifest
-                                .layer_formats
-                                .iter()
-                                .map(|f| if f.contains("fp8") { 3.10 * hi_prod } else { 1.68 * hi_prod })
-                                .sum();
-                            sum_b / (xfw_manifest.layer_formats.len() as f64)
-                        } else {
-                            (xfw_manifest.expert_stride * xfw_manifest.num_nodes.max(1)) as f64
-                        };
-                        // Zipf-concentrated Coupon-Collector hybrid duration model (`U(P) = E_eff * (1 - (1 - k_miss / E_eff)^P)`)
-                        // calibrated to 8-NUMA AVX-512 VBMI DDR5-4800 effective streaming bandwidth (~500 GB/s = 500 B/ns).
-                        let t_exp_ns = 3_000.0 + avg_exp_bytes / 500.0;
-                        let fixed_ns = (nl * 290_000.0) as usize;
-                        let e_eff = ((ne - eff_hot) * 0.20).clamp(24.0, 96.0) as usize;
-                        let k_miss_x100 = ((3.8 * miss_frac) * 100.0).clamp(50.0, 800.0) as usize;
-                        let exp_layer_ns = (nl * t_exp_ns) as usize;
-                        p_fixed_slot.store(fixed_ns.max(6_000_000), Ordering::Relaxed);
-                        p_ezeff_slot.store(e_eff.max(16), Ordering::Relaxed);
-                        p_kmiss_slot.store(k_miss_x100.max(50), Ordering::Relaxed);
-                        p_explayer_slot.store(exp_layer_ns.max(200_000), Ordering::Relaxed);
+            let is_tp_pool = xflare_cpu::xfw::is_tp_pool_manifest(&pool_path)?;
+            if tp_world > 1 && !is_tp_pool {
+                return Err(format!(
+                    "--devices {:?} requires a TP pool manifest (`XFW_TP`), got single-rank pool {:?}",
+                    devices, pool_path
+                )
+                .into());
+            }
+            if tp_world == 1 && is_tp_pool {
+                return Err(format!(
+                    "--devices {:?} (TP=1) cannot load TP pool manifest {:?}",
+                    devices, pool_path
+                )
+                .into());
+            }
 
-                        eprintln!(
-                            "[xflare-serve] Loaded 8-NUMA {} pool '{}' ({}L x {}E, ram_slots/L={}, vram_excl={}, elastic_slots={}, cold_tail={}E, lanes={}/node, nta={}, prestash_k={}) in {:.2}s",
-                            xfw_manifest.format,
-                            xfw_manifest.model_name,
-                            xfw_manifest.num_layers,
-                            xfw_manifest.num_experts,
-                            ram_slots_l0,
-                            vram_exclusive,
-                            elastic_slots_meta,
-                            cold_k,
+            let rank_nodes = resolve_rank_numa_nodes(
+                host_numa_nodes,
+                tp_world,
+                cli_numa_nodes.as_deref(),
+            )?;
+            let (elastic_slots_meta, hot_eids_meta) = parse_hot_init_meta(&core_path);
+
+            if tp_world > 1 && dyn_swaps > 0 {
+                let (tp_manifest, _) = xflare_cpu::xfw::resolve_rank_manifest_path(&pool_path, 0)?;
+                if tp_manifest.tp_size != tp_world {
+                    return Err(format!(
+                        "TP pool {:?} has tp_size={} but --devices specifies {} device(s) ({:?})",
+                        pool_path, tp_manifest.tp_size, tp_world, devices
+                    )
+                    .into());
+                }
+                let initial_slot_maps: Vec<Vec<u16>> = if let Some(ref rows) = hot_eids_meta {
+                    if rows.len() != tp_manifest.num_layers {
+                        return Err(format!(
+                            "xflare_hot_init.json hot_eids rows ({}) != TP pool num_layers ({})",
+                            rows.len(),
+                            tp_manifest.num_layers
+                        )
+                        .into());
+                    }
+                    rows.clone()
+                } else {
+                    let s = hot_slots.min(tp_manifest.num_experts);
+                    (0..tp_manifest.num_layers)
+                        .map(|_| (0..s as u16).collect())
+                        .collect()
+                };
+                let hot_slots_per_layer: Vec<usize> =
+                    initial_slot_maps.iter().map(Vec::len).collect();
+                if hot_slots_per_layer.iter().any(|&n| n > 0) {
+                    let ls_cfg = build_lockstep_swap_config(
+                        tp_world,
+                        tp_manifest.num_layers,
+                        tp_manifest.num_experts,
+                        hot_slots_per_layer,
+                        dyn_swaps,
+                        vram_exclusive,
+                    );
+                    let eff_swaps = ls_cfg.max_swaps_per_step;
+                    lockstep_coord = Some(Arc::new(LockstepSwapCoordinator::new(
+                        ls_cfg,
+                        initial_slot_maps,
+                    )?));
+                    eprintln!(
+                        "[xflare-serve] Initialized LockstepSwapCoordinator (tp_world={}, layers={}, experts={}, max_swaps={})",
+                        tp_world, tp_manifest.num_layers, tp_manifest.num_experts, eff_swaps
+                    );
+                }
+            }
+
+            let cold_k = if cold_tail_pct > 0.0 {
+                std::fs::read_to_string(&pool_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .and_then(|v| v.get("num_experts").and_then(|e| e.as_u64()))
+                    .map(|ne| ((ne as f64) * (cold_tail_pct / 100.0)).round() as usize)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+
+            for (rank, &gpu_dev) in devices.iter().enumerate() {
+                let slots = rank_slots[rank].clone();
+                let stop_flag = Arc::clone(&cpu_stop);
+                let p_fixed_slot = Arc::clone(&prior_fixed_ns_slot);
+                let p_ezeff_slot = Arc::clone(&prior_ezeff_slot);
+                let p_kmiss_slot = Arc::clone(&prior_kmiss_x100_slot);
+                let p_explayer_slot = Arc::clone(&prior_exp_layer_ns_slot);
+                let pool_p = pool_path.clone();
+                let dump_p = if rank == 0 { dump_profile.clone() } else { None };
+                let seed_p = seed_profile.clone();
+                let rank_numa = rank_nodes[rank].clone();
+                let explicit_hot = if vram_exclusive { hot_eids_meta.clone() } else { None };
+                let coord_rank = lockstep_coord.as_ref().map(|c| (rank, Arc::clone(c)));
+
+                cpu_threads.push(thread::spawn(move || {
+                    let t_pool = Instant::now();
+                    let tier_cfg = xflare_cpu::xfw::PoolTierConfig {
+                        vram_exclusive,
+                        hot_slots,
+                        seed_profile_path: seed_p.clone(),
+                        explicit_hot_eids: explicit_hot,
+                        cold_tail_experts: cold_k,
+                        spare_swap_slots_per_layer: if vram_exclusive { 2 } else { 0 },
+                        spare_cold_slots_per_layer: if cold_k > 0 { cold_k.min(5) } else { 0 },
+                    };
+                    let loaded = if tp_world == 1 {
+                        HostExpertEngine::from_xfw_pool_tiered_on_nodes(
+                            &pool_p,
                             lanes_per_node,
                             use_nta,
-                            prestash_k,
-                            t_pool.elapsed().as_secs_f64()
-                        );
-                        ready_flag.store(true, Ordering::Release);
-                        // Wait until GPU Core finishes mapping `xflare_mailbox` (and optional `xflare_stage_slab`)
-                        while !stop_flag.load(Ordering::Acquire) {
-                            let addr = mb_slot.load(Ordering::Acquire);
-                            if addr != 0 {
-                                let cfg = MailboxServeConfig {
-                                    num_layers: xfw_manifest.num_layers,
-                                    hot_slots,
-                                    prestash_k,
-                                    seed_profile_path: seed_p,
-                                    dump_profile_path: dump_p,
-                                    stage_slab_addr: stg_addr_slot.load(Ordering::Acquire),
-                                    stage_slab_nbytes: stg_len_slot.load(Ordering::Acquire),
-                                    dyn_swaps_per_step: dyn_swaps,
-                                    cuda_context: ctx_slot.load(Ordering::Acquire),
-                                    cuda_ready: Some(ctx_ready),
+                            &tier_cfg,
+                            rank_numa.as_deref(),
+                        )
+                    } else {
+                        HostExpertEngine::from_tp_pool_rank(
+                            &pool_p,
+                            rank,
+                            lanes_per_node,
+                            use_nta,
+                            &tier_cfg,
+                            rank_numa.as_deref(),
+                        )
+                    };
+                    match loaded {
+                        Ok((xfw_manifest, mut engine)) => {
+                            let active_nodes = engine.active_node_ids().to_vec();
+                            if rank == 0 {
+                                let nl = (xfw_manifest.num_layers.max(1)) as f64;
+                                let ne = (xfw_manifest.num_experts.max(1)) as f64;
+                                let eff_hot = ((hot_slots + elastic_slots_meta) as f64).min(ne);
+                                let miss_frac = ((ne - eff_hot) / ne).clamp(0.05, 1.0);
+                                let hi_prod = (xfw_manifest.hidden * xfw_manifest.inter) as f64;
+                                let avg_exp_bytes = if !xfw_manifest.layer_formats.is_empty() {
+                                    let sum_b: f64 = xfw_manifest
+                                        .layer_formats
+                                        .iter()
+                                        .map(|f| if f.contains("fp8") { 3.10 * hi_prod } else { 1.68 * hi_prod })
+                                        .sum();
+                                    sum_b / (xfw_manifest.layer_formats.len() as f64)
+                                } else {
+                                    (xfw_manifest.expert_stride * xfw_manifest.num_nodes.max(1)) as f64
                                 };
-                                let mb = unsafe { &*(addr as *const XFlareMailbox) };
-                                engine.serve_mailbox_loop_with_config(mb, &stop_flag, cfg);
-                                break;
+                                let t_exp_ns = 3_000.0 + avg_exp_bytes / 500.0;
+                                let fixed_ns = (nl * 290_000.0) as usize;
+                                let e_eff = ((ne - eff_hot) * 0.20).clamp(24.0, 96.0) as usize;
+                                let k_miss_x100 = ((3.8 * miss_frac) * 100.0).clamp(50.0, 800.0) as usize;
+                                let exp_layer_ns = (nl * t_exp_ns) as usize;
+                                p_fixed_slot.store(fixed_ns.max(6_000_000), Ordering::Relaxed);
+                                p_ezeff_slot.store(e_eff.max(16), Ordering::Relaxed);
+                                p_kmiss_slot.store(k_miss_x100.max(50), Ordering::Relaxed);
+                                p_explayer_slot.store(exp_layer_ns.max(200_000), Ordering::Relaxed);
                             }
-                            thread::sleep(Duration::from_millis(5));
+                            let ram_slots_l0 = engine
+                                .tier_plan
+                                .as_ref()
+                                .and_then(|p| p.layer_ram_slots.first().copied())
+                                .unwrap_or(xfw_manifest.num_experts as u16);
+
+                            eprintln!(
+                                "[xflare-serve] Rank {rank} (GPU {gpu_dev}, NUMA {:?}): Loaded {} pool '{}' ({}L x {}E, ram_slots/L={}, vram_excl={}, elastic_slots={}, cold_tail={}E, lanes={}/node, nta={}, prestash_k={}) in {:.2}s",
+                                active_nodes,
+                                xfw_manifest.format,
+                                xfw_manifest.model_name,
+                                xfw_manifest.num_layers,
+                                xfw_manifest.num_experts,
+                                ram_slots_l0,
+                                vram_exclusive,
+                                elastic_slots_meta,
+                                cold_k,
+                                lanes_per_node,
+                                use_nta,
+                                prestash_k,
+                                t_pool.elapsed().as_secs_f64()
+                            );
+                            slots.pool_ready.store(true, Ordering::Release);
+                            let worker_numa = if tp_world > 1 {
+                                Some(active_nodes)
+                            } else {
+                                rank_numa
+                            };
+                            while !stop_flag.load(Ordering::Acquire) {
+                                let addr = slots.mb_addr.load(Ordering::Acquire);
+                                if addr != 0 {
+                                    let cfg = MailboxServeConfig {
+                                        num_layers: xfw_manifest.num_layers,
+                                        hot_slots,
+                                        prestash_k,
+                                        seed_profile_path: seed_p,
+                                        dump_profile_path: dump_p,
+                                        stage_slab_addr: slots.stage_addr.load(Ordering::Acquire),
+                                        stage_slab_nbytes: slots.stage_nbytes.load(Ordering::Acquire),
+                                        dyn_swaps_per_step: dyn_swaps,
+                                        cuda_context: slots.cuda_ctx.load(Ordering::Acquire),
+                                        cuda_ready: Some(Arc::clone(&slots.cuda_ready)),
+                                        numa_nodes: worker_numa,
+                                        lockstep_swap: coord_rank,
+                                    };
+                                    let mb = unsafe { &*(addr as *const XFlareMailbox) };
+                                    engine.serve_mailbox_loop_with_config(mb, &stop_flag, cfg);
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[xflare-serve] FATAL: rank {rank} (GPU {gpu_dev}) failed to load XFW pool {:?}: {e}",
+                                pool_p
+                            );
+                            slots.pool_failed.store(true, Ordering::Release);
                         }
                     }
-                    Err(e) => {
-                        eprintln!("[xflare-serve] FATAL: failed to load XFW1 pool {:?}: {e}", pool_path);
-                        fail_flag.store(true, Ordering::Release);
-                    }
-                }
-            }));
+                }));
+            }
         }
     }
 
     let mut load_options = LoadOptions::default();
-    if engram_cache_gib > 0.0 {
-        load_options.embedding_table_cache_bytes = Some((engram_cache_gib * (1u64 << 30) as f64) as u64);
-    }
-    if let Some(w) = engram_workers {
-        load_options.embedding_table_workers = Some(w);
+    apply_engram_load_options(&mut load_options, engram_storage, engram_cache_gib, engram_workers)?;
+    if let Some(st) = engram_storage {
+        eprintln!("[xflare-serve] Engram storage mode: {:?}", st);
     }
     if host_kv_gib > 0.0 {
         let bytes = (host_kv_gib * (1u64 << 30) as f64) as u64;
@@ -530,10 +943,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if console_telemetry {
         eprintln!("[{}] [xtier] xflare-0.2.0: hooks installed", local_timestamp());
-        eprintln!("[{}] Load weight begin (GPU Core + 4x9100 PRO XFW1 pool)", local_timestamp());
+        eprintln!("[{}] Load weight begin (GPU Core + XFW pool)", local_timestamp());
     }
     let progress = StartupProgress::stderr();
-    let owner = unsafe { NativeModel::load(authorized, &[0], &load_options, &progress)? };
+    let device_ordinals: Vec<i32> = devices.iter().map(|&d| d as i32).collect();
+    let owner = unsafe { NativeModel::load(authorized, &device_ordinals, &load_options, &progress)? };
     if console_telemetry {
         eprintln!("[{}] Load weight begin (MTP draft + CUDA graphs ready)", local_timestamp());
         eprintln!("[{}] KV Cache is allocated (native paged KV)", local_timestamp());
@@ -541,12 +955,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     struct CpuThreadGuard {
         stop: Arc<AtomicBool>,
-        handle: Option<thread::JoinHandle<()>>,
+        lockstep_coord: Option<Arc<LockstepSwapCoordinator>>,
+        handles: Vec<thread::JoinHandle<()>>,
     }
     impl CpuThreadGuard {
         fn stop_and_join(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
-            if let Some(h) = self.handle.take() {
+            if let Some(ref coord) = self.lockstep_coord {
+                coord.cancel();
+            }
+            for h in self.handles.drain(..) {
                 let _ = h.join();
             }
         }
@@ -557,43 +975,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Declared after `owner`, so reverse drop order stops/joins the CPU
-    // responder before `owner` destroys the CUDA context and unmaps the mailbox.
+    // Declared after `owner`, so reverse drop order stops/joins all CPU
+    // responders before `owner` destroys CUDA contexts and unmaps mailboxes.
     let mut cpu_guard = CpuThreadGuard {
         stop: Arc::clone(&cpu_stop),
-        handle: cpu_thread.take(),
+        lockstep_coord: lockstep_coord.clone(),
+        handles: cpu_threads,
     };
 
     let mut manifests = owner.manifests()?;
-    let mut manifest = manifests.remove(0);
+    if manifests.len() != tp_world {
+        return Err(format!(
+            "Loaded {} rank manifest(s) from core, expected {} for --devices {:?}",
+            manifests.len(),
+            tp_world,
+            devices
+        )
+        .into());
+    }
 
-    let buffer_refs: Vec<(&str, usize)> = manifest
-        .buffers
-        .iter()
-        .map(|b| (b.name.as_str(), b.nbytes))
-        .collect();
-    let (mb_idx, mailbox_used_fallback) = find_mailbox_buffer_index(
-        &buffer_refs,
-        XFlareMailbox::byte_size(),
-        MAILBOX_ALLOC_BYTES,
-    )?;
-    let mb_desc = &manifest.buffers[mb_idx];
-    eprintln!(
-        "[xflare-serve] Mapped `xflare_mailbox` (`{}`) at UVA=0x{:x} ({} B, ABI v{}, struct={} B){} · {} graphs loaded in {:.2}s",
-        mb_desc.name,
-        mb_desc.address,
-        mb_desc.nbytes,
-        MAILBOX_ABI_VERSION,
-        XFlareMailbox::byte_size(),
-        if mailbox_used_fallback { " [host-0 fallback]" } else { "" },
-        manifest.graphs.len(),
-        t_boot.elapsed().as_secs_f64()
-    );
+    let mut rank_buf_info: Vec<(usize, bool, Option<usize>)> = Vec::with_capacity(tp_world);
+    for (rank, m) in manifests.iter().enumerate() {
+        let buffer_refs: Vec<(&str, usize)> = m
+            .buffers
+            .iter()
+            .map(|b| (b.name.as_str(), b.nbytes))
+            .collect();
+        let (mb_idx, mailbox_used_fallback) = find_mailbox_buffer_index(
+            &buffer_refs,
+            XFlareMailbox::byte_size(),
+            MAILBOX_ALLOC_BYTES,
+        )?;
+        let stg_idx = find_stage_slab_buffer_index(&buffer_refs, mailbox_used_fallback);
+        let mb_desc = &m.buffers[mb_idx];
+        eprintln!(
+            "[xflare-serve] Rank {rank} (GPU {}): Mapped `xflare_mailbox` (`{}`) at UVA=0x{:x} ({} B, ABI v{}, struct={} B){} · {} graphs loaded in {:.2}s",
+            devices[rank],
+            mb_desc.name,
+            mb_desc.address,
+            mb_desc.nbytes,
+            MAILBOX_ABI_VERSION,
+            XFlareMailbox::byte_size(),
+            if mailbox_used_fallback { " [host-0 fallback]" } else { "" },
+            m.graphs.len(),
+            t_boot.elapsed().as_secs_f64()
+        );
+        rank_buf_info.push((mb_idx, mailbox_used_fallback, stg_idx));
+    }
 
     if inspect_only {
-        eprintln!("[xflare-serve] --inspect-only summary ({} graphs):", manifest.graphs.len());
-        for g in &manifest.graphs {
-            eprintln!("  graph: {}", g.name);
+        for (rank, m) in manifests.iter().enumerate() {
+            eprintln!(
+                "[xflare-serve] --inspect-only rank {rank} GPU {} ({} graphs):",
+                devices[rank],
+                m.graphs.len()
+            );
+            for g in &m.graphs {
+                eprintln!("  graph[r{rank}]: {}", g.name);
+            }
         }
         eprintln!("[xflare-serve] INSPECT_OK");
         return Ok(());
@@ -601,43 +1040,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if pool_manifest.is_some() {
         validate_core_mailbox_abi(&core_path.join("xflare_hot_init.json"))?;
-        if mb_desc.nbytes < XFlareMailbox::byte_size() {
-            return Err(format!(
-                "xflare_mailbox too small: {} B < required {} B (alloc={})",
-                mb_desc.nbytes,
-                XFlareMailbox::byte_size(),
-                MAILBOX_ALLOC_BYTES
-            )
-            .into());
+        for (rank, m) in manifests.iter().enumerate() {
+            let mb_desc = &m.buffers[rank_buf_info[rank].0];
+            if mb_desc.nbytes < XFlareMailbox::byte_size() {
+                return Err(format!(
+                    "Rank {rank} xflare_mailbox too small: {} B < required {} B (alloc={})",
+                    mb_desc.nbytes,
+                    XFlareMailbox::byte_size(),
+                    MAILBOX_ALLOC_BYTES
+                )
+                .into());
+            }
         }
-        // Wait for parallel XFW1 pool loader to finish before exposing HTTP server
-        while !pool_ready.load(Ordering::Acquire) {
-            if pool_failed.load(Ordering::Acquire) {
-                return Err("XFW1 CPU pool load failed".into());
+        // Wait for all per-rank XFW pool loaders to finish before exposing HTTP server
+        while rank_slots.iter().any(|s| !s.pool_ready.load(Ordering::Acquire)) {
+            if rank_slots.iter().any(|s| s.pool_failed.load(Ordering::Acquire)) {
+                return Err("XFW CPU pool load failed".into());
             }
             thread::sleep(Duration::from_millis(20));
         }
-        // Publish optional Phase 3 `xflare_stage_slab` Mapped-Host UVA before waking CPU responder
-        if let Some(stg_idx) = find_stage_slab_buffer_index(&buffer_refs, mailbox_used_fallback) {
-            let stg_desc = &manifest.buffers[stg_idx];
-            eprintln!(
-                "[xflare-serve] Mapped Phase 3 `xflare_stage_slab` (`{}`) at UVA=0x{:x} ({:.2} MiB)",
-                stg_desc.name,
-                stg_desc.address,
-                stg_desc.nbytes as f64 / (1024.0 * 1024.0)
-            );
-            stage_addr_slot.store(stg_desc.address, Ordering::Release);
-            stage_nbytes_slot.store(stg_desc.nbytes, Ordering::Release);
+        // Publish optional Phase 3 `xflare_stage_slab` & `xflare_mailbox` for every rank
+        for (rank, m) in manifests.iter().enumerate() {
+            let (mb_idx, _fb, stg_idx_opt) = rank_buf_info[rank];
+            let mb_desc = &m.buffers[mb_idx];
+            if let Some(stg_idx) = stg_idx_opt {
+                let stg_desc = &m.buffers[stg_idx];
+                eprintln!(
+                    "[xflare-serve] Rank {rank} (GPU {}): Mapped Phase 3 `xflare_stage_slab` (`{}`) at UVA=0x{:x} ({:.2} MiB)",
+                    devices[rank],
+                    stg_desc.name,
+                    stg_desc.address,
+                    stg_desc.nbytes as f64 / (1024.0 * 1024.0)
+                );
+                rank_slots[rank].stage_addr.store(stg_desc.address, Ordering::Release);
+                rank_slots[rank].stage_nbytes.store(stg_desc.nbytes, Ordering::Release);
+            }
+            rank_slots[rank].cuda_ctx.store(m.context, Ordering::Release);
+            unsafe {
+                let mb = &*(mb_desc.address as *const XFlareMailbox);
+                mb.init_header();
+            }
+            rank_slots[rank].mb_addr.store(mb_desc.address, Ordering::Release);
         }
-        // Initialize header (publishes MAILBOX_MAGIC) and hand Helios CUcontext + mailbox UVA to pinned CPU dispatcher!
-        cuda_ctx_slot.store(manifest.context, Ordering::Release);
-        unsafe {
-            let mb = &*(mb_desc.address as *const XFlareMailbox);
-            mb.init_header();
-        }
-        mb_addr_slot.store(mb_desc.address, Ordering::Release);
-        // Wait for eager CUDA stream + Socket-0 DMA slab registration while GPU is 100% idle!
-        while !cuda_ready_flag.load(Ordering::Acquire) && !cpu_stop.load(Ordering::Acquire) {
+        // Wait for eager CUDA stream + DMA slab registration on every rank while GPUs are 100% idle!
+        while rank_slots.iter().any(|s| !s.cuda_ready.load(Ordering::Acquire))
+            && !cpu_stop.load(Ordering::Acquire)
+        {
             thread::sleep(Duration::from_millis(5));
         }
         // Replace export-time GPU-stub durations (~3 ms without CPU MoE) on speculative/decode graphs
@@ -678,7 +1126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut active_min_floor = [0usize; 5];
         for &(b, fl) in &[(1usize, min_b1_packed), (2usize, min_b2_packed), (4usize, min_b4_packed)] {
             if fl >= 2 {
-                let has_survivor = manifest.graphs.iter().any(|g| {
+                let has_survivor = manifests[0].graphs.iter().any(|g| {
                     g.batch_capacity == b && g.draft_tokens > 0 && g.packed_tokens() >= fl
                 });
                 if has_survivor {
@@ -702,7 +1150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Always scan BOTH `speculative*` and `packed-speculative*` to detect wide peers so zero-draft
         // width-1 fallbacks (`speculative{1,2,4}x1`) are ALWAYS demoted (preventing c=1/c=2/c=4 collapse),
         // without artificially inflating `packed-speculative*` (draft_tokens > 0) duration priors!
-        for g in manifest.graphs.iter() {
+        for g in manifests[0].graphs.iter() {
             let is_any_spec = g.name.starts_with("speculative") || g.name.starts_with("packed-speculative");
             if is_any_spec && g.draft_tokens > 0 && g.batch_capacity <= 64 {
                 wide_spec_batches[g.batch_capacity] = true;
@@ -711,7 +1159,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut calibrated_cnt = 0usize;
         let mut fallback_penalized_cnt = 0usize;
         let mut pruned_starvation_cnt = 0usize;
-        for g in &mut manifest.graphs {
+        for g in &mut manifests[0].graphs {
             let is_spec = g.name.starts_with("speculative")
                 || (calibrate_packed && g.name.starts_with("packed-speculative"));
             if is_spec || g.name.starts_with("decode") {
@@ -798,16 +1246,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_string()
     });
     let warmup_key = api_key.clone();
-    let bootstrap = Bootstrap::load(&config.to_string(), &manifest)?;
+    let manifest0 = manifests.remove(0);
+    let peers = (!manifests.is_empty()).then_some(flare_helios::execution::RankPeers::Threads(manifests));
+    let bootstrap = Bootstrap::load(&config.to_string(), &manifest0)?;
     let max_ctx = bootstrap.model.limits.max_sequence_tokens;
     let server = match unsafe {
         Server::start(
-            manifest,
+            manifest0,
             bootstrap.model,
             bootstrap.frontend,
             bootstrap.images,
             bootstrap.server,
-            None,
+            peers,
         )
     } {
         Ok(s) => {
@@ -830,7 +1280,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => eprintln!("[xflare-serve] WARNING: boot self-warmup skipped/failed (continuing)"),
         }
     }
-    if numa_nodes >= 2 {
+    if set_host_policy {
         unsafe {
             let _ = libc::syscall(SYS_SET_MEMPOLICY, MPOL_DEFAULT, std::ptr::null::<u64>(), 0usize);
         }
@@ -930,6 +1380,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,5 +1461,158 @@ mod tests {
         );
         assert!(validate_core_mailbox_abi(&p_sz).unwrap_err().contains("XFlareMailbox struct size"));
         let _ = fs::remove_file(p_sz);
+    }
+
+    #[test]
+    fn test_parse_engram_storage_variants() {
+        assert!(parse_engram_storage("auto").unwrap().is_none());
+        assert!(parse_engram_storage(" Auto ").unwrap().is_none());
+        assert_eq!(parse_engram_storage("ram").unwrap(), Some(flare_helios::engram::Storage::Ram));
+        assert_eq!(parse_engram_storage("disk").unwrap(), Some(flare_helios::engram::Storage::Disk));
+        assert!(parse_engram_storage("nvme").is_err());
+    }
+
+    #[test]
+    fn test_resolve_api_key_file_and_conflict() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let key_path = std::env::temp_dir().join(format!("xflare-key-test-{nanos}.txt"));
+        fs::write(&key_path, "  sk-test-secret-123\n").unwrap();
+
+        assert_eq!(
+            resolve_api_key(None, Some(&key_path)).unwrap().as_deref(),
+            Some("sk-test-secret-123")
+        );
+
+        let empty_path = std::env::temp_dir().join(format!("xflare-key-empty-{nanos}.txt"));
+        fs::write(&empty_path, "  \n").unwrap();
+        assert!(resolve_api_key(None, Some(&empty_path)).is_err());
+        assert!(resolve_api_key(Some("   ".into()), None).is_err());
+        assert_eq!(
+            resolve_api_key(Some("sk-inline".into()), None).unwrap().as_deref(),
+            Some("sk-inline")
+        );
+        assert!(resolve_api_key(None, None).unwrap().is_none());
+
+        let missing_path = std::env::temp_dir().join(format!("xflare-key-missing-{nanos}.txt"));
+        assert!(resolve_api_key(None, Some(&missing_path)).is_err());
+        assert!(resolve_api_key(Some("inline".into()), Some(&key_path)).is_err());
+
+        let _ = fs::remove_file(&key_path);
+        let _ = fs::remove_file(&empty_path);
+    }
+
+    #[test]
+    fn test_apply_engram_load_options() {
+        let mut opts = LoadOptions::default();
+        apply_engram_load_options(&mut opts, None, 0.0, None).unwrap();
+        assert!(opts.embedding_table_storage.is_none());
+        apply_engram_load_options(&mut opts, Some(flare_helios::engram::Storage::Ram), 0.0, Some(4)).unwrap();
+        assert_eq!(opts.embedding_table_storage, Some(flare_helios::engram::Storage::Ram));
+        assert_eq!(opts.embedding_table_workers, Some(4));
+
+        let mut opts_disk = LoadOptions::default();
+        apply_engram_load_options(&mut opts_disk, Some(flare_helios::engram::Storage::Disk), 16.0, None).unwrap();
+        assert_eq!(opts_disk.embedding_table_storage, Some(flare_helios::engram::Storage::Disk));
+        assert_eq!(opts_disk.embedding_table_cache_bytes, Some(16 * (1u64 << 30)));
+
+        // Helios selection rejects Storage::Ram + embedding_table_cache_bytes > 0
+        let mut opts_bad = LoadOptions::default();
+        assert!(apply_engram_load_options(&mut opts_bad, Some(flare_helios::engram::Storage::Ram), 8.0, None).is_err());
+    }
+
+    #[test]
+    fn test_parse_cli_args_new_flags() {
+        let args: Vec<String> = vec![
+            "xflare-serve",
+            "--core", "/tmp/core",
+            "--pool", "/tmp/pool.json",
+            "--engram-storage", "ram",
+            "--api-key-file", "/tmp/test.key",
+            "--numa-nodes", "0,1",
+        ].into_iter().map(String::from).collect();
+        let cli = parse_cli_args(&args).unwrap();
+        assert_eq!(cli.engram_storage, Some(flare_helios::engram::Storage::Ram));
+        assert_eq!(cli.api_key_file.as_deref(), Some(std::path::Path::new("/tmp/test.key")));
+        assert_eq!(cli.numa_nodes.as_deref(), Some(&[0usize, 1][..]));
+
+        let bad_conflict: Vec<String> = vec![
+            "xflare-serve", "--core", "/tmp/c", "--pool", "/tmp/p",
+            "--api-key", "abc", "--api-key-file", "/tmp/k",
+        ].into_iter().map(String::from).collect();
+        assert!(parse_cli_args(&bad_conflict).is_err());
+
+        let bad_missing_val: Vec<String> = vec![
+            "xflare-serve", "--core", "/tmp/c", "--api-key-file",
+        ].into_iter().map(String::from).collect();
+        assert!(parse_cli_args(&bad_missing_val).is_err());
+    }
+
+
+    #[test]
+    fn test_parse_devices_csv_and_cli_devices() {
+        assert_eq!(parse_devices_csv("0").unwrap(), vec![0]);
+        assert_eq!(parse_devices_csv("0, 1").unwrap(), vec![0, 1]);
+        assert!(parse_devices_csv("0,0").is_err());
+        assert!(parse_devices_csv(" ").is_err());
+        assert!(parse_devices_csv("0,gpu1").is_err());
+
+        let args: Vec<String> = vec![
+            "xflare-serve", "--core", "/tmp/core", "--devices", "0,1",
+        ].into_iter().map(String::from).collect();
+        let cli = parse_cli_args(&args).unwrap();
+        assert_eq!(cli.devices, vec![0, 1]);
+
+        let def_args: Vec<String> = vec![
+            "xflare-serve", "--core", "/tmp/core",
+        ].into_iter().map(String::from).collect();
+        assert_eq!(parse_cli_args(&def_args).unwrap().devices, vec![0]);
+    }
+
+    #[test]
+    fn test_resolve_rank_numa_nodes() {
+        assert_eq!(resolve_rank_numa_nodes(2, 1, None).unwrap(), vec![None]);
+        assert_eq!(
+            resolve_rank_numa_nodes(2, 1, Some(&[0, 1])).unwrap(),
+            vec![Some(vec![0, 1])]
+        );
+        assert_eq!(
+            resolve_rank_numa_nodes(2, 2, None).unwrap(),
+            vec![Some(vec![0]), Some(vec![1])]
+        );
+        assert_eq!(
+            resolve_rank_numa_nodes(2, 2, Some(&[0, 1])).unwrap(),
+            vec![Some(vec![0]), Some(vec![1])]
+        );
+        assert_eq!(
+            resolve_rank_numa_nodes(4, 2, Some(&[0, 1, 2, 3])).unwrap(),
+            vec![Some(vec![0, 1]), Some(vec![2, 3])]
+        );
+        assert!(resolve_rank_numa_nodes(2, 2, Some(&[0])).is_err());
+        assert!(resolve_rank_numa_nodes(2, 2, Some(&[0, 1, 2])).is_err());
+    }
+
+    #[test]
+    fn test_cli_config_debug_redacts_api_key() {
+        let args: Vec<String> = vec![
+            "xflare-serve", "--core", "/tmp/core", "--api-key", "super-secret-xyz",
+        ].into_iter().map(String::from).collect();
+        let cli = parse_cli_args(&args).unwrap();
+        let dbg = format!("{cli:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("super-secret-xyz"));
+    }
+
+    #[test]
+    fn test_build_lockstep_swap_config_clamps_vram_exclusive() {
+        let cfg_excl_hi = build_lockstep_swap_config(2, 4, 16, vec![8; 4], 32, true);
+        assert_eq!(cfg_excl_hi.max_swaps_per_step, xflare_cpu::swap::MAX_SWAPS_PER_STEP / 2);
+        assert!(cfg_excl_hi.max_per_layer <= 2);
+
+        let cfg_excl_lo = build_lockstep_swap_config(2, 4, 16, vec![8; 4], 4, true);
+        assert_eq!(cfg_excl_lo.max_swaps_per_step, 4);
+        assert!(cfg_excl_lo.max_per_layer <= 2);
+
+        let cfg_non_excl = build_lockstep_swap_config(2, 4, 16, vec![8; 4], 64, false);
+        assert_eq!(cfg_non_excl.max_swaps_per_step, xflare_cpu::swap::MAX_SWAPS_PER_STEP);
     }
 }
