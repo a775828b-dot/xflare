@@ -15,10 +15,12 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod cold_tier;
+pub mod lockstep_swap;
 pub mod mailbox;
 pub mod stage;
 pub mod swap;
 pub mod numa;
+pub mod pack;
 pub mod xfw;
 
 use serde::{Deserialize, Serialize};
@@ -1101,6 +1103,7 @@ enum TaskKind {
 struct SharedExec {
     geom: MoeGeometry,
     num_nodes: usize,
+    node_ids: Vec<usize>,
     lanes_per_node: usize,
     max_lanes_per_node: usize,
     phys_cores_per_node: usize,
@@ -3102,6 +3105,8 @@ pub struct MailboxServeConfig {
     pub cuda_ready: Option<Arc<AtomicBool>>,
     /// Optional explicit NUMA node subset bound to this worker rank (`--numa-nodes`).
     pub numa_nodes: Option<Vec<usize>>,
+    /// Optional multi-rank lockstep hot-slot coordinator `(rank, coordinator)` for `TP > 1`.
+    pub lockstep_swap: Option<(usize, Arc<lockstep_swap::LockstepSwapCoordinator>)>,
 }
 
 impl Default for MailboxServeConfig {
@@ -3118,6 +3123,7 @@ impl Default for MailboxServeConfig {
             cuda_context: 0,
             cuda_ready: None,
             numa_nodes: None,
+            lockstep_swap: None,
         }
     }
 }
@@ -3266,6 +3272,51 @@ impl HostExpertEngine {
         Self::from_xfw_pool_tiered_on_nodes(manifest_path, lanes_per_node, use_nta_for_cold, tier_cfg, None)
     }
 
+    /// Active physical Linux NUMA node IDs bound to this engine.
+    pub fn active_node_ids(&self) -> &[usize] {
+        &self.exec.node_ids
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_shard_for_test(&self, idx: usize) -> &NodeWeightShard {
+        &self.exec.shards[idx]
+    }
+
+    /// Load one rank's half-width sub-pool from a top-level `XFW_TP` manifest onto its local NUMA subset.
+    pub fn from_tp_pool_rank(
+        tp_manifest_path: &std::path::Path,
+        rank: usize,
+        lanes_per_node: usize,
+        use_nta_for_cold: bool,
+        tier_cfg: &xfw::PoolTierConfig,
+        target_nodes: Option<&[usize]>,
+    ) -> std::io::Result<(xfw::XfwPoolManifest, Self)> {
+        let (tp_manifest, rank_manifest_path) =
+            xfw::resolve_rank_manifest_path(tp_manifest_path, rank)?;
+        let host_topo = NumaTopology::detect();
+        let active_nodes = if let Some(explicit) = target_nodes {
+            explicit.to_vec()
+        } else if let Some(preset) = tp_manifest.default_numa_nodes.get(rank) {
+            if !preset.is_empty()
+                && preset.len() == tp_manifest.nodes_per_rank
+                && host_topo.subset(preset).is_ok()
+            {
+                preset.clone()
+            } else {
+                xfw::default_numa_partition(host_topo.num_nodes, tp_manifest.tp_size)?.swap_remove(rank)
+            }
+        } else {
+            xfw::default_numa_partition(host_topo.num_nodes, tp_manifest.tp_size)?.swap_remove(rank)
+        };
+        Self::from_xfw_pool_tiered_on_nodes(
+            &rank_manifest_path,
+            lanes_per_node,
+            use_nta_for_cold,
+            tier_cfg,
+            Some(&active_nodes),
+        )
+    }
+
     /// Load a tiered XFW pool constrained to an optional subset of physical Linux NUMA node IDs.
     pub fn from_xfw_pool_tiered_on_nodes(
         manifest_path: &std::path::Path,
@@ -3360,6 +3411,7 @@ impl HostExpertEngine {
         let exec = Arc::new(SharedExec {
             geom,
             num_nodes,
+            node_ids: topo.node_ids.clone(),
             lanes_per_node,
             max_lanes_per_node,
             phys_cores_per_node,
@@ -6721,6 +6773,38 @@ mod t1_host_generalization_tests {
                 s_ref += (a as f64) * (a as f64);
             }
             assert!((s_err / s_ref.max(1e-30)).sqrt() < 1e-5);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod t2_subset_loader_tests {
+    use super::*;
+
+    #[test]
+    fn test_engine_active_node_ids_reports_bound_nodes() {
+        let geom = MoeGeometry {
+            hidden: 256,
+            inter: 256,
+            num_experts: 8,
+            act: GatedAct::ClampedSwiGlu { limit: 7.0 },
+        };
+        let topo = NumaTopology::detect();
+        if topo.num_nodes >= 2 {
+            let sub0 = topo.subset(&[0]).unwrap();
+            let shard0 = NodeWeightShard::alloc_synthetic_with_formats_on_node(
+                geom, 1, 0, 0, &[ExpertFormat::Mxfp4Block32], 8, false,
+            ).unwrap();
+            let eng0 = HostExpertEngine::from_shards_with_topology(geom, vec![shard0], 8, false, &sub0).unwrap();
+            assert_eq!(eng0.active_node_ids(), &[0]);
+
+            let sub1 = topo.subset(&[1]).unwrap();
+            let shard1 = NodeWeightShard::alloc_synthetic_with_formats_on_node(
+                geom, 1, 0, 1, &[ExpertFormat::Mxfp4Block32], 8, false,
+            ).unwrap();
+            let eng1 = HostExpertEngine::from_shards_with_topology(geom, vec![shard1], 8, false, &sub1).unwrap();
+            assert_eq!(eng1.active_node_ids(), &[1]);
         }
     }
 }

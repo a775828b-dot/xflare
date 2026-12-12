@@ -691,6 +691,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     cuda_context: ctx_slot.load(Ordering::Acquire),
                                     cuda_ready: Some(ctx_ready),
                                     numa_nodes: numa_nodes_worker.clone(),
+                                    lockstep_swap: None,
                                 };
                                 let mb = unsafe { &*(addr as *const XFlareMailbox) };
                                 engine.serve_mailbox_loop_with_config(mb, &stop_flag, cfg);
