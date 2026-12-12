@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import json, os, signal, subprocess, time, pathlib
 
-OUT = pathlib.Path('/data/fast/workspaces/xflare/bench/results/t02-numa-hugepage-20261205.json')
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+_ENV_ROOT = pathlib.Path(os.environ.get('XFLARE_ENV_ROOT') or os.environ.get('XFLARE_ENV') or '/data/fast/nvme1/xflare-env')
+OUT = pathlib.Path(os.environ.get('XFLARE_BENCH_OUT', str(_REPO_ROOT / 'bench/results/t02-numa-hugepage-20261205.json')))
 OUT.parent.mkdir(parents=True, exist_ok=True)
-BIN = '/data/fast/nvme1/xflare-env/tmp/t02_numa_mem_bench'
+BIN = str(_ENV_ROOT / 'tmp/t02_numa_mem_bench')
 
 def numa_free_mib():
     res = {}

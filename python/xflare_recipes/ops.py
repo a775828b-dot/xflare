@@ -33,7 +33,17 @@ def get_elastic_stream(device: torch.device | int = 0) -> torch.cuda.Stream:
         _ELASTIC_STREAMS[idx] = st
     return st
 
-_DEFAULT_EXT_BUILD = Path(os.environ.get("XFLARE_EXT_BUILD_DIR", "/data/fast/nvme1/xflare-env/ext/hybrid_moe"))
+def _resolve_ext_build_dir() -> Path:
+    explicit = os.environ.get("XFLARE_EXT_BUILD_DIR")
+    if explicit:
+        return Path(explicit)
+    env_root = os.environ.get("XFLARE_ENV_ROOT") or os.environ.get("XFLARE_ENV")
+    if env_root:
+        return Path(env_root) / "ext" / "hybrid_moe"
+    return Path("/data/fast/nvme1/xflare-env/ext/hybrid_moe")
+
+
+_DEFAULT_EXT_BUILD = _resolve_ext_build_dir()
 _CU_SOURCE = Path(__file__).resolve().parent.parent.parent / "csrc" / "hybrid_moe" / "xflare_hybrid_ops.cu"
 
 
@@ -42,11 +52,12 @@ def load_hybrid_ops() -> Any:
     global _EXT
     if _EXT is not None:
         return _EXT
-    _DEFAULT_EXT_BUILD.mkdir(parents=True, exist_ok=True)
+    build_dir = _resolve_ext_build_dir()
+    build_dir.mkdir(parents=True, exist_ok=True)
     _EXT = load_cpp_ext(
         name="xflare_hybrid_ops",
         sources=[str(_CU_SOURCE)],
-        build_directory=str(_DEFAULT_EXT_BUILD),
+        build_directory=str(build_dir),
         extra_cuda_cflags=[
             "-O3",
             "--use_fast_math",

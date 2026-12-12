@@ -35,7 +35,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONTRACT_PATH = REPO_ROOT / "tools" / "upstream_contracts.json"
-DEFAULT_ENV_ROOT = Path(os.environ.get("XFLARE_ENV", "/data/fast/nvme1/xflare-env"))
+DEFAULT_ENV_ROOT = Path(os.environ.get("XFLARE_ENV_ROOT") or os.environ.get("XFLARE_ENV") or "/data/fast/nvme1/xflare-env")
 
 
 # Declarative specification of every upstream symbol XFlare depends on.

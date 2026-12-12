@@ -9,7 +9,7 @@
 set -euo pipefail
 
 MODE="${1:---dry-run}"
-ENV_ROOT="${XFLARE_ENV:-/data/fast/nvme1/xflare-env}"
+ENV_ROOT="${XFLARE_ENV_ROOT:-${XFLARE_ENV:-/data/fast/nvme1/xflare-env}}"
 SNAP_DIR="${2:-${ENV_ROOT}/rollback/20261207-pre-upgrade}"
 
 if [[ ! -d "${SNAP_DIR}" ]]; then

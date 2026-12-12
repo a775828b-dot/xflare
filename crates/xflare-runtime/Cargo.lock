@@ -810,6 +810,7 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 [[package]]
 name = "flare-eos"
 version = "0.1.0"
+source = "git+https://github.com/NVIDIA/hyperflare-inference.git?rev=cb0386701d891ae83058424c77bca632d0fee200#cb0386701d891ae83058424c77bca632d0fee200"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -818,6 +819,7 @@ dependencies = [
 [[package]]
 name = "flare-helios"
 version = "0.1.0"
+source = "git+https://github.com/NVIDIA/hyperflare-inference.git?rev=cb0386701d891ae83058424c77bca632d0fee200#cb0386701d891ae83058424c77bca632d0fee200"
 dependencies = [
  "async-stream",
  "axum",
@@ -861,6 +863,7 @@ dependencies = [
 [[package]]
 name = "flare-selene"
 version = "0.1.0"
+source = "git+https://github.com/NVIDIA/hyperflare-inference.git?rev=cb0386701d891ae83058424c77bca632d0fee200#cb0386701d891ae83058424c77bca632d0fee200"
 dependencies = [
  "blake2",
  "cc",

@@ -193,7 +193,7 @@ def run_mailbox_ops_verification() -> dict:
 
 def main() -> int:
     res = run_mailbox_ops_verification()
-    out_p = Path("/data/fast/workspaces/xflare/bench/results/t12-hybrid-ops-20261205.json")
+    out_p = Path(os.environ.get("XFLARE_BENCH_OUT", str(Path(__file__).resolve().parents[1] / "bench/results/t12-hybrid-ops-20261205.json")))
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(res, indent=2) + "\n")
     print(f"[T1.2/T1.4] ALL CHECKS PASSED -> {out_p}", flush=True)

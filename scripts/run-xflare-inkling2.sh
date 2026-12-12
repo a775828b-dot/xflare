@@ -20,7 +20,7 @@
 
 set -euo pipefail
 
-ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
+ENV_ROOT="${XFLARE_ENV_ROOT:-${XFLARE_ENV:-/data/fast/nvme1/xflare-env}}"
 PORT="${PORT:-18087}"
 SERVED="${XFLARE_SERVED_MODEL:-Inkling-2-Small}"
 CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/inkling2-s32-lm67k-vl-dspark}"
@@ -35,6 +35,9 @@ DYN_SWAPS="${XFLARE_DYN_SWAPS:-16}"
 SPEC_FIXED_WIDTH="${XFLARE_SPEC_FIXED_WIDTH:-0}"
 ADAPTIVE_ALPHA="${XFLARE_ADAPTIVE_ALPHA:-0.55}"
 HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-6}"
+ENGRAM_STORAGE="${XFLARE_ENGRAM_STORAGE:-auto}"
+API_KEY_FILE="${XFLARE_API_KEY_FILE:-}"
+NUMA_NODES="${XFLARE_NUMA_NODES:-}"
 export XFLARE_HOST_NUMA_MASK="${XFLARE_HOST_NUMA_MASK:-0xEE}"
 
 BIN="${ENV_ROOT}/target/release/xflare-serve"
@@ -50,13 +53,14 @@ fi
 # Prevent multi-hundred-GB core dumps on fatal signals (SIGKILL-safe THP cleanup)
 ulimit -c 0 || true
 
-# Verify required 4x Samsung 9100 PRO NVMe mounts exist before starting
-for i in 1 2 3 4; do
-  if ! mountpoint -q "/data/fast/cold${i}"; then
-    echo "[xflare] FATAL: 9100 PRO /data/fast/cold${i} not mounted" >&2
-    exit 1
-  fi
-done
+if [[ "${XFLARE_SKIP_STORAGE_CHECK:-0}" != "1" && "${POOL}" == /data/fast/* ]]; then
+  for i in 1 2 3 4; do
+    if ! mountpoint -q "/data/fast/cold${i}"; then
+      echo "[xflare] FATAL: 9100 PRO /data/fast/cold${i} not mounted" >&2
+      exit 1
+    fi
+  done
+fi
 
 if [[ -f "${ENV_ROOT}/env.sh" ]]; then
   # shellcheck disable=SC1090
@@ -86,6 +90,15 @@ if [[ -n "${SPEC_FIXED_WIDTH}" && "${SPEC_FIXED_WIDTH}" != "0" ]]; then
 fi
 if [[ -n "${ADAPTIVE_ALPHA}" ]]; then
   EXTRA_ARGS+=(--adaptive-alpha "${ADAPTIVE_ALPHA}")
+fi
+if [[ "${ENGRAM_STORAGE}" != "auto" ]]; then
+  EXTRA_ARGS+=(--engram-storage "${ENGRAM_STORAGE}")
+fi
+if [[ -n "${API_KEY_FILE}" ]]; then
+  EXTRA_ARGS+=(--api-key-file "${API_KEY_FILE}")
+fi
+if [[ -n "${NUMA_NODES}" ]]; then
+  EXTRA_ARGS+=(--numa-nodes "${NUMA_NODES}")
 fi
 
 echo "[xflare] Starting pure-Rust xflare-serve for Inkling-2-Small on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, vram_excl=${VRAM_EXCL}, cold_tail=${COLD_TAIL_PCT}%, lanes=${LANES}/node, prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}, spec_width=${SPEC_FIXED_WIDTH:-adaptive}, alpha=${ADAPTIVE_ALPHA:-auto(1.0)}, host_kv=${HOST_KV_GIB} GiB)"
