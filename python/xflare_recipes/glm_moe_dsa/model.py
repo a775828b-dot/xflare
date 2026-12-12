@@ -15,7 +15,7 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 
 from .attention import ATTN_SUBCHUNK
 from .config import ModelConfig
-from .pool import KV_RECORD_BYTES, PAGE_TOKENS
+from .pool import KV_RECORD_BYTES_FP8, KV_RECORD_BYTES_NVFP4, PAGE_TOKENS
 from .decoder import PreparedGlmDecoderLayer, Scratch, rms_norm
 
 
@@ -26,6 +26,8 @@ class PreparedGlmModel:
     def attention_caps(config, metadata, pool, mode, capacity, device, context):
         """The sparse-MLA kernel's declared capacities for one graph."""
         geometry = config.attention(0)
+        rec_bytes = int(getattr(pool, "kv_record_bytes", KV_RECORD_BYTES_FP8))
+        kv_nvfp4 = rec_bytes == KV_RECORD_BYTES_NVFP4
         return sparse_mla.Caps(
             device=device,
             num_q_heads=geometry.heads,
@@ -37,8 +39,10 @@ class PreparedGlmModel:
             head_dim=config.kv_row_elements,
             v_head_dim=geometry.kv_lora_rank,
             model_type=sparse_mla.ModelType.GLM_NSA,
-            scale_format=ScaleFormat.ARBITRARY_FP32,
-            cache_record_bytes=KV_RECORD_BYTES,
+            scale_format=ScaleFormat.NVFP4_E4M3 if kv_nvfp4 else ScaleFormat.ARBITRARY_FP32,
+            cache_record_bytes=rec_bytes,
+            fp8_rope=kv_nvfp4,
+            latent_scale_per_token=kv_nvfp4,
             mode="decode" if mode == "decode" else "extend",
             max_batch=int(metadata.lengths.numel()),
             max_page_table_width=int(metadata.page_table.shape[1]),
@@ -78,7 +82,7 @@ class PreparedGlmModel:
         self.head = PreparedVocabularyProjection(
             scratch.sample_source, weights.head, scratch.local_logits, scratch.logits,
             runtime=vocabulary_runtime, session=session, coordinator=None,
-            name=name + ".head", gather=True)
+            name=name + ".head", workspace=workspace, gather=True)
         # Prompt scoring reuses the final normalized buffer: every decoder layer has consumed it
         # by the time __call__ copies the last hidden state there.
         self.scoring = None

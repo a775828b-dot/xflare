@@ -98,9 +98,20 @@ class ModelConfig:
         quantization = config.get("quantization_config") or {}
         if quantization.get("quant_method") != "modelopt":
             raise ValueError("GLM-5.3 requires the ModelOpt checkpoint")
-        # Only the NextN layer is excluded from the quantization (it stays BF16).
-        if list(quantization.get("ignore") or []) != ["model.layers.78*"]:
-            raise ValueError("GLM-5.3 expects exactly the NextN layer excluded from quantization")
+        # NextN layer 78 is excluded from quantization (BF16). Uncensored/mixed ModelOpt releases
+        # may also keep non-routed projections (dense layers 0-2, self_attn, shared_experts,
+        # embed_tokens, lm_head) in BF16, which GlmWeightLoader quantizes to BlockFP8 on load.
+        ignored = list(quantization.get("ignore") or [])
+        if "model.layers.78*" not in ignored:
+            raise ValueError("GLM-5.3 expects the NextN layer (model.layers.78*) excluded from quantization")
+        for pat in ignored:
+            if pat == "model.layers.78*" or pat in ("lm_head", "model.embed_tokens", "model.embed_tokens*"):
+                continue
+            if pat.startswith(("model.layers.0", "model.layers.1", "model.layers.2")):
+                continue
+            if pat.endswith((".self_attn*", ".mlp.shared_experts*")):
+                continue
+            raise ValueError(f"GLM-5.3 unexpected quantized-ignore pattern excluding routed experts: {pat!r}")
 
         types = config.get("indexer_types") or []
         if len(types) != config["num_hidden_layers"] or set(types) - {"full", "shared"}:

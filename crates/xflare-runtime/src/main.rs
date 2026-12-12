@@ -424,15 +424,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     seed_profile_path: seed_p.clone(),
                     explicit_hot_eids: explicit_hot,
                     cold_tail_experts: cold_k,
-                    spare_swap_slots_per_layer: if vram_exclusive { 2 } else { 0 },
-                    spare_cold_slots_per_layer: if cold_k > 0 { cold_k.min(5) } else { 0 },
+                    spare_swap_slots_per_layer: if vram_exclusive { 1 } else { 0 },
+                    spare_cold_slots_per_layer: if cold_k > 0 {
+                        if cold_k <= 8 { cold_k.min(2) } else { cold_k.min(5) }
+                    } else {
+                        0
+                    },
                 };
                 match HostExpertEngine::from_xfw_pool_tiered(&pool_path, lanes_per_node, use_nta, &tier_cfg) {
                     Ok((xfw_manifest, mut engine)) => {
                         let ram_slots_l0 = engine
                             .tier_plan
                             .as_ref()
-                            .and_then(|p| p.layer_ram_slots.first().copied())
+                            .and_then(|p| p.layer_ram_slots.iter().copied().max())
                             .unwrap_or(xfw_manifest.num_experts as u16);
                         let nl = (xfw_manifest.num_layers.max(1)) as f64;
                         let ne = (xfw_manifest.num_experts.max(1)) as f64;

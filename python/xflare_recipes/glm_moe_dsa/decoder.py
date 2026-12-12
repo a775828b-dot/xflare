@@ -83,21 +83,23 @@ class Scratch:
         logits = zero(samples, config.vocabulary)
         output = zero(1, 1)
 
-        # Attention and MLP/MoE scratch never execute concurrently, so they can share the same
-        # graph-buffer region through sibling forks.
+        # Attention, MoE (L3..77), and Dense MLP (L0..2) scratch never execute concurrently,
+        # so they share the same graph-buffer region through sibling forks.
         attention = AttentionScratch.allocate(
             config, tokens, device, dtype=dtype, buffers=buffers.fork(),
             cos=rope_cos, sin=rope_sin, selected=selected, topk=config.indexer_topk,
         )
-        mlp_buf = buffers.fork()
-        mlp_zero = lambda *shape, dt=dtype: mlp_buf.zeros(shape, dt)
-        down = mlp_zero(tokens, hidden)
-        shared_gate_up = mlp_zero(sub, 2 * config.moe_intermediate)
-        shared_act = mlp_zero(sub, config.moe_intermediate)
-        shared_down = mlp_zero(sub, hidden)
-        dense_gate_up = mlp_zero(sub, 2 * config.dense_intermediate)
-        dense_act = mlp_zero(sub, config.dense_intermediate)
-        dense_down = mlp_zero(sub, hidden)
+        moe_buf = buffers.fork()
+        moe_zero = lambda *shape, dt=dtype: moe_buf.zeros(shape, dt)
+        down = moe_zero(tokens, hidden)
+        shared_gate_up = moe_zero(sub, 2 * config.moe_intermediate)
+        shared_act = moe_zero(sub, config.moe_intermediate)
+        shared_down = moe_zero(sub, hidden)
+        dense_buf = buffers.fork()
+        dense_zero = lambda *shape, dt=dtype: dense_buf.zeros(shape, dt)
+        dense_gate_up = dense_zero(sub, 2 * config.dense_intermediate)
+        dense_act = dense_zero(sub, config.dense_intermediate)
+        dense_down = dense_zero(sub, hidden)
 
         return cls(
             hidden=hidden_buf,
@@ -177,9 +179,11 @@ class PreparedGlmRouter:
 
 
 class PreparedSharedExpert:
-    """The always-on BF16/BlockFP8 expert of a routed layer."""
+    """The always-on BF16 / BlockFP8 / NVFP4-W4A16 expert of a routed layer."""
 
     def __init__(self, config: ModelConfig, weights, scratch: Scratch, *, session, name, workspace):
+        from hyperflare_recipes.components.block_fp8 import BlockFP8Weight
+
         self.inter = config.moe_intermediate
         self.sub_tokens = scratch.shared_act.shape[0]
         norm_sub = scratch.normalized[:self.sub_tokens]
@@ -193,13 +197,74 @@ class PreparedSharedExpert:
                                          session=session, name=name + ".up", workspace=workspace)
             self.gate_up = None
         else:
+            gu_act = "auto" if isinstance(shared_gate_up, (torch.Tensor, BlockFP8Weight)) else "a16"
             self.gate_up = prepare_projection(norm_sub, shared_gate_up, scratch.shared_gate_up,
+                                              session=session, name=name + ".gate_up",
+                                              workspace=workspace, activation_mode=gu_act)
+            if type(self.gate_up).__name__ in ("BlockFP8Projection", "QuantizedProjection"):
+                self.gate_up = self.gate_up.functional(session=session)
+            self.gate = self.up = None
+        self.act = scratch.shared_act
+        dn_act = "auto" if isinstance(weights.shared_down, (torch.Tensor, BlockFP8Weight)) else "a16"
+        self.down = prepare_projection(scratch.shared_act, weights.shared_down, scratch.shared_down,
+                                       session=session, name=name + ".down",
+                                       workspace=workspace, activation_mode=dn_act)
+        self._down_functional = type(self.down).__name__ in ("BlockFP8Projection", "QuantizedProjection")
+        if self._down_functional:
+            self.down = self.down.functional(session=session)
+
+    def _run_chunk(self, x: torch.Tensor) -> torch.Tensor:
+        if self.gate_up is not None:
+            act = silu_mul(self.gate_up(x), self.inter)
+        else:
+            gate = self.gate(x)
+            up = self.up(x)
+            act = torch.nn.functional.silu(gate.float()).to(torch.bfloat16) * up
+        if self._down_functional:
+            return self.down(act)
+        self.act.copy_(act)
+        return self.down(self.act)
+
+    def run_into(self, normalized: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        """Execute shared expert directly into ``out`` (zero 384 MiB temp allocation)."""
+        if normalized.shape[0] <= self.sub_tokens:
+            out.copy_(self._run_chunk(normalized))
+            return out
+        for s0 in range(0, normalized.shape[0], self.sub_tokens):
+            out[s0:s0 + self.sub_tokens].copy_(self._run_chunk(normalized[s0:s0 + self.sub_tokens]))
+        return out
+
+    def __call__(self, normalized: torch.Tensor) -> torch.Tensor:
+        if normalized.shape[0] <= self.sub_tokens:
+            return self._run_chunk(normalized)
+        out = torch.empty_like(normalized)
+        return self.run_into(normalized, out)
+
+
+class PreparedDenseMlp:
+    """Layers 0-2 keep a plain BF16/BlockFP8 gated MLP."""
+
+    def __init__(self, config: ModelConfig, weights, scratch: Scratch, *, session, name, workspace):
+        self.inter = config.dense_intermediate
+        self.sub_tokens = scratch.dense_act.shape[0]
+        norm_sub = scratch.normalized[:self.sub_tokens]
+        dense_gate_up = weights.dense_gate_up
+        if isinstance(dense_gate_up, tuple):
+            self.gate = prepare_projection(norm_sub, dense_gate_up[0],
+                                           scratch.dense_gate_up[:, :self.inter],
+                                           session=session, name=name + ".gate", workspace=workspace)
+            self.up = prepare_projection(norm_sub, dense_gate_up[1],
+                                         scratch.dense_gate_up[:, self.inter:],
+                                         session=session, name=name + ".up", workspace=workspace)
+            self.gate_up = None
+        else:
+            self.gate_up = prepare_projection(norm_sub, dense_gate_up, scratch.dense_gate_up,
                                               session=session, name=name + ".gate_up", workspace=workspace)
             if type(self.gate_up).__name__ == "BlockFP8Projection":
                 self.gate_up = self.gate_up.functional(session=session)
             self.gate = self.up = None
-        self.act = scratch.shared_act
-        self.down = prepare_projection(scratch.shared_act, weights.shared_down, scratch.shared_down,
+        self.act = scratch.dense_act
+        self.down = prepare_projection(scratch.dense_act, weights.dense_down, scratch.dense_down,
                                        session=session, name=name + ".down", workspace=workspace)
         self._down_functional = type(self.down).__name__ == "BlockFP8Projection"
         if self._down_functional:
@@ -217,45 +282,20 @@ class PreparedSharedExpert:
         self.act.copy_(act)
         return self.down(self.act)
 
-    def __call__(self, normalized: torch.Tensor) -> torch.Tensor:
+    def run_into(self, normalized: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        """Execute shared expert directly into ``out`` (zero 384 MiB temp allocation)."""
         if normalized.shape[0] <= self.sub_tokens:
-            return self._run_chunk(normalized)
-        out = torch.empty_like(normalized)
+            out.copy_(self._run_chunk(normalized))
+            return out
         for s0 in range(0, normalized.shape[0], self.sub_tokens):
             out[s0:s0 + self.sub_tokens].copy_(self._run_chunk(normalized[s0:s0 + self.sub_tokens]))
         return out
-
-
-class PreparedDenseMlp:
-    """Layers 0-2 keep a plain BF16/FP8 gated MLP."""
-
-    def __init__(self, config: ModelConfig, weights, scratch: Scratch, *, session, name, workspace):
-        self.inter = config.dense_intermediate
-        self.sub_tokens = scratch.dense_act.shape[0]
-        norm_sub = scratch.normalized[:self.sub_tokens]
-        self.gate = prepare_projection(norm_sub, weights.dense_gate_up[0],
-                                       scratch.dense_gate_up[:, :self.inter],
-                                       session=session, name=name + ".gate", workspace=workspace)
-        self.up = prepare_projection(norm_sub, weights.dense_gate_up[1],
-                                     scratch.dense_gate_up[:, self.inter:],
-                                     session=session, name=name + ".up", workspace=workspace)
-        self.act = scratch.dense_act
-        self.down = prepare_projection(scratch.dense_act, weights.dense_down, scratch.dense_down,
-                                       session=session, name=name + ".down", workspace=workspace)
-
-    def _run_chunk(self, x: torch.Tensor) -> torch.Tensor:
-        gate = self.gate(x)
-        up = self.up(x)
-        self.act.copy_(torch.nn.functional.silu(gate.float()).to(torch.bfloat16) * up)
-        return self.down(self.act)
 
     def __call__(self, normalized: torch.Tensor) -> torch.Tensor:
         if normalized.shape[0] <= self.sub_tokens:
             return self._run_chunk(normalized)
         out = torch.empty_like(normalized)
-        for s0 in range(0, normalized.shape[0], self.sub_tokens):
-            out[s0:s0 + self.sub_tokens].copy_(self._run_chunk(normalized[s0:s0 + self.sub_tokens]))
-        return out
+        return self.run_into(normalized, out)
 
 
 class PreparedMoe:
@@ -264,6 +304,7 @@ class PreparedMoe:
     def __init__(self, config: ModelConfig, weights, scratch: Scratch, *, session, name, workspace,
                  positions: torch.Tensor | None = None):
         self.scratch = scratch
+        self.workspace = workspace
         self.router = PreparedGlmRouter(config, weights, scratch, session=session, name=name + ".router",
                                        workspace=workspace, positions=positions)
         self.routed = PreparedRoutedExperts(
@@ -277,6 +318,41 @@ class PreparedMoe:
         scratch = self.scratch
         self.router(normalized, positions=positions)
         moe_split = getattr(self.routed, "moe_split", 1)
+        if getattr(self.routed, "uses_stage_dma_chunks", False):
+            chunk = normalized.shape[0] // moe_split
+            out_chunks = [scratch.down[i * chunk : (i + 1) * chunk] for i in range(moe_split)]
+            shared_scratch_buf = None
+            stage_tmp_buf = None
+            arena_t = getattr(self.workspace, "tensor", None)
+            if arena_t is not None and self.routed.hot is not None and self.routed.stage_moe_pair is not None:
+                max_ws = max(
+                    self.routed.hot.workspace_nbytes,
+                    self.routed.stage_moe_pair[0].workspace_nbytes,
+                    self.routed.stage_moe_pair[1].workspace_nbytes,
+                )
+                tmp_off = (max_ws + 255) & ~255
+                chunk_rows = self.routed.moe_chunk_tokens
+                tmp_bytes = chunk_rows * normalized.shape[1] * normalized.element_size()
+                if arena_t.nbytes >= tmp_off + tmp_bytes:
+                    shared_scratch_buf = arena_t[:max_ws]
+                    stage_tmp_buf = (
+                        arena_t[tmp_off : tmp_off + tmp_bytes]
+                        .view(normalized.dtype)
+                        .view(chunk_rows, normalized.shape[1])
+                    )
+                elif arena_t.nbytes >= max_ws:
+                    shared_scratch_buf = arena_t[:max_ws]
+            self.routed(
+                normalized, scratch.router.ids, scratch.router.weights,
+                router_logits=scratch.router.selected_logits,
+                out_chunks=out_chunks,
+                shared_scratch_buf=shared_scratch_buf,
+                stage_tmp_buf=stage_tmp_buf,
+                shared_into_chunks_fn=lambda: self.shared.run_into(
+                    normalized, scratch.down[:normalized.shape[0]]
+                ),
+            )
+            return scratch.down[:normalized.shape[0]]
         if moe_split > 1:
             chunk = normalized.shape[0] // moe_split
             out_chunks = [scratch.down[i * chunk : (i + 1) * chunk] for i in range(moe_split)]
