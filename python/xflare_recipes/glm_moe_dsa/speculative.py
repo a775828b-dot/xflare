@@ -138,6 +138,7 @@ class PreparedPrefill:
             owner.weights.config.hidden,
             device,
             buffers=owner.private_buffers.cursor(),
+            hidden_rows=1,
         )
         self.absorb = owner.draft(metadata, f"{name}.absorb", cache_only=True, mode="prefill")
 
@@ -161,19 +162,26 @@ class PreparedPrefill:
 
         rows = torch.arange(self.tokens, device=slot.device)
         indices = (rows + skip[0]).clamp_max(self.tokens - 1)
-        hidden = feedback[(indices - 1).clamp_min(0)]
-        hidden = torch.where(((rows == 0) & (before[0] > 0))[:, None], previous, hidden)
-
-        metadata = DraftMetadata.pack(
-            o.inputs.row_slot_ids[:1],
-            draft_length,
-            start_pos,
-            observed["target.token_ids"][indices],
-            hidden,
-            o.draft_tables,
-            capacity=self.tokens,
+        live = rows < draft_length[0]
+        positions = torch.where(live, start_pos[0] + rows, -1)
+        packed_ids = torch.where(
+            live,
+            observed["target.token_ids"][indices].to(torch.int64),
+            0,
         )
-        self.absorb(metadata)
+        page_table = o.draft_tables[slot]
+        token_page_table = page_table.expand(self.tokens, -1)
+
+        self.absorb.absorb_prefill(
+            token_ids=packed_ids,
+            positions=positions,
+            token_page_table=token_page_table,
+            feedback=feedback,
+            previous=previous,
+            before=before,
+            skip=skip,
+            live=live,
+        )
 
 
 class PreparedRound:

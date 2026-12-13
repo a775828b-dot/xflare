@@ -31,7 +31,7 @@ rms_norm = triton_rms_norm
 silu_mul = triton_silu_mul
 add_rms_norm = triton_add_rms_norm
 
-MLP_SUBCHUNK = 8192
+MLP_SUBCHUNK = 4096
 
 
 @dataclass(frozen=True)
@@ -85,16 +85,19 @@ class Scratch:
 
         # Attention, MoE (L3..77), and Dense MLP (L0..2) scratch never execute concurrently,
         # so they share the same graph-buffer region through sibling forks.
-        attention = AttentionScratch.allocate(
-            config, tokens, device, dtype=dtype, buffers=buffers.fork(),
-            cos=rope_cos, sin=rope_sin, selected=selected, topk=config.indexer_topk,
-        )
+        # Allocate `moe_buf` FIRST so `down` (tokens x hidden = 384/768 MiB) creates a single
+        # contiguous BF16 chunk that `AttentionScratch` and `dense_buf` pack cleanly inside
+        # without chunk fragmentation in `GraphBufferPool`!
         moe_buf = buffers.fork()
         moe_zero = lambda *shape, dt=dtype: moe_buf.zeros(shape, dt)
         down = moe_zero(tokens, hidden)
         shared_gate_up = moe_zero(sub, 2 * config.moe_intermediate)
         shared_act = moe_zero(sub, config.moe_intermediate)
         shared_down = moe_zero(sub, hidden)
+        attention = AttentionScratch.allocate(
+            config, tokens, device, dtype=dtype, buffers=buffers.fork(),
+            cos=rope_cos, sin=rope_sin, selected=selected, topk=config.indexer_topk,
+        )
         dense_buf = buffers.fork()
         dense_zero = lambda *shape, dt=dtype: dense_buf.zeros(shape, dt)
         dense_gate_up = dense_zero(sub, 2 * config.dense_intermediate)
@@ -234,6 +237,16 @@ class PreparedSharedExpert:
             out[s0:s0 + self.sub_tokens].copy_(self._run_chunk(normalized[s0:s0 + self.sub_tokens]))
         return out
 
+    def run_add_into(self, normalized: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+        """Accumulate dense MLP output directly into ``hidden`` (zero 384/768 MiB temp allocation)."""
+        if normalized.shape[0] <= self.sub_tokens:
+            hidden.add_(self._run_chunk(normalized))
+            return hidden
+        for s0 in range(0, normalized.shape[0], self.sub_tokens):
+            s1 = min(s0 + self.sub_tokens, normalized.shape[0])
+            hidden[s0:s1].add_(self._run_chunk(normalized[s0:s1]))
+        return hidden
+
     def __call__(self, normalized: torch.Tensor) -> torch.Tensor:
         if normalized.shape[0] <= self.sub_tokens:
             return self._run_chunk(normalized)
@@ -290,6 +303,16 @@ class PreparedDenseMlp:
         for s0 in range(0, normalized.shape[0], self.sub_tokens):
             out[s0:s0 + self.sub_tokens].copy_(self._run_chunk(normalized[s0:s0 + self.sub_tokens]))
         return out
+
+    def run_add_into(self, normalized: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+        """Accumulate dense MLP output directly into ``hidden`` (zero 384/768 MiB temp allocation)."""
+        if normalized.shape[0] <= self.sub_tokens:
+            hidden.add_(self._run_chunk(normalized))
+            return hidden
+        for s0 in range(0, normalized.shape[0], self.sub_tokens):
+            s1 = min(s0 + self.sub_tokens, normalized.shape[0])
+            hidden[s0:s1].add_(self._run_chunk(normalized[s0:s1]))
+        return hidden
 
     def __call__(self, normalized: torch.Tensor) -> torch.Tensor:
         if normalized.shape[0] <= self.sub_tokens:
@@ -401,19 +424,17 @@ class PreparedGlmDecoderLayer:
         scratch = self.scratch
         h_in = hidden.view_as(scratch.hidden)
         rms_norm(h_in, self.input_norm, self.eps, out=scratch.normalized)
-        attended = self.attention.run(
+        hidden = self.attention.run(
             scratch.normalized, metadata, cache_seqlens,
             slot_indices=slot_indices,
             row_cache_lengths=row_cache_lengths,
             row_selected_lengths=row_selected_lengths,
-        ).view_as(scratch.hidden)
-        hidden, _ = add_rms_norm(
-            h_in, attended, self.post_attention_norm, self.eps,
-            out_hidden=scratch.hidden, out_norm=scratch.normalized,
+            post_norm=(h_in, self.post_attention_norm, self.eps, scratch.hidden, scratch.normalized),
         )
         if isinstance(self.mlp, PreparedMoe):
             positions = None if metadata is None else metadata.positions
             mlp_out = self.mlp(scratch.normalized, positions=positions)
-        else:
-            mlp_out = self.mlp(scratch.normalized)
-        return (hidden + mlp_out).view_as(hidden)
+            hidden.add_(mlp_out)
+            return hidden.view_as(h_in)
+        self.mlp.run_add_into(scratch.normalized, hidden)
+        return hidden.view_as(h_in)

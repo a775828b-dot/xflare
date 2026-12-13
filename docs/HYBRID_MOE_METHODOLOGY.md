@@ -204,3 +204,26 @@ Prefill 阶段绝不能退化为逐层同步拷贝或 CPU 慢算，必须三线�
 | **P1** | **W-TinyLFU 抗噪换槽、GPU 慢腿保护与 40L 异构热槽评估** | **通用优化 + DS 专属（✅ `v2.6` 已落地/收口）** | `crates/xflare-cpu/src/swap.rs`：落地 1-bit Doorkeeper + 3-bit 64 步衰减 + `170 µs` GPU 慢腿降权；基于 `xflare-seed-40l.json` 模拟 40L 异构热槽 | 过滤噪声与低效换槽，持续 `c=4` 与冷切换双赢；证实 DS4.1 均匀 `S=61` 距理论最优仅 `0.21%`，维持均匀抗 OOD |
 | **P2** | **超长多会话 NVMe 二级 KV 卸载与高并发 CPU→GPU 反向分担** | **通用优化** | `crates/xflare-cpu/src/cold_tier.rs` + `crates/xflare-runtime/`：复用已有 4×9100 PRO `io_uring` 引擎，按需扩展 **无损压缩 NVMe L2 KV 卸载**（突破 `8 GiB` DDR5 上限）及 `c=2/4` 下当 `T_cpu > T_gpu + margin` 时的 **少量冷专家 PCIe 5.0 借道 GPU 补算** | 多用户超长上下文缓存容量倍增；高并发下彻底消除「CPU 满载、GPU 空等」 |
 | **P2** | **SM120 原生低比特 KV（FP4 KV / DSA 融合）跟进** | **DS 专属** | `python/xflare_recipes/deepseek41.py`：每周上游同步追踪 `hyperflare-inference` / `b12x` 的 DS4.1 低比特 KV 与 DSA 融合更新，省出的显存直接转化为永久热槽（`S=61 → S=64+`） | 同步扩大 KV 容量与热槽上限 |
+
+---
+
+## 八、GLM-5.3 `v2.8` 72 GB 极紧内存与异构加速实战定律（2026-12-13 增补）
+
+在 72 GB SM120 单卡 + 384 GiB DDR5 上对 **GLM-5.3（79 层 / 256 专家、`H=6144, I=2048`，原生 ModelOpt `b12x_nvfp4` + NVFP4 KV）** 进行 12 小时深度剖析与循环迭代后，沉淀出 6 条可跨模型复用的通用硬件定律：
+
+1. **Pure-256b YMM NVFP4 混合展开定律（`M=1 R=2 lo-then-hi` + `M=2 R=4`）**：
+   - 在 16 线程/NUMA（SMT 满载）下，Zen 4 上 `M=1` 采用 `R=4` 会在每物理核制造 24 条并发加载流，击穿 L1D 硬件预取表项；改为 **`M=1 R=2 lo-then-hi`**（流数减半 `24 → 12`，且先低半后高半打破 FMA 写后读依赖链）并保持 **`M=2 R=4`（16 累加器）**，典型 8-NUMA 负载由 `690.3 → 667.8 µs`（**`-22.5 µs` / `+3.4%`，`508.8 GB/s`**）。
+2. **Helios Node-0 `HOST_NUMA` 溢出 + `cold_tail` 水位悬崖定律**：
+   - 上游 Helios 分配 Host-RAM KV 会绑定 GPU-0 所在的 NUMA Node 0；通过 **Node-0 Socket-0 (`0x0E`) 优先溢出**为 Host KV + OS 预留专用 Node-0 空间，可将 `12 GiB` DDR5 二级 KV 分配时间从 `45.2 s` 压至 **`2.0 s`**（`0 MiB` Swap），40K 驱逐前缀回载 TTFT 仅 **`0.507 s`**（vs 冷预填 `34.81 s`，**`68.7×` 加速**）。
+   - **水位悬崖实测**：在 384 GiB 整机承接 `~340 GiB` 专家 + `12 GiB` KV 时，`cold_tail = 5.0%`（`13E` 冷尾 + `2` 备用槽）保持 `MemAvail = 9.5–10.8 GiB`、`SwapDelta = -1 MiB`、`mean_dec = 30.71 tok/s`；仅降低 `0.5%` 至 `4.5%`（`12E`）就会触发单节点低水位 `kswapd0` 回收（`+874 MiB` Swap、`cold_tier` 等待暴涨 `89.6 → 747.2 µs`、解码跌至 `28.56 tok/s`）。**绝不可为多塞 1 个冷专家而击穿 8–9 GiB 系统内存安全红线！**
+3. **`ext4 + O_DIRECT` 并行 `pread` 完胜 `io_uring` 串行陷阱**：
+   - 在 Linux `ext4` 文件系统上对同一大文件提交并发 `O_DIRECT` `io_uring` 读会触发内核 inode 读写锁串行化（`avg_sub ≈ 1 ms`）；改用内联 `lane-15` 多线程并行 `O_DIRECT pread` 后，提交耗时暴降至 **`4.9 µs`（`208×` 加速）**、单次等待 **`89.6 µs`**，并配合 `DECODE_TIMEOUT_NS = 500 ms` 实现 18.2 万次调用 `0` 超时。
+4. **`--weighted-knapsack (L78_MTP=64)` vs `--cpushare-prefill` 适用边界**：
+   - **加权背包对 MTP/多层热点有效**：L78 NextN MTP 每步被调用多达 3–4 次，零额外显存将平均 `S=20` 动态重配为 `L78_MTP=64`（`min=8, max=64`），`gpu_hit` 稳定提升至 `23.4%–25.3%`；
+   - **`--cpushare-prefill` 在均匀大专家 BF16 模型上反效**：与 DS4.1 压缩 MXFP8（`9.8 MiB` D2H）不同，GLM-5.3 256E 预填路由平缓且无压缩 BF16 D2H 高达 `768 MiB/层`，直接将 GPU Stage-DMA 带宽从 `53 → 42 GB/s` 拖垮并在 CPU 触发 `>4s` 超时，必须关闭。
+5. **Decode Miss-GPU（CPU→GPU 反向分流）硬件屋顶线实证（ABI v10.1）**：
+   - 完整实现零额外显存（复用 Decode 空闲 `stage_experts_pair[0]`）、双流重叠（`aux` 流 PCIe 5.0 SM UVA 直读 8-NUMA Scheme-B 分片 `515 µs @ 41.2 GB/s` 与 `main` 流 `hot+shared` 并行）的自适应分流，真实权重 42.47 MB 逐字节校验 `0 diff`；
+   - **实机屋顶线**：低阈值（`u1=9`）引发 `32.1%` `cpu_early` 反向拖尾；抬高阈值至 **`u1=17, pin=32`** 后成功将 `gpu_wait_cpu` 从 `679.7 → 451.6 µs`（`cpu_early` 仅 `3.4%`）、单步预估耗时降低 **`-2.5%`（`83.95 → 81.82 ms`）**，`26,784` 次分流 `0` 超时；但在 384 GiB 极紧内存下，`cuMemHostRegister` 页表开销（`~0.7–1.4 GiB`）及 8-NUMA xGMI/DDR5 争用抵消了 `c=1` 净 `tok/s`（`30.60 vs 30.71`）。**结论**：默认关闭、环境变量按需开启，留作 **`≥512 GiB` 内存或 `c≥2` 重负载（`unique_miss ≥ 25, T_cpu > 1,200 µs`）** 场景的现成利器。
+6. **NVIDIA 595 Blackwell 驱动与 Ignition 缓存两条新红线**：
+   - **严禁在 CUDA Graph 自旋等待邮箱期间惰性调用 `cuMemHostRegister` / `cuStreamCreate`**（NVIDIA 595 驱动上下文锁必死锁；所有锁页注册必须在启动期 `cuda_ready = true` 前急切完成）；
+   - **所有外部 Ignition 配方必须用 `source_roots(...)` 绑定自身 Python 与 `csrc/` 源码目录**，否则 Ignition `ForwardCache` 会静默命中旧编译图、导致新 CUDA 算子完全未进图。

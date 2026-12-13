@@ -107,7 +107,7 @@ def load_hot_expert_profile(
 # csrc/hybrid_moe/xflare_hybrid_ops.cu, which assert the same version, struct
 # size, and field offsets at compile time.
 MAILBOX_ABI_VERSION = 10
-MAILBOX_STRUCT_BYTES = 6_431_872
+MAILBOX_STRUCT_BYTES = 6_519_360
 
 
 def write_hot_init_manifest(

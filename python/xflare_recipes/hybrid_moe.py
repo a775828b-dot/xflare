@@ -46,7 +46,7 @@ DEFAULT_MAILBOX_BYTES = 8 * 1024 * 1024
 MAX_SINGLE_SHOT_TOKENS = 256
 STAGE_TILE_EXPERTS = 32
 STAGE_PREFILL_MIN_TOKENS = 2048
-DECODE_TIMEOUT_NS = 150_000_000     # 150 ms hardware %globaltimer guard (absorbs rare OS CFS ticks)
+DECODE_TIMEOUT_NS = 500_000_000     # 500 ms hardware %globaltimer guard (absorbs rare NVMe/OS stalls)
 PREFILL_TIMEOUT_NS = 4_000_000_000  # 4 s per prefill chunk/tile guard
 
 
@@ -153,6 +153,7 @@ class HybridMoeRuntime:
         # -> cuts 360 duplicate PreparedRoutedExperts down to ~8, saving >1 GiB VRAM & 2x compile time!
         self._shared_stage_moe_pairs: dict[tuple[Any, ...], tuple[Any, Any]] = {}
         self._shared_situ_stage_pairs: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+        self._shared_miss_gpu_moe: dict[tuple[Any, ...], Any] = {}
         # ABI v6 Hardware-Copy-Engine DMA uses Socket-0 MPOL_INTERLEAVE(Node 0..3) pinned RAM in Rust,
         # eliminating the 573.75 MiB Node-0 Mapped-Host slab and SM copy kernel completely!
         if config.stage_prefill and config.host_mode == "mailbox" and not getattr(config, "stage_dma", True):
@@ -928,6 +929,7 @@ class PreparedHybridRoutedExperts:
             self._is_noop = True
             self.hot = None
             self.elastic_hot = None
+            self.miss_gpu_moe = None
             self.stage_moe = None
             self.stage_moe_pair = None
             self.plan = None
@@ -1026,6 +1028,42 @@ class PreparedHybridRoutedExperts:
         self.stage_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self.stage_tensors_pair: tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None = None
         self.stage_tensors_pair_v9: tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None = None
+        self.miss_gpu_moe: PreparedRoutedExperts | None = None
+        if (
+            self.host_mode == "mailbox"
+            and self.expert_format == EXPERT_FMT_B12X_NVFP4
+            and 3 <= self.tokens <= 16
+            and self.elastic_hot is None
+            and self.runtime.stage_experts_pair is not None
+            and self.runtime.stage_tensors_pair_v9 is not None
+            and os.environ.get("XFLARE_EXPORT_DECODE_MISS_GPU", "1") != "0"
+        ):
+            mkey = (id(session), self.tokens, bool(a4_prefill), activation_mode, int(reserve_sms))
+            cached_mg = self.runtime._shared_miss_gpu_moe.get(mkey)
+            if cached_mg is None:
+                ex_m_ids, ex_m_w = self.runtime.get_example_routes(self.tokens, 2)
+                cached_mg = PreparedRoutedExperts(
+                    source,
+                    self.runtime.stage_experts_pair[0],
+                    ex_m_ids,
+                    ex_m_w,
+                    output,
+                    session=session,
+                    name=f"xflare.miss_gpu.t{self.tokens}",
+                    workspace=workspace,
+                    router_plan=None,
+                    a4_prefill=a4_prefill,
+                    activation_mode=activation_mode,
+                    a_scales=a_scales,
+                    reserve_sms=reserve_sms,
+                )
+                self.runtime._shared_miss_gpu_moe[mkey] = cached_mg
+                print(
+                    f"[xflare-miss-gpu-export] Wired zero-VRAM multi-stream Decode Miss-GPU (T={self.tokens}, stage0 slots=0..2)",
+                    flush=True,
+                )
+            self.miss_gpu_moe = cached_mg
+            self.stage_tensors_pair_v9 = self.runtime.stage_tensors_pair_v9
         self.tile_eids: list[torch.Tensor] = []
         self.tile_maps: list[torch.Tensor] = []
         self.next_layer_tile0: torch.Tensor | None = None
@@ -1130,6 +1168,10 @@ class PreparedHybridRoutedExperts:
         self.hot.functional(session=session)
         if self.elastic_hot is not None:
             self.elastic_hot.functional(session=session)
+        if self.miss_gpu_moe is not None:
+            if not getattr(self.miss_gpu_moe, "_xflare_functionalized", False):
+                self.miss_gpu_moe.functional(session=session)
+                self.miss_gpu_moe._xflare_functionalized = True
         if self.stage_moe_pair is not None:
             m0, m1 = self.stage_moe_pair
             if not getattr(m0, "_xflare_functionalized", False):
@@ -1308,6 +1350,87 @@ class PreparedHybridRoutedExperts:
                     self.dev_seq_state,
                     out,
                     out_e,
+                    timeout_ns,
+                )
+                return out + shared_out if shared_out is not None else out
+            if (
+                self.miss_gpu_moe is not None
+                and self.hot_tensors_v9 is not None
+                and self.stage_tensors_pair_v9 is not None
+            ):
+                hw1, hs1, hg1, hw2, hs2, hg2 = self.hot_tensors_v9
+                v0_w1, v0_s1, v0_g1, v0_w2, v0_s2, v0_g2 = self.stage_tensors_pair_v9[0]
+                if self.tile_2d is not None:
+                    te2d, tm2d = self.tile_2d
+                else:
+                    _, _, si32 = self.runtime.get_v9_sentinels()
+                    te2d = tm2d = si32
+                miss_ids = torch.empty((self.tokens, 2), dtype=torch.int32, device=source.device)
+                miss_weights = torch.empty((self.tokens, 2), dtype=torch.float32, device=source.device)
+                torch.ops.xflare.hybrid_moe_dispatch_v9_miss_gpu(
+                    self.mailbox_view,
+                    self.dev_seq_state,
+                    source,
+                    ids.to(torch.int32),
+                    weights.to(torch.float32),
+                    self.hot_slot_map,
+                    hw1,
+                    hs1,
+                    hg1,
+                    hw2,
+                    hs2,
+                    hg2,
+                    te2d,
+                    tm2d,
+                    local_ids,
+                    local_weights,
+                    miss_ids,
+                    miss_weights,
+                    self.layer,
+                    self.hot_slots,
+                    self.expert_format,
+                )
+                torch.ops.xflare.hybrid_miss_gpu_load_b12x_nvfp4_start(
+                    self.mailbox_view,
+                    self.dev_seq_state,
+                    v0_w1,
+                    v0_s1,
+                    v0_g1,
+                    v0_w2,
+                    v0_s2,
+                    v0_g2,
+                )
+                out = self.hot(
+                    source,
+                    local_ids,
+                    local_weights,
+                    prequant_a_values=prequant_a_values,
+                    prequant_a_scales=prequant_a_scales,
+                    a_scales=a_scales,
+                )
+                shared_out = shared_fn() if shared_fn is not None else None
+                torch.ops.xflare.hybrid_miss_gpu_load_b12x_nvfp4_join(
+                    v0_w1,
+                    v0_s1,
+                    v0_g1,
+                    v0_w2,
+                    v0_s2,
+                    v0_g2,
+                )
+                out_m = self.miss_gpu_moe(
+                    source,
+                    miss_ids,
+                    miss_weights,
+                    prequant_a_values=prequant_a_values,
+                    prequant_a_scales=prequant_a_scales,
+                    a_scales=a_scales,
+                )
+                timeout_ns = DECODE_TIMEOUT_NS if self.tokens <= 32 else PREFILL_TIMEOUT_NS
+                torch.ops.xflare.hybrid_moe_combine_elastic(
+                    self.mailbox_view,
+                    self.dev_seq_state,
+                    out,
+                    out_m,
                     timeout_ns,
                 )
                 return out + shared_out if shared_out is not None else out

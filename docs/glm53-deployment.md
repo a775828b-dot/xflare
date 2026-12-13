@@ -334,4 +334,33 @@ XFLARE_SWAP_DECAY=0.97 XFLARE_SWAP_COOLDOWN=12 XFLARE_SWAP_SUBLINEAR=1 \
 | **`gpu_hit` / Timeouts / Swap 增长** | `23.0%` / `>0` / `0` | **`24.4%`** / **`0`** / `0` | `23.2%` / **`0`** / `+1 MiB` |
 | **520K Needle (`ORBIT-9472-DELTA`)** | PASS | — | **PASS** |
 
-> 避坑结论：GLM-5.3 上**切勿**启用 `--adaptive-alpha 0.25`（反增 `avg_cpu → 1004 µs`）、`--prestash-k 10/12`（`96%+` abort 拖慢层间延迟）或强推 `S=21`（受 Attention `2,042 MiB` 捕获池所限，KV 会掉到 `495,744 < 524,288`）；短文极致速度可选 `s20-c1`，长文预填与检索优先选 `s20-v2-c1`。
+> 避坑结论：GLM-5.3 上**切勿**启用 `--adaptive-alpha 0.25`（反增 `avg_cpu → 1004 µs`）、`--prestash-k 10/12`（`96%+` abort 拖慢层间延迟）、`--cpushare-prefill`（GLM-5.3 无压缩 BF16 `768 MiB` D2H 挤爆 Stage-DMA `53→42 GB/s` 且 256E 均匀路由触发单层 `>4s` 超时）或强推 `S=21`（KV 掉破 512K 底线）。
+
+---
+
+## 10. `v2.8` 旗舰迭代：`v5` Core、12 GiB DDR5 二级 KV 与 YMM 混合核（2026-12-13）
+
+在 `v2.7` 基础上，`v2.8` 围绕 **72 GB SM120 + 384 GiB 8-NUMA DDR5** 完成了整轮无损加速与 12 GiB 二级 KV 工程化：
+
+### 10.1 核心升级清单
+1. **CPU YMM NVFP4 混合微核（`crates/xflare-cpu/src/lib.rs`）**：`M=1` 采用 `R=2 lo-then-hi`（把同核 SMT 并发硬件流由 24 压至 12 并打断 FMA 写后读链）、`M=2` 采用 `R=4`（16 累加器）；8-NUMA 隔离微基准典型负载由 `690.3 → 667.8 µs`（**`-22.5 µs` / `+3.4%`，`508.8 GB/s`**）。
+2. **Node-0 Socket-0 (`0x0E`) 优先溢出 + `12 GiB` DDR5 二级 KV（`xfw.rs` / `lib.rs` / `main.rs`）**：为 GPU-0 `HOST_NUMA` 预留 Node-0 空间并将超量分片优先溢出至 Socket-0 同片节点（`0x0E`），使 `--host-kv-gib 12` 分配耗时由 `45.2 s → 2.0 s`，全程 **`SwapDelta = -1 MiB`**、`MemAvailable = 9.51–10.82 GiB`（稳超 `8 GiB` 底线）。
+3. **`cold_tier` W-TinyLFU 修复 + `ext4` 并行 `O_DIRECT pread` 引擎（`cold_tier.rs`）**：绕开 `ext4 + O_DIRECT` 下 `io_uring` `~1 ms` 串行阻塞，使用内联 `lane-15` 并行 `pread` 将提交耗时压至 **`4.9 µs`（`208×` 加速）**、单次等待 **`89.6 µs`**，并提升 `DECODE_TIMEOUT_NS = 500 ms` 消除长程偶发抖动超时。
+4. **`--weighted-knapsack` (`L78_MTP = 64` 槽) + `64K` 预填块 + `source_roots` 缓存防漂移（`glm_dsa.py`）**：`S=20` 均摊下零额外显存将 NextN MTP 热槽扩至 `64`（理论命中 `44.8%`），同时通过 `source_roots(xflare_recipes + xflare_csrc)` 根治 Ignition `ForwardCache` 忽略外部配方变更的隐患。
+5. **ABI v10.1 零显存双流 Scheme-B Decode Miss-GPU（`mailbox.rs` / `xflare_hybrid_ops.cu` / `hybrid_moe.py`，默认关闭、环境变量按需开启）**：复用 Decode 空闲 `stage_experts_pair[0]` 槽位（`0 B` 额外显存）、通过辅助 CUDA 流与 `hot + shared` 重叠读取 8-NUMA Scheme-B 非均匀分片，真实权重 42.47 MB 校验 **`0 byte diff`**；`T1 (k=1, U1=17, PIN=32)` 实测将 `gpu_wait_cpu` 由 `679.7 → 451.6 µs`、`est_step` 压低 `-2.5%`（`83.95 → 81.82 ms`），但受限于 384 GiB 机锁页表 `+106 MiB` Swap 与 8-NUMA PCIe/xGMI 争用，单路 `c=1` 净 `tok/s` 持平（`30.60 vs 30.71`），因此默认关闭（`XFLARE_DECODE_MISS_GPU=0`），留作 `≥512 GiB` 或 `c≥2` 场景按需开启。
+
+### 10.2 `v2.8` 旗舰 `v5` 全量实测验收（`glm53-uncensored-512k-native-nvfp4-s20-v5-64k-c1`）
+
+原始存档：`bench/results/v28_glm53_v5_520k.json`、`bench/results/v28_webui_switch_and_ds41_gate.json`、`bench/results/v28_ds41_nonregression_e2e.json`。
+
+| 指标 | `v2.7` (`s20-v2-c1`, 0G KV) | **`v2.8` 主力默认 (`v5`, 12G KV + 5.0% 冷尾)** | **`v2.8` 纯内存极速 (`v5`, 0G KV + 0% 冷尾)** |
+|---|---:|---:|---:|
+| 加载显存 / 纯显存 NVFP4 KV | `54.13 GiB` / `547,072` | **`52.90 GiB` / `586,944` (+12G ≈ `960K`)** | **`52.90 GiB` / `586,944`** |
+| **冷启就绪 / Host KV 分配** | `~35 s` / — | **`34 s` / `2.0 s`（5,825 槽）** | `43 s` / — |
+| **短流 Decode（5 题 E2E）** | `29.62` | **`30.71 tok/s`**（Math `33.81` / Code `31.49`） | **`32.39 tok/s`**（Code `33.94`） |
+| **`64K` 冷预填 / Decode** | `1,187.4` / `29.13` | **`1,200.6 tok/s` / `32.61 tok/s`** | — |
+| **`520K` 冷预填（`520,449` tok）** | `1,093.9` (`475.8s`) | **`1,133.2 tok/s` (`459.3s`, `-16.5s`)** | — |
+| **40K 二级 KV 驱逐回载 TTFT** | — | **`0.507 s`**（vs 冷预填 `34.81 s`，**`68.7×`**） | — |
+| **E2E 5/5 & 520K Needle** | PASS | **双套 E2E 5/5 + 520K Needle PASS** | **E2E 5/5 PASS** |
+| **可用系统内存 / Swap 增量 / 超时** | `~6 GiB` / `+1 MiB` / `0` | **`9.51–10.82 GiB` / `-1 MiB` / `0`（18.2 万次调用）** | `3.82–4.84 GiB` / `+14 MiB` / `0` |
+| **WebUI 双向热切 & DS4.1 无回归** | — | **GLM 启动 `72.1s` → 热切 DS4.1 `54.1s`（`c=4 211.2 / c=1 104.7` + Vision 全 PASS）→ 切回 GLM `82.1s` → 停机 `4.1s` (`GPU 2 MiB`)** | — |

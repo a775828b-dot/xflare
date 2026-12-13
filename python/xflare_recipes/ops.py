@@ -1512,6 +1512,194 @@ def ensure_custom_ops_registered() -> None:
     ) -> None:
         return None
 
+    @torch.library.custom_op(
+        "xflare::hybrid_moe_dispatch_v9_miss_gpu",
+        mutates_args=("mailbox_u8", "dev_seq_state", "local_ids", "local_weights", "miss_ids", "miss_weights"),
+    )
+    def _hybrid_moe_dispatch_v9_miss_gpu(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        x_bf16: torch.Tensor,
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        w1: torch.Tensor,
+        s1: torch.Tensor,
+        g1: torch.Tensor,
+        w2: torch.Tensor,
+        s2: torch.Tensor,
+        g2: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        tile_maps_2d: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        miss_ids: torch.Tensor,
+        miss_weights: torch.Tensor,
+        layer_id: int,
+        hot_slots: int,
+        expert_format: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_moe_dispatch_v9_miss_gpu(
+            mailbox_u8,
+            dev_seq_state,
+            x_bf16.contiguous(),
+            route_ids.contiguous(),
+            route_weights.contiguous(),
+            hot_slot_map,
+            w1,
+            s1,
+            g1,
+            w2,
+            s2,
+            g2,
+            tile_eids_2d,
+            tile_maps_2d,
+            local_ids,
+            local_weights,
+            miss_ids,
+            miss_weights,
+            int(layer_id),
+            int(hot_slots),
+            int(expert_format),
+        )
+
+    @_hybrid_moe_dispatch_v9_miss_gpu.register_fake
+    def _hybrid_moe_dispatch_v9_miss_gpu_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        x_bf16: torch.Tensor,
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        w1: torch.Tensor,
+        s1: torch.Tensor,
+        g1: torch.Tensor,
+        w2: torch.Tensor,
+        s2: torch.Tensor,
+        g2: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        tile_maps_2d: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        miss_ids: torch.Tensor,
+        miss_weights: torch.Tensor,
+        layer_id: int,
+        hot_slots: int,
+        expert_format: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_miss_gpu_load_b12x_nvfp4",
+        mutates_args=("mailbox_u8", "dst_w1", "dst_s1", "dst_g1", "dst_w2", "dst_s2", "dst_g2"),
+    )
+    def _hybrid_miss_gpu_load_b12x_nvfp4(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        dst_w1: torch.Tensor,
+        dst_s1: torch.Tensor,
+        dst_g1: torch.Tensor,
+        dst_w2: torch.Tensor,
+        dst_s2: torch.Tensor,
+        dst_g2: torch.Tensor,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_miss_gpu_load_b12x_nvfp4(
+            mailbox_u8,
+            dev_seq_state,
+            dst_w1,
+            dst_s1,
+            dst_g1,
+            dst_w2,
+            dst_s2,
+            dst_g2,
+        )
+
+    @_hybrid_miss_gpu_load_b12x_nvfp4.register_fake
+    def _hybrid_miss_gpu_load_b12x_nvfp4_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        dst_w1: torch.Tensor,
+        dst_s1: torch.Tensor,
+        dst_g1: torch.Tensor,
+        dst_w2: torch.Tensor,
+        dst_s2: torch.Tensor,
+        dst_g2: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_miss_gpu_load_b12x_nvfp4_start",
+        mutates_args=("mailbox_u8", "dst_w1", "dst_s1", "dst_g1", "dst_w2", "dst_s2", "dst_g2"),
+    )
+    def _hybrid_miss_gpu_load_b12x_nvfp4_start(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        dst_w1: torch.Tensor,
+        dst_s1: torch.Tensor,
+        dst_g1: torch.Tensor,
+        dst_w2: torch.Tensor,
+        dst_s2: torch.Tensor,
+        dst_g2: torch.Tensor,
+    ) -> None:
+        ext = load_hybrid_ops()
+        main = torch.cuda.current_stream(dst_w1.device)
+        aux = get_elastic_stream(dst_w1.device)
+        aux.wait_stream(main)
+        with torch.cuda.stream(aux):
+            ext.hybrid_miss_gpu_load_b12x_nvfp4(
+                mailbox_u8,
+                dev_seq_state,
+                dst_w1,
+                dst_s1,
+                dst_g1,
+                dst_w2,
+                dst_s2,
+                dst_g2,
+            )
+
+    @_hybrid_miss_gpu_load_b12x_nvfp4_start.register_fake
+    def _hybrid_miss_gpu_load_b12x_nvfp4_start_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        dst_w1: torch.Tensor,
+        dst_s1: torch.Tensor,
+        dst_g1: torch.Tensor,
+        dst_w2: torch.Tensor,
+        dst_s2: torch.Tensor,
+        dst_g2: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_miss_gpu_load_b12x_nvfp4_join",
+        mutates_args=("dst_w1", "dst_s1", "dst_g1", "dst_w2", "dst_s2", "dst_g2"),
+    )
+    def _hybrid_miss_gpu_load_b12x_nvfp4_join(
+        dst_w1: torch.Tensor,
+        dst_s1: torch.Tensor,
+        dst_g1: torch.Tensor,
+        dst_w2: torch.Tensor,
+        dst_s2: torch.Tensor,
+        dst_g2: torch.Tensor,
+    ) -> None:
+        del dst_s1, dst_g1, dst_w2, dst_s2, dst_g2
+        main = torch.cuda.current_stream(dst_w1.device)
+        aux = get_elastic_stream(dst_w1.device)
+        main.wait_stream(aux)
+
+    @_hybrid_miss_gpu_load_b12x_nvfp4_join.register_fake
+    def _hybrid_miss_gpu_load_b12x_nvfp4_join_fake(
+        dst_w1: torch.Tensor,
+        dst_s1: torch.Tensor,
+        dst_g1: torch.Tensor,
+        dst_w2: torch.Tensor,
+        dst_s2: torch.Tensor,
+        dst_g2: torch.Tensor,
+    ) -> None:
+        return None
+
     _OPS_REGISTERED = True
 
 

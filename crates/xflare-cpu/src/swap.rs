@@ -3234,7 +3234,7 @@ impl CpuShareEngine {
                 .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
                 .filter(|&m| m != 0)
                 .map(|m| m as libc::c_ulong)
-                .unwrap_or(0xFF);
+                .unwrap_or(0xFE);
             let _ = libc::syscall(
                 SYS_MBIND,
                 raw,
@@ -3317,6 +3317,11 @@ impl CpuShareEngine {
                 slices_at_collect: 0,
             })
         }
+    }
+
+    #[inline(always)]
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
     }
 
     #[inline(always)]

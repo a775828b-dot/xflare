@@ -314,20 +314,8 @@ const fn build_vbmi_select() -> Aligned64Bytes {
     Aligned64Bytes(t)
 }
 
-const fn build_vbmi_select_nvfp4() -> Aligned64Bytes {
-    let mut t = [0u8; 64];
-    let mut b = 0usize;
-    while b < 64 {
-        // Bytes 0..31 (weights 0..15) index low 256b of `lut` (s_lo); bytes 32..63 (weights 16..31) index high 256b (s_hi).
-        t[b] = if b < 32 { (b % 2) as u8 } else { (32 + (b % 2)) as u8 };
-        b += 1;
-    }
-    Aligned64Bytes(t)
-}
-
 static VBMI_SHIFT: Aligned64Bytes = build_vbmi_shift();
 static VBMI_SELECT: Aligned64Bytes = build_vbmi_select();
-static VBMI_SELECT_NVFP4: Aligned64Bytes = build_vbmi_select_nvfp4();
 
 /// Ultra-fast 4-instruction AVX-512 VBMI MXFP4 unpacker (32 weights -> 1 ZMM BF16 in natural order 0..31):
 /// `vpermq` + `vpmultishiftqb` + `vpternlogd` + `vpermb` (only 2 shuffle uops/block, 16+ GB/s/core on Zen 4!).
@@ -353,30 +341,55 @@ unsafe fn unpack_mxfp4_32_vbmi(
     }
 }
 
-/// Ultra-fast 5-instruction AVX-512 VBMI dual-block-16 NVFP4 unpacker:
-/// Unpacks 32 E2M1 weights (`16 B`) with TWO independent block-16 E4M3FN scales (`s_lo`, `s_hi`)
-/// into 32 BF16 lanes in natural order `0..31` in a single `vpermb`!
+/// Pure-256-bit AVX-512VL+VBMI Block-16 NVFP4 unpacker (16 E2M1 weights `8 B` + 1 E4M3FN scale -> 16 BF16 in `__m256bh`):
+/// Eliminates ALL 512-bit cross-lane shuffle bottlenecks on AMD Zen 4 (`vpermq zmm`, `vinserti64x4 zmm`, `vpermb zmm`)!
+/// Uses `vpbroadcastq ymm` (0 shuffle uops) + in-lane 256-bit `vpermb ymm` (1-cycle throughput vs 3-4 cycles on 512-bit!).
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
-unsafe fn unpack_nvfp4_32_vbmi(
-    p: *const u8,
-    s_lo: u8,
-    s_hi: u8,
-    qperm: __m512i,
-    shift_tbl: __m512i,
-    sel_tbl_nv: __m512i,
-    mask1e: __m512i,
-) -> __m512bh {
+unsafe fn unpack_nvfp4_16_vbmi_ymm(
+    p8: *const u8,
+    scale: u8,
+    shift_tbl: __m256i,
+    sel_tbl: __m256i,
+    mask1e: __m256i,
+) -> __m256bh {
     unsafe {
-        let raw = _mm512_castsi128_si512(_mm_loadu_si128(p as *const __m128i));
-        let v = _mm512_permutexvar_epi64(qperm, raw);
-        let shifted = _mm512_multishift_epi64_epi8(shift_tbl, v);
-        let idx = _mm512_ternarylogic_epi32(shifted, mask1e, sel_tbl_nv, 0xEA);
-        let lut_lo = _mm256_load_si256(NVFP4_LUT.tbl[s_lo as usize].as_ptr() as *const __m256i);
-        let lut_hi = _mm256_load_si256(NVFP4_LUT.tbl[s_hi as usize].as_ptr() as *const __m256i);
-        let lut = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lut_lo), lut_hi);
-        std::mem::transmute::<__m512i, __m512bh>(_mm512_permutexvar_epi8(idx, lut))
+        let v = _mm256_set1_epi64x(ptr::read_unaligned(p8 as *const i64));
+        let shifted = _mm256_multishift_epi64_epi8(shift_tbl, v);
+        let idx = _mm256_ternarylogic_epi32(shifted, mask1e, sel_tbl, 0xEA);
+        let lut = _mm256_load_si256(NVFP4_LUT.tbl[scale as usize].as_ptr() as *const __m256i);
+        std::mem::transmute::<__m256i, __m256bh>(_mm256_permutexvar_epi8(idx, lut))
     }
+}
+
+/// 4-way SIMD horizontal reduction for 256-bit `__m256` accumulators -> `__m128`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512vl")]
+unsafe fn hsum4_ps_ymm(a0: __m256, a1: __m256, a2: __m256, a3: __m256) -> __m128 {
+    let c0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps::<1>(a0));
+    let c1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps::<1>(a1));
+    let c2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps::<1>(a2));
+    let c3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps::<1>(a3));
+    let t0 = _mm_unpacklo_ps(c0, c1);
+    let t1 = _mm_unpackhi_ps(c0, c1);
+    let t2 = _mm_unpacklo_ps(c2, c3);
+    let t3 = _mm_unpackhi_ps(c2, c3);
+    let s01 = _mm_add_ps(t0, t1);
+    let s23 = _mm_add_ps(t2, t3);
+    let lo = _mm_movelh_ps(s01, s23);
+    let hi = _mm_movehl_ps(s23, s01);
+    _mm_add_ps(lo, hi)
+}
+
+/// Scalar horizontal reduction for one 256-bit `__m256` accumulator -> `f32`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512vl")]
+unsafe fn hsum1_ps_ymm(a: __m256) -> f32 {
+    let c = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps::<1>(a));
+    let shuf = _mm_movehdup_ps(c);
+    let sums = _mm_add_ps(c, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, sums);
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
 }
 
 /// Ultra-fast 9-instruction AVX-512 VBMI block-32 MXFP8 (`E4M3FN + UE8M0`) -> `__m512bh` unpacker:
@@ -658,18 +671,56 @@ pub struct NumaBuffer {
 unsafe impl Send for NumaBuffer {}
 unsafe impl Sync for NumaBuffer {}
 
+fn read_numa_node_memtotal_bytes(node: usize) -> Option<usize> {
+    let text = std::fs::read_to_string(format!("/sys/devices/system/node/node{node}/meminfo")).ok()?;
+    for line in text.lines() {
+        if line.contains("MemTotal:") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            for i in 0..parts.len() {
+                if parts[i] == "MemTotal:" && i + 1 < parts.len() {
+                    if let Ok(kb) = parts[i + 1].parse::<usize>() {
+                        return Some(kb.saturating_mul(1024));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 impl NumaBuffer {
     pub fn alloc_on_node(node: usize, len: usize, use_hugetlb: bool) -> std::io::Result<Self> {
-        Self::alloc_inner(node, len, use_hugetlb, true)
+        Self::alloc_inner(node, len, use_hugetlb, true, 1, 0)
     }
 
     /// Allocate a `MPOL_BIND` + `MADV_HUGEPAGE` mapping without faulting pages yet so caller
     /// threads on the target NUMA node can fault + `O_DIRECT` DMA-fill sub-slices in parallel.
     pub fn alloc_on_node_unfaulted(node: usize, len: usize) -> std::io::Result<Self> {
-        Self::alloc_inner(node, len, false, false)
+        Self::alloc_inner(node, len, false, false, 1, 0)
     }
 
-    fn alloc_inner(node: usize, len: usize, use_hugetlb: bool, populate: bool) -> std::io::Result<Self> {
+    /// Like `alloc_on_node_unfaulted`, but when `node == 0 && reserve_bytes > 0` and Node 0's
+    /// local capacity after reserving `reserve_bytes` (e.g. for Helios's GPU-0 `HOST_NUMA`
+    /// pinned Host-RAM KV slab + OS margin) is smaller than `len`, binds the prefix strictly
+    /// to Node 0 and interleaves only the overflow tail across Nodes `1..num_nodes` (`0xFE` on
+    /// 8-NUMA) so Linux never swaps Node 0 weight pages to disk.
+    pub fn alloc_on_node_unfaulted_with_reserve(
+        node: usize,
+        len: usize,
+        num_nodes: usize,
+        reserve_bytes: usize,
+    ) -> std::io::Result<Self> {
+        Self::alloc_inner(node, len, false, false, num_nodes, reserve_bytes)
+    }
+
+    fn alloc_inner(
+        node: usize,
+        len: usize,
+        use_hugetlb: bool,
+        populate: bool,
+        num_nodes: usize,
+        reserve_bytes: usize,
+    ) -> std::io::Result<Self> {
         const TWO_MB: usize = 2 << 20;
         let aligned_len = (len + TWO_MB - 1) & !(TWO_MB - 1);
         let mut flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
@@ -690,23 +741,121 @@ impl NumaBuffer {
             ((addr + TWO_MB - 1) & !(TWO_MB - 1)) as *mut u8
         };
 
-        // Bind strictly to target NUMA node via Linux syscall SYS_mbind (MPOL_BIND = 2)
-        let mask: u64 = 1u64 << node;
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_mbind,
-                aligned_ptr as *mut c_void,
-                aligned_len,
-                2i32, // MPOL_BIND
-                &mask as *const u64,
-                64usize,
-                1u32, // MPOL_MF_STRICT
-            )
-        };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            unsafe { libc::munmap(raw, map_len); }
-            return Err(err);
+        let mut split_local_len: Option<(usize, u64)> = None;
+        if !use_hugetlb && node == 0 && num_nodes >= 2 && reserve_bytes > 0 {
+            if let Some(node0_total) = read_numa_node_memtotal_bytes(0) {
+                let local_cap = node0_total.saturating_sub(reserve_bytes) & !(TWO_MB - 1);
+                if aligned_len > local_cap {
+                    let spill_mask: u64 = ((1u64 << num_nodes.min(64)) - 1) & !1u64;
+                    if spill_mask != 0 {
+                        split_local_len = Some((local_cap, spill_mask));
+                    }
+                }
+            }
+        }
+
+        if let Some((local_cap, spill_mask)) = split_local_len {
+            let mask0: u64 = 1u64 << node;
+            if local_cap > 0 {
+                let rc0 = unsafe {
+                    libc::syscall(
+                        libc::SYS_mbind,
+                        aligned_ptr as *mut c_void,
+                        local_cap,
+                        2i32, // MPOL_BIND
+                        &mask0 as *const u64,
+                        64usize,
+                        1u32, // MPOL_MF_STRICT
+                    )
+                };
+                if rc0 != 0 {
+                    let err = std::io::Error::last_os_error();
+                    unsafe { libc::munmap(raw, map_len); }
+                    return Err(err);
+                }
+            }
+            let spill_len = aligned_len - local_cap;
+            // On 8-NUMA dual-socket (NPS=4), prefer same-socket sibling nodes {1,2,3} (`0x0E`)
+            // to avoid cross-socket xGMI hops at the 8-NUMA barrier, overflowing to `0xF0` only
+            // if Socket-0 sibling headroom (leaving >= 2.25 GiB free/node) is exceeded!
+            let s0_mask: u64 = if num_nodes == 8 { 0x0Eu64 } else { 0 };
+            let s0_spill = if s0_mask != 0 {
+                if let Some(node1_total) = read_numa_node_memtotal_bytes(1) {
+                    let per_node_margin = (2usize << 30) + (256usize << 20); // 2.25 GiB/node headroom
+                    let per_node_avail = node1_total.saturating_sub(aligned_len.saturating_add(per_node_margin));
+                    let s0_cap = (per_node_avail.saturating_mul(3)) & !(TWO_MB - 1);
+                    spill_len.min(s0_cap) & !(TWO_MB - 1)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if s0_spill > 0 {
+                let rc1 = unsafe {
+                    libc::syscall(
+                        libc::SYS_mbind,
+                        aligned_ptr.add(local_cap) as *mut c_void,
+                        s0_spill,
+                        3i32, // MPOL_INTERLEAVE
+                        &s0_mask as *const u64,
+                        64usize,
+                        1u32, // MPOL_MF_STRICT
+                    )
+                };
+                if rc1 != 0 {
+                    let err = std::io::Error::last_os_error();
+                    unsafe { libc::munmap(raw, map_len); }
+                    return Err(err);
+                }
+            }
+            let rem_spill = spill_len - s0_spill;
+            if rem_spill > 0 {
+                let rem_mask: u64 = if s0_spill > 0 { 0xF0u64 } else { spill_mask };
+                let rc2 = unsafe {
+                    libc::syscall(
+                        libc::SYS_mbind,
+                        aligned_ptr.add(local_cap + s0_spill) as *mut c_void,
+                        rem_spill,
+                        3i32, // MPOL_INTERLEAVE
+                        &rem_mask as *const u64,
+                        64usize,
+                        1u32, // MPOL_MF_STRICT
+                    )
+                };
+                if rc2 != 0 {
+                    let err = std::io::Error::last_os_error();
+                    unsafe { libc::munmap(raw, map_len); }
+                    return Err(err);
+                }
+            }
+            eprintln!(
+                "[xflare-cpu] Node 0 NUMA spill: {:.2} GiB local (Node 0) + {:.2} GiB Socket-0 (0x0e) + {:.2} GiB remote (mask=0x{:x}, reserved {:.2} GiB for Host-RAM KV + OS)",
+                local_cap as f64 / (1024.0 * 1024.0 * 1024.0),
+                s0_spill as f64 / (1024.0 * 1024.0 * 1024.0),
+                rem_spill as f64 / (1024.0 * 1024.0 * 1024.0),
+                if s0_spill > 0 { 0xF0u64 } else { spill_mask },
+                reserve_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        } else {
+            // Bind strictly to target NUMA node via Linux syscall SYS_mbind (MPOL_BIND = 2)
+            let mask: u64 = 1u64 << node;
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_mbind,
+                    aligned_ptr as *mut c_void,
+                    aligned_len,
+                    2i32, // MPOL_BIND
+                    &mask as *const u64,
+                    64usize,
+                    1u32, // MPOL_MF_STRICT
+                )
+            };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { libc::munmap(raw, map_len); }
+                return Err(err);
+            }
         }
 
         if !use_hugetlb {
@@ -1045,6 +1194,7 @@ struct SharedExec {
     max_lanes_per_node: usize,
     phys_cores_per_node: usize,
     smt_route_thresh: usize,
+    force_guided: bool,
     use_nta_for_cold: AtomicBool,
     shutdown: AtomicBool,
     abort_prestash: AtomicBool,
@@ -1100,6 +1250,14 @@ struct SharedExec {
     node_phase_b_next: [AlignedAtomicI32; MAX_NODES],
     node_phase_b_done_lanes: [AlignedAtomicU32; MAX_NODES],
     node_done_seq: [AlignedAtomicU64; MAX_NODES],
+
+    // Inline Pass-1 cold-tail O_DIRECT pread slots executed by each node's highest lane
+    // (`lane == lanes_per_node - 1`) in parallel with `lanes 0..lanes_per_node - 1` compute
+    // (0 extra OS threads, 0 CFS preemption, 0.5 us submit, 24.3 GB/s across 4x9100 PRO!).
+    cold_io_active: AtomicBool,
+    cold_io_ops: [std::cell::UnsafeCell<Vec<cold_tier::ColdIoReadOp>>; MAX_NODES],
+    cold_io_err: [AtomicI32; MAX_NODES],
+    node_cold_io_done_seq: [AlignedAtomicU64; MAX_NODES],
 
     // Shards per NUMA node
     shards: Vec<NodeWeightShard>,
@@ -1767,7 +1925,9 @@ unsafe fn run_down_tile<const M: usize>(
     }
 }
 
-/// Phase A kernel for `ExpertFormat::Nvfp4Block16` (5-instruction dual-block-16 VBMI unpack + outer `scale_gu`).
+/// Phase A kernel for `ExpertFormat::Nvfp4Block16` / `Nvfp4B12xBlock16`:
+/// Pure 256-bit YMM Block-16 VBMI unpack (`vpbroadcastq ymm` + in-lane `vpermb ymm` + `vdpbf16ps ymm`)
+/// eliminating all 512-bit cross-lane shuffle stalls (`vpermq`/`vinserti64x4`/`vpermb zmm`) on AMD Zen 4!
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
 unsafe fn run_gate_up_tile_nvfp4<const M: usize>(
@@ -1790,10 +1950,9 @@ unsafe fn run_gate_up_tile_nvfp4<const M: usize>(
         let scale_g = meta.scale_gu;
         let scale_u = meta.effective_scale_up();
         let base_ptr = shard.gate_up_ptr(eid);
-        let qperm = _mm512_setr_epi64(0, 0, 0, 0, 1, 1, 1, 1);
-        let shift_tbl = _mm512_load_si512(VBMI_SHIFT.0.as_ptr() as *const __m512i);
-        let sel_nv = _mm512_load_si512(VBMI_SELECT_NVFP4.0.as_ptr() as *const __m512i);
-        let mask1e = _mm512_set1_epi8(0x1E);
+        let shift_tbl = _mm256_load_si256(VBMI_SHIFT.0.as_ptr() as *const __m256i);
+        let sel_tbl = _mm256_load_si256(VBMI_SELECT.0.as_ptr() as *const __m256i);
+        let mask1e = _mm256_set1_epi8(0x1E);
         let act = exec.geom.act;
 
         let x_ext = exec.x_bf16_ext.load(Ordering::Relaxed) as *const u16;
@@ -1805,64 +1964,49 @@ unsafe fn run_gate_up_tile_nvfp4<const M: usize>(
 
         let mut r = r0;
         if M == 1 {
+            // R=2 lo-then-hi YMM Gate/Up: cuts concurrent hardware streams per SMT physical core from 24 -> 12
             let x0 = xs[0];
-            let sg_vec = _mm_set1_ps(scale_g);
-            let su_vec = _mm_set1_ps(scale_u);
-            while r + 4 <= r1 {
+            let s_vec = _mm_setr_ps(scale_g, scale_g, scale_u, scale_u);
+            while r + 2 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let row1 = row0.add(row_bytes);
-                let row2 = row1.add(row_bytes);
-                let row3 = row2.add(row_bytes);
                 let w0 = row0.add(2 * s_stride);
                 let w1 = row1.add(2 * s_stride);
-                let w2 = row2.add(2 * s_stride);
-                let w3 = row3.add(2 * s_stride);
 
-                let mut ag0 = _mm512_setzero_ps();
-                let mut au0 = _mm512_setzero_ps();
-                let mut ag1 = _mm512_setzero_ps();
-                let mut au1 = _mm512_setzero_ps();
-                let mut ag2 = _mm512_setzero_ps();
-                let mut au2 = _mm512_setzero_ps();
-                let mut ag3 = _mm512_setzero_ps();
-                let mut au3 = _mm512_setzero_ps();
+                let mut ag0 = _mm256_setzero_ps();
+                let mut au0 = _mm256_setzero_ps();
+                let mut ag1 = _mm256_setzero_ps();
+                let mut au1 = _mm256_setzero_ps();
 
                 for b in 0..n_blocks32 {
                     let c = b * 32;
                     let sb = b * 2;
-                    let xb = std::mem::transmute::<__m512i, __m512bh>(
-                        _mm512_loadu_si512(x0.add(c) as *const __m512i),
+                    let xb_lo = std::mem::transmute::<__m256i, __m256bh>(
+                        _mm256_loadu_si256(x0.add(c) as *const __m256i),
                     );
-                    let wg0 = unpack_nvfp4_32_vbmi(w0.add(c), *row0.add(sb), *row0.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    let wu0 = unpack_nvfp4_32_vbmi(w0.add(c + 16), *row0.add(s_stride + sb), *row0.add(s_stride + sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    ag0 = _mm512_dpbf16_ps(ag0, wg0, xb);
-                    au0 = _mm512_dpbf16_ps(au0, wu0, xb);
+                    let xb_hi = std::mem::transmute::<__m256i, __m256bh>(
+                        _mm256_loadu_si256(x0.add(c + 16) as *const __m256i),
+                    );
 
-                    let wg1 = unpack_nvfp4_32_vbmi(w1.add(c), *row1.add(sb), *row1.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    let wu1 = unpack_nvfp4_32_vbmi(w1.add(c + 16), *row1.add(s_stride + sb), *row1.add(s_stride + sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    ag1 = _mm512_dpbf16_ps(ag1, wg1, xb);
-                    au1 = _mm512_dpbf16_ps(au1, wu1, xb);
+                    ag0 = _mm256_dpbf16_ps(ag0, unpack_nvfp4_16_vbmi_ymm(w0.add(c), *row0.add(sb), shift_tbl, sel_tbl, mask1e), xb_lo);
+                    au0 = _mm256_dpbf16_ps(au0, unpack_nvfp4_16_vbmi_ymm(w0.add(c + 16), *row0.add(s_stride + sb), shift_tbl, sel_tbl, mask1e), xb_lo);
+                    ag1 = _mm256_dpbf16_ps(ag1, unpack_nvfp4_16_vbmi_ymm(w1.add(c), *row1.add(sb), shift_tbl, sel_tbl, mask1e), xb_lo);
+                    au1 = _mm256_dpbf16_ps(au1, unpack_nvfp4_16_vbmi_ymm(w1.add(c + 16), *row1.add(s_stride + sb), shift_tbl, sel_tbl, mask1e), xb_lo);
 
-                    let wg2 = unpack_nvfp4_32_vbmi(w2.add(c), *row2.add(sb), *row2.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    let wu2 = unpack_nvfp4_32_vbmi(w2.add(c + 16), *row2.add(s_stride + sb), *row2.add(s_stride + sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    ag2 = _mm512_dpbf16_ps(ag2, wg2, xb);
-                    au2 = _mm512_dpbf16_ps(au2, wu2, xb);
-
-                    let wg3 = unpack_nvfp4_32_vbmi(w3.add(c), *row3.add(sb), *row3.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    let wu3 = unpack_nvfp4_32_vbmi(w3.add(c + 16), *row3.add(s_stride + sb), *row3.add(s_stride + sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    ag3 = _mm512_dpbf16_ps(ag3, wg3, xb);
-                    au3 = _mm512_dpbf16_ps(au3, wu3, xb);
+                    ag0 = _mm256_dpbf16_ps(ag0, unpack_nvfp4_16_vbmi_ymm(w0.add(c + 8), *row0.add(sb + 1), shift_tbl, sel_tbl, mask1e), xb_hi);
+                    au0 = _mm256_dpbf16_ps(au0, unpack_nvfp4_16_vbmi_ymm(w0.add(c + 24), *row0.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e), xb_hi);
+                    ag1 = _mm256_dpbf16_ps(ag1, unpack_nvfp4_16_vbmi_ymm(w1.add(c + 8), *row1.add(sb + 1), shift_tbl, sel_tbl, mask1e), xb_hi);
+                    au1 = _mm256_dpbf16_ps(au1, unpack_nvfp4_16_vbmi_ymm(w1.add(c + 24), *row1.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e), xb_hi);
                 }
 
                 let col0 = node_col_off + r;
-                let gv = _mm_mul_ps(hsum4_ps(ag0, ag1, ag2, ag3), sg_vec);
-                let uv = _mm_mul_ps(hsum4_ps(au0, au1, au2, au3), su_vec);
+                let gu = _mm_mul_ps(hsum4_ps_ymm(ag0, ag1, au0, au1), s_vec);
                 let row_off = (grp.row_base as usize) * i_total + col0;
-                apply_gated_act4_store_bf16(act, gv, uv, exec.mid_bf16.add(row_off));
-                r += 4;
+                apply_gated_act2_store_bf16(act, gu, exec.mid_bf16.add(row_off));
+                r += 2;
             }
         } else if M == 2 {
-            // R=4 unrolled Gate/Up for M=2: 16 ZMM accumulators + 2 xb + 4 const + 2 tmp = 24 ZMM (0 spills!)
+            // R=4 unrolled YMM Gate/Up for M=2: 16 YMM acc + 2 xb + 3 const + 3 tmp = 24 YMM (0 spills! +6% vs R=2)
             let x0 = xs[0];
             let x1 = xs[1];
             let sg_vec = _mm_set1_ps(scale_g);
@@ -1877,67 +2021,94 @@ unsafe fn run_gate_up_tile_nvfp4<const M: usize>(
                 let w2 = row2.add(2 * s_stride);
                 let w3 = row3.add(2 * s_stride);
 
-                let mut ag0_0 = _mm512_setzero_ps();
-                let mut au0_0 = _mm512_setzero_ps();
-                let mut ag0_1 = _mm512_setzero_ps();
-                let mut au0_1 = _mm512_setzero_ps();
-                let mut ag1_0 = _mm512_setzero_ps();
-                let mut au1_0 = _mm512_setzero_ps();
-                let mut ag1_1 = _mm512_setzero_ps();
-                let mut au1_1 = _mm512_setzero_ps();
-                let mut ag2_0 = _mm512_setzero_ps();
-                let mut au2_0 = _mm512_setzero_ps();
-                let mut ag2_1 = _mm512_setzero_ps();
-                let mut au2_1 = _mm512_setzero_ps();
-                let mut ag3_0 = _mm512_setzero_ps();
-                let mut au3_0 = _mm512_setzero_ps();
-                let mut ag3_1 = _mm512_setzero_ps();
-                let mut au3_1 = _mm512_setzero_ps();
+                let mut ag0_0 = _mm256_setzero_ps();
+                let mut au0_0 = _mm256_setzero_ps();
+                let mut ag0_1 = _mm256_setzero_ps();
+                let mut au0_1 = _mm256_setzero_ps();
+                let mut ag1_0 = _mm256_setzero_ps();
+                let mut au1_0 = _mm256_setzero_ps();
+                let mut ag1_1 = _mm256_setzero_ps();
+                let mut au1_1 = _mm256_setzero_ps();
+                let mut ag2_0 = _mm256_setzero_ps();
+                let mut au2_0 = _mm256_setzero_ps();
+                let mut ag2_1 = _mm256_setzero_ps();
+                let mut au2_1 = _mm256_setzero_ps();
+                let mut ag3_0 = _mm256_setzero_ps();
+                let mut au3_0 = _mm256_setzero_ps();
+                let mut ag3_1 = _mm256_setzero_ps();
+                let mut au3_1 = _mm256_setzero_ps();
 
                 for b in 0..n_blocks32 {
                     let c = b * 32;
                     let sb = b * 2;
-                    let xb0 = std::mem::transmute::<__m512i, __m512bh>(
-                        _mm512_loadu_si512(x0.add(c) as *const __m512i),
-                    );
-                    let xb1 = std::mem::transmute::<__m512i, __m512bh>(
-                        _mm512_loadu_si512(x1.add(c) as *const __m512i),
-                    );
+                    let xb0_lo = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(x0.add(c) as *const __m256i));
+                    let xb1_lo = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(x1.add(c) as *const __m256i));
 
-                    let wg0 = unpack_nvfp4_32_vbmi(w0.add(c), *row0.add(sb), *row0.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    let wu0 = unpack_nvfp4_32_vbmi(w0.add(c + 16), *row0.add(s_stride + sb), *row0.add(s_stride + sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    ag0_0 = _mm512_dpbf16_ps(ag0_0, wg0, xb0);
-                    au0_0 = _mm512_dpbf16_ps(au0_0, wu0, xb0);
-                    ag0_1 = _mm512_dpbf16_ps(ag0_1, wg0, xb1);
-                    au0_1 = _mm512_dpbf16_ps(au0_1, wu0, xb1);
+                    let wg0 = unpack_nvfp4_16_vbmi_ymm(w0.add(c), *row0.add(sb), shift_tbl, sel_tbl, mask1e);
+                    ag0_0 = _mm256_dpbf16_ps(ag0_0, wg0, xb0_lo);
+                    ag0_1 = _mm256_dpbf16_ps(ag0_1, wg0, xb1_lo);
+                    let wu0 = unpack_nvfp4_16_vbmi_ymm(w0.add(c + 16), *row0.add(s_stride + sb), shift_tbl, sel_tbl, mask1e);
+                    au0_0 = _mm256_dpbf16_ps(au0_0, wu0, xb0_lo);
+                    au0_1 = _mm256_dpbf16_ps(au0_1, wu0, xb1_lo);
 
-                    let wg1 = unpack_nvfp4_32_vbmi(w1.add(c), *row1.add(sb), *row1.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    let wu1 = unpack_nvfp4_32_vbmi(w1.add(c + 16), *row1.add(s_stride + sb), *row1.add(s_stride + sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    ag1_0 = _mm512_dpbf16_ps(ag1_0, wg1, xb0);
-                    au1_0 = _mm512_dpbf16_ps(au1_0, wu1, xb0);
-                    ag1_1 = _mm512_dpbf16_ps(ag1_1, wg1, xb1);
-                    au1_1 = _mm512_dpbf16_ps(au1_1, wu1, xb1);
+                    let wg1 = unpack_nvfp4_16_vbmi_ymm(w1.add(c), *row1.add(sb), shift_tbl, sel_tbl, mask1e);
+                    ag1_0 = _mm256_dpbf16_ps(ag1_0, wg1, xb0_lo);
+                    ag1_1 = _mm256_dpbf16_ps(ag1_1, wg1, xb1_lo);
+                    let wu1 = unpack_nvfp4_16_vbmi_ymm(w1.add(c + 16), *row1.add(s_stride + sb), shift_tbl, sel_tbl, mask1e);
+                    au1_0 = _mm256_dpbf16_ps(au1_0, wu1, xb0_lo);
+                    au1_1 = _mm256_dpbf16_ps(au1_1, wu1, xb1_lo);
 
-                    let wg2 = unpack_nvfp4_32_vbmi(w2.add(c), *row2.add(sb), *row2.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    let wu2 = unpack_nvfp4_32_vbmi(w2.add(c + 16), *row2.add(s_stride + sb), *row2.add(s_stride + sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    ag2_0 = _mm512_dpbf16_ps(ag2_0, wg2, xb0);
-                    au2_0 = _mm512_dpbf16_ps(au2_0, wu2, xb0);
-                    ag2_1 = _mm512_dpbf16_ps(ag2_1, wg2, xb1);
-                    au2_1 = _mm512_dpbf16_ps(au2_1, wu2, xb1);
+                    let wg2 = unpack_nvfp4_16_vbmi_ymm(w2.add(c), *row2.add(sb), shift_tbl, sel_tbl, mask1e);
+                    ag2_0 = _mm256_dpbf16_ps(ag2_0, wg2, xb0_lo);
+                    ag2_1 = _mm256_dpbf16_ps(ag2_1, wg2, xb1_lo);
+                    let wu2 = unpack_nvfp4_16_vbmi_ymm(w2.add(c + 16), *row2.add(s_stride + sb), shift_tbl, sel_tbl, mask1e);
+                    au2_0 = _mm256_dpbf16_ps(au2_0, wu2, xb0_lo);
+                    au2_1 = _mm256_dpbf16_ps(au2_1, wu2, xb1_lo);
 
-                    let wg3 = unpack_nvfp4_32_vbmi(w3.add(c), *row3.add(sb), *row3.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    let wu3 = unpack_nvfp4_32_vbmi(w3.add(c + 16), *row3.add(s_stride + sb), *row3.add(s_stride + sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    ag3_0 = _mm512_dpbf16_ps(ag3_0, wg3, xb0);
-                    au3_0 = _mm512_dpbf16_ps(au3_0, wu3, xb0);
-                    ag3_1 = _mm512_dpbf16_ps(ag3_1, wg3, xb1);
-                    au3_1 = _mm512_dpbf16_ps(au3_1, wu3, xb1);
+                    let wg3 = unpack_nvfp4_16_vbmi_ymm(w3.add(c), *row3.add(sb), shift_tbl, sel_tbl, mask1e);
+                    ag3_0 = _mm256_dpbf16_ps(ag3_0, wg3, xb0_lo);
+                    ag3_1 = _mm256_dpbf16_ps(ag3_1, wg3, xb1_lo);
+                    let wu3 = unpack_nvfp4_16_vbmi_ymm(w3.add(c + 16), *row3.add(s_stride + sb), shift_tbl, sel_tbl, mask1e);
+                    au3_0 = _mm256_dpbf16_ps(au3_0, wu3, xb0_lo);
+                    au3_1 = _mm256_dpbf16_ps(au3_1, wu3, xb1_lo);
+
+                    let xb0_hi = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(x0.add(c + 16) as *const __m256i));
+                    let xb1_hi = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(x1.add(c + 16) as *const __m256i));
+
+                    let wg0 = unpack_nvfp4_16_vbmi_ymm(w0.add(c + 8), *row0.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    ag0_0 = _mm256_dpbf16_ps(ag0_0, wg0, xb0_hi);
+                    ag0_1 = _mm256_dpbf16_ps(ag0_1, wg0, xb1_hi);
+                    let wu0 = unpack_nvfp4_16_vbmi_ymm(w0.add(c + 24), *row0.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e);
+                    au0_0 = _mm256_dpbf16_ps(au0_0, wu0, xb0_hi);
+                    au0_1 = _mm256_dpbf16_ps(au0_1, wu0, xb1_hi);
+
+                    let wg1 = unpack_nvfp4_16_vbmi_ymm(w1.add(c + 8), *row1.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    ag1_0 = _mm256_dpbf16_ps(ag1_0, wg1, xb0_hi);
+                    ag1_1 = _mm256_dpbf16_ps(ag1_1, wg1, xb1_hi);
+                    let wu1 = unpack_nvfp4_16_vbmi_ymm(w1.add(c + 24), *row1.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e);
+                    au1_0 = _mm256_dpbf16_ps(au1_0, wu1, xb0_hi);
+                    au1_1 = _mm256_dpbf16_ps(au1_1, wu1, xb1_hi);
+
+                    let wg2 = unpack_nvfp4_16_vbmi_ymm(w2.add(c + 8), *row2.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    ag2_0 = _mm256_dpbf16_ps(ag2_0, wg2, xb0_hi);
+                    ag2_1 = _mm256_dpbf16_ps(ag2_1, wg2, xb1_hi);
+                    let wu2 = unpack_nvfp4_16_vbmi_ymm(w2.add(c + 24), *row2.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e);
+                    au2_0 = _mm256_dpbf16_ps(au2_0, wu2, xb0_hi);
+                    au2_1 = _mm256_dpbf16_ps(au2_1, wu2, xb1_hi);
+
+                    let wg3 = unpack_nvfp4_16_vbmi_ymm(w3.add(c + 8), *row3.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    ag3_0 = _mm256_dpbf16_ps(ag3_0, wg3, xb0_hi);
+                    ag3_1 = _mm256_dpbf16_ps(ag3_1, wg3, xb1_hi);
+                    let wu3 = unpack_nvfp4_16_vbmi_ymm(w3.add(c + 24), *row3.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e);
+                    au3_0 = _mm256_dpbf16_ps(au3_0, wu3, xb0_hi);
+                    au3_1 = _mm256_dpbf16_ps(au3_1, wu3, xb1_hi);
                 }
 
                 let col0 = node_col_off + r;
-                let gv0 = _mm_mul_ps(hsum4_ps(ag0_0, ag1_0, ag2_0, ag3_0), sg_vec);
-                let uv0 = _mm_mul_ps(hsum4_ps(au0_0, au1_0, au2_0, au3_0), su_vec);
-                let gv1 = _mm_mul_ps(hsum4_ps(ag0_1, ag1_1, ag2_1, ag3_1), sg_vec);
-                let uv1 = _mm_mul_ps(hsum4_ps(au0_1, au1_1, au2_1, au3_1), su_vec);
+                let gv0 = _mm_mul_ps(hsum4_ps_ymm(ag0_0, ag1_0, ag2_0, ag3_0), sg_vec);
+                let uv0 = _mm_mul_ps(hsum4_ps_ymm(au0_0, au1_0, au2_0, au3_0), su_vec);
+                let gv1 = _mm_mul_ps(hsum4_ps_ymm(ag0_1, ag1_1, ag2_1, ag3_1), sg_vec);
+                let uv1 = _mm_mul_ps(hsum4_ps_ymm(au0_1, au1_1, au2_1, au3_1), su_vec);
                 let off0 = (grp.row_base as usize) * i_total + col0;
                 let off1 = (grp.row_base as usize + 1) * i_total + col0;
                 apply_gated_act4_store_bf16(act, gv0, uv0, exec.mid_bf16.add(off0));
@@ -1945,7 +2116,7 @@ unsafe fn run_gate_up_tile_nvfp4<const M: usize>(
                 r += 4;
             }
         } else if M <= 4 {
-            // R=2 unrolled Gate/Up for M=3..4: <=16 ZMM acc + <=4 xv + 4 const + 2 tmp = <=26 ZMM (0 spills!)
+            // R=2 unrolled YMM Gate/Up for M=3..4: <=16 YMM acc + <=4 xv + 3 const + 3 tmp <= 26 YMM (0 spills!)
             let s_vec = _mm_setr_ps(scale_g, scale_g, scale_u, scale_u);
             while r + 2 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
@@ -1953,86 +2124,111 @@ unsafe fn run_gate_up_tile_nvfp4<const M: usize>(
                 let w0 = row0.add(2 * s_stride);
                 let w1 = row1.add(2 * s_stride);
 
-                let mut ag0 = [_mm512_setzero_ps(); M];
-                let mut au0 = [_mm512_setzero_ps(); M];
-                let mut ag1 = [_mm512_setzero_ps(); M];
-                let mut au1 = [_mm512_setzero_ps(); M];
+                let mut ag0 = [_mm256_setzero_ps(); M];
+                let mut au0 = [_mm256_setzero_ps(); M];
+                let mut ag1 = [_mm256_setzero_ps(); M];
+                let mut au1 = [_mm256_setzero_ps(); M];
 
                 for b in 0..n_blocks32 {
                     let c = b * 32;
                     let sb = b * 2;
-                    let mut xv = [_mm512_setzero_si512(); M];
+                    let mut xv = [_mm256_setzero_si256(); M];
                     for t in 0..M {
-                        xv[t] = _mm512_loadu_si512(xs[t].add(c) as *const __m512i);
+                        xv[t] = _mm256_loadu_si256(xs[t].add(c) as *const __m256i);
                     }
-                    let wg0 = unpack_nvfp4_32_vbmi(w0.add(c), *row0.add(sb), *row0.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    let wu0 = unpack_nvfp4_32_vbmi(w0.add(c + 16), *row0.add(s_stride + sb), *row0.add(s_stride + sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                    let wg0 = unpack_nvfp4_16_vbmi_ymm(w0.add(c), *row0.add(sb), shift_tbl, sel_tbl, mask1e);
                     for t in 0..M {
-                        let xb = std::mem::transmute::<__m512i, __m512bh>(xv[t]);
-                        ag0[t] = _mm512_dpbf16_ps(ag0[t], wg0, xb);
-                        au0[t] = _mm512_dpbf16_ps(au0[t], wu0, xb);
+                        ag0[t] = _mm256_dpbf16_ps(ag0[t], wg0, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
                     }
-                    let wg1 = unpack_nvfp4_32_vbmi(w1.add(c), *row1.add(sb), *row1.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    let wu1 = unpack_nvfp4_32_vbmi(w1.add(c + 16), *row1.add(s_stride + sb), *row1.add(s_stride + sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                    let wu0 = unpack_nvfp4_16_vbmi_ymm(w0.add(c + 16), *row0.add(s_stride + sb), shift_tbl, sel_tbl, mask1e);
                     for t in 0..M {
-                        let xb = std::mem::transmute::<__m512i, __m512bh>(xv[t]);
-                        ag1[t] = _mm512_dpbf16_ps(ag1[t], wg1, xb);
-                        au1[t] = _mm512_dpbf16_ps(au1[t], wu1, xb);
+                        au0[t] = _mm256_dpbf16_ps(au0[t], wu0, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
+                    }
+                    let wg1 = unpack_nvfp4_16_vbmi_ymm(w1.add(c), *row1.add(sb), shift_tbl, sel_tbl, mask1e);
+                    for t in 0..M {
+                        ag1[t] = _mm256_dpbf16_ps(ag1[t], wg1, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
+                    }
+                    let wu1 = unpack_nvfp4_16_vbmi_ymm(w1.add(c + 16), *row1.add(s_stride + sb), shift_tbl, sel_tbl, mask1e);
+                    for t in 0..M {
+                        au1[t] = _mm256_dpbf16_ps(au1[t], wu1, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
+                    }
+
+                    for t in 0..M {
+                        xv[t] = _mm256_loadu_si256(xs[t].add(c + 16) as *const __m256i);
+                    }
+                    let wg0 = unpack_nvfp4_16_vbmi_ymm(w0.add(c + 8), *row0.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    for t in 0..M {
+                        ag0[t] = _mm256_dpbf16_ps(ag0[t], wg0, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
+                    }
+                    let wu0 = unpack_nvfp4_16_vbmi_ymm(w0.add(c + 24), *row0.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e);
+                    for t in 0..M {
+                        au0[t] = _mm256_dpbf16_ps(au0[t], wu0, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
+                    }
+                    let wg1 = unpack_nvfp4_16_vbmi_ymm(w1.add(c + 8), *row1.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    for t in 0..M {
+                        ag1[t] = _mm256_dpbf16_ps(ag1[t], wg1, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
+                    }
+                    let wu1 = unpack_nvfp4_16_vbmi_ymm(w1.add(c + 24), *row1.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e);
+                    for t in 0..M {
+                        au1[t] = _mm256_dpbf16_ps(au1[t], wu1, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
                     }
                 }
 
                 let col0 = node_col_off + r;
                 for t in 0..M {
-                    let gu = _mm_mul_ps(hsum4_ps(ag0[t], ag1[t], au0[t], au1[t]), s_vec);
+                    let gu = _mm_mul_ps(hsum4_ps_ymm(ag0[t], ag1[t], au0[t], au1[t]), s_vec);
                     let row_off = (grp.row_base as usize + t) * i_total + col0;
                     apply_gated_act2_store_bf16(act, gu, exec.mid_bf16.add(row_off));
                 }
                 r += 2;
             }
         } else if M <= 6 {
-            // R=2 unrolled Gate/Up for M=5..6 (MTP verify T=5!): 20..24 ZMM acc + 4 const + 3 tmp <= 31 ZMM (0 spills!)
-            let s_vec = _mm_setr_ps(scale_g, scale_g, scale_u, scale_u);
-            while r + 2 <= r1 {
-                let row0 = base_ptr.add(r * row_bytes);
-                let row1 = row0.add(row_bytes);
-                let w0 = row0.add(2 * s_stride);
-                let w1 = row1.add(2 * s_stride);
-
-                let mut ag0 = [_mm512_setzero_ps(); M];
-                let mut au0 = [_mm512_setzero_ps(); M];
-                let mut ag1 = [_mm512_setzero_ps(); M];
-                let mut au1 = [_mm512_setzero_ps(); M];
+            // R=1 YMM Gate/Up with hoisted xv[M] for M=5..6: <=12 acc + <=6 xv + 3 const + 3 tmp <= 24 YMM (0 spills!)
+            while r < r1 {
+                let row_ptr = base_ptr.add(r * row_bytes);
+                let sg_ptr = row_ptr;
+                let su_ptr = row_ptr.add(s_stride);
+                let w_ptr = row_ptr.add(2 * s_stride);
+                let mut ag = [_mm256_setzero_ps(); M];
+                let mut au = [_mm256_setzero_ps(); M];
 
                 for b in 0..n_blocks32 {
                     let c = b * 32;
                     let sb = b * 2;
-                    let wg0 = unpack_nvfp4_32_vbmi(w0.add(c), *row0.add(sb), *row0.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    let wu0 = unpack_nvfp4_32_vbmi(w0.add(c + 16), *row0.add(s_stride + sb), *row0.add(s_stride + sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                    let mut xv = [_mm256_setzero_si256(); M];
                     for t in 0..M {
-                        let xb = std::mem::transmute::<__m512i, __m512bh>(
-                            _mm512_loadu_si512(xs[t].add(c) as *const __m512i),
-                        );
-                        ag0[t] = _mm512_dpbf16_ps(ag0[t], wg0, xb);
-                        au0[t] = _mm512_dpbf16_ps(au0[t], wu0, xb);
+                        xv[t] = _mm256_loadu_si256(xs[t].add(c) as *const __m256i);
                     }
-                    let wg1 = unpack_nvfp4_32_vbmi(w1.add(c), *row1.add(sb), *row1.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    let wu1 = unpack_nvfp4_32_vbmi(w1.add(c + 16), *row1.add(s_stride + sb), *row1.add(s_stride + sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                    let wg = unpack_nvfp4_16_vbmi_ymm(w_ptr.add(c), *sg_ptr.add(sb), shift_tbl, sel_tbl, mask1e);
                     for t in 0..M {
-                        let xb = std::mem::transmute::<__m512i, __m512bh>(
-                            _mm512_loadu_si512(xs[t].add(c) as *const __m512i),
-                        );
-                        ag1[t] = _mm512_dpbf16_ps(ag1[t], wg1, xb);
-                        au1[t] = _mm512_dpbf16_ps(au1[t], wu1, xb);
+                        ag[t] = _mm256_dpbf16_ps(ag[t], wg, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
+                    }
+                    let wu = unpack_nvfp4_16_vbmi_ymm(w_ptr.add(c + 16), *su_ptr.add(sb), shift_tbl, sel_tbl, mask1e);
+                    for t in 0..M {
+                        au[t] = _mm256_dpbf16_ps(au[t], wu, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
+                    }
+
+                    for t in 0..M {
+                        xv[t] = _mm256_loadu_si256(xs[t].add(c + 16) as *const __m256i);
+                    }
+                    let wg = unpack_nvfp4_16_vbmi_ymm(w_ptr.add(c + 8), *sg_ptr.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    for t in 0..M {
+                        ag[t] = _mm256_dpbf16_ps(ag[t], wg, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
+                    }
+                    let wu = unpack_nvfp4_16_vbmi_ymm(w_ptr.add(c + 24), *su_ptr.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    for t in 0..M {
+                        au[t] = _mm256_dpbf16_ps(au[t], wu, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
                     }
                 }
 
-                let col0 = node_col_off + r;
+                let col = node_col_off + r;
                 for t in 0..M {
-                    let gu = _mm_mul_ps(hsum4_ps(ag0[t], ag1[t], au0[t], au1[t]), s_vec);
-                    let row_off = (grp.row_base as usize + t) * i_total + col0;
-                    apply_gated_act2_store_bf16(act, gu, exec.mid_bf16.add(row_off));
+                    let g = hsum1_ps_ymm(ag[t]) * scale_g;
+                    let u = hsum1_ps_ymm(au[t]) * scale_u;
+                    *exec.mid_bf16.add((grp.row_base as usize + t) * i_total + col) =
+                        f32_to_bf16(apply_gated_act(act, g, u));
                 }
-                r += 2;
+                r += 1;
             }
         }
 
@@ -2041,32 +2237,32 @@ unsafe fn run_gate_up_tile_nvfp4<const M: usize>(
             let sg_ptr = row_ptr;
             let su_ptr = row_ptr.add(s_stride);
             let w_ptr = row_ptr.add(2 * s_stride);
-            let mut ag = [_mm512_setzero_ps(); M];
-            let mut au = [_mm512_setzero_ps(); M];
+            let mut ag = [_mm256_setzero_ps(); M];
+            let mut au = [_mm256_setzero_ps(); M];
 
             for b in 0..n_blocks32 {
                 let c = b * 32;
                 let sb = b * 2;
-                let wg = unpack_nvfp4_32_vbmi(w_ptr.add(c), *sg_ptr.add(sb), *sg_ptr.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                let wg0 = unpack_nvfp4_16_vbmi_ymm(w_ptr.add(c), *sg_ptr.add(sb), shift_tbl, sel_tbl, mask1e);
+                let wu0 = unpack_nvfp4_16_vbmi_ymm(w_ptr.add(c + 16), *su_ptr.add(sb), shift_tbl, sel_tbl, mask1e);
                 for t in 0..M {
-                    let xb = std::mem::transmute::<__m512i, __m512bh>(
-                        _mm512_loadu_si512(xs[t].add(c) as *const __m512i),
-                    );
-                    ag[t] = _mm512_dpbf16_ps(ag[t], wg, xb);
+                    let xb = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(xs[t].add(c) as *const __m256i));
+                    ag[t] = _mm256_dpbf16_ps(ag[t], wg0, xb);
+                    au[t] = _mm256_dpbf16_ps(au[t], wu0, xb);
                 }
-                let wu = unpack_nvfp4_32_vbmi(w_ptr.add(c + 16), *su_ptr.add(sb), *su_ptr.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                let wg1 = unpack_nvfp4_16_vbmi_ymm(w_ptr.add(c + 8), *sg_ptr.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                let wu1 = unpack_nvfp4_16_vbmi_ymm(w_ptr.add(c + 24), *su_ptr.add(sb + 1), shift_tbl, sel_tbl, mask1e);
                 for t in 0..M {
-                    let xb = std::mem::transmute::<__m512i, __m512bh>(
-                        _mm512_loadu_si512(xs[t].add(c) as *const __m512i),
-                    );
-                    au[t] = _mm512_dpbf16_ps(au[t], wu, xb);
+                    let xb = std::mem::transmute::<__m256i, __m256bh>(_mm256_loadu_si256(xs[t].add(c + 16) as *const __m256i));
+                    ag[t] = _mm256_dpbf16_ps(ag[t], wg1, xb);
+                    au[t] = _mm256_dpbf16_ps(au[t], wu1, xb);
                 }
             }
 
             let col = node_col_off + r;
             for t in 0..M {
-                let g = _mm512_reduce_add_ps(ag[t]) * scale_g;
-                let u = _mm512_reduce_add_ps(au[t]) * scale_u;
+                let g = hsum1_ps_ymm(ag[t]) * scale_g;
+                let u = hsum1_ps_ymm(au[t]) * scale_u;
                 *exec.mid_bf16.add((grp.row_base as usize + t) * i_total + col) =
                     f32_to_bf16(apply_gated_act(act, g, u));
             }
@@ -2075,7 +2271,8 @@ unsafe fn run_gate_up_tile_nvfp4<const M: usize>(
     }
 }
 
-/// Phase B kernel for `ExpertFormat::Nvfp4Block16` (5-instruction dual-block-16 VBMI unpack + outer `scale_dn * weight`).
+/// Phase B kernel for `ExpertFormat::Nvfp4Block16` / `Nvfp4B12xBlock16`:
+/// Pure 256-bit YMM Block-16 VBMI unpack (`vpbroadcastq ymm` + in-lane `vpermb ymm` + `vdpbf16ps ymm`).
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
 unsafe fn run_down_tile_nvfp4<const M: usize>(
@@ -2090,17 +2287,16 @@ unsafe fn run_down_tile_nvfp4<const M: usize>(
 ) {
     unsafe {
         let i_total = exec.geom.inter;
-        let n_blocks32 = i_total / 32;
-        let s_stride = i_total / 16;
+        let n_blocks16 = i_total / 16;
+        let s_stride = n_blocks16;
         let row_bytes = ExpertFormat::Nvfp4Block16.down_row_bytes(i_total);
         let shard = &exec.shards[node];
         let eid = grp.expert_id as usize;
         let scale_dn = shard.nvfp4_meta(eid).scale_dn;
         let base_ptr = shard.down_ptr(eid);
-        let qperm = _mm512_setr_epi64(0, 0, 0, 0, 1, 1, 1, 1);
-        let shift_tbl = _mm512_load_si512(VBMI_SHIFT.0.as_ptr() as *const __m512i);
-        let sel_nv = _mm512_load_si512(VBMI_SELECT_NVFP4.0.as_ptr() as *const __m512i);
-        let mask1e = _mm512_set1_epi8(0x1E);
+        let shift_tbl = _mm256_load_si256(VBMI_SHIFT.0.as_ptr() as *const __m256i);
+        let sel_tbl = _mm256_load_si256(VBMI_SELECT.0.as_ptr() as *const __m256i);
+        let mask1e = _mm256_set1_epi8(0x1E);
 
         let mut mids: [*const u16; M] = [ptr::null(); M];
         let mut eff_weights = [0.0f32; M];
@@ -2121,37 +2317,33 @@ unsafe fn run_down_tile_nvfp4<const M: usize>(
                 let w2 = row2.add(s_stride);
                 let w3 = row3.add(s_stride);
 
-                let mut a0 = [_mm512_setzero_ps(); M];
-                let mut a1 = [_mm512_setzero_ps(); M];
-                let mut a2 = [_mm512_setzero_ps(); M];
-                let mut a3 = [_mm512_setzero_ps(); M];
+                let mut a0 = [_mm256_setzero_ps(); M];
+                let mut a1 = [_mm256_setzero_ps(); M];
+                let mut a2 = [_mm256_setzero_ps(); M];
+                let mut a3 = [_mm256_setzero_ps(); M];
 
-                for b in 0..n_blocks32 {
-                    let c = b * 32;
-                    let sb = b * 2;
-                    let mut mv = [_mm512_setzero_si512(); M];
+                for b in 0..n_blocks16 {
+                    let c = b * 16;
+                    let wo = b * 8;
+                    let mut mv = [_mm256_setzero_si256(); M];
                     for t in 0..M {
-                        mv[t] = _mm512_loadu_si512(mids[t].add(c) as *const __m512i);
+                        mv[t] = _mm256_loadu_si256(mids[t].add(c) as *const __m256i);
                     }
-                    let wd0 = unpack_nvfp4_32_vbmi(w0.add(b * 16), *row0.add(sb), *row0.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                    let wd0 = unpack_nvfp4_16_vbmi_ymm(w0.add(wo), *row0.add(b), shift_tbl, sel_tbl, mask1e);
                     for t in 0..M {
-                        let mb = std::mem::transmute::<__m512i, __m512bh>(mv[t]);
-                        a0[t] = _mm512_dpbf16_ps(a0[t], wd0, mb);
+                        a0[t] = _mm256_dpbf16_ps(a0[t], wd0, std::mem::transmute::<__m256i, __m256bh>(mv[t]));
                     }
-                    let wd1 = unpack_nvfp4_32_vbmi(w1.add(b * 16), *row1.add(sb), *row1.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                    let wd1 = unpack_nvfp4_16_vbmi_ymm(w1.add(wo), *row1.add(b), shift_tbl, sel_tbl, mask1e);
                     for t in 0..M {
-                        let mb = std::mem::transmute::<__m512i, __m512bh>(mv[t]);
-                        a1[t] = _mm512_dpbf16_ps(a1[t], wd1, mb);
+                        a1[t] = _mm256_dpbf16_ps(a1[t], wd1, std::mem::transmute::<__m256i, __m256bh>(mv[t]));
                     }
-                    let wd2 = unpack_nvfp4_32_vbmi(w2.add(b * 16), *row2.add(sb), *row2.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                    let wd2 = unpack_nvfp4_16_vbmi_ymm(w2.add(wo), *row2.add(b), shift_tbl, sel_tbl, mask1e);
                     for t in 0..M {
-                        let mb = std::mem::transmute::<__m512i, __m512bh>(mv[t]);
-                        a2[t] = _mm512_dpbf16_ps(a2[t], wd2, mb);
+                        a2[t] = _mm256_dpbf16_ps(a2[t], wd2, std::mem::transmute::<__m256i, __m256bh>(mv[t]));
                     }
-                    let wd3 = unpack_nvfp4_32_vbmi(w3.add(b * 16), *row3.add(sb), *row3.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                    let wd3 = unpack_nvfp4_16_vbmi_ymm(w3.add(wo), *row3.add(b), shift_tbl, sel_tbl, mask1e);
                     for t in 0..M {
-                        let mb = std::mem::transmute::<__m512i, __m512bh>(mv[t]);
-                        a3[t] = _mm512_dpbf16_ps(a3[t], wd3, mb);
+                        a3[t] = _mm256_dpbf16_ps(a3[t], wd3, std::mem::transmute::<__m256i, __m256bh>(mv[t]));
                     }
                 }
 
@@ -2159,39 +2351,37 @@ unsafe fn run_down_tile_nvfp4<const M: usize>(
                 for t in 0..M {
                     let wt = _mm_set1_ps(eff_weights[t]);
                     let base_out = out_ptr.add((grp.tokens[t] as usize) * out_stride + out_col);
-                    let sums = hsum4_ps(a0[t], a1[t], a2[t], a3[t]);
+                    let sums = hsum4_ps_ymm(a0[t], a1[t], a2[t], a3[t]);
                     let prev = _mm_loadu_ps(base_out);
                     _mm_storeu_ps(base_out, _mm_fmadd_ps(sums, wt, prev));
                 }
                 r += 4;
             }
         } else if M <= 6 {
-            // R=2 unrolled Down for M=5..6: <=12 acc + <=6 mv + 4 const + 4 tmp <= 26 ZMM (0 spills, 2x fewer mids loads!)
+            // R=2 unrolled YMM Down for M=5..6: <=12 acc + <=6 mv + 3 const + 3 tmp <= 24 YMM (0 spills!)
             while r + 2 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let row1 = row0.add(row_bytes);
                 let w0 = row0.add(s_stride);
                 let w1 = row1.add(s_stride);
 
-                let mut a0 = [_mm512_setzero_ps(); M];
-                let mut a1 = [_mm512_setzero_ps(); M];
+                let mut a0 = [_mm256_setzero_ps(); M];
+                let mut a1 = [_mm256_setzero_ps(); M];
 
-                for b in 0..n_blocks32 {
-                    let c = b * 32;
-                    let sb = b * 2;
-                    let mut mv = [_mm512_setzero_si512(); M];
+                for b in 0..n_blocks16 {
+                    let c = b * 16;
+                    let wo = b * 8;
+                    let mut mv = [_mm256_setzero_si256(); M];
                     for t in 0..M {
-                        mv[t] = _mm512_loadu_si512(mids[t].add(c) as *const __m512i);
+                        mv[t] = _mm256_loadu_si256(mids[t].add(c) as *const __m256i);
                     }
-                    let wd0 = unpack_nvfp4_32_vbmi(w0.add(b * 16), *row0.add(sb), *row0.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                    let wd0 = unpack_nvfp4_16_vbmi_ymm(w0.add(wo), *row0.add(b), shift_tbl, sel_tbl, mask1e);
                     for t in 0..M {
-                        let mb = std::mem::transmute::<__m512i, __m512bh>(mv[t]);
-                        a0[t] = _mm512_dpbf16_ps(a0[t], wd0, mb);
+                        a0[t] = _mm256_dpbf16_ps(a0[t], wd0, std::mem::transmute::<__m256i, __m256bh>(mv[t]));
                     }
-                    let wd1 = unpack_nvfp4_32_vbmi(w1.add(b * 16), *row1.add(sb), *row1.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                    let wd1 = unpack_nvfp4_16_vbmi_ymm(w1.add(wo), *row1.add(b), shift_tbl, sel_tbl, mask1e);
                     for t in 0..M {
-                        let mb = std::mem::transmute::<__m512i, __m512bh>(mv[t]);
-                        a1[t] = _mm512_dpbf16_ps(a1[t], wd1, mb);
+                        a1[t] = _mm256_dpbf16_ps(a1[t], wd1, std::mem::transmute::<__m256i, __m256bh>(mv[t]));
                     }
                 }
 
@@ -2199,8 +2389,8 @@ unsafe fn run_down_tile_nvfp4<const M: usize>(
                 for t in 0..M {
                     let wt = eff_weights[t];
                     let base_out = out_ptr.add((grp.tokens[t] as usize) * out_stride + out_col);
-                    *base_out += _mm512_reduce_add_ps(a0[t]) * wt;
-                    *base_out.add(1) += _mm512_reduce_add_ps(a1[t]) * wt;
+                    *base_out += hsum1_ps_ymm(a0[t]) * wt;
+                    *base_out.add(1) += hsum1_ps_ymm(a1[t]) * wt;
                 }
                 r += 2;
             }
@@ -2211,20 +2401,20 @@ unsafe fn run_down_tile_nvfp4<const M: usize>(
                 let w0 = row0.add(s_stride);
                 let w1 = row1.add(s_stride);
 
-                let mut a0 = [_mm512_setzero_ps(); M];
-                let mut a1 = [_mm512_setzero_ps(); M];
+                let mut a0 = [_mm256_setzero_ps(); M];
+                let mut a1 = [_mm256_setzero_ps(); M];
 
-                for b in 0..n_blocks32 {
-                    let c = b * 32;
-                    let sb = b * 2;
-                    let wd0 = unpack_nvfp4_32_vbmi(w0.add(b * 16), *row0.add(sb), *row0.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
-                    let wd1 = unpack_nvfp4_32_vbmi(w1.add(b * 16), *row1.add(sb), *row1.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+                for b in 0..n_blocks16 {
+                    let c = b * 16;
+                    let wo = b * 8;
+                    let wd0 = unpack_nvfp4_16_vbmi_ymm(w0.add(wo), *row0.add(b), shift_tbl, sel_tbl, mask1e);
+                    let wd1 = unpack_nvfp4_16_vbmi_ymm(w1.add(wo), *row1.add(b), shift_tbl, sel_tbl, mask1e);
                     for t in 0..M {
-                        let mb = std::mem::transmute::<__m512i, __m512bh>(
-                            _mm512_loadu_si512(mids[t].add(c) as *const __m512i),
+                        let mb = std::mem::transmute::<__m256i, __m256bh>(
+                            _mm256_loadu_si256(mids[t].add(c) as *const __m256i),
                         );
-                        a0[t] = _mm512_dpbf16_ps(a0[t], wd0, mb);
-                        a1[t] = _mm512_dpbf16_ps(a1[t], wd1, mb);
+                        a0[t] = _mm256_dpbf16_ps(a0[t], wd0, mb);
+                        a1[t] = _mm256_dpbf16_ps(a1[t], wd1, mb);
                     }
                 }
 
@@ -2232,8 +2422,8 @@ unsafe fn run_down_tile_nvfp4<const M: usize>(
                 for t in 0..M {
                     let wt = eff_weights[t];
                     let base_out = out_ptr.add((grp.tokens[t] as usize) * out_stride + out_col);
-                    *base_out += _mm512_reduce_add_ps(a0[t]) * wt;
-                    *base_out.add(1) += _mm512_reduce_add_ps(a1[t]) * wt;
+                    *base_out += hsum1_ps_ymm(a0[t]) * wt;
+                    *base_out.add(1) += hsum1_ps_ymm(a1[t]) * wt;
                 }
                 r += 2;
             }
@@ -2242,21 +2432,21 @@ unsafe fn run_down_tile_nvfp4<const M: usize>(
         while r < r1 {
             let row_ptr = base_ptr.add(r * row_bytes);
             let w_ptr = row_ptr.add(s_stride);
-            let mut acc = [_mm512_setzero_ps(); M];
-            for b in 0..n_blocks32 {
-                let c = b * 32;
-                let sb = b * 2;
-                let wd = unpack_nvfp4_32_vbmi(w_ptr.add(b * 16), *row_ptr.add(sb), *row_ptr.add(sb + 1), qperm, shift_tbl, sel_nv, mask1e);
+            let mut acc = [_mm256_setzero_ps(); M];
+            for b in 0..n_blocks16 {
+                let c = b * 16;
+                let wo = b * 8;
+                let wd = unpack_nvfp4_16_vbmi_ymm(w_ptr.add(wo), *row_ptr.add(b), shift_tbl, sel_tbl, mask1e);
                 for t in 0..M {
-                    let mb = std::mem::transmute::<__m512i, __m512bh>(
-                        _mm512_loadu_si512(mids[t].add(c) as *const __m512i),
+                    let mb = std::mem::transmute::<__m256i, __m256bh>(
+                        _mm256_loadu_si256(mids[t].add(c) as *const __m256i),
                     );
-                    acc[t] = _mm512_dpbf16_ps(acc[t], wd, mb);
+                    acc[t] = _mm256_dpbf16_ps(acc[t], wd, mb);
                 }
             }
             let out_col = out_col_base + (r - r0);
             for t in 0..M {
-                let val = _mm512_reduce_add_ps(acc[t]) * eff_weights[t];
+                let val = hsum1_ps_ymm(acc[t]) * eff_weights[t];
                 *out_ptr.add((grp.tokens[t] as usize) * out_stride + out_col) += val;
             }
             r += 1;
@@ -2762,8 +2952,6 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
             let shard = &exec.shards[node];
             let global_eid = exec.stage_experts[0] as usize;
             let fmt = shard.expert_format(global_eid);
-            // Use 16-row blocks for row-major / b12x-NVFP4 (4 cache lines in CUTLASS 128x4 swizzle -> 0 false sharing!)
-            // so all 16 lanes/node (128 threads) stay 100% active on inter_per_node=256 (vs 50% idle at 32-row blocks!).
             let row_gran = if fmt != ExpertFormat::Mxfp4Block32
                 && (shard.inter_per_node % 16) == 0
                 && (shard.hidden_per_node % 16) == 0
@@ -2890,6 +3078,45 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
         let use_nta_cfg = exec.use_nta_for_cold.load(Ordering::Relaxed);
         let lanes = exec.active_lanes_per_node.load(Ordering::Relaxed);
         let lanes_usize = lanes as usize;
+        if lane >= lanes_usize {
+            if lane == lanes_usize && exec.cold_io_active.load(Ordering::Relaxed) {
+                let mut err = 0i32;
+                let ops = unsafe { &*exec.cold_io_ops[node].get() };
+                for &op in ops.iter() {
+                    let mut done = 0usize;
+                    let total = op.len as usize;
+                    while done < total {
+                        let r = unsafe {
+                            libc::pread(
+                                op.fd,
+                                op.dst_ptr.add(done) as *mut libc::c_void,
+                                total - done,
+                                (op.file_off + done as u64) as libc::off_t,
+                            )
+                        };
+                        if r < 0 {
+                            let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+                            if e == libc::EINTR {
+                                continue;
+                            }
+                            err = e;
+                            break;
+                        }
+                        if r == 0 {
+                            err = libc::EIO;
+                            break;
+                        }
+                        done += r as usize;
+                    }
+                    if err != 0 {
+                        break;
+                    }
+                }
+                exec.cold_io_err[node].store(err, Ordering::Relaxed);
+                exec.node_cold_io_done_seq[node].0.store(seq, Ordering::Release);
+            }
+            return;
+        }
         let static_part = exec.use_static_partition.load(Ordering::Relaxed);
 
         // --- Phase A: Gate/Up + GatedAct ---
@@ -2999,6 +3226,30 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
                                 out_bf16_ptr.add(t * h + out_col),
                                 width,
                             );
+                        }
+                    }
+                }
+                return;
+            }
+            // Also use L1D stack accumulator for multi-pass FP32 accumulation (`cold_tier` Pass 1/2
+            // and `CpuShareEngine`): eliminates cross-NUMA xGMI RMW on Node-0 `out_f32`!
+            if out_bf16_ptr.is_null() && n_tok <= L1_MAX_TOK && width <= L1_MAX_W {
+                let mut local_buf = std::mem::MaybeUninit::<[f32; L1_MAX_TOK * L1_MAX_W]>::uninit();
+                let lp = local_buf.as_mut_ptr() as *mut f32;
+                unsafe {
+                    for t in 0..n_tok {
+                        if tok_active(t) {
+                            ptr::copy_nonoverlapping(out_ptr.add(t * h + out_col), lp.add(t * width), width);
+                        }
+                    }
+                    for g in 0..n_groups {
+                        let grp = &exec.groups[g];
+                        let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
+                        dispatch_down(exec, node, grp, r0, r1, lp, width, 0, use_nta);
+                    }
+                    for t in 0..n_tok {
+                        if tok_active(t) {
+                            ptr::copy_nonoverlapping(lp.add(t * width), out_ptr.add(t * h + out_col), width);
                         }
                     }
                 }
@@ -3255,6 +3506,277 @@ impl Default for MailboxServeConfig {
     }
 }
 
+/// RAII guard for ABI v10.1 Decode Miss-GPU pinned 8-NUMA UVA weight slices (boot-time registration only!).
+struct MissGpuPinner {
+    _lib: *mut c_void,
+    cu_mem_host_unregister: unsafe extern "C" fn(*mut c_void) -> i32,
+    pinned_ptrs: Vec<*mut c_void>,
+    mb_desc: *const mailbox::MissGpuDesc,
+}
+
+impl MissGpuPinner {
+    fn try_init(
+        shards: &[NodeWeightShard],
+        geom: MoeGeometry,
+        num_layers: usize,
+        cuda_ctx: usize,
+        mb: &mailbox::XFlareMailbox,
+    ) -> Option<(Self, Vec<(usize, usize, u32)>)> {
+        let max_steal: u32 = std::env::var("XFLARE_DECODE_MISS_GPU")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        if max_steal == 0 {
+            return None;
+        }
+        if cuda_ctx == 0 {
+            eprintln!("[xflare-miss-gpu] WARNING: cuda_ctx=0; disabled");
+            return None;
+        }
+        let max_steal = max_steal.min(mailbox::MAX_MISS_GPU_SLOTS as u32);
+        if shards.len() != 8
+            || num_layers > mailbox::MAX_HOT_LAYERS
+            || geom.num_experts > mailbox::MAX_MISS_GPU_EXPERTS
+        {
+            eprintln!(
+                "[xflare-miss-gpu] WARNING: unsupported topology (shards={}, L={}, E={}); disabled",
+                shards.len(), num_layers, geom.num_experts
+            );
+            return None;
+        }
+        let mut node_inter_start = [0u32; 8];
+        let mut node_inter_count = [0u32; 8];
+        let mut node_hidden_start = [0u32; 8];
+        let mut node_hidden_count = [0u32; 8];
+        let mut cur_i = 0usize;
+        let mut cur_h = 0usize;
+        for (n, sh) in shards.iter().enumerate() {
+            node_inter_start[n] = cur_i as u32;
+            node_inter_count[n] = sh.inter_per_node as u32;
+            node_hidden_start[n] = cur_h as u32;
+            node_hidden_count[n] = sh.hidden_per_node as u32;
+            cur_i += sh.inter_per_node;
+            cur_h += sh.hidden_per_node;
+        }
+        if cur_i != geom.inter || cur_h != geom.hidden {
+            eprintln!(
+                "[xflare-miss-gpu] WARNING: shard sum mismatch (sum_i={} vs {}, sum_h={} vs {}); disabled",
+                cur_i, geom.inter, cur_h, geom.hidden
+            );
+            return None;
+        }
+        let pin_slots_cfg: usize = std::env::var("XFLARE_MISS_GPU_PIN_SLOTS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(64);
+        let min_u1: u32 = std::env::var("XFLARE_MISS_GPU_MIN_UNIQ1")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(9);
+        let min_u2: u32 = std::env::var("XFLARE_MISS_GPU_MIN_UNIQ2")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(19);
+
+        let mut node_gu_bytes = [0u32; 8];
+        let mut node_stride = [0u32; 8];
+        let mut target_layers: Vec<(usize, usize)> = Vec::new(); // (l, k_pin)
+        let mut layer_meta: Vec<(usize, usize, u32)> = vec![(0, 0, 0); num_layers];
+        for l in 0..num_layers {
+            let gid0 = l * geom.num_experts;
+            if gid0 >= shards[0].expert_fmt.len() {
+                continue;
+            }
+            if shards[0].expert_fmt[gid0] != ExpertFormat::Nvfp4B12xBlock16 {
+                continue;
+            }
+            let ram_slots = shards[0].layer_ram_slots.get(l).copied().unwrap_or(0) as usize;
+            if ram_slots == 0 {
+                continue;
+            }
+            let mut valid = true;
+            for n in 0..8usize {
+                let st = shards[n].layer_stride.get(l).copied().unwrap_or(0) as usize;
+                let b = shards[n].layer_ram_base.get(l).copied().unwrap_or(0);
+                let rs = shards[n].layer_ram_slots.get(l).copied().unwrap_or(0) as usize;
+                if st == 0 || rs != ram_slots || (st & 4095) != 0 || (b & 4095) != 0 {
+                    valid = false;
+                    break;
+                }
+                if node_stride[n] == 0 {
+                    node_stride[n] = st as u32;
+                    node_gu_bytes[n] = shards[n].gu_bytes_lut[gid0];
+                } else if node_stride[n] != st as u32 || node_gu_bytes[n] != shards[n].gu_bytes_lut[gid0] {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                eprintln!("[xflare-miss-gpu] WARNING: non-uniform layer {l} stride/slots; skipping");
+                continue;
+            }
+            let k_pin = pin_slots_cfg.min(ram_slots);
+            let base0 = shards[0].layer_ram_base[l];
+            let stride0 = shards[0].layer_stride[l] as usize;
+            layer_meta[l] = (base0, stride0, k_pin as u32);
+            target_layers.push((l, k_pin));
+        }
+        if target_layers.is_empty() {
+            eprintln!("[xflare-miss-gpu] WARNING: no eligible Nvfp4B12xBlock16 layers; disabled");
+            return None;
+        }
+
+        type CuCtxSetCurrent = unsafe extern "C" fn(*mut c_void) -> i32;
+        type CuMemHostRegister = unsafe extern "C" fn(*mut c_void, usize, u32) -> i32;
+        type CuMemHostUnregister = unsafe extern "C" fn(*mut c_void) -> i32;
+        type CuMemHostGetDevPtr = unsafe extern "C" fn(*mut u64, *mut c_void, u32) -> i32;
+
+        unsafe {
+            let lib = libc::dlopen(b"libcuda.so.1\0".as_ptr() as *const i8, libc::RTLD_LAZY);
+            if lib.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    let p = libc::dlsym(lib, concat!($name, "\0").as_ptr() as *const i8);
+                    if p.is_null() {
+                        eprintln!("[xflare-miss-gpu] WARNING: dlsym({}) failed; disabled", $name);
+                        return None;
+                    }
+                    std::mem::transmute::<*mut c_void, $ty>(p)
+                }};
+            }
+            let cu_ctx_set_current = sym!("cuCtxSetCurrent", CuCtxSetCurrent);
+            let cu_mem_host_register = sym!("cuMemHostRegister_v2", CuMemHostRegister);
+            let cu_mem_host_unregister = sym!("cuMemHostUnregister", CuMemHostUnregister);
+            let cu_mem_host_get_dev_ptr = sym!("cuMemHostGetDevicePointer_v2", CuMemHostGetDevPtr);
+            if cu_ctx_set_current(cuda_ctx as *mut c_void) != 0 {
+                eprintln!("[xflare-miss-gpu] WARNING: cuCtxSetCurrent failed; disabled");
+                return None;
+            }
+
+            let t0 = Instant::now();
+            let desc_mut = &mb.miss_gpu as *const mailbox::MissGpuDesc as *mut mailbox::MissGpuDesc;
+            let mut pinned_ptrs: Vec<*mut c_void> = Vec::with_capacity(8 * target_layers.len());
+            let mut total_bytes: u64 = 0;
+            for n in 0..8usize {
+                for &(l, k_pin) in &target_layers {
+                    let base_n = shards[n].layer_ram_base[l];
+                    let pin_bytes = k_pin * (node_stride[n] as usize);
+                    let host_ptr = shards[n].buf.ptr.add(base_n) as *mut c_void;
+                    // CU_MEMHOSTREGISTER_PORTABLE (1) | CU_MEMHOSTREGISTER_DEVICEMAP (2) = 3
+                    let rc = cu_mem_host_register(host_ptr, pin_bytes, 3u32);
+                    if rc != 0 {
+                        eprintln!(
+                            "[xflare-miss-gpu] WARNING: cuMemHostRegister(node={n}, L={l}, bytes={pin_bytes}) failed rc={rc}; rolling back"
+                        );
+                        for p in pinned_ptrs {
+                            let _ = cu_mem_host_unregister(p);
+                        }
+                        return None;
+                    }
+                    let mut dev_ptr: u64 = 0;
+                    let rc2 = cu_mem_host_get_dev_ptr(&mut dev_ptr, host_ptr, 0u32);
+                    if rc2 != 0 {
+                        eprintln!(
+                            "[xflare-miss-gpu] WARNING: cuMemHostGetDevicePointer failed rc={rc2}; rolling back"
+                        );
+                        let _ = cu_mem_host_unregister(host_ptr);
+                        for p in pinned_ptrs {
+                            let _ = cu_mem_host_unregister(p);
+                        }
+                        return None;
+                    }
+                    (*desc_mut).layer_node_base_uva[l * 8 + n] = dev_ptr;
+                    pinned_ptrs.push(host_ptr);
+                    total_bytes += pin_bytes as u64;
+                }
+            }
+
+            for n in 0..8usize {
+                (*desc_mut).shard_uva_base[n] = shards[n].buf.ptr as u64;
+            }
+            (*desc_mut).max_steal = max_steal;
+            (*desc_mut).min_unique_for_1 = min_u1;
+            (*desc_mut).min_unique_for_2 = min_u2;
+            (*desc_mut).hidden = geom.hidden as u32;
+            (*desc_mut).inter = geom.inter as u32;
+            (*desc_mut).num_nodes = 8;
+            (*desc_mut).inter_per_node = node_inter_count[0];
+            (*desc_mut).hidden_per_node = node_hidden_count[0];
+            (*desc_mut).gu_bytes_per_node = node_gu_bytes[0];
+            (*desc_mut).dn_bytes_per_node = 0;
+            (*desc_mut).node_inter_start = node_inter_start;
+            (*desc_mut).node_inter_count = node_inter_count;
+            (*desc_mut).node_hidden_start = node_hidden_start;
+            (*desc_mut).node_hidden_count = node_hidden_count;
+            (*desc_mut).node_gu_bytes = node_gu_bytes;
+            (*desc_mut).node_stride = node_stride;
+            (*desc_mut).active_layer = 0;
+            (*desc_mut).load_done_seq.store(0, Ordering::Relaxed);
+            (*desc_mut).load_block_counter.store(0, Ordering::Relaxed);
+            (*desc_mut).steal_calls = 0;
+            (*desc_mut).stolen_experts_total = 0;
+            (*desc_mut).stolen_routes_total = 0;
+
+            let mut pinned_experts = 0usize;
+            for &(l, k_pin) in &target_layers {
+                let (base0, stride0, _) = layer_meta[l];
+                for e in 0..geom.num_experts {
+                    let gid = l * geom.num_experts + e;
+                    let off = shards[0].slot_byte_off[gid].load(Ordering::Relaxed);
+                    let slot_val = if off >= base0 && off != usize::MAX {
+                        let idx = (off - base0) / stride0;
+                        if idx < k_pin {
+                            pinned_experts += 1;
+                            idx as u32
+                        } else {
+                            mailbox::MISS_GPU_UNPINNED
+                        }
+                    } else {
+                        mailbox::MISS_GPU_UNPINNED
+                    };
+                    mb.miss_gpu.slot_page_off[l * mailbox::MAX_MISS_GPU_EXPERTS + e]
+                        .store(slot_val, Ordering::Relaxed);
+                }
+            }
+            mb.miss_gpu.enabled.store(1, Ordering::Release);
+            eprintln!(
+                "[xflare-miss-gpu] Activated ABI v10.1 Scheme-B Decode Miss-GPU (max_steal={}, min_u1={}, min_u2={}, pin_slots={}/L, {} experts / {:.2} GiB UVA pinned in {:.2}s)",
+                max_steal,
+                min_u1,
+                min_u2,
+                pin_slots_cfg,
+                pinned_experts,
+                total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64(),
+            );
+            Some((
+                Self {
+                    _lib: lib,
+                    cu_mem_host_unregister,
+                    pinned_ptrs,
+                    mb_desc: &mb.miss_gpu as *const mailbox::MissGpuDesc,
+                },
+                layer_meta,
+            ))
+        }
+    }
+}
+
+impl Drop for MissGpuPinner {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mb_desc.is_null() {
+                (*self.mb_desc).enabled.store(0, Ordering::Release);
+            }
+            for &p in &self.pinned_ptrs {
+                let _ = (self.cu_mem_host_unregister)(p);
+            }
+        }
+    }
+}
+
 /// Top-level 8-NUMA CPU Expert Engine handle.
 /// The dispatcher thread participates inline as `(node = 0, lane = lanes_per_node - 1)`,
 /// eliminating SMT contention with worker cores and achieving 100% physical core utilization.
@@ -3266,6 +3788,8 @@ pub struct HostExpertEngine {
     slot_lut: [u16; 512],
     pub tier_plan: Option<xfw::TieredPoolPlan>,
     pub cold_tier: Option<cold_tier::ColdTierEngine>,
+    miss_gpu_desc: *const mailbox::MissGpuDesc,
+    miss_gpu_layer_meta: Vec<(usize, usize, u32)>,
 }
 
 impl HostExpertEngine {
@@ -3451,6 +3975,12 @@ impl HostExpertEngine {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(28);
+        let force_guided = std::env::var("XFLARE_GUIDED_PART")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if force_guided {
+            eprintln!("[xflare-cpu] Guided work-stealing forced via XFLARE_GUIDED_PART=1");
+        }
         if max_lanes_per_node > lanes_per_node {
             eprintln!(
                 "[xflare-cpu] Elastic SMT enabled: base={} -> max={} lanes/node ({} -> {} threads across {} nodes, route_thresh={})",
@@ -3469,6 +3999,7 @@ impl HostExpertEngine {
             max_lanes_per_node,
             phys_cores_per_node,
             smt_route_thresh,
+            force_guided,
             use_nta_for_cold: AtomicBool::new(use_nta_for_cold),
             shutdown: AtomicBool::new(false),
             abort_prestash: AtomicBool::new(false),
@@ -3511,6 +4042,10 @@ impl HostExpertEngine {
             node_phase_b_next: std::array::from_fn(|_| AlignedAtomicI32(AtomicI32::new(0))),
             node_phase_b_done_lanes: std::array::from_fn(|_| AlignedAtomicU32(AtomicU32::new(0))),
             node_done_seq: std::array::from_fn(|_| AlignedAtomicU64(AtomicU64::new(0))),
+            cold_io_active: AtomicBool::new(false),
+            cold_io_ops: std::array::from_fn(|_| std::cell::UnsafeCell::new(Vec::with_capacity(16))),
+            cold_io_err: std::array::from_fn(|_| AtomicI32::new(0)),
+            node_cold_io_done_seq: std::array::from_fn(|_| AlignedAtomicU64(AtomicU64::new(0))),
             shards,
         });
 
@@ -3550,7 +4085,38 @@ impl HostExpertEngine {
             slot_lut: [u16::MAX; 512],
             tier_plan: None,
             cold_tier: None,
+            miss_gpu_desc: ptr::null(),
+            miss_gpu_layer_meta: Vec::new(),
         })
+    }
+
+    #[inline]
+    fn sync_miss_gpu_slot(&self, layer_id: usize, local_eid: usize, ram_off: usize) {
+        if self.miss_gpu_desc.is_null()
+            || layer_id >= mailbox::MAX_HOT_LAYERS
+            || local_eid >= mailbox::MAX_MISS_GPU_EXPERTS
+        {
+            return;
+        }
+        let (base0, stride0, k_pin) = self
+            .miss_gpu_layer_meta
+            .get(layer_id)
+            .copied()
+            .unwrap_or((0, 0, 0));
+        let slot_val = if k_pin > 0 && stride0 > 0 && ram_off >= base0 && ram_off != usize::MAX {
+            let idx = (ram_off - base0) / stride0;
+            if (idx as u32) < k_pin {
+                idx as u32
+            } else {
+                mailbox::MISS_GPU_UNPINNED
+            }
+        } else {
+            mailbox::MISS_GPU_UNPINNED
+        };
+        unsafe {
+            (*self.miss_gpu_desc).slot_page_off[layer_id * mailbox::MAX_MISS_GPU_EXPERTS + local_eid]
+                .store(slot_val, Ordering::Release);
+        }
     }
 
     #[inline]
@@ -3604,11 +4170,16 @@ impl HostExpertEngine {
             }
         }
 
+        let mut off0 = usize::MAX;
         for n in 0..self.exec.num_nodes {
             let sh = &self.exec.shards[n];
             let off = sh.slot_offset_for(layer_id, ram_slot);
+            if n == 0 {
+                off0 = off;
+            }
             sh.slot_byte_off[global_eid].store(off, Ordering::Release);
         }
+        self.sync_miss_gpu_slot(layer_id, local_eid, off0);
         if let Some(ref mut p) = self.tier_plan {
             p.ram_slot_of_eid[layer_id][local_eid] = ram_slot;
             p.eid_of_ram_slot[layer_id][ram_slot as usize] = local_eid as u16;
@@ -3619,6 +4190,7 @@ impl HostExpertEngine {
     /// RAM slot to `free_swap_slots[layer_id]`!
     pub fn unbind_and_reclaim_swap_expert(&mut self, layer_id: usize, local_eid: usize) {
         let global_eid = layer_id * self.exec.geom.num_experts + local_eid;
+        self.sync_miss_gpu_slot(layer_id, local_eid, usize::MAX);
         for n in 0..self.exec.num_nodes {
             self.exec.shards[n].slot_byte_off[global_eid].store(usize::MAX, Ordering::Release);
         }
@@ -4092,9 +4664,44 @@ impl HostExpertEngine {
             return;
         }
 
-        // Kick off async 4x9100 PRO `O_DIRECT + io_uring` reads BEFORE Pass 1 CPU compute!
+        // Kick off async 4x9100 PRO `O_DIRECT` reads BEFORE Pass 1 CPU compute!
+        // When `lanes_per_node >= 2` and no elastic SMT siblings are parked, run each node's `O_DIRECT pread`
+        // inline on its highest pinned lane (`lane == lanes_per_node - 1`) in parallel with `lanes 0..lanes-1`
+        // (zero extra OS threads, zero CFS preemption, 0.5 us submit, 24.3 GB/s!).
+        let use_inline_cold_io = overlap_cnt > 0
+            && !ram_routes.is_empty()
+            && self.exec.lanes_per_node >= 2
+            && self.exec.max_lanes_per_node == self.exec.lanes_per_node;
+        let mut inline_io_prepared = false;
         if overlap_cnt > 0 {
-            if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+            if use_inline_cold_io {
+                let t_sub = Instant::now();
+                if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+                    let ops = ct
+                        .prepare_missing_experts_ops(
+                            layer_id,
+                            &missing_unique[..overlap_cnt],
+                            &pass1_pin_mask,
+                            &self.exec.shards,
+                            plan,
+                        )
+                        .expect("[xflare-cold-tier] prepare_missing_experts_ops failed");
+                    if !ops.is_empty() {
+                        for n in 0..self.exec.num_nodes {
+                            unsafe { (*self.exec.cold_io_ops[n].get()).clear(); }
+                            self.exec.cold_io_err[n].store(0, Ordering::Relaxed);
+                        }
+                        for &op in ops {
+                            if op.shard_idx < self.exec.num_nodes {
+                                unsafe { (*self.exec.cold_io_ops[op.shard_idx].get()).push(op); }
+                            }
+                        }
+                        ct.total_io_submit_ns += t_sub.elapsed().as_nanos() as u64;
+                        ct.decode_overlap_calls += 1;
+                        inline_io_prepared = true;
+                    }
+                }
+            } else if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
                 let submitted = ct
                     .submit_missing_experts(
                         layer_id,
@@ -4130,16 +4737,28 @@ impl HostExpertEngine {
             }
         }
 
-        // Pass 1: 64-core CPU compute on RAM-resident experts (overlapped with 4x9100 PRO NVMe DMA!)
+        // Pass 1: CPU compute on RAM-resident experts (overlapped with 4x9100 PRO NVMe DMA!)
+        let mut inline_io_wait_ns = 0u64;
         if !ram_routes.is_empty() {
-            self.execute_grouped_routes(num_tokens, active_tok_mask, &ram_routes, out_f32, ptr::null_mut());
+            inline_io_wait_ns = self.execute_grouped_routes_inner(
+                num_tokens,
+                active_tok_mask,
+                &ram_routes,
+                out_f32,
+                ptr::null_mut(),
+                inline_io_prepared,
+            );
         }
 
         let mut batch_routes: Vec<CpuRoute> = Vec::with_capacity(cold_routes.len());
 
-        // Reap overlapped `io_uring` CQEs and run Pass 2 on first cold batch
+        // Reap overlapped NVMe completions and run Pass 2 on first cold batch at full lanes!
         if overlap_cnt > 0 {
-            if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+            if inline_io_prepared {
+                if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+                    ct.finish_prepared_ops(&self.exec.shards, plan, inline_io_wait_ns);
+                }
+            } else if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
                 ct.complete_inflight(&self.exec.shards, plan)
                     .expect("[xflare-cold-tier] overlapped complete_inflight failed");
             }
@@ -4215,6 +4834,25 @@ impl HostExpertEngine {
         out_f32: &mut [f32],
         out_bf16_opt: *mut u16,
     ) {
+        let _ = self.execute_grouped_routes_inner(
+            num_tokens,
+            active_tok_mask,
+            routes,
+            out_f32,
+            out_bf16_opt,
+            false,
+        );
+    }
+
+    fn execute_grouped_routes_inner(
+        &mut self,
+        num_tokens: usize,
+        active_tok_mask: [u64; 4],
+        routes: &[CpuRoute],
+        out_f32: &mut [f32],
+        out_bf16_opt: *mut u16,
+        cold_io_in_pass1: bool,
+    ) -> u64 {
 
         // 2. O(R) direct-indexed grouping by expert_id (up to MAX_GROUP_M tokens/group, zero sort!)
         let mut n_groups = 0usize;
@@ -4294,16 +4932,20 @@ impl HostExpertEngine {
         // 3. SMT-aware single-pass static partitioning (`n_groups <= 128`, `lanes <= 16`):
         // Dynamically engages parked SMT siblings ONLY on compute-heavy batches (`max_r >= smt_route_thresh`)
         // so `c=1` keeps 100% uncontested physical-core DDR5 bandwidth while `c=2/c=4` scales Zen 4 BF16 compute!
-        let use_smt = self.exec.max_lanes_per_node > self.exec.lanes_per_node
+        let use_smt = !cold_io_in_pass1
+            && self.exec.max_lanes_per_node > self.exec.lanes_per_node
             && max_r >= self.exec.smt_route_thresh;
-        let lanes = if use_smt {
+        let lanes = if cold_io_in_pass1 {
+            self.exec.lanes_per_node - 1
+        } else if use_smt {
             self.exec.max_lanes_per_node
         } else {
             self.exec.lanes_per_node
         };
+        self.exec.cold_io_active.store(cold_io_in_pass1, Ordering::Relaxed);
         self.exec.active_lanes_per_node.store(lanes as u32, Ordering::Relaxed);
         let phys = self.exec.phys_cores_per_node;
-        let static_part = n_groups <= 128 && lanes <= 16;
+        let static_part = !self.exec.force_guided && n_groups <= 128 && lanes <= 16;
         self.exec.use_static_partition.store(static_part, Ordering::Relaxed);
         if static_part {
             let mut w_cum = [0usize; 17];
@@ -4428,6 +5070,22 @@ impl HostExpertEngine {
                 std::hint::spin_loop();
             }
         }
+        let mut io_wait_ns = 0u64;
+        if cold_io_in_pass1 {
+            let t_w = Instant::now();
+            for n in 0..self.exec.num_nodes {
+                while self.exec.node_cold_io_done_seq[n].0.load(Ordering::Acquire) < seq {
+                    std::hint::spin_loop();
+                }
+                let e = self.exec.cold_io_err[n].load(Ordering::Relaxed);
+                if e != 0 {
+                    panic!("[xflare-cold-tier] inline O_DIRECT pread failed on node {n}: errno={e}");
+                }
+            }
+            io_wait_ns = t_w.elapsed().as_nanos() as u64;
+            self.exec.cold_io_active.store(false, Ordering::Relaxed);
+        }
+        io_wait_ns
     }
 
     pub fn num_nodes(&self) -> usize {
@@ -4566,8 +5224,7 @@ impl HostExpertEngine {
                 }
             }
             if std::env::var("XFLARE_EAGER_CPUSHARE").ok().is_some_and(|v| v != "0") {
-                let cs_max_tok = if self.exec.geom.hidden == 6144 { 32768 } else { 65536 };
-                match swap::CpuShareEngine::init_with_max_tokens(self.exec.geom, cs_max_tok, cfg.cuda_context, 0) {
+                match swap::CpuShareEngine::init_with_max_tokens(self.exec.geom, 65536, cfg.cuda_context, 0) {
                     Ok(eng) => cpushare = Some(eng),
                     Err(e) => {
                         eprintln!("[xflare-cpushare] WARNING: eager init failed ({e})");
@@ -4576,6 +5233,27 @@ impl HostExpertEngine {
                 }
             }
         }
+        let _miss_gpu_pinner = if cfg.cuda_context != 0 {
+            if let Some((pinner, layer_meta)) = MissGpuPinner::try_init(
+                &self.exec.shards,
+                self.exec.geom,
+                num_layers,
+                cfg.cuda_context,
+                mb,
+            ) {
+                let desc_ptr = &mb.miss_gpu as *const mailbox::MissGpuDesc;
+                self.miss_gpu_desc = desc_ptr;
+                self.miss_gpu_layer_meta = layer_meta.clone();
+                if let Some(ref mut ct) = self.cold_tier {
+                    ct.set_miss_gpu_sync(desc_ptr, layer_meta);
+                }
+                Some(pinner)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if let Some(ref flag) = cfg.cuda_ready {
             flag.store(true, Ordering::Release);
         }
@@ -4677,12 +5355,18 @@ impl HostExpertEngine {
                 } else {
                     0.0
                 };
+                let avg_sub_us = if ct.total_fetches > 0 {
+                    (ct.total_io_submit_ns as f64) / (ct.total_fetches as f64 * 1000.0)
+                } else {
+                    0.0
+                };
                 eprintln!(
-                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_wait={:.1}us overlap_calls={} lookahead={}",
+                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_sub={:.1}us avg_wait={:.1}us overlap_calls={} lookahead={}",
                     ct.direct_io_enabled,
                     ct.total_fetches,
                     ct.total_evictions,
                     mb_read,
+                    avg_sub_us,
                     avg_wait_us,
                     ct.decode_overlap_calls,
                     ct.lookahead_prefetches,
@@ -4823,12 +5507,18 @@ impl HostExpertEngine {
                 } else {
                     0.0
                 };
+                let avg_sub_us = if ct.total_fetches > 0 {
+                    (ct.total_io_submit_ns as f64) / (ct.total_fetches as f64 * 1000.0)
+                } else {
+                    0.0
+                };
                 eprintln!(
-                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_wait={:.1}us overlap_calls={} lookahead={}",
+                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_sub={:.1}us avg_wait={:.1}us overlap_calls={} lookahead={}",
                     ct.direct_io_enabled,
                     ct.total_fetches,
                     ct.total_evictions,
                     mb_read,
+                    avg_sub_us,
                     avg_wait_us,
                     ct.decode_overlap_calls,
                     ct.lookahead_prefetches,
@@ -4938,35 +5628,46 @@ impl HostExpertEngine {
                 } else {
                     0.0
                 };
+                let avg_sub_us = if ct.total_fetches > 0 {
+                    (ct.total_io_submit_ns as f64) / (ct.total_fetches as f64 * 1000.0)
+                } else {
+                    0.0
+                };
                 eprintln!(
-                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_wait={:.1}us overlap_calls={} lookahead={}",
+                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_sub={:.1}us avg_wait={:.1}us overlap_calls={} lookahead={}",
                     ct.direct_io_enabled,
                     ct.total_fetches,
                     ct.total_evictions,
                     mb_read,
+                    avg_sub_us,
                     avg_wait_us,
                     ct.decode_overlap_calls,
                     ct.lookahead_prefetches,
                 );
             }
                     }
+                    let req_tok = mb.cpushare.num_tokens as usize;
+                    // CRITICAL: Never invoke `cuMemHostRegister` / `cuMemHostUnregister` lazily while a
+                    // GPU CUDA Graph kernel is spinning on `done_seq` (deadlocks NVIDIA Driver 595+!).
+                    // Cores that use CPU-Share MUST initialize `CpuShareEngine` eagerly at boot via
+                    // `XFLARE_EAGER_CPUSHARE=1`.
                     if cpushare.is_none() && !cpushare_failed {
-                        let cs_max_tok = if self.exec.geom.hidden == 6144 && (mb.cpushare.num_tokens as usize) <= 32768 {
-                            32768
-                        } else {
-                            65536
-                        };
-                        match swap::CpuShareEngine::init_with_max_tokens(self.exec.geom, cs_max_tok, cfg.cuda_context, mb.cpushare.x_gpu_ptr) {
-                            Ok(eng) => cpushare = Some(eng),
-                            Err(e) => {
-                                eprintln!("[xflare-cpushare] WARNING: disabled ({e})");
-                                cpushare_failed = true;
-                            }
-                        }
+                        eprintln!(
+                            "[xflare-cpushare] WARNING: mid-graph lazy init disabled to prevent CUDA driver deadlock (set XFLARE_EAGER_CPUSHARE=1 at boot; req_tok={req_tok})"
+                        );
+                        cpushare_failed = true;
                     }
                     let ok = if let Some(ref mut cs) = cpushare {
-                        let desc = mb.cpushare;
-                        cs.start_layer(layer_id, &desc, mb)
+                        if req_tok > cs.max_tokens() {
+                            eprintln!(
+                                "[xflare-cpushare] WARNING: req_tok={req_tok} exceeds eager max_tokens={} (set XFLARE_CPUSHARE_MAX_TOKENS={req_tok})",
+                                cs.max_tokens()
+                            );
+                            false
+                        } else {
+                            let desc = mb.cpushare;
+                            cs.start_layer(layer_id, &desc, mb)
+                        }
                     } else {
                         false
                     };
@@ -5051,6 +5752,15 @@ impl HostExpertEngine {
                         let mut swap_pin_mask = [0u64; 8];
                         if self.cold_tier.is_some() && swapper.is_enabled() {
                             swapper.fill_inflight_eid_mask(layer_id, &mut swap_pin_mask);
+                        }
+                        if (door_flags & mailbox::MAILBOX_FLAG_MISS_GPU_STOLEN) != 0 {
+                            let n_st = (mb.miss_gpu.active_stolen_count as usize).min(mailbox::MAX_MISS_GPU_SLOTS);
+                            for s in 0..n_st {
+                                let se = mb.miss_gpu.active_stolen_eids[s] as usize;
+                                if se < num_experts && (se >> 6) < 8 {
+                                    swap_pin_mask[se >> 6] |= 1u64 << (se & 63);
+                                }
+                            }
                         }
                         // Direct-pack Phase B: each NUMA lane zeroes its own L1 tile & packs directly -> mb.out_bf16!
                         // When GPU `combine` skips inactive rows (`flags & 2 != 0`), CPU skips zeroing inactive rows too!
@@ -5143,6 +5853,15 @@ impl HostExpertEngine {
                                 &miss_local_eids[..miss_local_cnt],
                             );
                             if layer_id == swap_trigger_layer {
+                                if (door_flags & mailbox::MAILBOX_FLAG_MISS_GPU_STOLEN) != 0 {
+                                    let t_mg = Instant::now();
+                                    while mb.miss_gpu.load_done_seq.load(Ordering::Acquire) < seq {
+                                        if t_mg.elapsed() >= Duration::from_millis(5) {
+                                            break;
+                                        }
+                                        std::hint::spin_loop();
+                                    }
+                                }
                                 self.complete_cold_lookahead_if_any();
                                 // Run pipelined async DMA swaps strictly inside the inter-step draft window!
                                 // Split borrow via raw pointer (only one closure runs at any instant on this single thread!).
@@ -5308,15 +6027,40 @@ impl HostExpertEngine {
                 } else {
                     0.0
                 };
+                let avg_sub_us = if ct.total_fetches > 0 {
+                    (ct.total_io_submit_ns as f64) / (ct.total_fetches as f64 * 1000.0)
+                } else {
+                    0.0
+                };
                 eprintln!(
-                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_wait={:.1}us overlap_calls={} lookahead={}",
+                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_sub={:.1}us avg_wait={:.1}us overlap_calls={} lookahead={}",
                     ct.direct_io_enabled,
                     ct.total_fetches,
                     ct.total_evictions,
                     mb_read,
+                    avg_sub_us,
                     avg_wait_us,
                     ct.decode_overlap_calls,
                     ct.lookahead_prefetches,
+                );
+            }
+            if !self.miss_gpu_desc.is_null() {
+                let (sc, se, sr) = unsafe {
+                    (
+                        ptr::read_volatile(&(*self.miss_gpu_desc).steal_calls),
+                        ptr::read_volatile(&(*self.miss_gpu_desc).stolen_experts_total),
+                        ptr::read_volatile(&(*self.miss_gpu_desc).stolen_routes_total),
+                    )
+                };
+                let lseq = mb.miss_gpu.load_done_seq.load(Ordering::Acquire);
+                eprintln!(
+                    "[xflare-miss-gpu SUMMARY] steal_calls={} stolen_experts={} ({:.2}/call) stolen_routes={} ({:.2}/call) load_done_seq={}",
+                    sc,
+                    se,
+                    if sc > 0 { se as f64 / sc as f64 } else { 0.0 },
+                    sr,
+                    if sc > 0 { sr as f64 / sc as f64 } else { 0.0 },
+                    lseq,
                 );
             }
             if let Some(ref eng) = stage_dma {
@@ -5826,7 +6570,8 @@ mod p64_tests {
     fn test_mailbox_abi_v9_and_2048_routes() {
         assert_eq!(mailbox::MAILBOX_ABI_VERSION, 10);
         assert_eq!(std::mem::offset_of!(mailbox::XFlareMailbox, routes_ext), 6_377_984);
-        assert_eq!(mailbox::XFlareMailbox::byte_size(), 6_431_872);
+        assert_eq!(std::mem::offset_of!(mailbox::XFlareMailbox, miss_gpu), 6_431_872);
+        assert_eq!(mailbox::XFlareMailbox::byte_size(), 6_519_360);
         assert!(mailbox::XFlareMailbox::byte_size() <= mailbox::MAILBOX_ALLOC_BYTES);
 
         let geom = MoeGeometry {
@@ -6221,6 +6966,7 @@ mod p64_tests {
             cold_tail_experts: 0,
             spare_swap_slots_per_layer: 2,
             spare_cold_slots_per_layer: 0,
+            node0_reserve_bytes: 0,
         };
         let (_m, mut excl_eng) = HostExpertEngine::from_xfw_pool_tiered(&manifest_path, 2, false, &tier_cfg).unwrap();
 
@@ -6377,6 +7123,7 @@ mod p64_tests {
             cold_tail_experts: 6,
             spare_swap_slots_per_layer: 2,
             spare_cold_slots_per_layer: 4,
+            node0_reserve_bytes: 0,
         };
         let (_m, mut cold_eng) =
             HostExpertEngine::from_xfw_pool_tiered(&manifest_path, 2, false, &tier_cfg).unwrap();
@@ -6870,5 +7617,85 @@ mod p64_tests {
             }
         }
         drop(engine);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_glm53_nvfp4_8numa_tuning() {
+        let geom = MoeGeometry {
+            hidden: 6144,
+            inter: 2048,
+            num_experts: 256,
+            act: GatedAct::SwiGlu,
+        };
+        let fmts = [ExpertFormat::Nvfp4B12xBlock16];
+        let num_tokens = 5usize;
+        let mut x_bf16 = vec![0u16; num_tokens * geom.hidden];
+        for (i, w) in x_bf16.iter_mut().enumerate() {
+            *w = f32_to_bf16((((i * 19 + 7) % 41) as f32 - 20.0) * 0.03);
+        }
+        // Realistic GLM-5.3 decode miss profiles (cold DDR5 rotation across 256 experts = 5.2 GB >> 256 MiB L3!):
+        //   1. typical_16E_22R: 11x M=1 + 4x M=2 + 1x M=3 (22 routes, 16 unique)
+        //   2. heavy_16E_30R:   8x M=1 + 4x M=2 + 2x M=3 + 2x M=4 (30 routes, 16 unique)
+        //   3. pure_m1_16E:     16x M=1 (16 routes, 16 unique)
+        //   4. pure_m2_14E:     14x M=2 (28 routes, 14 unique)
+        //   5. pure_m4_10E:     10x M=4 (40 routes, 10 unique)
+        let build_mix = |kind: usize, shift: usize| -> Vec<CpuRoute> {
+            let mut v = Vec::with_capacity(40);
+            let spec: &[(usize, usize)] = match kind {
+                0 => &[(11, 1), (4, 2), (1, 3)],
+                1 => &[(8, 1), (4, 2), (2, 3), (2, 4)],
+                2 => &[(16, 1)],
+                3 => &[(14, 2)],
+                _ => &[(10, 4)],
+            };
+            let mut e_idx = 0usize;
+            for &(cnt, m) in spec {
+                for _ in 0..cnt {
+                    let eid = ((e_idx * 5 + shift) % 256) as u16;
+                    for k in 0..m {
+                        v.push(CpuRoute {
+                            expert_id: eid,
+                            token_id: ((e_idx + k) % num_tokens) as u8,
+                            flags: 0,
+                            weight: 0.125,
+                        });
+                    }
+                    e_idx += 1;
+                }
+            }
+            v
+        };
+        let names = ["typ_16E_22R", "hvy_16E_30R", "m1_16E", "m2_14E", "m4_10E"];
+        let uniqs = [16.0f64, 16.0, 16.0, 14.0, 10.0];
+        let expert_bytes = 2048.0 * 6912.0 + 6144.0 * 1152.0; // 21,233,664 B (~20.25 MiB)
+        let active_mask = [(1u64 << num_tokens) - 1, 0, 0, 0];
+
+        let mut eng = HostExpertEngine::new_synthetic_with_formats(geom, &fmts, 256, 16, false, false).unwrap();
+        let mut out_f32 = vec![0.0f32; num_tokens * geom.hidden];
+        let mut out_bf16 = vec![0u16; num_tokens * geom.hidden];
+        for kind in 0..names.len() {
+            for w in 0..10 {
+                let r = build_mix(kind, w * 29);
+                eng.forward_bf16_direct(num_tokens, active_mask, &x_bf16, &r, &mut out_f32, out_bf16.as_mut_ptr());
+            }
+            let mut samples = Vec::with_capacity(80);
+            for it in 0..80 {
+                let r = build_mix(kind, (it + 10) * 29);
+                let t0 = std::time::Instant::now();
+                eng.forward_bf16_direct(num_tokens, active_mask, &x_bf16, &r, &mut out_f32, out_bf16.as_mut_ptr());
+                samples.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let p50 = samples[40];
+            let p95 = samples[76];
+            let avg: f64 = samples.iter().sum::<f64>() / samples.len() as f64;
+            let bw = (uniqs[kind] * expert_bytes / 1e9) / (p50 * 1e-6);
+            println!(
+                "[GLM53-NVFP4 lanes=16] {:12} | avg={:6.1}us p50={:6.1}us p95={:6.1}us | {:5.1} GB/s",
+                names[kind], avg, p50, p95, bw
+            );
+        }
+        drop(eng);
     }
 }

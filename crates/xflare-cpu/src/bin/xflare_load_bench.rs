@@ -103,6 +103,7 @@ fn main() -> std::io::Result<()> {
             cold_tail_experts: cold_tail_k,
             spare_swap_slots_per_layer: 2,
             spare_cold_slots_per_layer: 8,
+            node0_reserve_bytes: 0,
         };
         let t_load = Instant::now();
         let (manifest, mut cold_eng) =

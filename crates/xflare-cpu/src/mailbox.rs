@@ -30,6 +30,10 @@ pub const MAILBOX_FLAG_ACTIVE_TOK_MASK: u32 = 1 << 1;
 pub const MAILBOX_FLAG_ROUTES_EXT: u32 = 1 << 2;
 pub const MAILBOX_FLAG_STAGE_V9: u32 = 1 << 3;
 pub const MAILBOX_FLAG_STAGE_RING_V9: u32 = 1 << 4;
+pub const MAILBOX_FLAG_MISS_GPU_STOLEN: u32 = 1 << 5;
+pub const MAX_MISS_GPU_SLOTS: usize = 2;
+pub const MAX_MISS_GPU_EXPERTS: usize = 256;
+pub const MISS_GPU_UNPINNED: u32 = 0xFFFF_FFFF;
 
 pub const EXPERT_FMT_B12X_MXFP4: u32 = 0;
 pub const EXPERT_FMT_ROW_NVFP4: u32 = 1;
@@ -227,6 +231,59 @@ impl StageRingDescV9 {
     }
 }
 
+/// ABI v10.1 Decode Miss-GPU descriptor (`82,112 B`, appended strictly at the tail of `XFlareMailbox`
+/// inside the existing `8 MiB` allocation so all v10 Cores preserve 100% identical field offsets!).
+#[repr(C, align(64))]
+pub struct MissGpuDesc {
+    /// 8-NUMA shard host==GPU UVA base pointers (verified via `cuMemHostGetDevicePointer`).
+    pub shard_uva_base: [u64; 8],
+    /// Updated by GPU `hybrid_miss_gpu_load_b12x_nvfp4` last block with Release when UVA reads complete.
+    pub load_done_seq: AtomicU64,
+    /// Stolen local expert IDs for the current decode layer (`0xFFFF` = unused).
+    pub active_stolen_eids: [u16; 4],
+    /// 4 KiB page offsets of the stolen experts (`0xFFFFFFFF` = unused).
+    pub active_stolen_page_off: [u32; 4],
+    /// Number of stolen experts (`0..=2`) on the current decode layer.
+    pub active_stolen_count: u32,
+    /// Runtime enable flag published by Rust at boot (`0` = disabled, `1` = enabled).
+    pub enabled: AtomicU32,
+    /// Max experts to steal per decode layer (`0`, `1`, or `2`).
+    pub max_steal: u32,
+    /// Minimum unique CPU miss experts required to steal `k = 1` expert.
+    pub min_unique_for_1: u32,
+    /// Minimum unique CPU miss experts required to steal `k = 2` experts.
+    pub min_unique_for_2: u32,
+    /// Uniform 8-NUMA geometry parameters published by Rust at boot.
+    pub hidden: u32,
+    pub inter: u32,
+    pub num_nodes: u32,
+    pub inter_per_node: u32,
+    pub hidden_per_node: u32,
+    pub gu_bytes_per_node: u32,
+    pub dn_bytes_per_node: u32,
+    /// GPU block completion counter reset by dispatch and incremented by `miss_gpu_load`.
+    pub load_block_counter: AtomicU32,
+    pub _pad0: u32,
+    /// GPU telemetry counters.
+    pub steal_calls: u64,
+    pub stolen_experts_total: u64,
+    pub stolen_routes_total: u64,
+    pub _pad1: [u32; 4],
+    /// Per-layer, per-expert logical RAM slot index (`0..pin_slots[l]-1`, or `0xFFFFFFFF` = unpinned/absent).
+    pub slot_page_off: [AtomicU32; MAX_HOT_LAYERS * MAX_MISS_GPU_EXPERTS],
+    /// Scheme B non-uniform 8-NUMA shard geometry + per-(layer, node) pinned UVA bases.
+    pub active_layer: u32,
+    pub _pad2: [u32; 3],
+    pub node_inter_start: [u32; 8],
+    pub node_inter_count: [u32; 8],
+    pub node_hidden_start: [u32; 8],
+    pub node_hidden_count: [u32; 8],
+    pub node_gu_bytes: [u32; 8],
+    pub node_stride: [u32; 8],
+    pub layer_node_base_uva: [u64; MAX_HOT_LAYERS * 8],
+    pub _pad3: [u32; 12],
+}
+
 #[repr(C, align(64))]
 pub struct XFlareMailbox {
     pub door: DoorbellLine,
@@ -253,6 +310,8 @@ pub struct XFlareMailbox {
     pub elastic_ctrl: ElasticCtrlLine,
     pub layer_elastic_v9: [LayerHotDescV9; MAX_HOT_LAYERS],
     pub stage_ring_v9: StageRingDescV9,
+    // ABI v10.1 Decode Miss-GPU adaptive steal tail (appended strictly after `stage_ring_v9` inside existing 8 MiB!)
+    pub miss_gpu: MissGpuDesc,
 }
 
 impl XFlareMailbox {
@@ -281,6 +340,12 @@ impl XFlareMailbox {
             std::ptr::write_bytes(&mut (*p).stage_bufs_v9 as *mut StageBufDescV9, 0, 1);
             std::ptr::write_bytes((*p).layer_elastic_v9.as_mut_ptr(), 0, MAX_HOT_LAYERS);
             std::ptr::write_bytes(&mut (*p).stage_ring_v9 as *mut StageRingDescV9, 0, 1);
+            std::ptr::write_bytes(&mut (*p).miss_gpu as *mut MissGpuDesc, 0, 1);
+            for slot in (*p).miss_gpu.slot_page_off.iter() {
+                slot.store(MISS_GPU_UNPINNED, Ordering::Relaxed);
+            }
+            (*p).miss_gpu.active_stolen_eids = [u16::MAX; 4];
+            (*p).miss_gpu.active_stolen_page_off = [MISS_GPU_UNPINNED; 4];
         }
         // Publish magic with Release so GPU kernels enable live CPU mailbox handshakes.
         self.abort.magic.store(MAILBOX_MAGIC, Ordering::Release);
@@ -301,6 +366,8 @@ const _: () = {
     assert!(std::mem::size_of::<StageRingDescV9>() == 448);
     assert!(std::mem::offset_of!(XFlareMailbox, routes_ext) == 6_377_984);
     assert!(std::mem::offset_of!(XFlareMailbox, elastic_ctrl) == 6_421_120);
-    assert!(std::mem::size_of::<XFlareMailbox>() == 6_431_872);
+    assert!(std::mem::offset_of!(XFlareMailbox, miss_gpu) == 6_431_872);
+    assert!(std::mem::size_of::<MissGpuDesc>() == 87_488);
+    assert!(std::mem::size_of::<XFlareMailbox>() == 6_519_360);
     assert!(std::mem::size_of::<XFlareMailbox>() <= MAILBOX_ALLOC_BYTES);
 };

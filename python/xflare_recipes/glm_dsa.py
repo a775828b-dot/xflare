@@ -164,6 +164,44 @@ def load_glm_hot_expert_profile(profile_path, *, num_layers: int, num_experts: i
     return [list(default) for _ in range(total_layers)]
 
 
+def load_glm_cold_rank_order(profile_path, *, num_layers: int, num_experts: int,
+                             first_routed_layer: int = 3,
+                             include_mtp: bool = False) -> list[list[int]] | None:
+    """Full descending-frequency expert order per routed layer for Snake-Balanced GPU tiles & CPU-Share."""
+    total_layers = num_layers + (1 if include_mtp else 0)
+    if profile_path is None or not Path(profile_path).is_file():
+        return None
+    import json
+
+    data = json.loads(Path(profile_path).read_text())
+    counts: list[list[float]] | None = None
+    layer_ids = data.get("layer_ids")
+    raw_counts = data.get("counts")
+    if isinstance(layer_ids, list) and isinstance(raw_counts, list) and raw_counts:
+        by_id = {int(layer_id): row for layer_id, row in zip(layer_ids, raw_counts)}
+        if max(int(x) for x in layer_ids) < total_layers:
+            rows = [by_id.get(i) for i in range(total_layers)]
+        else:
+            rows = [by_id.get(first_routed_layer + i) for i in range(total_layers)]
+        if rows and all(row is not None for row in rows):
+            counts = [[float(v) for v in row[:num_experts]] for row in rows]
+    elif isinstance(raw_counts, list) and len(raw_counts) >= first_routed_layer + total_layers:
+        rows = raw_counts[first_routed_layer : first_routed_layer + total_layers]
+        counts = [[float(v) for v in row[:num_experts]] for row in rows]
+    if counts is None:
+        return None
+    return [
+        [
+            int(expert)
+            for _, expert in sorted(
+                ((float(count), expert) for expert, count in enumerate(row)),
+                key=lambda item: (-item[0], item[1]),
+            )
+        ]
+        for row in counts
+    ]
+
+
 def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
     """Prepare a single-GPU GLM-5.3 Core with the routed experts behind the mailbox."""
     install_prepared_routed_experts_hook()
@@ -223,12 +261,27 @@ def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
         first_routed_layer=model.dense_layers,
         include_mtp=use_mtp,
     )
-    glm_weights.install_hybrid_experts(runtime, hot_ids=hot)
+    cold_rank_order = load_glm_cold_rank_order(
+        config.hot_profile_path,
+        num_layers=routed_layers,
+        num_experts=model.experts,
+        first_routed_layer=model.dense_layers,
+        include_mtp=use_mtp,
+    )
+    glm_weights.install_hybrid_experts(runtime, hot_ids=hot, cold_rank_order=cold_rank_order)
+    from ignition.preparation.source_identity import current_source_roots, source_roots
+    xflare_py_root = Path(__file__).resolve().parent
+    xflare_csrc_root = Path(__file__).resolve().parents[2] / "csrc" / "hybrid_moe"
+    extra_roots = list(current_source_roots())
+    extra_roots.append(("xflare_recipes", xflare_py_root))
+    if xflare_csrc_root.is_dir():
+        extra_roots.append(("xflare_csrc", xflare_csrc_root))
     try:
-        return glm_bootstrap.prepare_rank(snapshot, config, rank=0, group=None,
-                                         progress=progress, core_storage=core_storage)
+        with source_roots(extra_roots):
+            return glm_bootstrap.prepare_rank(snapshot, config, rank=0, group=None,
+                                             progress=progress, core_storage=core_storage)
     finally:
-        glm_weights.install_hybrid_experts(None, hot_ids=[])
+        glm_weights.install_hybrid_experts(None, hot_ids=[], cold_rank_order=None)
         if started:
             dist.destroy_process_group()
         if pg_dir is not None:

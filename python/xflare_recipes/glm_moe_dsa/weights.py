@@ -41,10 +41,12 @@ def hybrid_mailbox_bytes() -> int:
     return 0 if runtime is None else int(runtime.config.mailbox_bytes)
 
 
-def install_hybrid_experts(runtime, *, hot_ids: list[list[int]]) -> None:
+def install_hybrid_experts(runtime, *, hot_ids: list[list[int]],
+                           cold_rank_order: list[list[int]] | None = None) -> None:
     """Route routed-expert loading through a ``HybridMoeRuntime`` (xflare's TP1 path)."""
     _HYBRID["runtime"] = runtime
     _HYBRID["hot_ids"] = hot_ids
+    _HYBRID["cold_rank_order"] = cold_rank_order
 
 #: The NextN layer keeps BF16 MLA/MoE tensors that this recipe does not serve.
 NEXTN_LAYER = 78
@@ -789,7 +791,9 @@ class GlmWeightLoader(DirectWeightLoader):
             staged = loader_fn(prefix, stage_ids, first, last)
             staged_1 = loader_fn(prefix, stage_ids, first, last) if runtime.config.stage_dma else None
             runtime.register_stage_experts(staged, staged_1)
-        slot_map = runtime.register_layer_map(layer, list(ids))
+        cold_orders = _HYBRID.get("cold_rank_order")
+        cold_order = list(cold_orders[slot_layer]) if (cold_orders and slot_layer < len(cold_orders)) else None
+        slot_map = runtime.register_layer_map(layer, list(ids), cold_rank_order=cold_order)
         if runtime.config.host_mode == "mailbox":
             runtime.register_layer_weights(layer, hot_weights)
         return HybridLayerExperts(layer=layer, hot_weights=hot_weights, hot_slot_map=slot_map,

@@ -39,7 +39,7 @@ from .pool import (
 )
 
 ROPE_SCALE = 1.0
-ATTN_SUBCHUNK = 8192
+ATTN_SUBCHUNK = 4096
 
 
 # ---------------------------------------------------------------------------
@@ -1090,6 +1090,7 @@ class PreparedGlmAttention:
         slot_indices: torch.Tensor | None = None,
         row_cache_lengths: torch.Tensor | None = None,
         row_selected_lengths: torch.Tensor | None = None,
+        post_norm: tuple[torch.Tensor, torch.Tensor, float, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         positions = self.positions if metadata is None else metadata.positions
         token_page_table = self.token_page_table if metadata is None else metadata.token_page_table
@@ -1109,7 +1110,7 @@ class PreparedGlmAttention:
             slot_indices = self._slots(pos_t, token_page_table)
 
         if tokens <= self.sub_tokens:
-            return self._run_chunk(
+            out_c = self._run_chunk(
                 source,
                 self.scratch.cos[:tokens],
                 self.scratch.sin[:tokens],
@@ -1124,15 +1125,23 @@ class PreparedGlmAttention:
                 row_selected_lengths=row_selected_lengths,
                 slots=slot_indices[:tokens],
             )
+            if post_norm is not None:
+                h_in, norm_w, norm_eps, out_hidden, out_norm = post_norm
+                triton_add_rms_norm(
+                    h_in, out_c.view_as(h_in), norm_w, norm_eps,
+                    out_hidden=out_hidden, out_norm=out_norm,
+                )
+                return out_hidden
+            return out_c
 
-        out = torch.empty_like(source)
+        out = None if post_norm is not None else torch.empty_like(source)
         req_starts = (
             metadata.starts if hasattr(metadata, "starts") else starts[:1]
         ).to(lengths.dtype)
         zero_i32 = starts.new_zeros(())
 
         for s0 in range(0, tokens, self.sub_tokens):
-            s1 = s0 + self.sub_tokens
+            s1 = min(s0 + self.sub_tokens, tokens)
             pos_c = pos_t[s0:s1]
             n_k = (pos_c >= 0).sum(dtype=starts.dtype)
             starts_c = torch.stack((zero_i32, n_k))
@@ -1157,6 +1166,15 @@ class PreparedGlmAttention:
                 row_selected_lengths=row_selected_lengths[s0:s1],
                 slots=slot_indices[s0:s1],
             )
-            out[s0:s1].copy_(out_c)
+            if post_norm is not None:
+                h_in, norm_w, norm_eps, out_hidden, out_norm = post_norm
+                # Fused per-subchunk residual add + RMSNorm while out_c (48 MiB) is hot in L2:
+                # eliminates the full (tokens, hidden) 384/768 MiB temporary allocation and HBM round-trip.
+                triton_add_rms_norm(
+                    h_in[s0:s1], out_c.view_as(h_in[s0:s1]), norm_w, norm_eps,
+                    out_hidden=out_hidden[s0:s1], out_norm=out_norm[s0:s1],
+                )
+            else:
+                out[s0:s1].copy_(out_c)
 
-        return out
+        return post_norm[3] if post_norm is not None else out

@@ -185,6 +185,9 @@ pub struct PoolTierConfig {
     pub cold_tail_experts: usize,
     pub spare_swap_slots_per_layer: usize,
     pub spare_cold_slots_per_layer: usize,
+    /// Bytes to keep free on NUMA Node 0 (e.g. for GPU-0 `HOST_NUMA` Host-RAM KV slab + OS margin);
+    /// excess Node 0 shard bytes spill cleanly across Nodes `1..N` via `MPOL_INTERLEAVE`.
+    pub node0_reserve_bytes: usize,
 }
 
 impl PoolTierConfig {
@@ -291,7 +294,28 @@ pub fn build_tier_plan(num_layers: usize, num_experts: usize, cfg: &PoolTierConf
     let mut free_cold_slots = Vec::with_capacity(num_layers);
     let mut freq_prior = vec![vec![0.0f32; num_experts]; num_layers];
 
+    let has_any_explicit_hot = cfg
+        .explicit_hot_eids
+        .as_ref()
+        .is_some_and(|m| m.iter().any(|r| !r.is_empty()));
+
     for l in 0..num_layers {
+        // Skip RAM allocation & NVMe loading for dense layers (e.g. GLM-5.3 L0..2) that carry
+        // an empty `[]` hot-expert row in `hot_init_manifest.json` while routed layers are non-empty:
+        // frees ~15.5 GiB of dead zero-filled RAM on GLM-5.3 with zero runtime impact!
+        let is_empty_dense_layer = has_any_explicit_hot
+            && cfg
+                .explicit_hot_eids
+                .as_ref()
+                .is_some_and(|m| l < m.len() && m[l].is_empty());
+        if is_empty_dense_layer {
+            layer_ram_slots.push(0);
+            eid_of_ram_slot.push(Vec::new());
+            free_swap_slots.push(Vec::new());
+            free_cold_slots.push(Vec::new());
+            continue;
+        }
+
         // Deterministic frequency ranking: descending count, tie-break ascending expert_id!
         let mut order: Vec<usize> = (0..num_experts).collect();
         if let Some(ref c_all) = counts_opt {
@@ -383,6 +407,16 @@ pub fn load_node_shard_xfw_tiered(
     node_cpus: &[usize],
     plan: Option<&TieredPoolPlan>,
 ) -> io::Result<(XfwHeader, Option<XfwHeaderV2Ext>, NodeWeightShard)> {
+    load_node_shard_xfw_tiered_with_reserve(path, expected_node, node_cpus, plan, 0)
+}
+
+fn load_node_shard_xfw_tiered_with_reserve(
+    path: &Path,
+    expected_node: usize,
+    node_cpus: &[usize],
+    plan: Option<&TieredPoolPlan>,
+    node0_reserve_bytes: usize,
+) -> io::Result<(XfwHeader, Option<XfwHeaderV2Ext>, NodeWeightShard)> {
     let mut f_hdr = File::open(path)?;
     let mut page = [0u8; XFW_HEADER_BYTES];
     f_hdr.read_exact(&mut page)?;
@@ -421,7 +455,12 @@ pub fn load_node_shard_xfw_tiered(
     if !is_tiered {
         let total_payload = hdr.total_payload_bytes as usize;
         let payload_off = hdr.payload_offset as i64;
-        let buf = NumaBuffer::alloc_on_node_unfaulted(expected_node, total_payload)?;
+        let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve(
+            expected_node,
+            total_payload,
+            hdr.num_nodes as usize,
+            if expected_node == 0 { node0_reserve_bytes } else { 0 },
+        )?;
 
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -627,7 +666,12 @@ pub fn load_node_shard_xfw_tiered(
     }
 
     let total_ram_bytes = cur_ram_base.max(4096);
-    let buf = NumaBuffer::alloc_on_node_unfaulted(expected_node, total_ram_bytes)?;
+    let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve(
+        expected_node,
+        total_ram_bytes,
+        hdr.num_nodes as usize,
+        if expected_node == 0 { node0_reserve_bytes } else { 0 },
+    )?;
 
     let can_direct = runs.iter().all(|&(d, r, len)| (d & 4095) == 0 && (r & 4095) == 0 && (len & 4095) == 0);
     let file = if can_direct {
@@ -773,13 +817,20 @@ pub fn load_pool_tiered(
     let use_plan = !tier_cfg.is_full_ram();
 
     let mut handles = Vec::with_capacity(topo.num_nodes);
+    let node0_reserve = tier_cfg.node0_reserve_bytes;
     for (n, p_str) in manifest.shard_files.iter().enumerate() {
         let path = PathBuf::from(p_str);
         let cpus = topo.node_cpus[n].clone();
         let plan_n = Arc::clone(&plan);
         handles.push(thread::spawn(move || {
             crate::pin_current_thread(cpus[0]);
-            load_node_shard_xfw_tiered(&path, n, &cpus, if use_plan { Some(&plan_n) } else { None })
+            load_node_shard_xfw_tiered_with_reserve(
+                &path,
+                n,
+                &cpus,
+                if use_plan { Some(&plan_n) } else { None },
+                if n == 0 { node0_reserve } else { 0 },
+            )
         }));
     }
 

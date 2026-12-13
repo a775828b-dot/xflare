@@ -68,13 +68,13 @@ class DraftMetadata:
 
     @classmethod
     def allocate(cls, tokens: int, rows: int, blocks: int, hidden: int, device, *,
-                 buffers=None):
+                 buffers=None, hidden_rows: int | None = None):
         buffers = _buffer_cursor(device, buffers)
 
         token_ids = _zeros(buffers, (tokens,), torch.int64)
         positions = _zeros(buffers, (tokens,), torch.int64)
         positions.fill_(-1)
-        hidden_buf = _zeros(buffers, (tokens, hidden), torch.bfloat16)
+        hidden_buf = _zeros(buffers, (tokens if hidden_rows is None else hidden_rows, hidden), torch.bfloat16)
 
         page_table = _zeros(buffers, (rows, blocks), torch.int32)
         page_table.fill_(-1)
@@ -445,6 +445,81 @@ class PreparedGlmMTP:
         pos = positions.to(torch.float32).clamp(min=0)
         freqs = pos[:, None] * self.rope_inv_freq[None, :]
         return freqs.cos(), freqs.sin()
+
+    def absorb_prefill(
+        self,
+        *,
+        token_ids: torch.Tensor,
+        positions: torch.Tensor,
+        token_page_table: torch.Tensor,
+        feedback: torch.Tensor,
+        previous: torch.Tensor,
+        before: torch.Tensor,
+        skip: torch.Tensor,
+        live: torch.Tensor,
+    ) -> None:
+        """Stream prefill target feedback into Layer 78 KV/index cache in ``sub``-token slices.
+
+        Mathematically bit-for-bit identical to building a full ``(tokens, hidden)`` packed
+        ``DraftMetadata.hidden`` tensor, while cutting transient graph-capture pool VRAM from
+        ``3 x (tokens, hidden)`` (1.15–2.30 GiB) down to ``~48 MiB``!
+        """
+        if not self.cache_only:
+            raise RuntimeError("absorb_prefill requires cache_only=True")
+        tokens = int(token_ids.shape[0])
+        pos = positions[:tokens]
+        cos, sin = self._rope(pos)
+        slot_indices = self._slots(pos, token_page_table)
+
+        sub = int(self.scratch.joined.shape[0])
+        h = self.config.hidden
+        device = token_ids.device
+        for start in range(0, tokens, sub):
+            end = min(start + sub, tokens)
+            n = end - start
+            ids_c = token_ids[start:end].long()
+            pos_c = pos[start:end]
+            cos_c = cos[start:end]
+            sin_c = sin[start:end]
+            slots_c = slot_indices[start:end]
+
+            rows_c = torch.arange(start, end, device=device)
+            indices_c = (rows_c + skip[0]).clamp_max(tokens - 1)
+            hid_c = feedback[(indices_c - 1).clamp_min(0)]
+            if start == 0:
+                hid_c = torch.where(((rows_c == 0) & (before[0] > 0))[:, None], previous, hid_c)
+            hid_c = torch.where(live[start:end, None], hid_c, 0)
+
+            joined_c = self.scratch.joined[:n]
+            normalized_c = self.scratch.normalized[:n]
+
+            emb = torch.nn.functional.embedding(ids_c, self.weights.embedding)
+            emb = emb.masked_fill((pos_c == 0)[:, None], 0)
+            triton_rms_norm(
+                emb,
+                self.mtp.enorm,
+                self.eps,
+                out=joined_c[:, :h],
+            )
+            triton_rms_norm(
+                hid_c,
+                self.mtp.hnorm,
+                self.eps,
+                out=joined_c[:, h:],
+            )
+            res_c = self.eh_proj(joined_c)
+            norm_c = triton_rms_norm(
+                res_c,
+                self.mtp.layer.input_norm,
+                self.eps,
+                out=normalized_c,
+            )
+            self.attention.write_cache_only(
+                norm_c,
+                cos_c,
+                sin_c,
+                slots_c,
+            )
 
     def __call__(self, metadata: DraftMetadata):
         tokens = int(metadata.token_ids.shape[0])

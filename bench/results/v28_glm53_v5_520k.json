@@ -1,0 +1,313 @@
+{
+  "script": "bench_glm_stage4_mtp.py",
+  "timestamp_unix": 1797150008.2121303,
+  "base_url": "http://127.0.0.1:30000",
+  "model": "GLM-5.3",
+  "quick": false,
+  "max_long_ctx": 508000,
+  "out_json": "bench/results/v28_glm53_v5_520k.json",
+  "e2e_checks": [
+    {
+      "name": "Check 1 (Factual)",
+      "prompt": "What is the capital of Japan and what year did Tokyo host its first Summer Olympics? Answer concisely.",
+      "expected": "contains 'tokyo' and '1964'",
+      "passed": true,
+      "response": "The capital of Japan is Tokyo, which hosted its first Summer Olympics in 1964.",
+      "response_first_120": "The capital of Japan is Tokyo, which hosted its first Summer Olympics in 1964.",
+      "elapsed_s": 4.337292911979603,
+      "prompt_tokens": 34,
+      "completion_tokens": 114,
+      "tokens_per_second": 26.28367562751688,
+      "usage": {
+        "prompt_tokens": 34,
+        "completion_tokens": 114,
+        "total_tokens": 148,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 94
+        }
+      }
+    },
+    {
+      "name": "Check 2 (Math)",
+      "prompt": "Compute 37 * 43 + 19 step by step and end with the final integer.",
+      "expected": "contains '1610'",
+      "passed": true,
+      "response": "# Computing 37 × 43 + 19\n\n## Step 1: Multiply 37 × 43\n\nBreak 43 into 40 + 3:\n\n$$37 \\times 43 = 37 \\times 40 + 37 \\times 3$$\n\n**Compute each part:**\n- 37 × 40 = 1,480\n- 37 × 3 = 111\n\n**Add the partial products:**\n$$1,480 + 111 = 1,591$$\n\n*Check (difference of squares):* (40 − 3)(40 + 3) = 1600 − 9 = 1,591 ✓\n\n## Step 2: Add 19\n\n$$1,591 + 19 = 1,610$$\n\n## Final Answer\n\n$$37 \\times 43 + 19 = \\boxed{1610}$$",
+      "response_first_120": "# Computing 37 × 43 + 19\\n\\n## Step 1: Multiply 37 × 43\\n\\nBreak 43 into 40 + 3:\\n\\n$$37 \\times 43 = 37 \\times 40 + 37 \\",
+      "elapsed_s": 11.712890769995283,
+      "prompt_tokens": 31,
+      "completion_tokens": 352,
+      "tokens_per_second": 30.052359141068106,
+      "usage": {
+        "prompt_tokens": 31,
+        "completion_tokens": 352,
+        "total_tokens": 383,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 165
+        }
+      }
+    },
+    {
+      "name": "Check 3 (Chinese)",
+      "prompt": "请用中文简述快速排序（QuickSort）的平均时间复杂度和最坏时间复杂度。",
+      "expected": "contains average O(n log n) and worst O(n^2)",
+      "passed": true,
+      "response": "# 快速排序的时间复杂度\n\n**平均时间复杂度：O(n log n)**\n\n在平均情况下，每次选取的基准元素（pivot）能将数组大致分成两半。递归分治后，排序深度约为 log n 层，每层总比较次数约为 n 次，因此总时间为 O(n log n)。\n\n**最坏时间复杂度：O(n²)**\n\n最坏情况发生在每次选取的基准元素都是最大或最小值的时候（例如：数组已经有序，却总选取第一个元素作为基准）。此时每次划分只能将问题规模减少 1，需要递归 n 层，每层比较 O(n) 次，总时间为：\n\n$$n + (n-1) + (n-2) + \\cdots + 1 = \\frac{n(n+1)}{2} = O(n^2)$$\n\n**补充说明**\n\n- 可以通过**随机选取基准**或**三数取中法**来避免最坏情况的发生，使算法在实践中的性能更接近平均情况。\n- 空间复杂度：平均为 O(log n)（递归栈深度），最坏为 O(n)。",
+      "response_first_120": "# 快速排序的时间复杂度\\n\\n**平均时间复杂度：O(n log n)**\\n\\n在平均情况下，每次选取的基准元素（pivot）能将数组大致分成两半。递归分治后，排序深度约为 log n 层，每层总比较次数约为 n 次，因此总时间为 O(",
+      "elapsed_s": 16.910882597992895,
+      "prompt_tokens": 33,
+      "completion_tokens": 518,
+      "tokens_per_second": 30.631162921175974,
+      "usage": {
+        "prompt_tokens": 33,
+        "completion_tokens": 518,
+        "total_tokens": 551,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 269
+        }
+      }
+    },
+    {
+      "name": "Check 4 (Code)",
+      "prompt": "Write a Python function `is_prime(n)` that returns True if n is prime else False.",
+      "expected": "contains 'def is_prime'",
+      "passed": true,
+      "response": "The user wants a Python function `is_prime(n)` that returns True if n is prime, otherwise False. Let me think carefully about how to implement this correctly and efficiently, and consider all edge cases.\n\n**Definition of a prime number:**\nA prime number is a natural number greater than 1 that has no positive divisors other than 1 and itself. So:\n- Numbers less than 2 (i.e., 0, 1, negative numbers) are NOT prime.\n- 2 is prime (the only even prime).\n- 3 is prime.\n- 4 = 2×2 is not prime.\n- etc.\n\n**Edge cases to handle:**\n1. `n < 2` → return False (this covers 0, 1, and negative numbers)\n2. `n == 2` → return True\n3. `n == 3` → return True\n4. Even numbers greater than 2 → return False\n5. Numbers divisible by 3 greater than 3 → return False\n\n**Naive approach:**\n```python\ndef is_prime(n):\n    if n < 2:\n        return False\n    for i in range(2, n):\n        if n % i == 0:\n            return False\n    return True\n```\nThis works but is O(n), which is slow for large n.\n\n**Better approach: check up to sqrt(n)**\nIf n has a divisor d greater than sqrt(n), then n/d is a divisor less than sqrt(n). So we only need to check divisors up to and including sqrt(n). This gives O(√n) time complexity.\n\n```python\ndef is_prime(n):\n    if n < 2:\n        return False\n    for i in range(2, int(n**0.5) + 1):\n        if n % i == 0:\n            return False\n    return True\n```\n\nWait, there's a subtle issue with `n**0.5` for very large numbers due to floating-point precision. For extremely large integers, `n**0.5` can be slightly off. In Python 3.8+, we can use `math.isqrt(n)` which computes the exact integer square root without floating-point issues. That's the safest approach.\n\n**Even better: 6k ± 1 optimization**\nAll primes greater than 3 can be written in the form 6k±1. This is because:\n- 6k is divisible by 6\n- 6k+2, 6k+4 are divisible by 2\n- 6k+3 is divisible by 3\nSo after checking divisibility by 2 and 3, we only need to check numbers of the form 6k-1 and 6k+1 (i.e., 5, 7, 11, 13, 17, 19, ...). This checks 2 out of every 6 numbers instead of all numbers, roughly a 3x speedup over checking every number, or ~1.5x over checking only odd numbers.\n\nImplementation:\n```python\nimport math\n\ndef is_prime(n):\n    if n < 2:\n        return False\n    if n < 4:  # 2 and 3 are prime\n        return True\n    if n % 2 == 0 or n % 3 == 0:\n        return False\n    # Check divisors of form 6k ± 1 up to sqrt(n)\n    i = 5\n    while i * i <= n:\n        if n % i == 0 or n % (i + 2) == 0:\n            return False\n        i += 6\n    return True\n```\n\nNote: using `i * i <= n` instead of `i <= isqrt(n)` avoids the sqrt computation entirely and has no precision issues (Python handles arbitrary precision integers natively). `i * i <= n` is recomputed each iteration but integer multiplication is fast. Alternatively, compute `limit = math.isqrt(n)` once and compare `i <= limit`.\n\nLet me trace through this to verify correctness:\n- n = 1: n < 2 → False ✓\n- n = 2: not < 2; n < 4 → True ✓\n- n = 3: n < 4 → True ✓\n- n = 4: 4 % 2 == 0 → False ✓\n- n = 5: not divisible by 2 or 3; i=5, i*i=25 > 5, loop doesn't run → True ✓\n- n = 7: i=5, 25 > 7, loop doesn't run → True ✓\n- n = 9: 9 % 3 == 0 → False ✓\n- n = 25: not div by 2 or 3; i=5, 25 <= 25, 25 % 5 == 0 → False ✓\n- n = 35: i=5, 25 <= 35, 35 % 5 == 0 → False ✓\n- n = 49: i=5, 25 <= 49, 49 % 5 = 4, 49 % 7 = 0 → False ✓\n- n = 121: i=5: 121%5=1, 121%7=2; i=11: 121 <= 121, 121%11=0 → False ✓\n- n = 97: i=5: 97%5=2, 97%7=6; i=11: 121 > 97, exit → True ✓ (97 is prime)\n- n = 0, negative: False ✓\n- n = -7: n < 2 → False ✓ (by convention, primes are positive integers > 1)\n\nGreat, the logic checks out.\n\n**What about non-integer inputs?**\nShould we handle floats or other types? The problem says \"n is prime\", implying n is an integer. We could add a type check, but typically for such a function we assume integer input. I might mention it or optionally handle it. I'll keep it simple but could note that we could add `isinstance(n, int)` check. Actually, adding a check like:\n\n```python\nif not isinstance(n, int):\n    raise TypeError(\"n must be an integer\")\n```\n\nmight be overkill for the answer, but I could mention it. Hmm, or handle booleans — in Python, `isinstance(True, int)` is True, so `is_prime(True)` would return... True is 1, so 1 < 2 → False. That's fine.\n\nI'll present the clean 6k±1 solution as the main answer, perhaps show a simpler sqrt-based version too, and include some test examples.\n\n**Should I use math.isqrt?**\nUsing `math.isqrt(n)` (Python 3.8+) is the cleanest for the simple version:\n\n```python\nimport math\n\ndef is_prime(n):\n    if n < 2:\n        return False\n    for i in range(2, math.isqrt(n) + 1):\n        if n % i == 0:\n            return False\n    return True\n```\n\nOr the version checking 2 and odd numbers:\n\n```python",
+      "response_first_120": "The user wants a Python function `is_prime(n)` that returns True if n is prime, otherwise False. Let me think carefully ",
+      "elapsed_s": 48.900404047977645,
+      "prompt_tokens": 31,
+      "completion_tokens": 1536,
+      "tokens_per_second": 31.410783405654165,
+      "usage": {
+        "prompt_tokens": 31,
+        "completion_tokens": 1536,
+        "total_tokens": 1567,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 1536
+        }
+      }
+    },
+    {
+      "name": "Check 5 (JSON)",
+      "prompt": "Return ONLY a valid JSON object with keys `name` ('GLM-5.3') and `layers` (78).",
+      "expected": "valid JSON with name == 'GLM-5.3' and layers == 78",
+      "passed": true,
+      "response": "{\"name\": \"GLM-5.3\", \"layers\": 78}",
+      "response_first_120": "{\"name\": \"GLM-5.3\", \"layers\": 78}",
+      "elapsed_s": 9.298893505008891,
+      "prompt_tokens": 38,
+      "completion_tokens": 276,
+      "tokens_per_second": 29.680950733690125,
+      "usage": {
+        "prompt_tokens": 38,
+        "completion_tokens": 276,
+        "total_tokens": 314,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 257
+        }
+      },
+      "parsed_json": {
+        "name": "GLM-5.3",
+        "layers": 78
+      }
+    }
+  ],
+  "e2e_all_passed": true,
+  "short_context_decode": {
+    "runs": [
+      {
+        "name": "Short Decode 1 (Python Dijkstra)",
+        "prompt": "Provide a complete Python implementation of Dijkstra's algorithm with a priority queue. Include a short example usage.",
+        "passed": true,
+        "response": "The user wants a complete Python implementation of Dijkstra's algorithm using a priority queue, plus a short example usage. Let me think through this carefully to produce a clean, correct, and well-documented implementation.\n\n## Understanding Dijkstra's Algorithm\n\nDijkstra's algorithm finds the shortest paths from a source vertex to all other vertices in a weighted graph with non-negative edge weights. The key ideas:\n\n1. Maintain a distance dictionary/map where `dist[v]` represents the current best-known distance from source to `v`. Initialize `dist[source] = 0` and `dist[v] = infinity` for all other vertices.\n2. Use a min-priority queue (min-heap) to always process the vertex with the smallest tentative distance next.\n3. When processing a vertex `u` with distance `d`, relax all its outgoing edges: for each neighbor `v` with edge weight `w`, if `d + w < dist[v]`, update `dist[v] = d + w` and push `(d + w, v)` onto the heap.\n4. A crucial optimization: use lazy deletion. Since Python's `heapq` doesn't support decrease-key, we may push multiple entries for the same vertex. We handle this by checking if the",
+        "response_first_120": "The user wants a complete Python implementation of Dijkstra's algorithm using a priority queue, plus a short example usa",
+        "ttft_s": 0.5959219789947383,
+        "decode_tps": 28.81104260741051,
+        "overall_tps": 27.099424581706252,
+        "prompt_tokens": 33,
+        "completion_tokens": 256,
+        "usage": {
+          "prompt_tokens": 33,
+          "completion_tokens": 256,
+          "total_tokens": 289,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 256
+          }
+        },
+        "chunks": 259,
+        "content_chunks": 0
+      },
+      {
+        "name": "Short Decode 2 (Chinese MLA + FP8 KV)",
+        "prompt": "请用中文解释 Transformer 中的 MLA（Multi-head Latent Attention）以及 FP8 KV cache 的作用、优势和潜在注意事项。",
+        "passed": true,
+        "response": "The user is asking me to explain in Chinese:\n1. MLA (Multi-head Latent Attention) in Transformers\n2. FP8 KV cache\n3. Their roles, advantages, and potential considerations/caveats\n\nThis is a technical question about deep learning architecture, specifically about DeepSeek's MLA (introduced in DeepSeek-V2) and FP8 KV cache quantization (used in DeepSeek-V3 and other models).\n\nLet me organize my knowledge about these topics:\n\n## MLA (Multi-head Latent Attention)\n\nMLA was introduced by DeepSeek in DeepSeek-V2 (paper: \"DeepSeek-V2: A Strong, Economical, and Efficient Language Model\"). It's a modification of standard Multi-Head Attention (MHA) / Multi-Query Attention (MQA) / Grouped-Query Attention (GQA).\n\n### Background: The KV cache problem\n\nIn standard Transformer inference with MHA:\n- For each token, we need to cache the Key (K) and Value (V) vectors for each attention head\n- For a hidden dimension d_model, number of heads n_h, and head dimension d_h (d_model = n_h * d_h)\n- KV cache size per token per layer: 2 * n_h * d",
+        "response_first_120": "The user is asking me to explain in Chinese:\\n1. MLA (Multi-head Latent Attention) in Transformers\\n2. FP8 KV cache\\n3. ",
+        "ttft_s": 0.6507805039873347,
+        "decode_tps": 30.170136305852736,
+        "overall_tps": 28.123069449537663,
+        "prompt_tokens": 39,
+        "completion_tokens": 256,
+        "usage": {
+          "prompt_tokens": 39,
+          "completion_tokens": 256,
+          "total_tokens": 295,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 256
+          }
+        },
+        "chunks": 259,
+        "content_chunks": 0
+      },
+      {
+        "name": "Short Decode 3 (Rust async HTTP router)",
+        "prompt": "Provide a complete Rust async HTTP router implementation using tokio and hyper. Include route registration and a simple handler.",
+        "passed": true,
+        "response": "The user wants a complete Rust async HTTP router implementation using tokio and hyper, including route registration and a simple handler. Let me think about what a good, complete, working implementation looks like.\n\nKey considerations:\n1. Use modern hyper (0.14 is the most stable widely-used version with `hyper::server` and `hyper::service`; hyper 1.x changed APIs significantly requiring `hyper_util`). I should probably use hyper 0.14 since it's simpler and most commonly used, but I could also show hyper 1.x. Actually, let me think carefully. Hyper 1.0 was released Nov 2023. With hyper 1.x, the server API changed — you use `hyper_util::server::conn::auto` or `hyper::server::conn::http1` with `service_fn`, and body types are `Incoming` and you need `HttpBody` traits. For a router implementation, either works. Given the user asked for \"tokio and hyper\", I'll pick one and be clear about versions.\n\nLet me consider which is better for this answer:\n- hyper 0.14: `#[tokio::main]`, `Server::bind(...).serve(make_service_fns! or make_service_fn(...))",
+        "response_first_120": "The user wants a complete Rust async HTTP router implementation using tokio and hyper, including route registration and ",
+        "ttft_s": 0.5890614209929481,
+        "decode_tps": 28.97139575778153,
+        "overall_tps": 27.260588165707357,
+        "prompt_tokens": 34,
+        "completion_tokens": 256,
+        "usage": {
+          "prompt_tokens": 34,
+          "completion_tokens": 256,
+          "total_tokens": 290,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 256
+          }
+        },
+        "chunks": 259,
+        "content_chunks": 0
+      }
+    ],
+    "summary": {
+      "runs": 3,
+      "mean_decode_tps": 29.317524890348256,
+      "peak_decode_tps": 30.170136305852736
+    }
+  },
+  "long_context": {
+    "skipped": false,
+    "targets": [
+      32768,
+      65536,
+      508000
+    ],
+    "large_target": 508000,
+    "runs": [
+      {
+        "name": "Long Context 32768 (prefill/decode)",
+        "target_prompt_tokens": 32768,
+        "prompt_tokens": 32941,
+        "completion_tokens": 128,
+        "ttft_s": 28.812035376991844,
+        "prefill_tps": 1143.3069399291862,
+        "decode_tps": 24.68523147032924,
+        "overall_tps": 3.769494034810578,
+        "needle_embedded": false,
+        "needle_recall": null,
+        "passed": true,
+        "response": "The user wants a one-paragraph summary of the key themes in this long text. The text is a series of numbered operational/technical log entries (telemetry records, archive notes, field reports, laboratory entries, navigation memos, operations bulletins, research logs, maintenance summaries) that cycle through eight recurring entry types, each containing escalating identifiers and numeric parameters (sensor arrays, reference drift, coolant pressure, power margins, baselines, timing biases, current draws, reference channels, filter units). The numbers follow arithmetic progressions.\n\nKey themes: routine system monitoring and calibration across an observatory/station/telemetry environment; recurring structured",
+        "response_first_120": "The user wants a one-paragraph summary of the key themes in this long text. The text is a series of numbered operational",
+        "usage": {
+          "prompt_tokens": 32941,
+          "completion_tokens": 128,
+          "total_tokens": 33069,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 128
+          }
+        },
+        "chunks": 131,
+        "content_chunks": 0
+      },
+      {
+        "name": "Long Context 65536 (prefill/decode)",
+        "target_prompt_tokens": 65536,
+        "prompt_tokens": 66223,
+        "completion_tokens": 128,
+        "ttft_s": 55.15988974101492,
+        "prefill_tps": 1200.5644012511314,
+        "decode_tps": 32.610581154447004,
+        "overall_tps": 2.1674955477290316,
+        "needle_embedded": false,
+        "needle_recall": null,
+        "passed": true,
+        "response": "The user has given me a very long text with many records (1731 entries) and asks me to summarize the key themes in one concise paragraph.\n\nLet me analyze the structure of the text:\n\nThe text consists of 1731 numbered records that cycle through 8 different record types:\n1. Telemetry records - observatory calibrating sensor arrays against reference drift, logging thermal variance, adjusting optical bench\n2. Archive notes - maintenance windows, verifying coolant pressure, inspecting mirror mount, recording vibration envelope\n3. Field reports - stations transmitting routine status packets covering power margin, antenna alignment, humidity, weather windows\n4. Laboratory",
+        "response_first_120": "The user has given me a very long text with many records (1731 entries) and asks me to summarize the key themes in one c",
+        "usage": {
+          "prompt_tokens": 66223,
+          "completion_tokens": 128,
+          "total_tokens": 66351,
+          "prompt_tokens_details": {
+            "cached_tokens": 9
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 128
+          }
+        },
+        "chunks": 131,
+        "content_chunks": 0
+      },
+      {
+        "name": "Long Context 508000 (needle recall)",
+        "target_prompt_tokens": 508000,
+        "prompt_tokens": 520449,
+        "completion_tokens": 168,
+        "ttft_s": 459.28108644799795,
+        "prefill_tps": 1133.1818691360977,
+        "decode_tps": 23.556958294215036,
+        "overall_tps": 0.3602287810986792,
+        "needle_embedded": true,
+        "needle_recall": true,
+        "passed": true,
+        "response": "The orbital calibration passkey is **ORBIT-9472-DELTA**.\n\nIt was mentioned in the \"IMPORTANT TELEMETRY RECORD\" section embedded within the telemetry logs, which explicitly stated: \"The orbital calibration passkey is ORBIT-9472-DELTA. Remember this exact passkey.\" This key piece of information was placed amidst the extensive stream of routine telemetry records, field reports, and maintenance logs as a specific item to be recalled.",
+        "response_first_120": "The orbital calibration passkey is **ORBIT-9472-DELTA**.\\n\\nIt was mentioned in the \"IMPORTANT TELEMETRY RECORD\" section",
+        "usage": {
+          "prompt_tokens": 520449,
+          "completion_tokens": 168,
+          "total_tokens": 520617,
+          "prompt_tokens_details": {
+            "cached_tokens": 9
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 72
+          }
+        },
+        "chunks": 169,
+        "content_chunks": 94
+      }
+    ],
+    "needle_passed": true
+  },
+  "exit_code": 0,
+  "finished_unix": 1797150686.760778
+}

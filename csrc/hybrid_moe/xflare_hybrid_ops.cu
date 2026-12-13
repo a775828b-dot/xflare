@@ -40,6 +40,10 @@ constexpr uint32_t MAILBOX_FLAG_ACTIVE_TOK_MASK = 1u << 1;
 constexpr uint32_t MAILBOX_FLAG_ROUTES_EXT = 1u << 2;
 constexpr uint32_t MAILBOX_FLAG_STAGE_V9 = 1u << 3;
 constexpr uint32_t MAILBOX_FLAG_STAGE_RING_V9 = 1u << 4;
+constexpr uint32_t MAILBOX_FLAG_MISS_GPU_STOLEN = 1u << 5;
+constexpr uint32_t MAX_MISS_GPU_SLOTS = 2u;
+constexpr uint32_t MAX_MISS_GPU_EXPERTS = 256u;
+constexpr uint32_t MISS_GPU_UNPINNED = 0xFFFFFFFFu;
 constexpr uint32_t EXPERT_FMT_B12X_MXFP4 = 0u;
 constexpr uint32_t EXPERT_FMT_ROW_NVFP4 = 1u;
 constexpr uint32_t EXPERT_FMT_ROW_MXFP8 = 2u;
@@ -189,6 +193,42 @@ struct alignas(64) StageRingDescV9 {
     uint32_t _pad[10];
 };
 
+struct alignas(64) MissGpuDesc {
+    uint64_t shard_uva_base[8];
+    uint64_t load_done_seq;
+    uint16_t active_stolen_eids[4];
+    uint32_t active_stolen_page_off[4];
+    uint32_t active_stolen_count;
+    uint32_t enabled;
+    uint32_t max_steal;
+    uint32_t min_unique_for_1;
+    uint32_t min_unique_for_2;
+    uint32_t hidden;
+    uint32_t inter;
+    uint32_t num_nodes;
+    uint32_t inter_per_node;
+    uint32_t hidden_per_node;
+    uint32_t gu_bytes_per_node;
+    uint32_t dn_bytes_per_node;
+    uint32_t load_block_counter;
+    uint32_t _pad0;
+    uint64_t steal_calls;
+    uint64_t stolen_experts_total;
+    uint64_t stolen_routes_total;
+    uint32_t _pad1[4];
+    uint32_t slot_page_off[MAX_HOT_LAYERS * MAX_MISS_GPU_EXPERTS];
+    uint32_t active_layer;
+    uint32_t _pad2[3];
+    uint32_t node_inter_start[8];
+    uint32_t node_inter_count[8];
+    uint32_t node_hidden_start[8];
+    uint32_t node_hidden_count[8];
+    uint32_t node_gu_bytes[8];
+    uint32_t node_stride[8];
+    uint64_t layer_node_base_uva[MAX_HOT_LAYERS * 8];
+    uint32_t _pad3[12];
+};
+
 struct alignas(64) XFlareMailbox {
     DoorbellLine door;
     DoneLine done;
@@ -210,6 +250,8 @@ struct alignas(64) XFlareMailbox {
     ElasticCtrlLine elastic_ctrl;
     LayerHotDescV9 layer_elastic_v9[MAX_HOT_LAYERS];
     StageRingDescV9 stage_ring_v9;
+    // ABI v10.1 Decode Miss-GPU adaptive steal tail (strictly appended inside existing 8 MiB!)
+    MissGpuDesc miss_gpu;
 };
 
 static_assert(sizeof(DoorbellLine) == 64, "DoorbellLine must be 64B");
@@ -223,9 +265,11 @@ static_assert(sizeof(LayerHotDescV9) == 128, "LayerHotDescV9 must be 128B");
 static_assert(sizeof(StageBufDescV9) == 128, "StageBufDescV9 must be 128B");
 static_assert(sizeof(ElasticCtrlLine) == 64, "ElasticCtrlLine must be 64B");
 static_assert(sizeof(StageRingDescV9) == 448, "StageRingDescV9 must be 448B");
+static_assert(sizeof(MissGpuDesc) == 87488, "MissGpuDesc must be 87488B");
 static_assert(offsetof(XFlareMailbox, routes_ext) == 6377984u, "ABI v10 routes_ext offset");
 static_assert(offsetof(XFlareMailbox, elastic_ctrl) == 6421120u, "ABI v10 elastic_ctrl offset");
-static_assert(sizeof(XFlareMailbox) == 6431872u, "XFlareMailbox ABI v10 size mismatch");
+static_assert(offsetof(XFlareMailbox, miss_gpu) == 6431872u, "ABI v10.1 miss_gpu offset");
+static_assert(sizeof(XFlareMailbox) == 6519360u, "XFlareMailbox ABI v10.1 size mismatch");
 static_assert(sizeof(XFlareMailbox) <= 8 * 1024 * 1024, "XFlareMailbox must fit 8 MiB");
 
 __device__ __forceinline__ uint64_t read_globaltimer_ns() {
@@ -4170,6 +4214,515 @@ void hybrid_stage_ring_tile_v9(
     );
 }
 
+// ============================================================================
+// ABI v10.1 Decode Miss-GPU Adaptive Steal (GPU/CPU Simultaneous Finish, 0 B Extra VRAM!)
+//   - `hybrid_moe_dispatch_v9_miss_gpu`: partitions GPU-hot vs CPU-miss, counts per-expert miss
+//     multiplicity, adaptively steals up to `k <= 2` highest-M pinned RAM misses for GPU SM UVA
+//     execution whenever `unique_miss >= min_unique_for_k`, excludes stolen expert(s) from CPU
+//     routes, pins `active_stolen_eids` for `cold_tier` race safety, and rings CPU doorbell.
+//   - `hybrid_miss_gpu_load_b12x_nvfp4`: reads stolen expert(s) directly from 8-NUMA pinned host
+//     shards over PCIe 5.0 UVA (`uint4` coalesced @ 46-52 GB/s, 0.0% DDR5 slowdown to concurrent
+//     128-thread CPU compute!) with bit-exact CUTLASS 128x4 scale swizzle + `[up, gate]` ordering
+//     into `stage_experts_pair[0]` slots `0..k` (idle during decode -> 0 B extra VRAM!).
+// ============================================================================
+__global__ void hybrid_moe_dispatch_v9_miss_gpu_kernel(
+    XFlareMailbox* __restrict__ mb,
+    uint64_t* __restrict__ dev_seq_state,
+    const uint16_t* __restrict__ x_bf16,
+    const int32_t* __restrict__ route_ids,
+    const float* __restrict__ route_weights,
+    const int32_t* __restrict__ hot_slot_map,
+    const void* __restrict__ w1_ptr,
+    const void* __restrict__ s1_ptr,
+    const void* __restrict__ g1_ptr,
+    const void* __restrict__ w2_ptr,
+    const void* __restrict__ s2_ptr,
+    const void* __restrict__ g2_ptr,
+    const int32_t* __restrict__ tile_eids_2d,
+    const int32_t* __restrict__ tile_maps_2d,
+    int32_t num_tiles,
+    int32_t tile_size,
+    int32_t* __restrict__ local_ids,
+    float* __restrict__ local_weights,
+    int32_t* __restrict__ miss_ids,      // [T, 2]
+    float* __restrict__ miss_weights,    // [T, 2]
+    int32_t layer_id,
+    int32_t hot_slots,
+    uint32_t expert_format,
+    int32_t T,
+    int32_t K,
+    int32_t H,
+    int32_t E
+) {
+    const int tid = threadIdx.x;
+    __shared__ uint32_t s_cpu_count;
+    __shared__ uint32_t s_hot_hits[MAX_HOT_SLOTS_TRACKED];
+    __shared__ uint32_t s_tok_mask[8];
+    __shared__ uint32_t s_miss_cnt[MAX_MISS_GPU_EXPERTS];
+    __shared__ uint32_t s_unique_miss;
+    __shared__ uint32_t s_stolen_cnt;
+    __shared__ uint16_t s_stolen_eid[MAX_MISS_GPU_SLOTS];
+    __shared__ uint32_t s_stolen_poff[MAX_MISS_GPU_SLOTS];
+
+    if (tid < 8) {
+        s_tok_mask[tid] = 0u;
+    }
+    if (tid < static_cast<int>(MAX_MISS_GPU_EXPERTS)) {
+        s_miss_cnt[tid] = 0u;
+    }
+    if (tid == 0) {
+        s_cpu_count = 0u;
+        s_unique_miss = 0u;
+        s_stolen_cnt = 0u;
+        s_stolen_eid[0] = 0xFFFFu;
+        s_stolen_eid[1] = 0xFFFFu;
+        s_stolen_poff[0] = MISS_GPU_UNPINNED;
+        s_stolen_poff[1] = MISS_GPU_UNPINNED;
+        if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)) {
+            const bool need_hot = (mb->layer_hot_v9[layer_id].initialized == 0u);
+            const bool need_tiles = (num_tiles > 0 && mb->layer_tiles[layer_id].initialized == 0u);
+            if ((need_hot || need_tiles) && mailbox_is_ready(mb)) {
+                if (need_tiles) {
+                    mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
+                    mb->layer_tiles[layer_id].tile_maps_ptr = reinterpret_cast<uint64_t>(tile_maps_2d);
+                    mb->layer_tiles[layer_id].num_tiles = static_cast<uint32_t>(num_tiles);
+                    mb->layer_tiles[layer_id].tile_size = static_cast<uint32_t>(tile_size);
+                }
+                if (need_hot) {
+                    mb->layer_hot_v9[layer_id].hot_slot_map_ptr = reinterpret_cast<uint64_t>(hot_slot_map);
+                    mb->layer_hot_v9[layer_id].w1_ptr = reinterpret_cast<uint64_t>(w1_ptr);
+                    mb->layer_hot_v9[layer_id].s1_ptr = reinterpret_cast<uint64_t>(s1_ptr);
+                    mb->layer_hot_v9[layer_id].g1_ptr = reinterpret_cast<uint64_t>(g1_ptr);
+                    mb->layer_hot_v9[layer_id].w2_ptr = reinterpret_cast<uint64_t>(w2_ptr);
+                    mb->layer_hot_v9[layer_id].s2_ptr = reinterpret_cast<uint64_t>(s2_ptr);
+                    mb->layer_hot_v9[layer_id].g2_ptr = reinterpret_cast<uint64_t>(g2_ptr);
+                    mb->layer_hot_v9[layer_id].aux_ptr = 0ULL;
+                    mb->layer_hot_v9[layer_id].hot_slots = static_cast<uint32_t>(hot_slots);
+                    mb->layer_hot_v9[layer_id].num_experts = static_cast<uint32_t>(E);
+                    mb->layer_hot_v9[layer_id].expert_format = expert_format;
+                }
+                __threadfence_system();
+                if (need_tiles) st_rel_sys_u32(&mb->layer_tiles[layer_id].initialized, 1u);
+                if (need_hot) st_rel_sys_u32(&mb->layer_hot_v9[layer_id].initialized, 1u);
+            }
+        }
+    }
+    const int tracked = min(hot_slots, static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
+    for (int s = tid; s < tracked; s += blockDim.x) {
+        s_hot_hits[s] = 0u;
+    }
+    const int miss_entries = T * static_cast<int>(MAX_MISS_GPU_SLOTS);
+    for (int i = tid; i < miss_entries; i += blockDim.x) {
+        miss_ids[i] = -1;
+        miss_weights[i] = 0.0f;
+    }
+    __syncthreads();
+
+    // Pass 1: partition hot slots & tally miss multiplicity per expert
+    const int total_routes = T * K;
+    for (int idx = tid; idx < total_routes; idx += blockDim.x) {
+        const int32_t eid = route_ids[idx];
+        const float wt = route_weights[idx];
+        int32_t slot = -1;
+        if (eid >= 0 && eid < E && hot_slots > 0) {
+            slot = __ldcg(&hot_slot_map[eid]);
+        }
+        if (slot >= 0) {
+            local_ids[idx] = slot;
+            local_weights[idx] = wt;
+            if (slot < tracked && wt != 0.0f) {
+                atomicAdd(&s_hot_hits[slot], 1u);
+            }
+        } else {
+            local_ids[idx] = -1;
+            local_weights[idx] = 0.0f;
+            if (eid >= 0 && eid < E && wt != 0.0f && eid < static_cast<int32_t>(MAX_MISS_GPU_EXPERTS)) {
+                if (atomicAdd(&s_miss_cnt[eid], 1u) == 0u) {
+                    atomicAdd(&s_unique_miss, 1u);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Select up to k <= 2 highest-M pinned RAM miss experts to steal for GPU SM UVA execution
+    if (tid == 0) {
+        const bool ready = mailbox_is_ready(mb);
+        uint32_t stolen_routes = 0u;
+        if (ready
+            && ld_acq_sys_u32(&mb->miss_gpu.enabled) != 0u
+            && layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)
+            && E <= static_cast<int32_t>(MAX_MISS_GPU_EXPERTS)) {
+            const uint32_t max_s = min(mb->miss_gpu.max_steal, MAX_MISS_GPU_SLOTS);
+            const uint32_t u_miss = s_unique_miss;
+            uint32_t want = 0u;
+            if (max_s >= 2u && u_miss >= mb->miss_gpu.min_unique_for_2) {
+                want = 2u;
+            } else if (max_s >= 1u && u_miss >= mb->miss_gpu.min_unique_for_1) {
+                want = 1u;
+            }
+            const uint32_t* page_row =
+                &mb->miss_gpu.slot_page_off[static_cast<uint32_t>(layer_id) * MAX_MISS_GPU_EXPERTS];
+            for (uint32_t k = 0u; k < want; ++k) {
+                uint32_t best_cnt = 0u;
+                uint32_t best_e = 0xFFFFu;
+                uint32_t best_poff = MISS_GPU_UNPINNED;
+                for (uint32_t e = 0u; e < static_cast<uint32_t>(E); ++e) {
+                    const uint32_t c = s_miss_cnt[e];
+                    if (c > best_cnt) {
+                        const uint32_t poff = ld_acq_sys_u32(&page_row[e]);
+                        if (poff != MISS_GPU_UNPINNED) {
+                            best_cnt = c;
+                            best_e = e;
+                            best_poff = poff;
+                        }
+                    }
+                }
+                if (best_cnt == 0u) break;
+                s_stolen_eid[s_stolen_cnt] = static_cast<uint16_t>(best_e);
+                s_stolen_poff[s_stolen_cnt] = best_poff;
+                stolen_routes += best_cnt;
+                s_miss_cnt[best_e] = 0u;
+                s_stolen_cnt += 1u;
+            }
+        }
+        if (ready) {
+            mb->miss_gpu.active_stolen_count = s_stolen_cnt;
+            mb->miss_gpu.active_layer = static_cast<uint32_t>(layer_id);
+            mb->miss_gpu.active_stolen_eids[0] = s_stolen_eid[0];
+            mb->miss_gpu.active_stolen_eids[1] = s_stolen_eid[1];
+            mb->miss_gpu.active_stolen_page_off[0] = s_stolen_poff[0];
+            mb->miss_gpu.active_stolen_page_off[1] = s_stolen_poff[1];
+            mb->miss_gpu.load_block_counter = 0u;
+            if (s_stolen_cnt > 0u) {
+                mb->miss_gpu.steal_calls += 1ULL;
+                mb->miss_gpu.stolen_experts_total += static_cast<uint64_t>(s_stolen_cnt);
+                mb->miss_gpu.stolen_routes_total += static_cast<uint64_t>(stolen_routes);
+            }
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: assign stolen misses -> GPU `miss_ids/miss_weights`, remaining misses -> CPU `mb->routes_ext`
+    const uint32_t n_stolen = s_stolen_cnt;
+    const uint16_t st0 = s_stolen_eid[0];
+    const uint16_t st1 = s_stolen_eid[1];
+    for (int idx = tid; idx < total_routes; idx += blockDim.x) {
+        if (local_ids[idx] >= 0) continue;
+        const int32_t eid = route_ids[idx];
+        const float wt = route_weights[idx];
+        if (eid < 0 || eid >= E || wt == 0.0f) continue;
+        const uint32_t tok = static_cast<uint32_t>(idx / K);
+        if (n_stolen >= 1u && static_cast<uint16_t>(eid) == st0) {
+            miss_ids[tok * MAX_MISS_GPU_SLOTS + 0u] = 0;
+            miss_weights[tok * MAX_MISS_GPU_SLOTS + 0u] = wt;
+        } else if (n_stolen >= 2u && static_cast<uint16_t>(eid) == st1) {
+            miss_ids[tok * MAX_MISS_GPU_SLOTS + 1u] = 1;
+            miss_weights[tok * MAX_MISS_GPU_SLOTS + 1u] = wt;
+        } else {
+            uint32_t pos = atomicAdd(&s_cpu_count, 1u);
+            if (pos < MAX_MAILBOX_ROUTES_V9) {
+                CpuRoute r;
+                r.expert_id = static_cast<uint16_t>(eid);
+                r.token_id = static_cast<uint8_t>(tok);
+                r.flags = 0u;
+                r.weight = wt;
+                mb->routes_ext[pos] = r;
+                if (tok < MAX_MAILBOX_TOKENS) {
+                    atomicOr(&s_tok_mask[tok >> 5], 1u << (tok & 31u));
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES_V9);
+    if (n_cpu == 0u || !mailbox_is_ready(mb)) {
+        if (tid == 0) {
+            if (n_stolen > 0u) __threadfence_system();
+            dev_seq_state[1] = 0ULL;
+        }
+        return;
+    }
+
+    for (int s = tid; s < tracked; s += blockDim.x) {
+        mb->hot_hits[s] = s_hot_hits[s];
+    }
+
+    const int row_vec16 = H >> 3;
+    for (int t = 0; t < T; ++t) {
+        if ((s_tok_mask[t >> 5] & (1u << (t & 31))) == 0u) continue;
+        const uint4* src_v = reinterpret_cast<const uint4*>(x_bf16 + static_cast<size_t>(t) * H);
+        uint4* dst_v = reinterpret_cast<uint4*>(mb->x_bf16 + static_cast<size_t>(t) * H);
+        for (int i = tid; i < row_vec16; i += blockDim.x) {
+            dst_v[i] = src_v[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t next_seq = dev_seq_state[0] + 1ULL;
+        dev_seq_state[0] = next_seq;
+        dev_seq_state[1] = next_seq;
+
+        mb->door.cmd = MAILBOX_CMD_MOE_FORWARD;
+        mb->door.layer_id = static_cast<uint32_t>(layer_id);
+        mb->door.num_tokens = static_cast<uint32_t>(T);
+        mb->door.num_routes = n_cpu;
+        mb->door.hidden_size = static_cast<uint32_t>(H);
+        mb->door.flags = MAILBOX_FLAG_HOT_HITS
+                       | MAILBOX_FLAG_ACTIVE_TOK_MASK
+                       | MAILBOX_FLAG_ROUTES_EXT
+                       | (n_stolen > 0u ? MAILBOX_FLAG_MISS_GPU_STOLEN : 0u);
+        for (int w = 0; w < 4; ++w) {
+            mb->door.active_tok_mask[w] =
+                static_cast<uint64_t>(s_tok_mask[2 * w]) |
+                (static_cast<uint64_t>(s_tok_mask[2 * w + 1]) << 32);
+        }
+
+        __threadfence_system();
+        st_rel_sys_u64(&mb->door.doorbell_seq, next_seq);
+    }
+}
+
+__global__ void hybrid_miss_gpu_load_b12x_nvfp4_kernel(
+    XFlareMailbox* __restrict__ mb,
+    const uint64_t* __restrict__ dev_seq_state,
+    uint8_t* __restrict__ dst_w1,
+    uint32_t* __restrict__ dst_s1_u32,
+    float* __restrict__ dst_g1,
+    uint8_t* __restrict__ dst_w2,
+    uint32_t* __restrict__ dst_s2_u32,
+    float* __restrict__ dst_g2
+) {
+    const uint32_t n_stolen = mb->miss_gpu.active_stolen_count;
+    if (n_stolen == 0u) return;
+
+    const uint32_t H = mb->miss_gpu.hidden;
+    const uint32_t I = mb->miss_gpu.inter;
+    const uint32_t layer_id = mb->miss_gpu.active_layer;
+    const uint32_t s1_row_bytes = H >> 4;        // H / 16
+    const uint32_t w1_row_bytes = H >> 1;        // H / 2
+    const uint32_t gu_rb = 2u * s1_row_bytes + H;
+    const uint32_t s2_row_bytes = I >> 4;        // I / 16
+    const uint32_t w2_row_bytes = I >> 1;        // I / 2
+    const uint32_t dn_rb = s2_row_bytes + w2_row_bytes;
+    const uint32_t cg_cnt1 = s1_row_bytes >> 2;  // H / 64
+    const uint32_t cg_cnt2 = s2_row_bytes >> 2;  // I / 64
+    const uint32_t w1_vec16_pairs = H >> 4;      // (H / 32) * 2 uint4s
+    const uint32_t w2_vec16 = I >> 5;            // (I / 2) / 16 uint4s
+
+    const size_t w1_exp_bytes = static_cast<size_t>(2u * I) * w1_row_bytes;
+    const size_t s1_exp_words = (static_cast<size_t>(2u * I) * s1_row_bytes) >> 2;
+    const size_t w2_exp_bytes = static_cast<size_t>(H) * w2_row_bytes;
+    const size_t s2_exp_words = (static_cast<size_t>(H) * s2_row_bytes) >> 2;
+
+    uint32_t ni_start[8], ni_end[8], nh_start[8], nh_end[8], n_gu_b[8], n_str[8];
+    uint64_t l_uva[8];
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        ni_start[n] = mb->miss_gpu.node_inter_start[n];
+        ni_end[n] = ni_start[n] + mb->miss_gpu.node_inter_count[n];
+        nh_start[n] = mb->miss_gpu.node_hidden_start[n];
+        nh_end[n] = nh_start[n] + mb->miss_gpu.node_hidden_count[n];
+        n_gu_b[n] = mb->miss_gpu.node_gu_bytes[n];
+        n_str[n] = mb->miss_gpu.node_stride[n];
+        l_uva[n] = mb->miss_gpu.layer_node_base_uva[layer_id * 8u + static_cast<uint32_t>(n)];
+    }
+
+    const uint32_t bid = blockIdx.x;
+    const uint32_t nblk = gridDim.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t nthr = blockDim.x;
+
+    for (uint32_t s = 0u; s < n_stolen; ++s) {
+        const uint32_t slot_idx = mb->miss_gpu.active_stolen_page_off[s];
+        if (slot_idx == MISS_GPU_UNPINNED) continue;
+
+        uint64_t exp_uva[8];
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            exp_uva[n] = l_uva[n] + static_cast<uint64_t>(slot_idx) * static_cast<uint64_t>(n_str[n]);
+        }
+
+        // 1. Copy outer scales from Node 0 `Nvfp4ExpertMeta` (offsets +16,+20,+24 bytes)
+        if (bid == 0u && tid == 0u) {
+            const float* meta_f = reinterpret_cast<const float*>(exp_uva[0]);
+            const float scale_gu = meta_f[4];
+            const float scale_dn = meta_f[5];
+            const float scale_up = meta_f[6];
+            dst_g1[s * 2u + 0u] = (scale_up != 0.0f) ? scale_up : scale_gu;
+            dst_g1[s * 2u + 1u] = scale_gu;
+            dst_g2[s] = scale_dn;
+        }
+
+        uint8_t* w1_base = dst_w1 + static_cast<size_t>(s) * w1_exp_bytes;
+        uint32_t* s1_u32 = dst_s1_u32 + static_cast<size_t>(s) * s1_exp_words;
+        uint8_t* w2_base = dst_w2 + static_cast<size_t>(s) * w2_exp_bytes;
+        uint32_t* s2_u32 = dst_s2_u32 + static_cast<size_t>(s) * s2_exp_words;
+
+        // 2. Gate/Up rows across all 8 NUMA shards (Scheme B general non-uniform + 128x4 scale swizzle)
+        for (uint32_t gr = bid; gr < I; gr += nblk) {
+            uint32_t n = 0u;
+            #pragma unroll
+            for (int k = 1; k < 8; ++k) {
+                if (gr >= ni_start[k]) n = static_cast<uint32_t>(k);
+            }
+            const uint32_t r = gr - ni_start[n];
+            const uint8_t* src_row = reinterpret_cast<const uint8_t*>(
+                exp_uva[n] + 64ULL + static_cast<uint64_t>(r) * gu_rb
+            );
+            const uint32_t up_row = gr;
+            const uint32_t gate_row = I + gr;
+
+            if (tid < cg_cnt1) {
+                const uint32_t* src_sg = reinterpret_cast<const uint32_t*>(src_row);
+                const uint32_t* src_su = reinterpret_cast<const uint32_t*>(src_row + s1_row_bytes);
+                const uint32_t wg = src_sg[tid];
+                const uint32_t wu = src_su[tid];
+                const size_t base_u = static_cast<size_t>((up_row >> 7) * cg_cnt1) * 128ULL
+                                    + static_cast<size_t>(up_row & 31u) * 4ULL
+                                    + static_cast<size_t>((up_row >> 5) & 3u);
+                const size_t base_g = static_cast<size_t>((gate_row >> 7) * cg_cnt1) * 128ULL
+                                    + static_cast<size_t>(gate_row & 31u) * 4ULL
+                                    + static_cast<size_t>((gate_row >> 5) & 3u);
+                s1_u32[base_g + static_cast<size_t>(tid) * 128ULL] = wg;
+                s1_u32[base_u + static_cast<size_t>(tid) * 128ULL] = wu;
+            }
+
+            const uint4* src_w4 = reinterpret_cast<const uint4*>(src_row + 2u * s1_row_bytes);
+            uint4* dst_wu4 = reinterpret_cast<uint4*>(w1_base + static_cast<size_t>(up_row) * w1_row_bytes);
+            uint4* dst_wg4 = reinterpret_cast<uint4*>(w1_base + static_cast<size_t>(gate_row) * w1_row_bytes);
+            for (uint32_t j = tid; j < w1_vec16_pairs; j += nthr) {
+                const uint4 v = __ldcs(&src_w4[j]);
+                if ((j & 1u) == 0u) {
+                    dst_wg4[j >> 1] = v;
+                } else {
+                    dst_wu4[j >> 1] = v;
+                }
+            }
+        }
+
+        // 3. Down rows across all 8 NUMA shards (Scheme B general non-uniform + 128x4 scale swizzle)
+        for (uint32_t gr = bid; gr < H; gr += nblk) {
+            uint32_t n = 0u;
+            #pragma unroll
+            for (int k = 1; k < 8; ++k) {
+                if (gr >= nh_start[k]) n = static_cast<uint32_t>(k);
+            }
+            const uint32_t r = gr - nh_start[n];
+            const uint8_t* src_row = reinterpret_cast<const uint8_t*>(
+                exp_uva[n] + 64ULL
+                + static_cast<uint64_t>(n_gu_b[n])
+                + static_cast<uint64_t>(r) * dn_rb
+            );
+            if (tid < cg_cnt2) {
+                const uint32_t* src_sd = reinterpret_cast<const uint32_t*>(src_row);
+                const uint32_t wd = src_sd[tid];
+                const size_t base_d = static_cast<size_t>((gr >> 7) * cg_cnt2) * 128ULL
+                                    + static_cast<size_t>(gr & 31u) * 4ULL
+                                    + static_cast<size_t>((gr >> 5) & 3u);
+                s2_u32[base_d + static_cast<size_t>(tid) * 128ULL] = wd;
+            }
+            const uint4* src_wd4 = reinterpret_cast<const uint4*>(src_row + s2_row_bytes);
+            uint4* dst_wd4 = reinterpret_cast<uint4*>(w2_base + static_cast<size_t>(gr) * w2_row_bytes);
+            for (uint32_t j = tid; j < w2_vec16; j += nthr) {
+                dst_wd4[j] = __ldcs(&src_wd4[j]);
+            }
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0u) {
+        __threadfence_system();
+        const uint32_t done_blks = atomicAdd_system(&mb->miss_gpu.load_block_counter, 1u) + 1u;
+        if (done_blks == nblk) {
+            st_rel_sys_u64(&mb->miss_gpu.load_done_seq, dev_seq_state[0]);
+        }
+    }
+}
+
+void hybrid_moe_dispatch_v9_miss_gpu(
+    torch::Tensor mailbox_u8,
+    torch::Tensor dev_seq_state,
+    torch::Tensor x_bf16,
+    torch::Tensor route_ids,
+    torch::Tensor route_weights,
+    torch::Tensor hot_slot_map,
+    torch::Tensor w1,
+    torch::Tensor s1,
+    torch::Tensor g1,
+    torch::Tensor w2,
+    torch::Tensor s2,
+    torch::Tensor g2,
+    torch::Tensor tile_eids_2d,
+    torch::Tensor tile_maps_2d,
+    torch::Tensor local_ids,
+    torch::Tensor local_weights,
+    torch::Tensor miss_ids,
+    torch::Tensor miss_weights,
+    int64_t layer_id,
+    int64_t hot_slots,
+    int64_t expert_format
+) {
+    const int32_t T = static_cast<int32_t>(route_ids.size(0));
+    const int32_t K = static_cast<int32_t>(route_ids.size(1));
+    const int32_t H = static_cast<int32_t>(x_bf16.size(1));
+    const int32_t E = static_cast<int32_t>(hot_slot_map.size(0));
+    const int32_t num_tiles = (tile_eids_2d.dim() == 2) ? static_cast<int32_t>(tile_eids_2d.size(0)) : 0;
+    const int32_t tile_size = (tile_eids_2d.dim() == 2) ? static_cast<int32_t>(tile_eids_2d.size(1)) : 0;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_moe_dispatch_v9_miss_gpu_kernel<<<1, 512, 0, stream>>>(
+        reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
+        reinterpret_cast<uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
+        reinterpret_cast<const uint16_t*>(x_bf16.data_ptr<at::BFloat16>()),
+        route_ids.data_ptr<int32_t>(),
+        route_weights.data_ptr<float>(),
+        hot_slot_map.data_ptr<int32_t>(),
+        (hot_slots > 0 && w1.numel() > 1) ? w1.data_ptr() : nullptr,
+        (hot_slots > 0 && s1.numel() > 1) ? s1.data_ptr() : nullptr,
+        (hot_slots > 0 && (expert_format == 1 || expert_format == 3) && g1.numel() > 1) ? g1.data_ptr() : nullptr,
+        (hot_slots > 0 && w2.numel() > 1) ? w2.data_ptr() : nullptr,
+        (hot_slots > 0 && s2.numel() > 1) ? s2.data_ptr() : nullptr,
+        (hot_slots > 0 && (expert_format == 1 || expert_format == 3) && g2.numel() > 1) ? g2.data_ptr() : nullptr,
+        num_tiles > 0 ? tile_eids_2d.data_ptr<int32_t>() : nullptr,
+        num_tiles > 0 ? tile_maps_2d.data_ptr<int32_t>() : nullptr,
+        num_tiles,
+        tile_size,
+        local_ids.data_ptr<int32_t>(),
+        local_weights.data_ptr<float>(),
+        miss_ids.data_ptr<int32_t>(),
+        miss_weights.data_ptr<float>(),
+        static_cast<int32_t>(layer_id),
+        static_cast<int32_t>(hot_slots),
+        static_cast<uint32_t>(expert_format),
+        T, K, H, E
+    );
+}
+
+void hybrid_miss_gpu_load_b12x_nvfp4(
+    torch::Tensor mailbox_u8,
+    torch::Tensor dev_seq_state,
+    torch::Tensor dst_w1,
+    torch::Tensor dst_s1,
+    torch::Tensor dst_g1,
+    torch::Tensor dst_w2,
+    torch::Tensor dst_s2,
+    torch::Tensor dst_g2
+) {
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_miss_gpu_load_b12x_nvfp4_kernel<<<64, 256, 0, stream>>>(
+        reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
+        reinterpret_cast<const uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
+        reinterpret_cast<uint8_t*>(dst_w1.data_ptr()),
+        reinterpret_cast<uint32_t*>(dst_s1.data_ptr()),
+        dst_g1.data_ptr<float>(),
+        reinterpret_cast<uint8_t*>(dst_w2.data_ptr()),
+        reinterpret_cast<uint32_t*>(dst_s2.data_ptr()),
+        dst_g2.data_ptr<float>()
+    );
+}
+
 } // namespace xflare
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -4177,6 +4730,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("hybrid_moe_dispatch_v4", &xflare::hybrid_moe_dispatch_v4, "XFlare SM120 Hybrid MoE Dispatch v4 (Dynamic Hot-Slot Pointers + Hit Telemetry)");
     m.def("hybrid_moe_dispatch_v5", &xflare::hybrid_moe_dispatch_v5, "XFlare SM120 Hybrid MoE Dispatch v5 (Unified 16K Stage Prefill + Dynamic Hot-Slot Swap)");
     m.def("hybrid_moe_dispatch_v9", &xflare::hybrid_moe_dispatch_v9, "XFlare SM120 Hybrid MoE Dispatch v9 (4096 Routes + 8-Plane Multi-Format Hot Slots)");
+    m.def("hybrid_moe_dispatch_v9_miss_gpu", &xflare::hybrid_moe_dispatch_v9_miss_gpu, "XFlare SM120 Decode Miss-GPU Adaptive Dispatch (Steal k<=2 Pinned Misses)");
+    m.def("hybrid_miss_gpu_load_b12x_nvfp4", &xflare::hybrid_miss_gpu_load_b12x_nvfp4, "XFlare SM120 Decode Miss-GPU 8-NUMA UVA Gather + CUTLASS 128x4 Swizzle");
     m.def("hybrid_moe_dispatch_v9_elastic", &xflare::hybrid_moe_dispatch_v9_elastic, "XFlare SM120 Hybrid MoE Dispatch v9 Elastic (Base + Elastic Read-Only Hot Slots)");
     m.def("hybrid_moe_dispatch_v9_elastic_split", &xflare::hybrid_moe_dispatch_v9_elastic_split, "XFlare SM120 Hybrid MoE Fused Split Base+Elastic Dispatch");
     m.def("hybrid_moe_combine_elastic", &xflare::hybrid_moe_combine_elastic, "XFlare SM120 Hybrid MoE Fused Elastic+CPU Combine");

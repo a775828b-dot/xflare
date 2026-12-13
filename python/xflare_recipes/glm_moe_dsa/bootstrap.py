@@ -183,7 +183,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             geometry=config_model.text, kv_dtype=kv_dtype_str, head_quant=config.head_quant,
             native_nvfp4=bool(config.native_nvfp4), shared_nvfp4=bool(config.shared_nvfp4),
             context_recall=use_context_recall,
-            world_size=shard.world_size, mtp=config.mtp, contract="glm_moe_dsa.text.v2"),
+            world_size=shard.world_size, mtp=config.mtp, contract="glm_moe_dsa.text.v3"),
             sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
@@ -255,10 +255,32 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             decode_tokens=config.decode_tokens, recall_state=recall_state)
         buffers["draft_page_tables"] = speculation.draft_tables
         forward_inputs = (*inputs.buffers(), "sampling_grammar_mask", "draft_page_tables")
-        with core_storage.scratch_pool():
-            prefill_feedback = torch.empty(
-                (config.prefill_chunk_size, config_model.hidden),
-                dtype=torch.bfloat16, device=device)
+        # Alias `prefill_feedback` to `prefill_storage.down` whenever strictly disjoint from
+        # `speculation.draft_scratch["prefill"]` (guaranteed for >=32K chunks because `draft_scratch`
+        # packs into `hidden_buf` chunk[0] while `down` lives in its own chunk[3]): saves 384–768 MiB!
+        def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+            a0, a1 = a.data_ptr(), a.data_ptr() + a.nbytes
+            b0, b1 = b.data_ptr(), b.data_ptr() + b.nbytes
+            return a.nbytes > 0 and b.nbytes > 0 and a0 < b1 and b0 < a1
+
+        def _collect_tensors(obj):
+            if isinstance(obj, torch.Tensor):
+                yield obj
+            elif hasattr(obj, "__dataclass_fields__"):
+                for f in obj.__dataclass_fields__:
+                    yield from _collect_tensors(getattr(obj, f))
+
+        down_buf = prefill_storage.down
+        absorb_scratch = speculation.draft_scratch.get("prefill")
+        if absorb_scratch is not None and not any(
+            _tensors_overlap(down_buf, t) for t in _collect_tensors(absorb_scratch)
+        ):
+            prefill_feedback = down_buf
+        else:
+            with core_storage.scratch_pool():
+                prefill_feedback = torch.empty(
+                    (config.prefill_chunk_size, config_model.hidden),
+                    dtype=torch.bfloat16, device=device)
     else:
         forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
 
@@ -422,7 +444,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         disposable.append(scored_storage)
     if speculation is not None:
         disposable.append(speculation.scratch_tensors())
-    if prefill_feedback is not None:
+    if prefill_feedback is not None and prefill_feedback is not prefill_storage.down:
         disposable.append(prefill_feedback)
     for forward in forwards.values():
         if hasattr(forward, "scratch_tensors"):

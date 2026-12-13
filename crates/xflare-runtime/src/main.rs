@@ -199,11 +199,15 @@ fn validate_core_mailbox_abi(path: &Path) -> Result<(), String> {
     }
     if let Some(bytes) = val.get("mailbox_struct_bytes").and_then(|v| v.as_u64()) {
         let expected = XFlareMailbox::byte_size() as u64;
-        if bytes != expected {
+        // ABI v10 guarantees append-only tail extensions inside the fixed 8 MiB `xflare_mailbox`
+        // allocation (base v10 struct = 6,431,872 B). Existing v10 Cores remain 100% compatible!
+        const ABI_V10_BASE_BYTES: u64 = 6_431_872;
+        if bytes < ABI_V10_BASE_BYTES || bytes > expected {
             return Err(format!(
-                "Incompatible Core XFlareMailbox struct size: `{}` declares {} B, runtime expects {} B. Please re-export the Core.",
+                "Incompatible Core XFlareMailbox struct size: `{}` declares {} B, runtime expects {}..={} B. Please re-export the Core.",
                 path.display(),
                 bytes,
+                ABI_V10_BASE_BYTES,
                 expected
             ));
         }
@@ -426,7 +430,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cold_tail_experts: cold_k,
                     spare_swap_slots_per_layer: if vram_exclusive { 1 } else { 0 },
                     spare_cold_slots_per_layer: if cold_k > 0 {
-                        if cold_k <= 8 { cold_k.min(2) } else { cold_k.min(5) }
+                        if cold_k <= 14 { cold_k.min(2) } else { cold_k.min(3) }
+                    } else {
+                        0
+                    },
+                    // Helios `map_device_host_parts` pins GPU-0's Host-RAM KV slab on NUMA Node 0
+                    // (`CU_MEM_LOCATION_TYPE_HOST_NUMA`). Reserve `host_kv + 3.0 GiB` on Node 0 so
+                    // Node 0's XFW shard spills cleanly across Nodes 1..7 instead of swapping!
+                    node0_reserve_bytes: if host_kv_gib > 0.0 {
+                        ((host_kv_gib + 3.0) * (1u64 << 30) as f64) as usize
                     } else {
                         0
                     },

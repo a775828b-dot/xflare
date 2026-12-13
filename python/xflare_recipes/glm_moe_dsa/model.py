@@ -131,7 +131,13 @@ class PreparedGlmModel:
         row_selected_lengths = row_cache_lengths.clamp(max=self.config.indexer_topk)
 
         ids = metadata.token_ids[:tokens].long()
-        hidden = torch.nn.functional.embedding(ids, self.embedding)
+        if tokens <= ATTN_SUBCHUNK:
+            scratch.hidden[:tokens].copy_(torch.nn.functional.embedding(ids, self.embedding))
+        else:
+            for s0 in range(0, tokens, ATTN_SUBCHUNK):
+                s1 = min(s0 + ATTN_SUBCHUNK, tokens)
+                scratch.hidden[s0:s1].copy_(torch.nn.functional.embedding(ids[s0:s1], self.embedding))
+        hidden = scratch.hidden[:tokens]
         for layer in self.layers:
             hidden = layer(
                 hidden, metadata, cache_seqlens,
@@ -139,12 +145,12 @@ class PreparedGlmModel:
                 row_cache_lengths=row_cache_lengths,
                 row_selected_lengths=row_selected_lengths,
             )
-        hidden = rms_norm(hidden, self.norm, self.eps)
+        final_out = self.feedback[:tokens] if self.feedback is not None else scratch.normalized[:tokens]
+        hidden = rms_norm(hidden, self.norm, self.eps, out=final_out)
         if self.scoring is not None:
-            scratch.normalized[:tokens].copy_(hidden)
+            if final_out is not scratch.normalized[:tokens]:
+                scratch.normalized[:tokens].copy_(hidden)
             self.scoring(scratch.normalized[:tokens])
-        if self.feedback is not None:
-            self.feedback[:tokens].copy_(hidden)
         # The generation forward samples from ``scratch.logits``; gather the rows it asks for.
         rows = metadata.sample_indices[:scratch.logits.shape[0]].long()
         scratch.sample_source.copy_(hidden.index_select(0, rows))
