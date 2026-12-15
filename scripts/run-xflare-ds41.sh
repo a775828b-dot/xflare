@@ -14,6 +14,8 @@
 #   XFLARE_SMT_PARK_MS       v2.6 SMT spin-before-futex-park timeout in ms (default 15, bridges ~4ms DSpark gap)
 #   XFLARE_PRESTASH_K        L3 attention-window pre-stash experts/layer (default 6)
 #   XFLARE_DYN_SWAPS         DynamicHotSwapper v2 async DMA swaps/step (default 4, fits inside DSpark gap)
+#   XFLARE_SWAP_BURST_MAX    Domain-Shift Burst Swap cap/step when hit rate dips (default 12, 0 disables)
+#   XFLARE_SWAP_BURST_MAX_TOKENS  Max packed tokens/step eligible for burst (default 12, protects c>=2 batches)
 #   XFLARE_SWAP_DOORKEEPER   v2.6 W-TinyLFU 1-bit Doorkeeper + 3-bit aging sketch filter (default 1)
 #   XFLARE_SWAP_GPU_GUARD_US v2.6 GPU-slow-leg guard threshold in us (default 170)
 #   XFLARE_ADAPTIVE_ALPHA    Optional Helios DSpark adaptive verification alpha (empty = Helios default 1.0)
@@ -29,7 +31,10 @@ PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1214}"
 CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl}"
 POOL="${XFLARE_POOL:-/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1214/manifest.json}"
-SEED="${XFLARE_SEED_PROFILE:-${ENV_ROOT}/xflare-seed-40l.json}"
+SEED="${XFLARE_SEED_PROFILE:-${ENV_ROOT}/xflare-seed-1214-40l.json}"
+if [[ ! -f "${SEED}" && -f "${ENV_ROOT}/xflare-seed-40l.json" ]]; then
+  SEED="${ENV_ROOT}/xflare-seed-40l.json"
+fi
 HOT_SLOTS="${XFLARE_HOT_SLOTS:-61}"
 LANES="${XFLARE_LANES_PER_NODE:-8}"
 export XFLARE_ELASTIC_SMT_LANES="${XFLARE_ELASTIC_SMT_LANES:-14}"
@@ -38,6 +43,8 @@ export XFLARE_SMT_PARK_MS="${XFLARE_SMT_PARK_MS:-15}"
 export XFLARE_ENGRAM_PIN_BASE="${XFLARE_ENGRAM_PIN_BASE:-70}"
 PRESTASH_K="${XFLARE_PRESTASH_K:-6}"
 DYN_SWAPS="${XFLARE_DYN_SWAPS:-4}"
+export XFLARE_SWAP_BURST_MAX="${XFLARE_SWAP_BURST_MAX:-12}"
+export XFLARE_SWAP_BURST_MAX_TOKENS="${XFLARE_SWAP_BURST_MAX_TOKENS:-12}"
 export XFLARE_SWAP_DOORKEEPER="${XFLARE_SWAP_DOORKEEPER:-1}"
 export XFLARE_SWAP_GPU_GUARD_US="${XFLARE_SWAP_GPU_GUARD_US:-170}"
 ADAPTIVE_ALPHA="${XFLARE_ADAPTIVE_ALPHA:-}"
@@ -108,7 +115,7 @@ if [[ -n "${ADAPTIVE_ALPHA}" ]]; then
   EXTRA_ARGS+=(--adaptive-alpha "${ADAPTIVE_ALPHA}")
 fi
 
-echo "[xflare] Starting pure-Rust xflare-serve on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}->${XFLARE_ELASTIC_SMT_LANES}/node[th=${XFLARE_SMT_ROUTE_THRESH},park=${XFLARE_SMT_PARK_MS}ms], prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}[dk=${XFLARE_SWAP_DOORKEEPER},guard=${XFLARE_SWAP_GPU_GUARD_US}us], alpha=${ADAPTIVE_ALPHA:-auto(1.0)}, engram=${ENGRAM_GIB} GiB/${ENGRAM_WORKERS}w, host_kv=${HOST_KV_GIB} GiB)"
+echo "[xflare] Starting pure-Rust xflare-serve on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}->${XFLARE_ELASTIC_SMT_LANES}/node[th=${XFLARE_SMT_ROUTE_THRESH},park=${XFLARE_SMT_PARK_MS}ms], prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}[burst=${XFLARE_SWAP_BURST_MAX}/tok<=${XFLARE_SWAP_BURST_MAX_TOKENS},dk=${XFLARE_SWAP_DOORKEEPER},guard=${XFLARE_SWAP_GPU_GUARD_US}us], alpha=${ADAPTIVE_ALPHA:-auto(1.0)}, engram=${ENGRAM_GIB} GiB/${ENGRAM_WORKERS}w, host_kv=${HOST_KV_GIB} GiB)"
 exec "${BIN}" \
   --core "${CORE}" \
   --pool "${POOL}" \

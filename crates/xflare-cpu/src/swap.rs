@@ -596,6 +596,29 @@ pub struct DynamicHotSwapper {
     use_doorkeeper: bool,
     gpu_guard_us: f32,
     budget_us: u64,
+    // Model-agnostic Domain-Shift Burst Swap (auto-scales swaps/step during cold-start or
+    // sudden hit-rate drops, then settles back to `max_swaps_per_step` via hysteresis + safety valve).
+    burst_max_swaps: usize,
+    burst_per_layer: usize,
+    burst_budget_us: u64,
+    burst_hit_drop: f32,
+    burst_max_steps: u32,
+    burst_cooldown_steps: u32,
+    burst_ema_decay: f32,
+    burst_ratio: f32,
+    burst_bias: f32,
+    burst_max_tokens: usize,
+    has_seed_priors: bool,
+    step_hot_hits: u64,
+    step_cold_misses: u64,
+    step_tokens: usize,
+    recent_hit_ema: f32,
+    settled_hit_ema: f32,
+    zipf_floor: f32,
+    burst_active: bool,
+    burst_steps_run: u32,
+    burst_cooldown_rem: u32,
+    total_steps_obs: u64,
     cuda_context: usize,
     max_single_slab_bytes: usize,
     driver: Option<CudaDriver>,
@@ -613,6 +636,8 @@ pub struct DynamicHotSwapper {
     pub total_hot_hits: u64,
     pub total_cold_misses: u64,
     pub total_aborts: u64,
+    pub total_burst_steps: u64,
+    pub total_burst_episodes: u64,
     pub evict_ns: u64,
     pub repack_ns: u64,
     pub dma_enq_ns: u64,
@@ -665,6 +690,30 @@ impl DynamicHotSwapper {
             .ok().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0f32).clamp(0.0, 500.0);
         let budget_us = std::env::var("XFLARE_SWAP_BUDGET_US")
             .ok().and_then(|s| s.parse().ok()).unwrap_or(3200u64).clamp(500, 10000);
+        let eff_max_swaps = max_swaps_per_step.min(MAX_SWAPS_PER_STEP);
+        let burst_max_swaps = std::env::var("XFLARE_SWAP_BURST_MAX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(if eff_max_swaps > 0 { 12 } else { 0 })
+            .min(MAX_SWAPS_PER_STEP);
+        let burst_per_layer = std::env::var("XFLARE_SWAP_BURST_PER_LAYER")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(4usize).clamp(max_per_layer, 8);
+        let burst_budget_us = std::env::var("XFLARE_SWAP_BURST_BUDGET_US")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(2600u64).clamp(500, 12000);
+        let burst_hit_drop = std::env::var("XFLARE_SWAP_BURST_DROP")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(0.055f32).clamp(0.01, 0.25);
+        let burst_max_steps = std::env::var("XFLARE_SWAP_BURST_MAX_STEPS")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(32u32).clamp(4, 256);
+        let burst_cooldown_steps = std::env::var("XFLARE_SWAP_BURST_COOLDOWN")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(24u32).clamp(0, 256);
+        let burst_ema_decay = std::env::var("XFLARE_SWAP_BURST_DECAY")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(0.90f32).clamp(0.70, 0.99);
+        let burst_ratio = std::env::var("XFLARE_SWAP_BURST_RATIO")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(1.15f32).clamp(1.0, 2.5);
+        let burst_bias = std::env::var("XFLARE_SWAP_BURST_BIAS")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(0.45f32).clamp(0.0, 4.0);
+        let burst_max_tokens = std::env::var("XFLARE_SWAP_BURST_MAX_TOKENS")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(12usize);
         let dk_words = (num_experts + 63) / 64;
         let layers = (0..num_layers)
             .map(|_| LayerState {
@@ -694,7 +743,7 @@ impl DynamicHotSwapper {
             vram_exclusive: false,
             num_layers,
             num_experts,
-            max_swaps_per_step: max_swaps_per_step.min(MAX_SWAPS_PER_STEP),
+            max_swaps_per_step: eff_max_swaps,
             max_per_layer,
             ema_decay,
             swap_ratio,
@@ -705,6 +754,27 @@ impl DynamicHotSwapper {
             use_doorkeeper,
             gpu_guard_us,
             budget_us,
+            burst_max_swaps,
+            burst_per_layer,
+            burst_budget_us,
+            burst_hit_drop,
+            burst_max_steps,
+            burst_cooldown_steps,
+            burst_ema_decay,
+            burst_ratio,
+            burst_bias,
+            burst_max_tokens,
+            has_seed_priors: false,
+            step_hot_hits: 0,
+            step_cold_misses: 0,
+            step_tokens: 0,
+            recent_hit_ema: -1.0,
+            settled_hit_ema: -1.0,
+            zipf_floor: 0.0,
+            burst_active: false,
+            burst_steps_run: 0,
+            burst_cooldown_rem: 0,
+            total_steps_obs: 0,
             cuda_context,
             max_single_slab_bytes,
             driver: None,
@@ -718,6 +788,8 @@ impl DynamicHotSwapper {
             total_hot_hits: 0,
             total_cold_misses: 0,
             total_aborts: 0,
+            total_burst_steps: 0,
+            total_burst_episodes: 0,
             evict_ns: 0,
             repack_ns: 0,
             dma_enq_ns: 0,
@@ -732,6 +804,12 @@ impl DynamicHotSwapper {
             self.max_swaps_per_step = self.max_swaps_per_step.min(MAX_SWAPS_PER_STEP / 2);
             if std::env::var("XFLARE_SWAP_PER_LAYER").is_err() {
                 self.max_per_layer = self.max_per_layer.min(1);
+            }
+            // Keep VRAM-exclusive (D2H + scatter + H2D) models conservative unless explicitly opted in.
+            if std::env::var("XFLARE_SWAP_BURST_MAX").is_err() {
+                self.burst_max_swaps = 0;
+            } else {
+                self.burst_max_swaps = self.burst_max_swaps.min(MAX_SWAPS_PER_STEP / 2);
             }
         }
     }
@@ -751,14 +829,109 @@ impl DynamicHotSwapper {
     }
 
     /// Initialize per-layer expert EMA priors from a ranked routing profile so empty elastic hot slots
-    /// immediately fast-fill with the true top-ranked cold experts during boot warmup and post-prefill recovery.
+    /// and mismatched boot-time baked hot slots fast-converge to the model's true top-ranked experts.
     pub fn set_seed_priors(&mut self, priors: &[Vec<f32>]) {
+        let mut any = false;
         for (l, row) in priors.iter().enumerate().take(self.num_layers) {
-            let dst = &mut self.layers[l].ema;
+            let st = &mut self.layers[l];
             for (e, &val) in row.iter().enumerate().take(self.num_experts) {
-                if val > dst[e] {
-                    dst[e] = val;
+                if val > st.ema[e] {
+                    st.ema[e] = val;
+                    any = true;
                 }
+                if val >= 1.35 {
+                    st.doorkeeper[e >> 6] |= 1u64 << (e & 63);
+                    st.lfu_sketch[e] = st.lfu_sketch[e].max(2);
+                    st.cold_recent_steps[e] |= 0b11;
+                }
+            }
+        }
+        if any {
+            self.has_seed_priors = true;
+        }
+    }
+
+    /// Record the packed token count of the current decode step so Burst Swap focuses on
+    /// single-session / low-batch domain shifts and avoids PCIe contention on wide multi-session batches.
+    #[inline]
+    pub fn observe_step_tokens(&mut self, num_tokens: usize) {
+        if num_tokens > self.step_tokens {
+            self.step_tokens = num_tokens;
+        }
+    }
+
+    /// Update the model-agnostic Domain-Shift Burst Swap hysteresis state machine once per decode step.
+    pub(crate) fn update_burst_state(&mut self) {
+        let tot = self.step_hot_hits + self.step_cold_misses;
+        let cur_tokens = self.step_tokens;
+        self.step_tokens = 0;
+        if tot == 0 {
+            return;
+        }
+        let step_hit = (self.step_hot_hits as f32) / (tot as f32);
+        self.step_hot_hits = 0;
+        self.step_cold_misses = 0;
+        self.total_steps_obs = self.total_steps_obs.saturating_add(1);
+
+        // Multi-session wide batches naturally mix distinct domains; pause burst and hold steady swaps
+        // (preserving zero-overflow inter-step latency at c>=2).
+        if self.burst_max_tokens > 0 && cur_tokens > self.burst_max_tokens {
+            self.burst_active = false;
+            self.burst_steps_run = 0;
+            return;
+        }
+
+        // Fast ~6-step EMA reacts within 3-5 steps of a single-session domain or local topic shift.
+        if self.recent_hit_ema < 0.0 {
+            self.recent_hit_ema = step_hit;
+        } else {
+            self.recent_hit_ema = self.recent_hit_ema * 0.85 + step_hit * 0.15;
+        }
+        if self.settled_hit_ema < 0.0 {
+            self.settled_hit_ema = self.zipf_floor.max(step_hit);
+        }
+
+        if self.burst_max_swaps <= self.max_swaps_per_step {
+            self.burst_active = false;
+            return;
+        }
+
+        let target_low = (self.settled_hit_ema - self.burst_hit_drop).max(0.10);
+        let sharp_drop = (self.settled_hit_ema - (self.burst_hit_drop * 1.8).max(0.09)).max(0.05);
+        let target_high = (self.settled_hit_ema - 0.012).min(0.96);
+
+        if self.burst_active {
+            self.burst_steps_run = self.burst_steps_run.saturating_add(1);
+            self.total_burst_steps += 1;
+            if self.recent_hit_ema >= target_high {
+                self.burst_active = false;
+                self.burst_steps_run = 0;
+                self.burst_cooldown_rem = 0;
+                self.settled_hit_ema = self.settled_hit_ema.max(self.recent_hit_ema);
+            } else if self.burst_steps_run >= self.burst_max_steps {
+                self.burst_active = false;
+                self.burst_steps_run = 0;
+                self.burst_cooldown_rem = self.burst_cooldown_steps;
+                self.settled_hit_ema = self.recent_hit_ema;
+            }
+        } else {
+            if self.recent_hit_ema > self.settled_hit_ema {
+                self.settled_hit_ema = self.settled_hit_ema * 0.94 + self.recent_hit_ema * 0.06;
+            } else {
+                self.settled_hit_ema = self.settled_hit_ema * 0.995 + self.recent_hit_ema * 0.005;
+            }
+            if self.burst_cooldown_rem > 0 {
+                self.burst_cooldown_rem -= 1;
+                if self.recent_hit_ema < sharp_drop {
+                    self.burst_active = true;
+                    self.burst_steps_run = 0;
+                    self.burst_cooldown_rem = 0;
+                    self.total_burst_episodes += 1;
+                }
+            } else if self.recent_hit_ema < target_low {
+                self.burst_active = true;
+                self.burst_steps_run = 0;
+                self.total_burst_episodes += 1;
             }
         }
     }
@@ -830,9 +1003,10 @@ impl DynamicHotSwapper {
         match CudaDriver::load(self.max_single_slab_bytes, want_slabs, self.cuda_context, 0) {
             Ok(drv) => {
                 eprintln!(
-                    "[xflare-swap] Activated Phase 3.5 Zero-Sync 3-Stage Async DMA Hot-Slot Swapper (ctx={}, max_swaps={}/step, slab={:.1} MiB)",
+                    "[xflare-swap] Activated Phase 3.5 Zero-Sync 3-Stage Async DMA Hot-Slot Swapper (ctx={}, max_swaps={}/step, burst={}/step, slab={:.1} MiB)",
                     if drv.native_ctx { "helios-native" } else { "primary-fallback" },
                     self.max_swaps_per_step,
+                    self.burst_max_swaps,
                     (drv.slot_stride * drv.num_slabs) as f64 / (1024.0 * 1024.0)
                 );
                 self.driver = Some(drv);
@@ -948,9 +1122,10 @@ impl DynamicHotSwapper {
             match CudaDriver::load(self.max_single_slab_bytes, want_slabs, self.cuda_context, hint_ptr) {
                 Ok(drv) => {
                     eprintln!(
-                        "[xflare-swap] Activated Phase 3.5 Zero-Sync 3-Stage Async DMA Hot-Slot Swapper (ctx={}, max_swaps={}/step, slab={:.1} MiB)",
+                        "[xflare-swap] Activated Phase 3.5 Zero-Sync 3-Stage Async DMA Hot-Slot Swapper (ctx={}, max_swaps={}/step, burst={}/step, slab={:.1} MiB)",
                         if drv.native_ctx { "helios-native" } else { "primary-fallback" },
                         self.max_swaps_per_step,
+                        self.burst_max_swaps,
                         (drv.slot_stride * drv.num_slabs) as f64 / (1024.0 * 1024.0)
                     );
                     self.driver = Some(drv);
@@ -976,11 +1151,16 @@ impl DynamicHotSwapper {
                 return;
             }
             let mut slot_to_eid = vec![-1i32; s];
+            let init_floor = if self.has_seed_priors { 0.80f32 } else { 1.6f32 };
             for (eid, &slot) in gpu_map.iter().enumerate() {
                 if slot >= 0 && (slot as usize) < s {
                     slot_to_eid[slot as usize] = eid as i32;
-                    st.ema[eid] = st.ema[eid].max(1.6);
+                    st.ema[eid] = st.ema[eid].max(init_floor);
                 }
+            }
+            if self.zipf_floor == 0.0 && s > 0 && self.num_experts > 0 {
+                let hr = (s as f32 / self.num_experts as f32).clamp(0.01, 0.99);
+                self.zipf_floor = hr.powf(0.22).clamp(0.25, 0.95);
             }
             st.desc = Some(layer_desc);
             st.elastic_desc = if s_elas > 0 { elastic_desc } else { None };
@@ -1027,7 +1207,11 @@ impl DynamicHotSwapper {
             }
         }
 
-        let decay = self.ema_decay;
+        let decay = if self.burst_active {
+            self.ema_decay.min(self.burst_ema_decay)
+        } else {
+            self.ema_decay
+        };
         for v in st.ema.iter_mut() {
             *v *= decay;
         }
@@ -1055,6 +1239,7 @@ impl DynamicHotSwapper {
                 let c = hot_hits[slot];
                 if c > 0 {
                     self.total_hot_hits += c as u64;
+                    self.step_hot_hits += c as u64;
                     let eid = st.slot_to_eid[slot];
                     if eid >= 0 && (eid as usize) < self.num_experts {
                         let eu = eid as usize;
@@ -1100,6 +1285,7 @@ impl DynamicHotSwapper {
                 let ei = e as usize;
                 if ei < self.num_experts {
                     self.total_cold_misses += 1;
+                    self.step_cold_misses += 1;
                     st.total_routes[ei] += 1;
                     if ei < 512 {
                         if step_cnt[ei] == 0 {
@@ -1124,6 +1310,7 @@ impl DynamicHotSwapper {
                 let ei = e as usize;
                 if ei < self.num_experts {
                     self.total_cold_misses += 1;
+                    self.step_cold_misses += 1;
                     st.total_routes[ei] += 1;
                     st.ema[ei] += 1.0;
                     st.cold_recent_steps[ei] |= 1;
@@ -1339,6 +1526,7 @@ impl DynamicHotSwapper {
         if !self.is_enabled() || self.driver.is_none() {
             return;
         }
+        self.update_burst_state();
         if doorbell_seq.load(Ordering::Acquire) != last_seq || !self.driver.as_ref().unwrap().is_idle() {
             return;
         }
@@ -1493,11 +1681,14 @@ impl DynamicHotSwapper {
         }
 
         let step_h2d_cap = if did_fast_fill { drv_slabs } else { max_h2d_slabs };
-        let budget = std::time::Duration::from_micros(if did_fast_fill {
+        let eff_budget_us = if did_fast_fill {
             self.budget_us.max(15_000)
+        } else if self.burst_active || self.evicted_queue.len() > self.max_swaps_per_step {
+            self.burst_budget_us
         } else {
             self.budget_us
-        });
+        };
+        let budget = std::time::Duration::from_micros(eff_budget_us);
 
         // --- STAGE 2b: Repack + Enqueue async H2D DMA for slots evicted (`-1`) or empty elastic slots ---
         if !self.evicted_queue.is_empty() {
@@ -1591,7 +1782,20 @@ impl DynamicHotSwapper {
         if s1_busy || doorbell_seq.load(Ordering::Acquire) != last_seq {
             return;
         }
-        let mut cands: Vec<(f32, usize, usize, usize, usize)> = Vec::with_capacity(self.num_layers * self.max_per_layer);
+        let eff_max_swaps = if self.burst_active {
+            self.burst_max_swaps.max(self.max_swaps_per_step).min(max_h2d_slabs)
+        } else {
+            self.max_swaps_per_step.min(max_h2d_slabs)
+        };
+        let eff_per_layer = if self.burst_active {
+            self.burst_per_layer.max(self.max_per_layer)
+        } else {
+            self.max_per_layer
+        };
+        let eff_ratio = if self.burst_active { self.burst_ratio } else { self.swap_ratio };
+        let eff_bias = if self.burst_active { self.burst_bias } else { self.swap_bias };
+
+        let mut cands: Vec<(f32, usize, usize, usize, usize)> = Vec::with_capacity(self.num_layers * eff_per_layer);
         let mut cold_top: Vec<(f32, usize)> = Vec::with_capacity(8);
         let mut hot_bot: Vec<(f32, usize, usize)> = Vec::with_capacity(8);
         for l in 0..self.num_layers {
@@ -1601,9 +1805,9 @@ impl DynamicHotSwapper {
             }
             let has_elastic = st.elastic_desc.is_some() && st.hot_slots > st.base_hot_slots;
             let cap = if st.tiles.is_some() && !has_elastic {
-                self.max_per_layer.min(st.spare_locs.len())
+                eff_per_layer.min(st.spare_locs.len())
             } else {
-                self.max_per_layer
+                eff_per_layer
             };
             if cap == 0 {
                 continue;
@@ -1615,8 +1819,15 @@ impl DynamicHotSwapper {
                 let sc = st.ema[e];
                 if slot < 0 {
                     let strikes_ok = self.min_strikes <= 1 || st.cold_recent_steps[e].count_ones() >= self.min_strikes;
-                    let dk_ok = !self.use_doorkeeper || st.lfu_sketch[e] >= 1;
-                    if strikes_ok && dk_ok && !st.cand_in_flight[e] && sc > self.swap_bias && ((!self.vram_exclusive && !has_elastic) || is_ram_resident(l, e)) {
+                    let dk_ok = if !self.use_doorkeeper {
+                        true
+                    } else if self.burst_active {
+                        st.lfu_sketch[e] >= 1
+                            || ((st.doorkeeper[e >> 6] & (1u64 << (e & 63))) != 0 && sc > eff_bias)
+                    } else {
+                        st.lfu_sketch[e] >= 1
+                    };
+                    if strikes_ok && dk_ok && !st.cand_in_flight[e] && sc > eff_bias && ((!self.vram_exclusive && !has_elastic) || is_ram_resident(l, e)) {
                         if cold_top.len() < cap {
                             cold_top.push((sc, e));
                             if cold_top.len() == cap {
@@ -1659,20 +1870,29 @@ impl DynamicHotSwapper {
                 let (c_sc, c_eid) = cold_top[k];
                 let (h_sc, h_slot, h_eid) = hot_bot[k];
                 let lfu_ok = !self.use_doorkeeper
+                    || self.burst_active
                     || (st.lfu_sketch[c_eid] + 1 >= st.lfu_sketch[h_eid])
                     || (c_sc > h_sc * 1.8 + 1.5);
-                if lfu_ok && c_sc > h_sc * self.swap_ratio + self.swap_bias {
+                if lfu_ok && c_sc > h_sc * eff_ratio + eff_bias {
                     cands.push(((c_sc - h_sc) * layer_prio, l, h_slot, h_eid, c_eid));
-                } else if !self.use_doorkeeper {
+                } else if !self.use_doorkeeper || self.burst_active {
                     break;
                 }
+            }
+        }
+        if self.burst_active && self.burst_steps_run >= 12 && cands.len() <= self.max_swaps_per_step {
+            self.burst_active = false;
+            self.burst_steps_run = 0;
+            self.burst_cooldown_rem = self.burst_cooldown_steps / 2;
+            if self.recent_hit_ema > 0.0 {
+                self.settled_hit_ema = self.recent_hit_ema;
             }
         }
         if cands.is_empty() {
             return;
         }
         cands.sort_by(|a, b| b.0.total_cmp(&a.0));
-        cands.truncate(self.max_swaps_per_step);
+        cands.truncate(eff_max_swaps);
 
         let t_e = std::time::Instant::now();
         let drv = self.driver.as_ref().unwrap();
@@ -3797,5 +4017,130 @@ impl Drop for CpuShareEngine {
             let _ = (self.cu_mem_host_unregister)(self.raw_ptr as *mut c_void);
             libc::munmap(self.raw_ptr as *mut c_void, self.raw_len);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GatedAct;
+
+    fn test_swapper(max_swaps: usize) -> DynamicHotSwapper {
+        let geom = MoeGeometry {
+            hidden: 256,
+            inter: 128,
+            num_experts: 64,
+            act: GatedAct::SwiGlu,
+        };
+        let mut sw = DynamicHotSwapper::new(geom, 4, 64, max_swaps, 0);
+        sw.burst_max_swaps = if max_swaps > 0 { 12 } else { 0 };
+        sw.burst_hit_drop = 0.070;
+        sw.burst_max_steps = 20;
+        sw.burst_cooldown_steps = 8;
+        sw.zipf_floor = 0.67;
+        sw
+    }
+
+    #[test]
+    fn burst_hysteresis_enter_recover_and_safety_valve() {
+        let mut sw = test_swapper(4);
+        assert!(!sw.burst_active);
+
+        // 1. Cold-start mismatch (hit=0.45 << zipf_floor 0.67) immediately triggers burst.
+        sw.step_hot_hits = 45;
+        sw.step_cold_misses = 55;
+        sw.update_burst_state();
+        assert!(sw.burst_active);
+        assert_eq!(sw.total_burst_episodes, 1);
+
+        // 2. Hit rate recovers to ~0.75 -> burst exits cleanly before safety valve.
+        for _ in 0..35 {
+            sw.step_hot_hits = 75;
+            sw.step_cold_misses = 25;
+            sw.update_burst_state();
+            if !sw.burst_active {
+                break;
+            }
+        }
+        assert!(!sw.burst_active, "burst must exit once recent_hit recovers above target_high");
+        assert!(sw.settled_hit_ema >= 0.66);
+
+        // 3. Steady-state high hit raises settled_hit_ema without triggering burst.
+        for _ in 0..60 {
+            sw.step_hot_hits = 76;
+            sw.step_cold_misses = 24;
+            sw.update_burst_state();
+            assert!(!sw.burst_active);
+        }
+        assert!(sw.settled_hit_ema >= 0.72);
+
+        // 4. Domain shift drops hit rate to 0.52 -> burst re-enters.
+        for _ in 0..15 {
+            sw.step_hot_hits = 52;
+            sw.step_cold_misses = 48;
+            sw.update_burst_state();
+            if sw.burst_active {
+                break;
+            }
+        }
+        assert!(sw.burst_active);
+        assert_eq!(sw.total_burst_episodes, 2);
+
+        // 5. Permanently flatter domain (ceiling 0.58) hits safety valve after burst_max_steps
+        //    and settles to ~0.58 with cooldown instead of churning indefinitely.
+        for _ in 0..25 {
+            sw.step_hot_hits = 58;
+            sw.step_cold_misses = 42;
+            sw.update_burst_state();
+            if !sw.burst_active {
+                break;
+            }
+        }
+        assert!(!sw.burst_active, "safety valve must stop burst on permanently flatter workload");
+        assert!(sw.settled_hit_ema < 0.64);
+        assert_eq!(sw.burst_cooldown_rem, sw.burst_cooldown_steps);
+
+        // 6. Severe drop (>= 11 pp) overrides remaining cooldown immediately.
+        for _ in 0..10 {
+            sw.step_hot_hits = 35;
+            sw.step_cold_misses = 65;
+            sw.update_burst_state();
+            if sw.burst_active {
+                break;
+            }
+        }
+        assert!(sw.burst_active);
+        assert_eq!(sw.total_burst_episodes, 3);
+
+        // 7. Wide multi-session batch (> burst_max_tokens) pauses burst to protect c>=2 latency.
+        sw.observe_step_tokens(16);
+        sw.step_hot_hits = 40;
+        sw.step_cold_misses = 60;
+        sw.update_burst_state();
+        assert!(!sw.burst_active, "wide concurrent batches must pause burst");
+
+        // 8. vram_exclusive keeps burst disabled by default unless explicitly opted in.
+        let mut sw_ex = test_swapper(4);
+        sw_ex.set_vram_exclusive(true);
+        assert_eq!(sw_ex.burst_max_swaps, 0);
+    }
+
+    #[test]
+    fn seed_priors_prearms_doorkeeper_for_top_experts_only() {
+        let mut sw = test_swapper(4);
+        let mut priors = vec![vec![0.0f32; 64]; 4];
+        priors[0][5] = 2.8; // top-S expert
+        priors[0][19] = 0.8; // cold-tail expert
+        sw.set_seed_priors(&priors);
+
+        assert!(sw.has_seed_priors);
+        assert!((sw.layers[0].ema[5] - 2.8).abs() < 1e-6);
+        assert!(sw.layers[0].lfu_sketch[5] >= 2);
+        assert_ne!(sw.layers[0].doorkeeper[0] & (1u64 << 5), 0);
+        assert_eq!(sw.layers[0].cold_recent_steps[5] & 0b11, 0b11);
+
+        assert!((sw.layers[0].ema[19] - 0.8).abs() < 1e-6);
+        assert_eq!(sw.layers[0].lfu_sketch[19], 0);
+        assert_eq!(sw.layers[0].doorkeeper[0] & (1u64 << 19), 0);
     }
 }

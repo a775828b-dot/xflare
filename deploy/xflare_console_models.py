@@ -132,12 +132,16 @@ def _build_xflare(
     if not pool_manifest.is_file():
         raise ValueError(f"XFW1 四盘条带池不存在：{pool_manifest}")
 
+    seed_1214 = ENV_ROOT / "xflare-seed-1214-40l.json"
+    seed_path = seed_1214 if (pool_name == POOL_1214 and seed_1214.is_file()) else (ENV_ROOT / "xflare-seed-40l.json")
+    dyn_swaps = str(o.get("dynswaps", "4"))
+    burst_max = "0" if dyn_swaps == "0" else "12"
     env = {
         "PORT": str(port),
         "XFLARE_SERVED_MODEL": served_model,
         "XFLARE_CORE": str(core_dir),
         "XFLARE_POOL": str(pool_manifest),
-        "XFLARE_SEED_PROFILE": str(ENV_ROOT / "xflare-seed-40l.json"),
+        "XFLARE_SEED_PROFILE": str(seed_path),
         "XFLARE_HOT_SLOTS": hot_slots,
         "XFLARE_LANES_PER_NODE": str(o.get("lanes", "8")),
         "XFLARE_ELASTIC_SMT_LANES": str(o.get("smt_lanes", "14")),
@@ -146,7 +150,9 @@ def _build_xflare(
         "XFLARE_ENGRAM_PIN_BASE": "70",
         "XFLARE_PRIOR_MODEL": "v2",
         "XFLARE_PRESTASH_K": str(o.get("prestash", "6")),
-        "XFLARE_DYN_SWAPS": str(o.get("dynswaps", "4")),
+        "XFLARE_DYN_SWAPS": dyn_swaps,
+        "XFLARE_SWAP_BURST_MAX": burst_max,
+        "XFLARE_SWAP_BURST_MAX_TOKENS": "12",
         "XFLARE_SWAP_DOORKEEPER": "1",
         "XFLARE_SWAP_GPU_GUARD_US": "170",
         "XFLARE_HOST_KV_GIB": str(o.get("hostkv", "8")),
@@ -203,7 +209,7 @@ def _tags_xflare(o: dict, variant: str = "1017u") -> list[str]:
     if hkv != "0":
         tags.append(f"+{hkv}G DDR5 KV (~8.7M)")
     ds = o.get("dynswaps", "4")
-    tags.append(f"动态热槽 v2 {ds}/步" if ds != "0" else "静态热槽")
+    tags.append(f"动态热槽 v2 {ds}↔12/步(域切换突发)" if ds != "0" else "静态热槽")
     pk = o.get("prestash", "6")
     tags.append(f"L3 预取 K={pk}" if pk != "0" else "L3 预取关")
     lanes = int(o.get("lanes", "8"))
@@ -313,14 +319,14 @@ def _make_card(
         )
         bench = {
             "kind": "agent",
-            "dec": "98.0 (峰 107.2) / 143.7 / 200.8",
+            "dec": "105–109 (Code 161) / 143.7 / 200.8",
             "pre": "9378 / 9569 (84K)",
             "title": (
                 "2026-12-15 XFlare v2.7 · DeepSeek-V4.1-Flash-1214 原生无限制版单会话 1M 同机全量实测（零运行期 Python，74/74 wo_b.{weight,scale} 位精确叠加，零拷贝只读共享双傲腾 dsv41-1214-engram 0 B 额外占用）："
-                "Core `v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl`（S=61 · 单会话 1,048,576 · 1.646M 显存 KV + 8 GiB DDR5 二级 KV ≈ 8.7M 总池 · ZMM M=3..4 去溢出 + 64↔112 弹性 SMT [th=24] + Engram 核隔离 CPU 70/71 + Recall v3.5 + 原生 Vision c=2）："
-                "冷启 32.61s（Engram 准备仅 1.1s），首请求 TTFT 0.232s；c=1 均值 97.96（峰 107.24）/ c=2 143.65 / c=4 200.77（wall 168.42）tok/s，"
+                "Core `v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl`（S=61 · 单会话 1,048,576 · 1.646M 显存 KV + 8 GiB DDR5 二级 KV ≈ 8.7M 总池 · ZMM M=3..4 去溢出 + 64↔112 弹性 SMT [th=24] + 1214 原生 40L 路由种子 + 4↔12 域切换突发换槽 [≤12 tok] + Engram 核隔离 CPU 70/71 + Recall v3.5 + 原生 Vision c=2）："
+                "冷启 29.5–32.6s（Engram 准备仅 1.1s），首请求 TTFT 0.232s；配对 5 域 c=1 均值由 101.9 提至 105.3–108.7 tok/s（+5.0%，code_json 133.1→160.6 [+20.5%]，code_py 120.6→129.9 [+5.8%]，单发峰 113.2）/ c=2 143.7 / c=4 200.8（混合/技术并发 +2.7% 零回退），"
                 "84K 冷预填 9,378–9,569 tok/s，18.6K Recall TTFT 3.22s / 133.2 tok/s，7 轮 32K 图文前缀命中 98.4%–98.8%；"
-                "14 题拒答对比官方 78.6% 降至 0/14 真拒答（SGLang 同叠加层 1/14 = 92.9% 解封），9 题智力+3 路工具调用 9/9 PASS，53,235-tok ΔNLL=+0.00017，Vision + 32K NIAH 全 PASS，37.2 万次层调用 0 超时、HugePages=0。"
+                "14 题拒答对比官方 78.6% 降至 0/14 真拒答（SGLang 同叠加层 1/14 = 92.9% 解封），9 题智力+3 路工具调用 9/9 PASS，53,235-tok ΔNLL=+0.00017，Vision + 32K NIAH 全 PASS，0 中断 0 超时、HugePages=0。"
             ),
         }
     elif variant == "1017":

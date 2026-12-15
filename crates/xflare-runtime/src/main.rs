@@ -864,7 +864,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_string()
     });
     let warmup_key = api_key.clone();
-    let bootstrap = Bootstrap::load(&config.to_string(), &manifest)?;
+    let mut bootstrap = Bootstrap::load(&config.to_string(), &manifest)?;
+    if let Ok(ttl_ms_s) = std::env::var("XFLARE_ESTIMATE_TTL_MS") {
+        if let Ok(ttl_ms) = ttl_ms_s.trim().parse::<u64>() {
+            if ttl_ms >= 500 {
+                bootstrap.server.scheduling_policy.estimate_ttl_ns = ttl_ms.saturating_mul(1_000_000);
+                eprintln!("[xflare-serve] Configured scheduler estimate_ttl_ms={} ms", ttl_ms);
+            }
+        }
+    }
     let max_ctx = bootstrap.model.limits.max_sequence_tokens;
     let server = match unsafe {
         Server::start(

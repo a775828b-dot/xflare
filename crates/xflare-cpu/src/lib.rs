@@ -5125,9 +5125,16 @@ impl HostExpertEngine {
                                 .filter_map(|(e, c)| if e < num_experts { Some((e, c.as_f64().unwrap_or(0.0))) } else { None })
                                 .collect();
                             pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                            let top_cnt = pairs.first().map(|x| x.1).unwrap_or(1.0).max(1e-9);
                             for (rank, &(e, cnt)) in pairs.iter().enumerate() {
                                 if cnt > 0.0 && rank < 160 {
-                                    seed_ema_priors[lid][e] = 1.05 * (-(rank as f32) / 48.0).exp();
+                                    let frac = (cnt / top_cnt).clamp(0.0, 1.0) as f32;
+                                    seed_ema_priors[lid][e] = if rank < cfg.hot_slots {
+                                        // Gentle prior for known top-S experts so cold-start aligns quickly without freezing live domain shifts
+                                        1.2 + 1.4 * frac.sqrt()
+                                    } else {
+                                        1.05 * (-(rank as f32) / 48.0).exp()
+                                    };
                                 }
                             }
                             let start = cfg.hot_slots.min(pairs.len());
@@ -5832,6 +5839,7 @@ impl HostExpertEngine {
                         let swap_trigger_layer = last_routed_layer.unwrap_or(num_layers.saturating_sub(1));
                         // Phase 3.5: Observe GPU hot hits + CPU misses (post-done_seq -> 0 us latency penalty!)
                         if swapper.is_enabled() && layer_id < mailbox::MAX_HOT_LAYERS {
+                            swapper.observe_step_tokens(num_tokens);
                             swapper.observe_layer_cpu_us(layer_id, us as f32);
                             swapper.observe_layer_auto_elastic(
                                 layer_id,
@@ -5973,9 +5981,9 @@ impl HostExpertEngine {
                                 0.0
                             };
                             eprintln!(
-                                "[xflare-cpu] decode_calls={} avg_cpu={:.1}us max={:.1}us avg_routes={:.2} avg_uniq={:.2} prestash={}(aborts={},hits={}) dyn_swaps={}(hit={:.1}%,aborts={})",
+                                "[xflare-cpu] decode_calls={} avg_cpu={:.1}us max={:.1}us avg_routes={:.2} avg_uniq={:.2} prestash={}(aborts={},hits={}) dyn_swaps={}(hit={:.1}%,burst={}/{},aborts={})",
                                 decode_calls, avg_us, decode_max_us, avg_r, avg_u, prestash_calls, prestash_aborts, prestash_hits,
-                                swapper.total_swaps, hit_pct, swapper.total_aborts
+                                swapper.total_swaps, hit_pct, swapper.total_burst_steps, swapper.total_burst_episodes, swapper.total_aborts
                             );
                         }
                     }
@@ -6126,12 +6134,12 @@ impl HostExpertEngine {
                 String::new()
             };
             eprintln!(
-                "[xflare-cpu SUMMARY] total_calls={} decode_calls={} avg_tok={:.2} avg_routes={:.2} avg_uniq={:.2} | avg_cpu={:.1}us (p50={:.1} p95={:.1} p99={:.1} prep={:.1} pack={:.1} max={:.1}us) | gpu_inter_layer={:.1}us gpu_inter_step={:.1}us{}{} | est_step={:.2}ms | prestash={}(aborts={},hits={}) | dyn_swaps={}(gpu_hit={:.1}%{},aborts={},evict={:.0}us,repack={:.0}us,dma={:.0}us,pub={:.0}us) | timeouts={}",
+                "[xflare-cpu SUMMARY] total_calls={} decode_calls={} avg_tok={:.2} avg_routes={:.2} avg_uniq={:.2} | avg_cpu={:.1}us (p50={:.1} p95={:.1} p99={:.1} prep={:.1} pack={:.1} max={:.1}us) | gpu_inter_layer={:.1}us gpu_inter_step={:.1}us{}{} | est_step={:.2}ms | prestash={}(aborts={},hits={}) | dyn_swaps={}(gpu_hit={:.1}%{},burst={}/{},aborts={},evict={:.0}us,repack={:.0}us,dma={:.0}us,pub={:.0}us) | timeouts={}",
                 total_calls, decode_calls, avg_tok, avg_r, avg_u,
                 avg_us, p50, p95, p99, avg_zero_us, avg_pack_us, decode_max_us,
                 avg_gap_us, avg_step_gap_us, gpu_wait_str, smt_str, est_step_ms,
                 prestash_calls, prestash_aborts, prestash_hits,
-                swapper.total_swaps, hit_pct, elas_str, swapper.total_aborts,
+                swapper.total_swaps, hit_pct, elas_str, swapper.total_burst_steps, swapper.total_burst_episodes, swapper.total_aborts,
                 swapper.evict_ns as f64 / (sw_n * 1000.0),
                 swapper.repack_ns as f64 / (sw_n * 1000.0),
                 swapper.dma_enq_ns as f64 / (sw_n * 1000.0),
