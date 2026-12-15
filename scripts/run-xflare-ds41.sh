@@ -79,9 +79,10 @@ if [[ -f "${ENV_ROOT}/env.sh" ]]; then
   source "${ENV_ROOT}/env.sh"
 fi
 
-# Drop stale page cache best-effort so MADV_HUGEPAGE + MADV_POPULATE_WRITE hits 100% 2 MiB THP
+# Drop clean page cache best-effort so MADV_HUGEPAGE + MADV_POPULATE_WRITE hits 100% 2 MiB THP
+# (avoid global `sync` which can stall on unrelated bulk writes to slow archive drives like FX700)
 if sudo -n true 2>/dev/null; then
-  sudo -n sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null || true
+  sudo -n sh -c 'echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null || true
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
