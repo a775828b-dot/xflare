@@ -1,12 +1,10 @@
 """Private WebUI console wiring for XFlare pure-Rust SM120 Hybrid MoE (zero modifications to /data/fast/workspaces/xtier).
 
-Registers XFlare's pure-Rust SM120 hybrid MoE launch cards inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`):
-  - `XFLARE-DS41` (`:39504`, `DeepSeek-V4.1-Flash-1017` Official, `order=27`; Core `v25-ds41-official-s61-lm2k-t32-d7-nvfp4-vl`)
-  - `XFLARE-DS41-U` (`:39504`, `DeepSeek-V4.1-Flash-1017` Uncensored v2.7 · 1M, `order=28`; Core `v27-ds41-1017u-s61-1m-gb64-lm2k-d7-nvfp4-vl`, rollback `v26`)
+Registers XFlare's pure-Rust SM120 hybrid MoE launch card inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`):
   - `XFLARE-DS41-1214-U` (`:39504`, `DeepSeek-V4.1-Flash-1214` Native Uncensored v2.7 · 1M, `order=29`; Core `v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl`, zero-copy dual-Optane `1214` Engram)
+  - Note (2026-12-15): Production switched to `1214`; `1017` weights/Engram archived to FX700 (`/data/fast/ds41/models/DeepSeek-V4.1-Flash-1017*`) and `XFLARE-DS41` / `XFLARE-DS41-U` retired so WebUI keeps only one XFlare DS4.1 card (`XFLARE-DS41-1214-U`).
   - Note (2026-12-14): `XFLARE-GLM53` hidden from WebUI launchpad per user request (keep XTier `glm53`; code retained).
-  - Note (2026-12-08): `Inkling-2-Small` architecture/NVMe-cold-tier validation is complete (released in XFlare v0.2.0) and all
-    Inkling-2-Small assets have been archived to FX700 (`/data/fast/ds41/models/Inkling-2-Small*`); retired from both XTier & XFlare WebUI.
+  - Note (2026-12-08): `Inkling-2-Small` archived to FX700 (`/data/fast/ds41/models/Inkling-2-Small*`); retired from both XTier & XFlare WebUI.
 Shares `xtier-dev.scope`, `:8000` Usage Proxy, mutual exclusion with all production profiles and XTier cards, and power-save auto-stop/resume.
 """
 from __future__ import annotations
@@ -728,35 +726,12 @@ def _make_glm53_card(model_id: str, name: str, code: str, order: int, core_map: 
 
 
 def configure(models: dict) -> dict:
-    """Inject XFlare pure-Rust DS4.1 (`XFLARE-DS41`, `XFLARE-DS41-U`, `XFLARE-DS41-1214-U`) cards into WebUI console."""
-    # Ensure archived Inkling-2-Small card is never registered
+    """Inject single XFlare pure-Rust DS4.1 card (`XFLARE-DS41-1214-U`, 1214 Native Uncensored 1M) into WebUI console."""
+    # Retired / hidden cards (production migrated to 1214; only keep XFLARE-DS41-1214-U for XFlare DS4.1)
     models.pop("xflare_inkling2", None)
-    if any(p.is_dir() for p, _, _ in OFFICIAL_CORES.values()):
-        models["xflare_ds41"] = _make_card(
-            "xflare_ds41",
-            "XFlare v2.7 · DeepSeek V4.1 Flash 1017（官方 S=61 弹性多核版）",
-            "XFLARE-DS41",
-            27,
-            OFFICIAL_CORES,
-            variant="1017",
-            served_model=SERVED_MODEL,
-            pool_name=SHARED_POOL,
-        )
-    else:
-        models.pop("xflare_ds41", None)
-    if any(p.is_dir() for p, _, _ in UNCENSORED_CORES.values()):
-        models["xflare_ds41_uncensored"] = _make_card(
-            "xflare_ds41_uncensored",
-            "XFlare v2.7 · DeepSeek V4.1 Flash 1017（无限制 1M · S=61）",
-            "XFLARE-DS41-U",
-            28,
-            UNCENSORED_CORES,
-            variant="1017u",
-            served_model=SERVED_MODEL,
-            pool_name=SHARED_POOL,
-        )
-    else:
-        models.pop("xflare_ds41_uncensored", None)
+    models.pop("xflare_ds41", None)
+    models.pop("xflare_ds41_uncensored", None)
+    models.pop("xflare_glm53", None)
     if any(p.is_dir() for p, _, _ in UNCENSORED_1214_CORES.values()):
         models["xflare_ds41_1214_uncensored"] = _make_card(
             "xflare_ds41_1214_uncensored",
@@ -771,6 +746,4 @@ def configure(models: dict) -> dict:
         )
     else:
         models.pop("xflare_ds41_1214_uncensored", None)
-    # 2026-12-14: user requested removing XFLARE-GLM53 from WebUI launchpad (keep XTier glm53).
-    models.pop("xflare_glm53", None)
     return models
