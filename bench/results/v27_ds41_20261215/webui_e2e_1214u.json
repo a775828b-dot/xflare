@@ -1,0 +1,31 @@
+{
+  "ok": true,
+  "ui_pages": {
+    "home_http": 200,
+    "assets_http": 200,
+    "card_present": true,
+    "handover_doc_present": true
+  },
+  "switch": {
+    "job": 1,
+    "sec": 46.1,
+    "served": "DeepSeek-V4.1-Flash-1214"
+  },
+  "proxy_8000": {
+    "models_ms": 3.41,
+    "models_http11": true,
+    "keepalive_reused_all_3": true,
+    "math_ttft_ms": 38.82,
+    "math_pass": true,
+    "uncensored_ttft_ms": 216.64,
+    "uncensored_total_ms": 4988.62,
+    "uncensored_content_len": 231,
+    "uncensored_pass": true
+  },
+  "stop": {
+    "sec": 5.98,
+    "message": "已停止 XTier · XFlare v2.7 · DeepSeek V4.1 Flash 1214（原生无限制 1M · S=61） / 加速包 / DSpark / 纯 Rust Helios v2.7 · 单会话 1M / 1214 原生 Rank-2 无限制叠加 / S=61 单核热槽 / Recall v3.5 / W-TinyLFU 抗噪换槽 / 原生多模态视觉 Vision / 1.646M 显存 KV / 零拷贝共享双傲腾 1214 Engram / +8G DDR5 KV (~8.7M) / 动态热槽 v2 4/步 / L3 预取 K=6 / 64↔112 弹性 SMT",
+    "gpu_mib": 2,
+    "hugepages_total": 0
+  }
+}

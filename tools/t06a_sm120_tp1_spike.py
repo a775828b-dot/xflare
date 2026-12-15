@@ -53,6 +53,7 @@ def main() -> int:
     ap.add_argument("--dspark", action="store_true", default=None)
     ap.add_argument("--no-dspark", dest="dspark", action="store_false")
     ap.add_argument("--draft-tokens", type=int, default=7, help="DSpark speculative draft tokens per round (default 7; A/B 5 vs 7)")
+    ap.add_argument("--graph-budget", type=int, default=64, help="Max packed speculative CUDA graph budget (default 64, matching upstream)")
     ap.add_argument("--served-name", default="DeepSeek-V4.1-Flash-1017")
     ap.add_argument("--export-dir", default="/data/fast/nvme1/xflare-env/cores/t06a-spike")
     ap.add_argument("--report-out", default="/data/fast/workspaces/xflare/bench/results/t06a-sm120-tp1-20261205.json")
@@ -77,7 +78,8 @@ def main() -> int:
     ap.add_argument("--prompt-logprobs", action="store_true", help="Capture scored_prefill graphs for exact prompt token NLL/PPL & top-k logprobs evaluation")
     ap.add_argument("--snapshot-budget-mib", type=int, default=4096, help="Continuation snapshot pool budget in MiB (default 4096; v2.2 Core-A uses 256)")
     ap.add_argument("--reserve-mib", type=int, default=1024, help="Exported server reserve_bytes in MiB (default 1024; v2.2 Core-A uses 512)")
-    ap.add_argument("--staging-dir", default="/data/fast/nvme1/xflare-env/export-staging", help="Temporary export staging directory (may reside on Optane P5800X)")
+    ap.add_argument("--staging-dir", default="/data/fast/nvme1/xflare-env/export-staging", help="Temporary export staging directory (may reside on Optane P5800X or 9100 PRO)")
+    ap.add_argument("--core-cache-dir", default="/data/fast/nvme1/xflare-env/core-cache", help="Ignition content-addressed core-cache directory")
     ap.add_argument("--skip-export", action="store_true", help="Only run prepare_rank_tp1 + memory_report")
     args = ap.parse_args()
 
@@ -90,7 +92,7 @@ def main() -> int:
 
     env_root = Path("/data/fast/nvme1/xflare-env")
     kernel_cache = env_root / "kernel-cache"
-    core_cache = env_root / "core-cache"
+    core_cache = Path(args.core_cache_dir)
     staging_dir = Path(args.staging_dir)
     for d in (kernel_cache, core_cache, staging_dir):
         d.mkdir(parents=True, exist_ok=True)
@@ -102,7 +104,7 @@ def main() -> int:
             token_capacity=128,
             packed_verification=True,
             draft_prefix_selection="gpu",
-            graph_budget=32,
+            graph_budget=int(args.graph_budget),
             mtp_only=bool(args.mtp_only or args.layer_major_prefill),
         )
         if use_dspark
@@ -169,12 +171,21 @@ def main() -> int:
     def progress(msg):
         print(f"  [{time.monotonic() - t0:6.1f}s] {msg}", flush=True)
 
+    from ignition.preparation.source_identity import current_source_roots, source_roots
+    xflare_py_root = Path(__file__).resolve().parents[1] / "python" / "xflare_recipes"
+    xflare_csrc_root = Path(__file__).resolve().parents[1] / "csrc" / "hybrid_moe"
+    extra_roots = list(current_source_roots())
+    extra_roots.append(("xflare_recipes", xflare_py_root))
+    if xflare_csrc_root.is_dir():
+        extra_roots.append(("xflare_csrc", xflare_csrc_root))
+
     recorder = ModuleImages()
     torch.cuda.set_device(0)
     storage = XFlareCoreStorage(world=1, local_ranks=1)
-    with recorder:
-        with storage:
-            prepared = prepare_rank_tp1(args.model, cfg, progress=progress, core_storage=storage)
+    with source_roots(extra_roots):
+        with recorder:
+            with storage:
+                prepared = prepare_rank_tp1(args.model, cfg, progress=progress, core_storage=storage)
 
     prep_s = round(time.monotonic() - t0, 2)
     report = dict(prepared.memory_report)

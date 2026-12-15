@@ -1,0 +1,171 @@
+diff --git a/helios/src/core/container.rs b/helios/src/core/container.rs
+index 481f39f..91b10e0 100644
+--- a/helios/src/core/container.rs
++++ b/helios/src/core/container.rs
+@@ -1407,6 +1407,69 @@ pub(crate) fn sync_file(path: &Path) -> io::Result<()> {
+ }
+ 
+ /// Opens one core file beneath `root`, confined to the opened handle.
++
++/// Zero-copy fallback for bind-mounted standard HuggingFace safetensors shards
++/// (e.g. Optane-resident Engram weight tables shared with SGLang/XTier).
++/// Parses the safetensors JSON header and returns the unique tensor whose byte span
++/// equals `expected_len` (restricted to bulk payloads >= 1 MiB to avoid ambiguity).
++pub fn open_hf_payload_by_size(file: Arc<File>, expected_len: u64) -> Result<Slice> {
++    if expected_len < (1 << 20) {
++        return Err(invalid(
++            "HF safetensors companion fallback restricted to bulk payloads (>= 1 MiB)",
++        ));
++    }
++    let size = file
++        .metadata()
++        .map_err(|e| io("read HF safetensors length", e))?
++        .len();
++    let mut prefix = [0u8; 8];
++    file.read_exact_at(&mut prefix, 0)
++        .map_err(|e| io("read HF safetensors header length", e))?;
++    let header_len = u64::from_le_bytes(prefix);
++    if header_len == 0 || header_len > MAX_HEADER {
++        return Err(invalid("invalid HF safetensors header length"));
++    }
++    let data_start = header_len
++        .checked_add(8)
++        .ok_or_else(|| invalid("HF safetensors header overflow"))?;
++    if data_start > size {
++        return Err(invalid("HF safetensors header exceeds file size"));
++    }
++    let mut header = vec![0u8; header_len as usize];
++    file.read_exact_at(&mut header, 8)
++        .map_err(|e| io("read HF safetensors header", e))?;
++    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header)
++        .map_err(|e| invalid(format!("invalid HF safetensors header: {e}")))?;
++    let data_len = size - data_start;
++    let mut matched: Option<(u64, u64)> = None;
++    for (name, val) in map {
++        if name == "__metadata__" {
++            continue;
++        }
++        let Some(offsets) = val.get("data_offsets").and_then(|v| v.as_array()) else {
++            continue;
++        };
++        if offsets.len() != 2 {
++            continue;
++        }
++        let (Some(begin), Some(end)) = (offsets[0].as_u64(), offsets[1].as_u64()) else {
++            continue;
++        };
++        if begin > end || end > data_len {
++            return Err(invalid(format!("HF tensor {name:?} exceeds file size")));
++        }
++        if end - begin == expected_len {
++            if matched.is_some() {
++                return Err(invalid("ambiguous HF safetensors payload match"));
++            }
++            matched = Some((data_start + begin, expected_len));
++        }
++    }
++    let (offset, length) = matched
++        .ok_or_else(|| invalid("no HF safetensors tensor matches expected payload length"))?;
++    Slice::new(file, offset, length)
++}
++
+ pub fn open_relative(root: &Path, relative: &str) -> Result<(PathBuf, Arc<File>)> {
+     validate_relative_path(relative)?;
+     open_relative_impl(root, relative)
+@@ -2202,4 +2265,32 @@ mod tests {
+                 .any(|name| name.starts_with(ALIGNMENT_PREFIX))
+         );
+     }
++
++    #[test]
++    fn hf_payload_fallback_locates_unique_bulk_tensor() {
++        let scratch = Scratch::new("hf-engram");
++        let path = scratch.join("model-00047-of-00048.safetensors");
++        let n = 1usize << 20;
++        let hdr = format!(
++            r#"{{"layers.1.engram.embed.weight":{{"dtype":"F8_E4M3","shape":[4096,256],"data_offsets":[0,{}]}},"layers.1.engram.embed.scale":{{"dtype":"F8_E8M0","shape":[4096,8],"data_offsets":[{},{}]}}}}"#,
++            n, n, n + 32768
++        );
++        let hbytes = hdr.as_bytes();
++        let mut raw = Vec::with_capacity(8 + hbytes.len() + n + 32768);
++        raw.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
++        raw.extend_from_slice(hbytes);
++        raw.extend(std::iter::repeat_n(0x5Au8, n));
++        raw.extend(std::iter::repeat_n(0xA5u8, 32768));
++        fs::write(&path, &raw).unwrap();
++
++        let file = Arc::new(File::open(&path).unwrap());
++        assert!(Container::open_pinned(file.clone()).is_err());
++        let slice = open_hf_payload_by_size(file.clone(), n as u64).unwrap();
++        assert_eq!(slice.offset(), (8 + hbytes.len()) as u64);
++        assert_eq!(slice.len(), n as u64);
++        let mut probe = [0u8; 4];
++        slice.file().read_exact_at(&mut probe, slice.offset()).unwrap();
++        assert_eq!(probe, [0x5Au8; 4]);
++        assert!(open_hf_payload_by_size(file, 32768).is_err());
++    }
+ }
+diff --git a/helios/src/core/reader.rs b/helios/src/core/reader.rs
+index 8985ca3..5e5efb4 100644
+--- a/helios/src/core/reader.rs
++++ b/helios/src/core/reader.rs
+@@ -184,7 +184,22 @@ impl Metadata {
+                             }
+                         },
+                     )?;
+-                    containers.insert(location.file.clone(), Container::open_pinned(file)?);
++                    match Container::open_pinned(file.clone()) {
++                        Ok(container) => {
++                            containers.insert(location.file.clone(), container);
++                        }
++                        Err(orig_err) => {
++                            if location.tensor == container::COMPANION_TENSOR {
++                                if let Ok(slice) =
++                                    container::open_hf_payload_by_size(file, expected)
++                                {
++                                    payloads.insert(id.to_vec(), slice);
++                                    continue;
++                                }
++                            }
++                            return Err(orig_err);
++                        }
++                    }
+                 }
+                 let companion = &containers[&location.file];
+                 if companion.format() != container::PAYLOAD_FORMAT {
+diff --git a/helios/src/runtime_core/model.rs b/helios/src/runtime_core/model.rs
+index c8604ba..5a8d789 100644
+--- a/helios/src/runtime_core/model.rs
++++ b/helios/src/runtime_core/model.rs
+@@ -1589,7 +1589,12 @@ impl NativeModel {
+                     // Reserve CPU 0 for OS IRQs and CPUs 1..=devices.len() as headroom for rank
+                     // execution threads; each Engram worker receives a disjoint CPU slot when
+                     // sufficient allowed CPUs are available.
+-                    let mut next_engram_cpu = 1 + devices.len();
++                    let engram_pin_override = std::env::var("XFLARE_ENGRAM_PIN_BASE").ok();
++                    let mut next_engram_cpu: Option<usize> = match engram_pin_override.as_deref() {
++                        Some("none") | Some("off") | Some("-1") => None,
++                        Some(v) => v.parse::<usize>().ok().or(Some(1 + devices.len())),
++                        None => Some(1 + devices.len()),
++                    };
+                     for (ranks, tokens, prepared) in loaded_groups {
+                         let first = ranks[0];
+                         let pin_cpu_base = next_engram_cpu;
+@@ -1599,7 +1604,7 @@ impl NativeModel {
+                             tokens,
+                             model.ranks[first].context as usize,
+                             devices[first],
+-                            Some(pin_cpu_base),
++                            pin_cpu_base,
+                             embedding_table_prefetch,
+                         )?;
+                         let group_workers: usize = shared
+@@ -1617,7 +1622,7 @@ impl NativeModel {
+                                 }
+                             })
+                             .sum();
+-                        next_engram_cpu += group_workers;
++                        if let Some(ref mut base) = next_engram_cpu { *base += group_workers; }
+                         for (delivery_rank, local) in ranks.into_iter().enumerate() {
+                             bindings.push((local, shared.clone(), delivery_rank));
+                         }

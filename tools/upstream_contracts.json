@@ -1,6 +1,6 @@
 {
-  "hyperflare_inference_commit": "cb0386701d891ae83058424c77bca632d0fee200",
-  "hyperflare_recipes_commit": "25492fac3a1d117f6a020e5335a6aa1123410da5",
+  "hyperflare_inference_commit": "15547d84c9c1b04e965df2614c223a0ed7325a37",
+  "hyperflare_recipes_commit": "58c86ad8f931b2b603a00323cc8a009b7f67c981",
   "symbols": {
     "hyperflare_recipes.recipes.deepseek41.bootstrap:_CONTEXT": {
       "resolved_symbol": "_CONTEXT",
@@ -59,6 +59,11 @@
         },
         {
           "name": "coordinator",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "examples",
           "kind": "KEYWORD_ONLY",
           "has_default": true
         }
@@ -191,7 +196,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "a952ac4e6e1f0c26",
+      "ast_sha256_16": "e5f1bffc8dcf5b0b",
       "required_attrs": [
         "load"
       ],
@@ -262,9 +267,19 @@
           "name": "share_expert_slabs",
           "kind": "KEYWORD_ONLY",
           "has_default": true
+        },
+        {
+          "name": "lcm_shards",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "trellismx_source",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
         }
       ],
-      "ast_sha256_16": "dce3cb2ee250094d",
+      "ast_sha256_16": "c39b845969596c3a",
       "required_attrs": [
         "_selected_names",
         "load_layer",
@@ -299,6 +314,16 @@
           },
           {
             "name": "scale_compression",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
+          },
+          {
+            "name": "layer",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
+          },
+          {
+            "name": "draft",
             "kind": "KEYWORD_ONLY",
             "has_default": true
           }
@@ -349,10 +374,10 @@
         ]
       },
       "attr_asts": {
-        "_selected_names": "b59daf7bdcc13ded",
-        "load_layer": "59b1668662069fec",
-        "load_experts": "ea55b59ba4f645b9",
-        "load_tensor": "ca53a4e997a83d07",
+        "_selected_names": "2aeb804a6dbfc574",
+        "load_layer": "2eb89fd625e3ab2b",
+        "load_experts": "ab1efc6d99607e6e",
+        "load_tensor": "ce42a9cdb7ab40f0",
         "load_linear": "d354322f777924ab"
       }
     },
@@ -640,7 +665,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "f6c91468822bcef9",
+      "ast_sha256_16": "577da6f5d56f97db",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -911,6 +936,16 @@
           "name": "vision",
           "kind": "KEYWORD_ONLY",
           "has_default": true
+        },
+        {
+          "name": "online_mxfp8",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "expert_scale_compression",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
         }
       ],
       "ast_sha256_16": "72ae93b59b92008e",
@@ -1061,7 +1096,17 @@
           "has_default": true
         },
         {
+          "name": "compact_logits",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
           "name": "sample",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "row_shard_prefill",
           "kind": "KEYWORD_ONLY",
           "has_default": true
         },
@@ -1071,7 +1116,7 @@
           "has_default": false
         }
       ],
-      "ast_sha256_16": "51bd4f2db41a2772",
+      "ast_sha256_16": "81b9bb8e8700f3fa",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -1132,6 +1177,11 @@
           "has_default": true
         },
         {
+          "name": "a4_prefill_terms",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
           "name": "routing",
           "kind": "KEYWORD_ONLY",
           "has_default": true
@@ -1160,9 +1210,19 @@
           "name": "reserve_sms",
           "kind": "KEYWORD_ONLY",
           "has_default": true
+        },
+        {
+          "name": "skip_zero_scatter",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "moe_asym_csf",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
         }
       ],
-      "ast_sha256_16": "aeef0310f5bdf7ce",
+      "ast_sha256_16": "38c5f67e11407e9c",
       "required_attrs": [
         "__call__"
       ],
@@ -1217,11 +1277,46 @@
             "name": "a_scales",
             "kind": "KEYWORD_ONLY",
             "has_default": true
+          },
+          {
+            "name": "output",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
+          },
+          {
+            "name": "skip_zero_scatter",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
+          },
+          {
+            "name": "pre_phase2_stream",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
+          },
+          {
+            "name": "pre_phase2_event_slot",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
+          },
+          {
+            "name": "scale_storage",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
+          },
+          {
+            "name": "skip_w1_csf_decode",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
+          },
+          {
+            "name": "return_scale_storage",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
           }
         ]
       },
       "attr_asts": {
-        "__call__": "66fac4035b5c7131"
+        "__call__": "fb7cbef0ca0aa71b"
       }
     },
     "hyperflare_recipes.components.situ_experts:PreparedSiTUExperts": {
@@ -1303,7 +1398,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "9f7ece5c48b638af",
+      "ast_sha256_16": "adb5f1a5d21c915b",
       "required_attrs": [
         "_selected_names",
         "load_tensor",
@@ -1457,9 +1552,14 @@
           "name": "coordinator",
           "kind": "KEYWORD_ONLY",
           "has_default": true
+        },
+        {
+          "name": "examples",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
         }
       ],
-      "ast_sha256_16": "df03d6cdb59bcbd3",
+      "ast_sha256_16": "62780eb01469640c",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -1581,7 +1681,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "f1995bf95829701b",
+      "ast_sha256_16": "20de3fbf3aa6fe12",
       "required_attrs": [
         "allocate"
       ],
@@ -1827,7 +1927,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "5aa3dfb82f7f6074",
+      "ast_sha256_16": "3aa9c620ae2e0207",
       "required_attrs": [
         "transient",
         "host_allocate",
@@ -1905,9 +2005,14 @@
           "name": "tuning_replica",
           "kind": "POSITIONAL_OR_KEYWORD",
           "has_default": true
+        },
+        {
+          "name": "preparation_capabilities",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
         }
       ],
-      "ast_sha256_16": "c5b09686f3a0a93d",
+      "ast_sha256_16": "dd4851625aeb226a",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2023,7 +2128,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "1074bbc2217e47ad",
+      "ast_sha256_16": "25d1b1eee9c662e2",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2103,9 +2208,14 @@
           "name": "confidence_width",
           "kind": "POSITIONAL_OR_KEYWORD",
           "has_default": true
+        },
+        {
+          "name": "output_bindings",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true
         }
       ],
-      "ast_sha256_16": "ebdc799d1c69472c",
+      "ast_sha256_16": "c8c030aba1c28401",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2126,7 +2236,7 @@
           "has_default": false
         }
       ],
-      "ast_sha256_16": "29869120473b37aa",
+      "ast_sha256_16": "95dcaa75900a8abd",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2144,7 +2254,7 @@
         {
           "name": "eos_token_ids",
           "kind": "KEYWORD_ONLY",
-          "has_default": false
+          "has_default": true
         },
         {
           "name": "image_spec",
@@ -2165,9 +2275,14 @@
           "name": "overlay",
           "kind": "KEYWORD_ONLY",
           "has_default": true
+        },
+        {
+          "name": "encode_only",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
         }
       ],
-      "ast_sha256_16": "680bdfbbd49fbb14",
+      "ast_sha256_16": "f6a90fde9d5bebfc",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2258,7 +2373,7 @@
           "has_default": false
         }
       ],
-      "ast_sha256_16": "30152ace38a8112c",
+      "ast_sha256_16": "62d2af344031348c",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2277,9 +2392,14 @@
           "name": "alignment",
           "kind": "KEYWORD_ONLY",
           "has_default": true
+        },
+        {
+          "name": "preserve_host",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
         }
       ],
-      "ast_sha256_16": "ce79353d9e70a34b",
+      "ast_sha256_16": "f1615c88685f4594",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2443,7 +2563,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "bd833cc283df10ba",
+      "ast_sha256_16": "05201c4bb32de717",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2517,9 +2637,14 @@
           "name": "prime",
           "kind": "KEYWORD_ONLY",
           "has_default": true
+        },
+        {
+          "name": "reclaim_programs",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
         }
       ],
-      "ast_sha256_16": "c4a9403222118812",
+      "ast_sha256_16": "80a7892cfe4d7663",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2553,5 +2678,6 @@
     "embedding_table_workers": true,
     "prefix_cache": true,
     "mtp_draft_tokens": true
-  }
+  },
+  "cargo_check_rc": 0
 }

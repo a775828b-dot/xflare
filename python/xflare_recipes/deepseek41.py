@@ -176,23 +176,46 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
             if self._overlay_file is not None:
                 self._overlay_file = None
 
-    def load_attention_output(self, prefix, groups, *, pad=False):
+    def load_attention_output(self, prefix, groups, *, pad=False, **kwargs):
         wo_b_name = prefix + ".wo_b.weight"
         if self._overlay_file is None or wo_b_name not in self._overlay_keys:
-            return super().load_attention_output(prefix, groups, pad=pad)
+            return super().load_attention_output(prefix, groups, pad=pad, **kwargs)
         from b12x.gemm import wo_projection
         from ignition.preparation.persistent import persistent_empty
 
-        a, sa = self._dense_blocks(prefix + ".wo_a", rows=groups, pad=pad, temporary=False)
-        b, sb = self._dense_blocks(prefix + ".wo_b", columns=groups, pad=pad, temporary=False)
+        res_a = self._dense_blocks(prefix + ".wo_a", rows=groups, pad=pad, temporary=False)
+        res_b = self._dense_blocks(prefix + ".wo_b", columns=groups, pad=pad, temporary=False)
+        if len(res_a) == 4:
+            a, sa, ra, ca = res_a
+            b, sb, rb, cb = res_b
+        else:
+            a, sa = res_a
+            b, sb = res_b
+            ra = ca = rb = cb = int(self.block_size)
         self._session.flush()
         ov = self._overlay_file.get_tensor(wo_b_name)
         c0, c1 = groups
         ov_slice = ov[:, c0:c1] if (c0 != 0 or c1 != ov.shape[1]) else ov
         if b.shape[0] < ov_slice.shape[0] or b.shape[1] < ov_slice.shape[1]:
             raise ValueError(f"Overlay tensor {wo_b_name} shape {tuple(ov_slice.shape)} exceeds {tuple(b.shape)}")
-        b[: ov_slice.shape[0], : ov_slice.shape[1]].copy_(ov_slice.to(device=b.device, dtype=b.dtype))
+        b[: ov_slice.shape[0], : ov_slice.shape[1]].copy_(ov_slice.view(b.dtype).to(device=b.device))
         self._overlay_applied += 1
+        wo_b_scale_name = prefix + ".wo_b.scale"
+        if wo_b_scale_name in self._overlay_keys:
+            ov_s = self._overlay_file.get_tensor(wo_b_scale_name)
+            sc0, sc1 = c0 // int(cb), c1 // int(cb)
+            ov_s_slice = ov_s[:, sc0:sc1] if (sc0 != 0 or sc1 != ov_s.shape[1]) else ov_s
+            if sb.shape[0] < ov_s_slice.shape[0] or sb.shape[1] < ov_s_slice.shape[1]:
+                raise ValueError(
+                    f"Overlay scale {wo_b_scale_name} shape {tuple(ov_s_slice.shape)} exceeds {tuple(sb.shape)}"
+                )
+            # CRITICAL: bitwise `.view(sb.dtype)` preserves raw UE8M0 exponent bytes (never numeric cast!)
+            sb[: ov_s_slice.shape[0], : ov_s_slice.shape[1]].copy_(ov_s_slice.view(sb.dtype).to(device=sb.device))
+            self._overlay_applied += 1
+        if (ra, ca) != (rb, cb):
+            sa = sa.repeat_interleave(ra, dim=0).repeat_interleave(ca // 32, dim=1)
+            sb = sb.repeat_interleave(rb, dim=0).repeat_interleave(cb // 32, dim=1)
+            ra, ca = 1, 32
         c = self.config.text
         return wo_projection.pack_weights(
             a,
@@ -203,7 +226,7 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
             group_width=c["num_attention_heads"] * c["head_dim"] // c["o_groups"],
             rank=c["o_lora_rank"],
             hidden=c["hidden_size"],
-            block_size=(self.block_size, self.block_size),
+            block_size=(ra, ca),
             allocate=persistent_empty,
         )
 
@@ -507,9 +530,9 @@ class XFlareTP1Config(BasePreparationConfig):
     @property
     def prefill_capacities(self) -> tuple[int, ...]:
         if self.layer_major_prefill and self.prefill_chunk_size >= 65536:
-            # Round 3 compact power-of-2 graph ladder (drops redundant 49152 -> frees ~100 MiB capture pool
-            # so S=61/S=62 exports cleanly while maintaining 100% seamless Helios prefill chunk coverage!).
-            ladder = (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 98304, 131072)
+            # Compact graph ladder with 24576 midpoint (cuts 18K..24K prefill padding by 25% vs 32768 while
+            # sharing the Layer-Major scratch pool cleanly).
+            ladder = (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 24576, 32768, 65536, 98304, 131072)
             caps = [c for c in ladder if c <= self.prefill_chunk_size]
             if self.prefill_chunk_size not in caps:
                 caps.append(self.prefill_chunk_size)
@@ -575,10 +598,28 @@ class XFlareTP1Config(BasePreparationConfig):
         return max(self.speculative_widths) if self.dspark else 1
 
 
+def _install_upstream_attention_output_compat() -> None:
+    """Shim upstream hyperflare-recipes merge regression (d9d1af0) where
+    `attention_output.py` lost `candidate_inputs` and `_BenchmarkFixture`."""
+    import hyperflare_recipes.components.attention_output as _ao
+
+    if not hasattr(_ao, "candidate_inputs"):
+        from hyperflare_recipes.fixtures.resources import candidate_inputs
+
+        _ao.candidate_inputs = candidate_inputs
+    if not hasattr(_ao, "_BenchmarkFixture"):
+        class _BenchmarkFixture:
+            def __init__(self, *items):
+                self.items = items
+
+        _ao._BenchmarkFixture = _BenchmarkFixture
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_storage=None) -> PreparedModel:
     """Prepare a single-GPU SM120 TP1 DeepSeek-V4.1-Flash Core using standard b12x + HybridMoE."""
+    _install_upstream_attention_output_compat()
     install_prepared_routed_experts_hook()
     install_fast_ngram_copy_hook()
     if core_storage is None:

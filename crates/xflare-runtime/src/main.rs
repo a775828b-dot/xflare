@@ -88,8 +88,8 @@ fn send_warmup_chat(addr: &str, model: &str, api_key: Option<&str>, prompt: &str
     resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200")
 }
 
-/// Issue silent `c=1` and `c=2` self-warmup requests directly to the local Helios listener (bypassing
-/// `:8000` usage proxy) so CUDA Graphs, Helios's `batch=1` & `batch=2` speculative `CostModel`,
+/// Issue silent `c=1`, `c=2`, and `c=4` self-warmup requests directly to the local Helios listener
+/// (bypassing `:8000` usage proxy) so CUDA Graphs, Helios's `batch=1/2/4` speculative `CostModel`,
 /// Engram pages, and CPU worker caches are hot and calibrated before READY.
 fn run_boot_warmup(addr: &str, model: &str, api_key: Option<&str>) -> Option<f64> {
     let t0 = Instant::now();
@@ -100,6 +100,16 @@ fn run_boot_warmup(addr: &str, model: &str, api_key: Option<&str>) -> Option<f64
         let h1 = s.spawn(|| send_warmup_chat(addr, model, api_key, "Count 1 to 35", 36));
         let h2 = s.spawn(|| send_warmup_chat(addr, model, api_key, "List A to Z and 1 to 25", 56));
         h1.join().unwrap_or(false) && h2.join().unwrap_or(false)
+    });
+    let _ = thread::scope(|s| {
+        let h1 = s.spawn(|| send_warmup_chat(addr, model, api_key, "Count 1 to 15", 16));
+        let h2 = s.spawn(|| send_warmup_chat(addr, model, api_key, "List A to J", 16));
+        let h3 = s.spawn(|| send_warmup_chat(addr, model, api_key, "Count 10 to 25", 16));
+        let h4 = s.spawn(|| send_warmup_chat(addr, model, api_key, "List 2 to 20 even", 16));
+        h1.join().unwrap_or(false)
+            && h2.join().unwrap_or(false)
+            && h3.join().unwrap_or(false)
+            && h4.join().unwrap_or(false)
     });
     Some(t0.elapsed().as_secs_f64())
 }
@@ -453,7 +463,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let nl = (xfw_manifest.num_layers.max(1)) as f64;
                         let ne = (xfw_manifest.num_experts.max(1)) as f64;
                         let eff_hot = ((hot_slots + elastic_slots_meta) as f64).min(ne);
-                        let miss_frac = ((ne - eff_hot) / ne).clamp(0.05, 1.0);
+                        let prior_v1 = std::env::var("XFLARE_PRIOR_MODEL")
+                            .ok()
+                            .map(|s| s.eq_ignore_ascii_case("v1"))
+                            .unwrap_or(false);
                         let hi_prod = (xfw_manifest.hidden * xfw_manifest.inter) as f64;
                         let avg_exp_bytes = if !xfw_manifest.layer_formats.is_empty() {
                             let sum_b: f64 = xfw_manifest
@@ -465,16 +478,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             (xfw_manifest.expert_stride * xfw_manifest.num_nodes.max(1)) as f64
                         };
-                        // Zipf-concentrated Coupon-Collector hybrid duration model (`U(P) = E_eff * (1 - (1 - k_miss / E_eff)^P)`)
-                        // calibrated to 8-NUMA AVX-512 VBMI DDR5-4800 effective streaming bandwidth (~500 GB/s = 500 B/ns).
-                        let t_exp_ns = 3_000.0 + avg_exp_bytes / 500.0;
-                        let fixed_ns = (nl * 290_000.0) as usize;
-                        let e_eff = ((ne - eff_hot) * 0.20).clamp(24.0, 96.0) as usize;
-                        let k_miss_x100 = ((3.8 * miss_frac) * 100.0).clamp(50.0, 800.0) as usize;
+                        let (t_exp_ns, fixed_ns, e_eff, k_miss_x100) = if prior_v1 {
+                            let miss_frac = ((ne - eff_hot) / ne).clamp(0.05, 1.0);
+                            (
+                                3_000.0 + avg_exp_bytes / 500.0,
+                                (nl * 290_000.0) as usize,
+                                ((ne - eff_hot) * 0.20).clamp(24.0, 96.0) as usize,
+                                ((3.8 * miss_frac) * 100.0).clamp(50.0, 800.0) as usize,
+                            )
+                        } else {
+                            // Model-agnostic Zipf hot-slot hit-rate + 64->112 elastic-SMT pure-YMM bandwidth model:
+                            // At hot_ratio = eff_hot / ne, empirical Zipf coverage ~ hot_ratio^0.22 (e.g. ~67% at 16%).
+                            let hot_ratio = (eff_hot / ne).clamp(0.0, 1.0);
+                            let est_hit = if hot_ratio <= 0.0 {
+                                0.0
+                            } else {
+                                hot_ratio.powf(0.22).clamp(0.0, 0.98)
+                            };
+                            let miss_frac = (1.0 - est_hit).clamp(0.02, 1.0);
+                            (
+                                1_800.0 + avg_exp_bytes / 620.0,
+                                (nl * 290_000.0) as usize,
+                                ((ne - eff_hot) * 0.14).clamp(20.0, 64.0) as usize,
+                                ((6.0 * miss_frac) * 100.0).clamp(40.0, 600.0) as usize,
+                            )
+                        };
                         let exp_layer_ns = (nl * t_exp_ns) as usize;
                         p_fixed_slot.store(fixed_ns.max(6_000_000), Ordering::Relaxed);
                         p_ezeff_slot.store(e_eff.max(16), Ordering::Relaxed);
-                        p_kmiss_slot.store(k_miss_x100.max(50), Ordering::Relaxed);
+                        p_kmiss_slot.store(k_miss_x100.max(40), Ordering::Relaxed);
                         p_explayer_slot.store(exp_layer_ns.max(200_000), Ordering::Relaxed);
 
                         eprintln!(
@@ -727,6 +759,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut calibrated_cnt = 0usize;
         let mut fallback_penalized_cnt = 0usize;
         let mut pruned_starvation_cnt = 0usize;
+        let prior_v1 = std::env::var("XFLARE_PRIOR_MODEL")
+            .ok()
+            .map(|s| s.eq_ignore_ascii_case("v1"))
+            .unwrap_or(false);
+        let overlap_ns = if prior_v1 { 0.0 } else { p_fixed_ns * 0.65 };
         for g in &mut manifest.graphs {
             let is_spec = g.name.starts_with("speculative")
                 || (calibrate_packed && g.name.starts_with("packed-speculative"));
@@ -735,7 +772,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let p_usz = g.packed_tokens().max(1);
                 let packed = p_usz as i32;
                 let uniq_cold = p_e_eff * (1.0 - (1.0 - miss_p).powi(packed));
-                let cpu_moe_ns = (uniq_cold * p_exp_layer_ns) as u64;
+                let raw_cpu_ns = uniq_cold * p_exp_layer_ns;
+                // Smooth GPU/CPU overlap: CPU runs concurrently with GPU attention + hot-slot MoE,
+                // while keeping the prior strictly monotonic in `packed` so Helios CostModel stays well-behaved.
+                let cpu_moe_ns = if prior_v1 {
+                    raw_cpu_ns as u64
+                } else {
+                    let excess = (raw_cpu_ns - overlap_ns).max(0.0);
+                    let tail = raw_cpu_ns.min(overlap_ns) * 0.25;
+                    (excess + tail) as u64
+                };
                 let has_wide_peer = b <= 64 && wide_spec_batches[b];
                 let demote_sub_cap = is_spec
                     && g.draft_tokens > 0
@@ -756,7 +802,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     g.estimated_duration_ns = g.estimated_duration_ns.max(p_fixed_ns as u64).saturating_add(penalty_ns);
                     fallback_penalized_cnt += 1;
                 } else if (g.estimated_duration_ns as f64) < (p_fixed_ns * 0.85) {
-                    let draft_ns = if g.draft_tokens > 0 { 4_800_000.0 } else { 0.0 };
+                    let draft_ns = if g.draft_tokens > 0 {
+                        if prior_v1 { 4_800_000.0 } else { 3_800_000.0 }
+                    } else {
+                        0.0
+                    };
                     g.estimated_duration_ns = (p_fixed_ns + draft_ns) as u64 + cpu_moe_ns;
                 } else {
                     g.estimated_duration_ns = g.estimated_duration_ns.saturating_add(cpu_moe_ns);

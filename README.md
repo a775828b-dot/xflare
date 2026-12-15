@@ -1,6 +1,6 @@
 # XFlare
 
-[架构设计](docs/architecture.md) · [混合推理优化方法论](docs/HYBRID_MOE_METHODOLOGY.md) · [计划与验收总表](docs/PLAN.md) · [工程开发交接](docs/HANDOVER.md) · [GLM-5.3 部署指南](docs/glm53-deployment.md)
+[架构设计](docs/architecture.md) · [混合推理优化方法论](docs/HYBRID_MOE_METHODOLOGY.md) · [无限制自制与消融手册](docs/UNCENSORED_ABLITERATION_GUIDE.md) · [计划与验收总表](docs/PLAN.md) · [工程开发交接](docs/HANDOVER.md) · [GLM-5.3 部署指南](docs/glm53-deployment.md)
 
 **XFlare** 是面向单卡大显存 Blackwell GPU + 多路 NUMA DDR5 CPU + 多盘高速 NVMe 的**模型无关通用多精度混合 MoE 推理引擎**。它基于 [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) 与 [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes)，采用「**编译期 Python `Ignition` 静态 CUDA Graph 导出 + 运行期 100% 纯 Rust `Helios` + `xflare-cpu`**」双阶段架构：
 
@@ -8,8 +8,10 @@
 - **100% 模型无关运行期底座（方便快速接入新模型）**：运行期核心（`crates/xflare-cpu/src/{lib,mailbox,swap}.rs`、`crates/xflare-runtime/`、`csrc/`）含 **`0` 模型特化字符串**，全链路参数化于 `(hidden, inter, num_experts, top_k, per-layer format, activation)`，原生支持单模型层间混合精度（`MXFP4` / `NVFP4` / `MXFP8`）与 `SwiGLU` / `ClampedSwiGLU` / `SiTU` 激活；在 **ABI v10**（`hidden ≤ 6144` / 热层 `≤ 80`）范围内，新增 MoE 模型无需修改任何 Rust/CUDA 核心，只需在 `python/xflare_recipes/` 新增编译期 Ignition 导出配方即可接入。
 - **运行期零 Python & 零侵入上游**：服务进程是单一纯 Rust 二进制 `xflare-serve`，冷启 `~30 s` 就绪，停机 `~4 s` 全清零；不修改上游 `hyperflare-inference`、`hyperflare-recipes` 或同机 `xtier` 源码，内置 `tools/check_upstream.py --strict` 上游契约零漂移守卫。
 
-**当前版本：`v0.3.0`**（内部交付里程碑 `v2.8-glm53` + `v2.6-ds41`）。已完成三大异构超大 MoE 模型端到端实机验证：
-1. **`DeepSeek-V4.1-Flash-1017`（`v2.6-ds41` 主力旗舰，`S=61` + 宽 `M=1..12` + `64↔112` 弹性 SMT + W-TinyLFU + Recall v3.5 + Vision）**：`agent_bench`（`64K→500K`）无限制版两轮长回复 **`112.5 / 111.3 tok/s`**（R2 `+4.0%`，`500K` 冷预填 **`9,517 tok/s`**）、`speed4`（`16K×3000`）无限制版 `c=1/2/4` 达 **`112.2 / 151.7 / 199.4 tok/s`**（`c=4 +8.3%`）、官方版 `c=4` 突破 **`207.2 tok/s`**，`gpu_wait_cpu` 降至 **`166.5 µs`**（`-30%`），保留 `1.529M` 显存 + `8 GiB` DDR5 分级 KV（`~8.6M` 总池），沉淀[混合推理优化方法论](docs/HYBRID_MOE_METHODOLOGY.md)。
+**当前版本：`v0.4.0`**（内部交付里程碑 `v2.7-ds41 1M` + `DS4.1-1214` 原生无限制版 + `v2.8-glm53`）。已完成三大异构超大 MoE 模型端到端实机验证：
+1. **`DeepSeek-V4.1-Flash-1214` 原生无限制版 & `1017`（`v2.7-ds41` 单会话 `1M` 旗舰，`S=61` + `1.646M` 显存 KV + ZMM `M=3..4` 去溢出 + `64↔112` 弹性 SMT `th=24` + Engram 隔离核 `70/71` + 零拷贝共享双傲腾 Engram + Recall v3.5 + Vision）**：
+   - **`1017-U` `v2.7` vs `v2.6` 实测提速**：冷启 **`39.08→33.35 s (-14.7%)`**（Engram 准备 `11.6→1.1 s`）、首请求 TTFT **`0.954→0.243 s (3.9×)`**、单会话上下文 **`512K→1M`**（显存 KV `1.53M→1.646M`）、`c=2/4` **`148.0→152.2 (+2.8%)` / `198.0→209.9`（峰 `217.1`, `+6.0%`）**、`81K` 预填 **`8,742→9,448`（峰 `9,567`, `+8.1%`）**、`18K` Recall TTFT **`-11.9%`**；
+   - **`1214-U` 原生 Rank-2 正交消融版**：基于 40 层真实 4-stream 残差流自制 74 张量 `wo_b.{weight,scale}` 叠加层（`1.447 GiB`，UE8M0 按位零裁剪），通过 Helios 零拷贝 HF safetensors 伴随直读只读共享双傲腾 `dsv41-1214-engram`（**傲腾额外占用 `0 B`**）；14 题拒答对比官方 **`11/14 (78.6%)`** 降至 SGLang **`1/14 (7.1%)`** / XFlare **`0/14` 真拒答**，9 题智力 + 3 路并发 Tool Calling **`9/9 (100%)`**，53,235-tok 精确 `NLL` **`1.20903→1.20920`（`ΔNLL = +0.00017`）**，双图 Vision + 32K NIAH 全 PASS，冷启 **`32.61 s`**、`c=1` 峰 **`107.2`** / `c=4 200.8` / `84K` 预填 **`9,569 tok/s`**，`37.2 万` 层调用 `0` 超时，沉淀[无限制模型自制与消融手册](docs/UNCENSORED_ABLITERATION_GUIDE.md)与[混合推理优化方法论](docs/HYBRID_MOE_METHODOLOGY.md)。
 2. **`Inkling-2-Small`**（`594B` 总参 / `17B` 激活，跨 `384 GiB` 内存边界，混合 `L0–39 NVFP4 + L40–47 MXFP8 + SiTU + 23L ViT + 5L DSpark`）：作为**通用多精度架构与 4×NVMe `io_uring` 冷专家引擎验证标杆**，完整打通多精度 `XFW v2`、Scheme A 显存独占双向换槽、Scheme B 非均匀 NUMA 分片、非对称弹性热槽与 4×9100 PRO 冷专家直读，`64K NIAH` 达 `3,788.1 tok/s`、`500K` 冷预填 `1,615.8 tok/s`、`6×4096 ΔNLL=-0.00342` 无损通过。
 3. **`GLM-5.3-NVFP4`（`v2.8-glm53`，79 层 / 256 专家，78L 共享 DSA + L78 NextN MTP）**：已实现**单张 72 GB SM120 显卡（RTX PRO 5000 + 384 GiB DDR5）原生无损 Native-NVFP4 + Shared-NVFP4 + 纯显存 NVFP4 KV 512K (`c=1`) + `12 GiB` DDR5 二级 KV 旗舰落地**（`S=20` 加权背包 `L78_MTP=64`、`52.90 GiB` 加载、**`586,944` 纯显存 KV + `12 GiB` DDR5 `≈ 960K` 总 KV 池**、`5.0%` 并行 `O_DIRECT` 冷尾、零 Swap 增长、`≥9.5 GiB` 可用系统内存），`64K/520K` 冷预填 **`1,201 / 1,133 tok/s`**（520K Needle PASS），`64K` Decode **`32.6 tok/s`**、短流 **`30.7 tok/s`**（纯内存 `0%` 冷尾 **`32.4 tok/s`**，Code `33.9`），40K 驱逐前缀二次回载 TTFT **`0.507 s`**（`68.7×` 加速）；同时兼容社区 96 GB 单卡 `S=24 / c=2` MXFP4 配置（`549K`、`c=2 46.33 tok/s`）。
 
@@ -57,14 +59,15 @@ xflare/
 │                         - inkling2.py（Inkling-2-Small NVFP4+MXFP8 + SiTU + ViT + 5L DSpark 配方）
 │                         - glm_dsa.py + glm_moe_dsa/（GLM-5.3 NVFP4 + 共享 DSA + L78 MTP 配方，14 文件）
 │                         - fp8_indexer.py（DSA FP8 索引契约，含 output_index_space 扩展）
+├── patches/              上游 Helios 轻量补丁归档（helios-xflare-runtime.patch：零拷贝 HF safetensors Engram 伴随直读 + XFLARE_ENGRAM_PIN_BASE 核隔离）
 ├── scripts/              生产启动脚本（run-xflare-ds41.sh / run-xflare-inkling2.sh / run-xflare-glm53.sh）、
-│                         双傲腾 Engram 只读直挂脚本与上游一键回滚脚本（upstream-rollback.sh）
-├── deploy/               本机 WebUI 启动台私有卡片插件（xflare_console_models.py：DS4.1 双卡 + GLM-5.3）
+│                         双傲腾 Engram 只读直挂脚本（含 --bind-hf 零拷贝共享）与上游一键回滚脚本（upstream-rollback.sh）
+├── deploy/               本机 WebUI 启动台私有卡片插件（xflare_console_models.py：DS4.1 1017 官方/无限制 + 1214 原生无限制 1M）
 ├── tests/                GPU 算子单测（test_recall_v3.py）与 GLM 配方单测（test_glm_moe_dsa.py）
 ├── tools/                SM120 TP1 离线导出器（含 t06b_glm_dsa_tp1.py）、上游契约守卫（check_upstream.py）、
-│                         精度门禁（verify_glm_nll.py）与全量 A/B 验收脚本
+│                         无限制残差流采集/叠加层构造/三门禁评测工具与精度门禁（verify_glm_nll.py）
 ├── bench/                同机基线与各版本原始实测 JSON 存档（bench/results/）
-└── docs/                 架构设计、分阶段验收总表、工程开发交接与 GLM-5.3 部署指南（glm53-deployment.md）
+└── docs/                 架构设计、方法论、无限制自制与消融手册、工程开发交接与 GLM-5.3 部署指南
 ```
 
 ---
@@ -176,7 +179,7 @@ XFLARE_SWAP_DECAY=0.97 XFLARE_SWAP_COOLDOWN=12 XFLARE_SWAP_SUBLINEAR=1 \
 
 > `--lanes-per-node` 按“逻辑/物理核数 ÷ NUMA 节点数”调整（示例 `16` 对应 64C/128T 8-NUMA）。
 
-> 本机部署通过 [deploy/xflare_console_models.py](deploy/xflare_console_models.py) 接入 WebUI 启动台三卡：**`XFLARE-DS41`**（官方版 `:39504`）、**`XFLARE-DS41-U`**（无限制版 `:39504`）与 **`XFLARE-GLM53`**（72 GB 原生 NVFP4 512K `:18087`），统一接入 `:8000` Usage Proxy 与 `xtier-dev.scope` 互斥管理（`Inkling-2-Small` 验证结项后已归档并下线启动卡）。
+> 本机部署通过 [deploy/xflare_console_models.py](deploy/xflare_console_models.py) 接入 WebUI 启动台现役 XFlare 三卡：**`XFLARE-DS41`**（`1017` 官方版 `:39504`）、**`XFLARE-DS41-U`**（`1017` 无限制 `1M` `:39504`）与 **`XFLARE-DS41-1214-U`**（`1214` 原生无限制 `1M` `:39504`），统一接入 `:8000` Usage Proxy 与 `xtier-dev.scope` 互斥管理（`XFLARE-GLM53` 已于 12-14 隐藏、`Inkling-2-Small` 已归档下线）。
 
 ---
 
@@ -184,7 +187,8 @@ XFLARE_SWAP_DECAY=0.97 XFLARE_SWAP_COOLDOWN=12 XFLARE_SWAP_SUBLINEAR=1 \
 
 | 模型 | 配方 | 精度 / 激活 / 多模态 | 上下文 / 并发 | 显存 + 宿主 KV | 定位与实测验证状态 |
 |---|---|---|---|---:|---|
-| **DeepSeek-V4.1-Flash-1017-Uncensored**<br>（40 层 MoE，384 专家，Engram + DSpark） | `deepseek41` | `MXFP4` · `ClampedSwiGLU`<br>✅ 原生 Vision (`c=2`) | `512K` / `4` | `1.53M` 显存<br>`+ 8 GiB` DDR5<br>（`~8.6M` 总池） | **现役主力旗舰（`v26-ds41-s61-lm2k-t32-d7-nvfp4-vl`）**：`S=61`、38L 无限制 `wo_b` 位精确叠加、`64↔112` 弹性 SMT + 宽 `M=1..12`、W-TinyLFU 换槽、Recall v3.5、`agent_bench` `112.5/111.3`、`speed4` `112.2 / 151.7 / 199.4 tok/s`、53K `ΔNLL=+0.00455` PASS |
+| **DeepSeek-V4.1-Flash-1214-Uncensored**<br>（40 层 MoE，384 专家，Engram + DSpark） | `deepseek41` | `MXFP4` · `ClampedSwiGLU`<br>✅ 原生 Vision (`c=2`) | **`1M`** / `4` | **`1.646M` 显存**<br>`+ 8 GiB` DDR5<br>（`~8.7M` 总池） | **最新 1M 原生无限制旗舰（`v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl`）**：`S=61`、74 张量 Rank-2 正交 `wo_b` 叠加（`ΔNLL=+0.00017`）、零拷贝共享双傲腾 `1214` Engram（`0 B` 额外占用）、拒答 `78.6%→0/14` 真拒答（SGLang `1/14`）、9/9 智力+3 路工具调用、Vision + 32K NIAH PASS、冷启 `32.6s`、`c=1` 峰 `107.2` / `c=4 200.8` / `84K` 预填 `9,569 tok/s` |
+| **DeepSeek-V4.1-Flash-1017-Uncensored**<br>（40 层 MoE，384 专家，Engram + DSpark） | `deepseek41` | `MXFP4` · `ClampedSwiGLU`<br>✅ 原生 Vision (`c=2`) | **`1M`** / `4` | **`1.646M` 显存**<br>`+ 8 GiB` DDR5<br>（`~8.7M` 总池） | **现役 1017 无限制旗舰（`v27-ds41-1017u-s61-1m-gb64-lm2k-d7-nvfp4-vl`）**：`S=61`、38L `wo_b` 叠加、ZMM `M=3..4` 去溢出 + `64↔112` 弹性 SMT (`th=24`) + Engram 隔离核 `70/71`、冷启 `33.4s (-14.7%)`、首请求 TTFT `0.24s (3.9×)`、`c=2/4 152.2 / 209.9`（峰 `217.1`）、`81K` 预填 `9,448 tok/s`（保留 `v26` 回滚档） |
 | **DeepSeek-V4.1-Flash-1017（官方版）**<br>（40 层 MoE，384 专家） | `deepseek41` | `MXFP4` · `ClampedSwiGLU`<br>✅ 原生 Vision (`c=2`) | `512K` / `4` | `1.53M` 显存<br>`+ 8 GiB` DDR5 | **现役官方旗舰（`v25-ds41-official-s61-lm2k-t32-d7-nvfp4-vl`）**：`S=61`、运行于 `v2.6` 弹性多核运行时，`agent_bench` `114.0/112.3`、`speed4 c=2/4` `160.4 / 207.2 tok/s`、53K `ΔNLL=+0.00038` PASS；与无限制版 100% 共享 `268.95 GiB` `XFW1` 与双傲腾 Engram |
 | **Inkling-2-Small**<br>（594B 总参 / 17B 激活，48 层 MoE，384 专家，5L DSpark） | `inkling2` | **L0–39 `NVFP4` + L40–47 `MXFP8`**<br>`SiTU` 软截断<br>✅ 原生 23L ViT (`c=2`) | `546K` / `2` | `541K` 显存<br>`+ 6 GiB` DDR5 | **通用多精度 & NVMe 冷专家验证标杆（已归档）**：`S=32` + 非对称弹性热槽（`+9 NVFP4 / +23 MXFP8`）、4×9100 PRO `O_DIRECT + io_uring` 冷尾 `1.04%`、冷启 `30.3–34.1 s`、`6×4096 ΔNLL=-0.00342`、Copy `0/8`、Vision 全过、`64K NIAH 3,788` / `500K 1,616 tok/s` |
 | **GLM-5.3-NVFP4**<br>（79 层 MoE，256 专家，L0–2 Dense + L78 MTP） | `glm_dsa` | **原生 `b12x_nvfp4`**（路由+共享全 NVFP4）+ **NVFP4 KV**（也支持 96G MXFP4+FP8 KV） | `512K` / `1`（72G）<br>`549K` / `2`（96G） | **72G：`587K` 纯显存 + `12G` DDR5（`~960K` 总池）**<br>96G：`28.19 GiB` FP8 KV | **现役 72 GB 单卡原生旗舰（`v2.8-glm53`）**：`S=20` 加权背包 `L78_MTP=64`、`52.90 GiB` 加载、`64K/520K` 预填 **`1,201 / 1,133 tok/s`**、`64K` Decode **`32.6`**、短流 **`30.7`**（纯内存 **`32.4`**）、40K 二级 KV 回载 `0.507s`、520K Needle & E2E 5/5 PASS、零超时零 Swap；96G 机 `c=2 46.33 tok/s`，见 [GLM-5.3 部署指南](docs/glm53-deployment.md) |
@@ -241,6 +245,10 @@ XFLARE_SWAP_DECAY=0.97 XFLARE_SWAP_COOLDOWN=12 XFLARE_SWAP_SUBLINEAR=1 \
 > - 单趟 `<64K` 冷预填实测 **`10,268 tok/s`**（`256K` **`10,214`**、`480K` **`9,348`**），`256K` 续轮缓存 TTFT **`0.278 s`**（`99.99%` 命中），`agent_bench` 多轮续轮中位 TTFT **`0.60–0.64 s`**；`speed4` `c=1/2/4` 达 **`112.2 / 151.7 / 199.4 tok/s`**（官方版 `c=2/4` **`160.4 / 207.2 tok/s`**），短/长图原生 Vision 与 `3/3` NIAH 全 PASS。
 > - 精度与长稳：三语料 `53,235` tok 精度门禁 **`ΔNLL = +0.00455 ≤ 0.005`（PASS）**，无限制版 38 层 `wo_b` SHA-256 位精确一致；单次 `~45 min` 全量压测累计 **`201.6 万`** 次层调用、`20.0 万` 次动态换槽，`gpu_wait_cpu` 降至 **`166.5 µs`**，`0` 超时。
 
+> - **2026-12-15 `v2.7`（`1M` 上下文）同口径升级实测**（原始存档：[v27_ds41_20261215](bench/results/v27_ds41_20261215/)）：
+>   - `1017-U` `v2.7` vs `v2.6`：冷启 **`39.08→33.35 s (-14.7%)`**、首请求 TTFT **`0.954→0.243 s (3.9×)`**、`c=2` **`148.0→152.2 (+2.8%)`**、`c=4` **`198.0→209.9`（峰 `217.1`, `+6.0%`）**、`81K` 预填 **`8,742→9,448`（峰 `9,567`, `+8.1%`）**、`18K` Recall TTFT **`3.64→3.21 s (-11.9%)`**；
+>   - `1214-U` `v2.7`（`1M`, `1.646M` 显存 KV，零拷贝双傲腾 Engram）：冷启 **`32.61 s`**、首请求 TTFT **`0.232 s`**、`c=1` 均 `97.96`（峰 **`107.24`**）/ `c=2 143.65` / `c=4 200.77`、`84K` 预填 **`9,378–9,569 tok/s`**、7 轮 32K 图文前缀命中 **`98.4%–98.8%`**；14 题拒答 `78.6%→0/14` 真拒答（SGLang `1/14`）、9/9 智力+3 路工具调用、53,235-tok **`ΔNLL = +0.00017`**、Vision + 32K NIAH + WebUI `:8090 → :8000` 全 PASS。
+
 ### 2. Inkling-2-Small（594B 混合精度 `NVFP4 + MXFP8` · 4×NVMe `io_uring` 冷专家）
 
 `546K` 上下文 / `2` 并发（`S=32` + 非对称弹性热槽、`541K` 纯显存 KV + `6 GiB` DDR5、4×9100 PRO 冷尾 `1.04%`、23L ViT + 5L DSpark），原始存档：[stage3.4-inkling2-ab.json](bench/results/stage3.4-inkling2-ab.json)：
@@ -279,6 +287,7 @@ XFLARE_SWAP_DECAY=0.97 XFLARE_SWAP_COOLDOWN=12 XFLARE_SWAP_SUBLINEAR=1 \
 
 ## 更新记录
 
+- **2026-12-15（`v0.4.0` · DS4.1 `v2.7` 单会话 `1M` 提速 + `DeepSeek-V4.1-Flash-1214` 原生无限制版与零拷贝双傲腾共享）**：同步上游 `hyperflare-inference (15547d8)` / `recipes (58c86ad)` / `flashinfer (03328b4a)`（40 符号契约 `0` 漂移）；修复 MXFP4 `M=3..4` ZMM 溢出 + 向量化激活写回 + `24576` 预填中点图 + `XFLARE_ENGRAM_PIN_BASE=70`（消除上游 Engram CPU `2,3` 核抢占）+ 通用零拷贝 HF safetensors 伴随直读（共享双傲腾 `dsv41-1214-engram` 零额外空间）；`1017-U` 1M 启动 `-14.7%`、首请求 `3.9×`、`c=4 +6.0%`（峰 `217.1`）、`81K` 预填 `+8.1%`；内置零侵入 4-stream 残差流采集与 Rank-2 正交 `wo_b.{weight,scale}` 叠加层构造工具并实证 `1214-U` 拒答 `78.6%→0/14` 真拒答、9/9 智力+并发工具调用、`ΔNLL=+0.00017`、Vision + 32K NIAH + WebUI `:8090 → :8000` 全 PASS，详见 [无限制自制与消融手册](docs/UNCENSORED_ABLITERATION_GUIDE.md) 与 [交接报告](docs/HANDOVER.md)。
 - **2026-12-13（`v0.3.0` · GLM-5.3 72 GB 原生 NVFP4 512K 旗舰 + DS4.1 弹性多核大版本）**：合入 ABI v10.1 与 GLM-5.3 配方，落地 72 GB 原生 NVFP4 + 587K 显存 + 12G DDR5 KV（40K 回载 `0.507s`）、YMM 混合核、并行 `O_DIRECT` 冷尾、DS4.1 `S=61` + `64↔112` 弹性 SMT（`c=4 207.2/199.4`）与 Recall v3.5，详见 [GLM-5.3 部署指南](docs/glm53-deployment.md) 与 [交接报告](docs/HANDOVER.md)。
 - **2026-12-13（`main` · `v2.8-glm53` 旗舰 `v5`、12G 二级 KV 与 YMM 混合核）**：落地 YMM NVFP4 `M=1 R=2 lo/hi + M=2 R=4` 混合微核（`508.8 GB/s`）、Node-0 `0x0E` 优先溢出（`12G` Host KV `2.0s` 分配、40K 回载 `0.507s`）、并行 `O_DIRECT` 冷尾、`--weighted-knapsack (L78_MTP=64)` 与零显存双流 Decode Miss-GPU（可选），`v5` 达 `587K+12G` KV、`64K/520K` 预填 `1,201/1,133`、短流 `30.7–32.4`、`0` 超时、WebUI 双向切换与 DS4.1 无回归全过，见 [GLM-5.3 部署指南](docs/glm53-deployment.md)。
 - **2026-12-13（`main` · `v2.7-glm53` 72 GB 单卡原生 NVFP4 512K 提速）**：新增原生 `b12x_nvfp4` 专家格式、Shared-NVFP4、NVFP4 KV 与 UVA Host Embed，在 72 GB 单卡跑通 `S=20` `547K` 纯显存 KV；落地 Rust `align=8`/16-row AVX-512 解包/`M=5..6` 提升与 Prefill `split=2` + Tile0 隐藏 Shared + Context Recall，520K 预填提至 `1,094 tok/s`（`-8.2s`）、CPU `p50=699 µs`、0 超时并上线 WebUI `XFLARE-GLM53`，具体见 [GLM-5.3 部署指南](docs/glm53-deployment.md)。

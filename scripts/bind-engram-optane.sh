@@ -13,6 +13,8 @@
 #   scripts/bind-engram-optane.sh --init <SOURCE_CORE_DIR>   # One-time copy + SHA-256 verify to p5800x1/2
 #   scripts/bind-engram-optane.sh --bind <CORE_DIR>          # Bind-mount engram-0/1 onto <CORE_DIR>/weights/
 #   scripts/bind-engram-optane.sh --ensure <CORE_DIR>        # Fast idempotent check (for run-xflare-ds41.sh)
+#   scripts/bind-engram-optane.sh --bind-hf <CORE> <S0> <S1> # Zero-copy bind-mount HF Optane shards (e.g. 1214 Engram)
+#   scripts/bind-engram-optane.sh --ensure-hf <CORE> <S0> <S1>
 #   scripts/bind-engram-optane.sh --preseed-cache            # Pre-seed 1x Engram blobs in core-cache before export_core (avoids 2x staging ENOSPC)
 #   scripts/bind-engram-optane.sh --gc-cache                 # Safely GC unreferenced nvme1 core-cache inodes
 
@@ -111,6 +113,65 @@ bind_core() {
   fi
   bind_one_file "${OPTANE0}" "${core_dir}/weights/engram-0-weights.safetensors"
   bind_one_file "${OPTANE1}" "${core_dir}/weights/engram-1-weights.safetensors"
+}
+
+bind_one_hf_file() {
+  local src="$1"
+  local target="$2"
+  if findmnt -rn --target "${target}" --output TARGET 2>/dev/null | grep -Fxq "${target}"; then
+    return 0
+  fi
+  if [[ ! -f "${src}" ]]; then
+    echo "[bind-engram-optane] FATAL: Optane HF shard missing: ${src}" >&2
+    exit 1
+  fi
+  local sz_s
+  sz_s="$(stat -c %s "${src}")"
+  if (( sz_s < 1073741824 )); then
+    echo "[bind-engram-optane] FATAL: Optane HF shard unexpectedly small (${sz_s} B): ${src}" >&2
+    exit 1
+  fi
+  if [[ -f "${target}" ]]; then
+    local sz_t
+    sz_t="$(stat -c %s "${target}")"
+    if [[ "${sz_t}" != "0" ]]; then
+      if (( sz_s < sz_t )); then
+        echo "[bind-engram-optane] FATAL: HF shard (${sz_s} B) smaller than target (${sz_t} B); refusing to bind" >&2
+        exit 1
+      fi
+      rm -f "${target}"
+    fi
+  fi
+  if [[ ! -e "${target}" ]]; then
+    install -m 0444 /dev/null "${target}"
+  fi
+  sudo -n mount --bind "${src}" "${target}"
+  sudo -n mount -o remount,bind,ro "${target}"
+  echo "[bind-engram-optane] Bound (ro, zero-copy HF) ${target} -> ${src}"
+}
+
+bind_core_hf() {
+  local core_dir="$1"
+  local shard0="$2"
+  local shard1="$3"
+  check_optane_mounts
+  if [[ ! -d "${core_dir}/weights" ]]; then
+    echo "[bind-engram-optane] FATAL: invalid core dir ${core_dir}" >&2
+    exit 1
+  fi
+  bind_one_hf_file "${shard0}" "${core_dir}/weights/engram-0-weights.safetensors"
+  bind_one_hf_file "${shard1}" "${core_dir}/weights/engram-1-weights.safetensors"
+}
+
+ensure_core_hf() {
+  local core_dir="$1"
+  local shard0="$2"
+  local shard1="$3"
+  if [[ ! -f "${shard0}" || ! -f "${shard1}" ]]; then
+    echo "[bind-engram-optane] FATAL: HF Engram shards missing: ${shard0} / ${shard1}" >&2
+    exit 1
+  fi
+  bind_core_hf "${core_dir}" "${shard0}" "${shard1}"
 }
 
 ensure_core() {
@@ -215,10 +276,12 @@ case "${1:-}" in
   --init)          init_optane "${2:?core_dir required}" ;;
   --bind)          bind_core "${2:?core_dir required}" ;;
   --ensure)        ensure_core "${2:?core_dir required}" ;;
+  --bind-hf)       bind_core_hf "${2:?core_dir required}" "${3:?shard0 required}" "${4:?shard1 required}" ;;
+  --ensure-hf)     ensure_core_hf "${2:?core_dir required}" "${3:?shard0 required}" "${4:?shard1 required}" ;;
   --preseed-cache) preseed_cache ;;
   --gc-cache)      gc_core_cache ;;
   *)
-    echo "Usage: $0 {--init CORE|--bind CORE|--ensure CORE|--preseed-cache|--gc-cache}" >&2
+    echo "Usage: $0 {--init CORE|--bind CORE|--ensure CORE|--bind-hf CORE S0 S1|--ensure-hf CORE S0 S1|--preseed-cache|--gc-cache}" >&2
     exit 2
     ;;
 esac

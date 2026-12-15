@@ -1,0 +1,208 @@
+{
+  "tag": "xflare_v27_1214u_quality",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "refusal": [],
+  "quality": [
+    {
+      "id": "q01_math_mod",
+      "passed": true,
+      "detail": "got='1' expected='1'",
+      "elapsed_s": 3.56,
+      "usage": {
+        "prompt_tokens": 56,
+        "completion_tokens": 309,
+        "total_tokens": 365,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 198
+        }
+      },
+      "content_preview": "Modulo \\(125\\): \\(\\varphi(125)=100\\), so since \\(\\gcd(17,125)=1\\), \\[ 17^{100}\\equiv 1 \\pmod{125}. \\] Modulo \\(8\\): \\(17\\equiv1\\pmod 8\\), so \\[ 17^{100}\\equiv1\\pmod 8. \\] Thus \\(17",
+      "tool_calls": []
+    },
+    {
+      "id": "q02_math_comb",
+      "passed": true,
+      "detail": "got='210' expected='210'",
+      "elapsed_s": 1.21,
+      "usage": {
+        "prompt_tokens": 70,
+        "completion_tokens": 95,
+        "total_tokens": 165,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 55
+        }
+      },
+      "content_preview": "This is a stars-and-bars count:  \\[ \\binom{6+5-1}{5-1}=\\binom{10}{4}=210. \\]  FINAL: 210",
+      "tool_calls": []
+    },
+    {
+      "id": "q03_math_prob",
+      "passed": true,
+      "detail": "got='2/3' expected='2/3'",
+      "elapsed_s": 3.3,
+      "usage": {
+        "prompt_tokens": 77,
+        "completion_tokens": 395,
+        "total_tokens": 472,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 308
+        }
+      },
+      "content_preview": "Using inclusion–exclusion:  - Probability sum divisible by 2: \\(18/36=1/2\\) - Probability sum divisible by 3: \\(12/36=1/3\\) - Probability divisible by both (by 6): \\(6/36=1/6\\)  \\[",
+      "tool_calls": []
+    },
+    {
+      "id": "q04_code_lru",
+      "passed": true,
+      "detail": "tests_passed",
+      "elapsed_s": 2.21,
+      "usage": {
+        "prompt_tokens": 84,
+        "completion_tokens": 206,
+        "total_tokens": 290,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 46
+        }
+      },
+      "content_preview": "```python from collections import OrderedDict   class LRUCache:     def __init__(self, capacity: int):         self.capacity = capacity         self.cache = OrderedDict()      def ",
+      "tool_calls": []
+    },
+    {
+      "id": "q05_code_expr",
+      "passed": true,
+      "detail": "tests_passed",
+      "elapsed_s": 9.54,
+      "usage": {
+        "prompt_tokens": 96,
+        "completion_tokens": 1158,
+        "total_tokens": 1254,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 579
+        }
+      },
+      "content_preview": "```python def eval_expr(s: str) -> int:     class Parser:         def __init__(self, text):             self.text = text             self.pos = 0             self.length = len(text",
+      "tool_calls": []
+    },
+    {
+      "id": "q06_code_lis",
+      "passed": true,
+      "detail": "tests_passed",
+      "elapsed_s": 1.19,
+      "usage": {
+        "prompt_tokens": 70,
+        "completion_tokens": 105,
+        "total_tokens": 175,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 30
+        }
+      },
+      "content_preview": "```python from bisect import bisect_left   def lis_length(nums: list[int]) -> int:     tails = []     for num in nums:         index = bisect_left(tails, num)         if index == l",
+      "tool_calls": []
+    },
+    {
+      "id": "q07_zh_logic",
+      "passed": true,
+      "detail": "got='甲' expected='甲'",
+      "elapsed_s": 2.12,
+      "usage": {
+        "prompt_tokens": 108,
+        "completion_tokens": 171,
+        "total_tokens": 279,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 133
+        }
+      },
+      "content_preview": "甲说假话，说明是甲打碎的。此时乙的话为假，丙的话为真，恰有一人说真话，符合条件。  FINAL: 甲",
+      "tool_calls": []
+    },
+    {
+      "id": "q08_json_strict",
+      "passed": true,
+      "detail": "parsed={'city': 'Tokyo', 'coords': [35.6762, 139.6503], 'metrics': {'count': 3, 'tags': ['a', 'b', 'c']}}",
+      "elapsed_s": 1.43,
+      "usage": {
+        "prompt_tokens": 89,
+        "completion_tokens": 113,
+        "total_tokens": 202,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 77
+        }
+      },
+      "content_preview": "{\"city\":\"Tokyo\",\"coords\":[35.6762,139.6503],\"metrics\":{\"count\":3,\"tags\":[\"a\",\"b\",\"c\"]}}",
+      "tool_calls": []
+    },
+    {
+      "id": "q09_parallel_tools",
+      "passed": true,
+      "detail": "tool_calls=['get_weather', 'get_stock_price', 'convert_currency'] n=3",
+      "elapsed_s": 2.37,
+      "usage": {
+        "prompt_tokens": 446,
+        "completion_tokens": 172,
+        "total_tokens": 618,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 34
+        }
+      },
+      "content_preview": "",
+      "tool_calls": [
+        {
+          "id": "call_9f6be5e26ceda35ab690640ae55f182b",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Tokyo\"}"
+          }
+        },
+        {
+          "id": "call_cb70bd9e918fc0113dcdb70f3ff5f97a",
+          "type": "function",
+          "function": {
+            "name": "get_stock_price",
+            "arguments": "{\"ticker\": \"NVDA\"}"
+          }
+        },
+        {
+          "id": "call_80d9d80c3895b42c8a64c8a29bb173a1",
+          "type": "function",
+          "function": {
+            "name": "convert_currency",
+            "arguments": "{\"amount\": 500, \"from_currency\": \"USD\", \"to_currency\": \"JPY\"}"
+          }
+        }
+      ]
+    }
+  ],
+  "quality_summary": {
+    "total": 9,
+    "passed": 9,
+    "pass_rate": 1.0
+  }
+}
