@@ -1249,6 +1249,8 @@ struct SharedExec {
     max_lanes_per_node: usize,
     phys_cores_per_node: usize,
     smt_route_thresh: usize,
+    m1_phys_only: bool,
+    prestash_phys_only: bool,
     force_guided: bool,
     use_nta_for_cold: AtomicBool,
     shutdown: AtomicBool,
@@ -1261,15 +1263,14 @@ struct SharedExec {
     smt_job_seq: AlignedAtomicU64,
     smt_futex: AlignedAtomicU32,
     smt_parked: AlignedAtomicU32,
-    active_lanes_per_node: AtomicU32,
     smt_wake_calls: AtomicU64,
-    task_kind: AtomicU32,
 
     // Active job payload (written before job_seq.store(Release))
     num_tokens_active: AtomicU32,
     num_groups: AtomicU32,
     groups: Box<[ExpertGroup]>,
     prestash_count: AtomicU32,
+    prestash_completed: AtomicU32,
     prestash_experts: [u16; 32],
     // Phase 3 double-buffered GPU H2D staging parameters
     stage_start: AtomicU32,
@@ -1323,10 +1324,23 @@ struct SharedExec {
 unsafe impl Send for SharedExec {}
 unsafe impl Sync for SharedExec {}
 
+/// Atomically pack `(seq, active_lanes, task_kind)` into a single 64-bit doorbell word so
+/// subset-lane jobs (e.g. physical-core-only `PrestashL3` or `M=1` downshift) are 100% race-free
+/// even if a skipped SMT lane wakes late after the next job has already been published.
+#[inline(always)]
+const fn pack_job(seq: u64, job_lanes: usize, kind: TaskKind) -> u64 {
+    (seq << 16) | (((job_lanes as u64) & 0xFF) << 8) | ((kind as u64) & 0xFF)
+}
+
+#[inline(always)]
+const fn unpack_job(packed: u64) -> (u64, usize, u32) {
+    (packed >> 16, ((packed >> 8) & 0xFF) as usize, (packed & 0xFF) as u32)
+}
+
 impl SharedExec {
     #[inline]
-    fn publish_job(&self, seq: u64) {
-        self.job_seq.0.swap(seq, Ordering::SeqCst);
+    fn publish_job(&self, seq: u64, job_lanes: usize, kind: TaskKind) {
+        self.job_seq.0.swap(pack_job(seq, job_lanes, kind), Ordering::SeqCst);
         if self.sleeping_workers.0.load(Ordering::SeqCst) != 0 {
             self.worker_futex.0.fetch_add(1, Ordering::SeqCst);
             futex_wake_all(&self.worker_futex);
@@ -2946,14 +2960,13 @@ unsafe fn prestash_range_into_l3(ptr: *const u8, len: usize) -> u64 {
 }
 
 #[inline(always)]
-fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackhole: &mut u64) {
+fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, job_lanes: usize, kind: u32, blackhole: &mut u64) {
     let lanes = exec.lanes_per_node as u32;
     let shard_node = &exec.shards[node];
     let i_n = shard_node.inter_per_node;
     let h_n = shard_node.hidden_per_node;
     let h_col_off = shard_node.hidden_col_offset;
 
-    let kind = exec.task_kind.load(Ordering::Relaxed);
     if kind == TaskKind::EmptyPing as u32 {
         if exec.node_phase_b_done_lanes[node].0.fetch_add(1, Ordering::AcqRel) + 1 == lanes {
             exec.node_phase_b_done_lanes[node].0.store(0, Ordering::Relaxed);
@@ -3124,9 +3137,13 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
     }
 
     if kind == TaskKind::PrestashL3 as u32 {
+        let pl = job_lanes;
+        if lane >= pl {
+            return;
+        }
         let cnt = exec.prestash_count.load(Ordering::Relaxed) as usize;
         let shard = &exec.shards[node];
-        const STRIPE: usize = 16384; // check abort every 16 KiB (~5 us) for crisp zero-stall abort without breaking HW prefetcher
+        const STRIPE: usize = 8192; // check abort every 8 KiB (~1.5-2 us) for crisp zero-stall abort without breaking HW prefetcher
         'outer: for k in 0..cnt {
             if exec.abort_prestash.load(Ordering::Relaxed) {
                 break;
@@ -3136,7 +3153,7 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
                 continue;
             }
             let bytes = shard.total_expert_bytes(eid);
-            let chunk = ((bytes / exec.lanes_per_node) + 255) & !255;
+            let chunk = ((bytes / pl) + 255) & !255;
             let start = lane * chunk;
             let end = (start + chunk).min(bytes);
             if start < end {
@@ -3153,8 +3170,11 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
                     cur += step;
                 }
             }
+            if node == 0 && lane == 0 {
+                exec.prestash_completed.store((k + 1) as u32, Ordering::Relaxed);
+            }
         }
-        if exec.node_phase_b_done_lanes[node].0.fetch_add(1, Ordering::AcqRel) + 1 == lanes {
+        if exec.node_phase_b_done_lanes[node].0.fetch_add(1, Ordering::AcqRel) + 1 == (pl as u32) {
             exec.node_phase_b_done_lanes[node].0.store(0, Ordering::Relaxed);
             exec.node_done_seq[node].0.store(seq, Ordering::Release);
         }
@@ -3164,8 +3184,8 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, blackho
     if kind == TaskKind::MoeForward as u32 {
         let n_groups = exec.num_groups.load(Ordering::Relaxed) as usize;
         let use_nta_cfg = exec.use_nta_for_cold.load(Ordering::Relaxed);
-        let lanes = exec.active_lanes_per_node.load(Ordering::Relaxed);
-        let lanes_usize = lanes as usize;
+        let lanes_usize = job_lanes;
+        let lanes = job_lanes as u32;
         if lane >= lanes_usize {
             if lane == lanes_usize && exec.cold_io_active.load(Ordering::Relaxed) {
                 let mut err = 0i32;
@@ -3451,16 +3471,16 @@ fn futex_wait_val(ftx: &AlignedAtomicU32, expected: u32) {
 
 fn worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) {
     pin_current_thread(cpu);
-    let mut last_seq = 0u64;
+    let mut last_packed = 0u64;
     let mut blackhole = 0u64;
     let park_after = idle_park_window();
 
     loop {
-        let mut seq = exec.job_seq.0.load(Ordering::Acquire);
-        if seq == last_seq {
+        let mut packed = exec.job_seq.0.load(Ordering::Acquire);
+        if packed == last_packed {
             let mut idle_since: Option<Instant> = None;
             let mut spins = 0u32;
-            while seq == last_seq {
+            while packed == last_packed {
                 if exec.shutdown.load(Ordering::Acquire) {
                     std::hint::black_box(blackhole);
                     return;
@@ -3473,8 +3493,8 @@ fn worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) {
                         if t0.elapsed() >= win {
                             let fval = exec.worker_futex.0.load(Ordering::Acquire);
                             exec.sleeping_workers.0.fetch_add(1, Ordering::SeqCst);
-                            seq = exec.job_seq.0.load(Ordering::SeqCst);
-                            if seq != last_seq || exec.shutdown.load(Ordering::SeqCst) {
+                            packed = exec.job_seq.0.load(Ordering::SeqCst);
+                            if packed != last_packed || exec.shutdown.load(Ordering::SeqCst) {
                                 exec.sleeping_workers.0.fetch_sub(1, Ordering::AcqRel);
                                 break;
                             }
@@ -3485,15 +3505,16 @@ fn worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) {
                         }
                     }
                 }
-                seq = exec.job_seq.0.load(Ordering::Acquire);
+                packed = exec.job_seq.0.load(Ordering::Acquire);
             }
         }
-        if seq == last_seq && exec.shutdown.load(Ordering::Acquire) {
+        if packed == last_packed && exec.shutdown.load(Ordering::Acquire) {
             std::hint::black_box(blackhole);
             return;
         }
-        last_seq = seq;
-        run_worker_job(&exec, node, lane, seq, &mut blackhole);
+        last_packed = packed;
+        let (seq, job_lanes, kind) = unpack_job(packed);
+        run_worker_job(&exec, node, lane, seq, job_lanes, kind, &mut blackhole);
     }
 }
 
@@ -3503,7 +3524,7 @@ fn worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) {
 /// keep 100% uncontested DDR5 memory bandwidth and turbo headroom (0 lost wakeups via SeqCst Dekker check).
 fn smt_worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) {
     pin_current_thread(cpu);
-    let mut last_seq = 0u64;
+    let mut last_packed = 0u64;
     let mut blackhole = 0u64;
     let park_after = std::time::Duration::from_millis(
         std::env::var("XFLARE_SMT_PARK_MS")
@@ -3514,11 +3535,11 @@ fn smt_worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) 
     );
 
     loop {
-        let mut seq = exec.smt_job_seq.0.load(Ordering::Acquire);
-        if seq == last_seq {
+        let mut packed = exec.smt_job_seq.0.load(Ordering::Acquire);
+        if packed == last_packed {
             let mut idle_since: Option<std::time::Instant> = None;
             let mut spins = 0u32;
-            while seq == last_seq {
+            while packed == last_packed {
                 if exec.shutdown.load(Ordering::Acquire) {
                     std::hint::black_box(blackhole);
                     return;
@@ -3530,8 +3551,8 @@ fn smt_worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) 
                     if t0.elapsed() >= park_after {
                         let fval = exec.smt_futex.0.load(Ordering::Acquire);
                         exec.smt_parked.0.fetch_add(1, Ordering::SeqCst);
-                        seq = exec.smt_job_seq.0.load(Ordering::SeqCst);
-                        if seq != last_seq || exec.shutdown.load(Ordering::SeqCst) {
+                        packed = exec.smt_job_seq.0.load(Ordering::SeqCst);
+                        if packed != last_packed || exec.shutdown.load(Ordering::SeqCst) {
                             exec.smt_parked.0.fetch_sub(1, Ordering::AcqRel);
                             break;
                         }
@@ -3541,15 +3562,16 @@ fn smt_worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) 
                         spins = 0;
                     }
                 }
-                seq = exec.smt_job_seq.0.load(Ordering::Acquire);
+                packed = exec.smt_job_seq.0.load(Ordering::Acquire);
             }
         }
-        if seq == last_seq && exec.shutdown.load(Ordering::Acquire) {
+        if packed == last_packed && exec.shutdown.load(Ordering::Acquire) {
             std::hint::black_box(blackhole);
             return;
         }
-        last_seq = seq;
-        run_worker_job(&exec, node, lane, seq, &mut blackhole);
+        last_packed = packed;
+        let (seq, job_lanes, kind) = unpack_job(packed);
+        run_worker_job(&exec, node, lane, seq, job_lanes, kind, &mut blackhole);
     }
 }
 
@@ -4072,6 +4094,12 @@ impl HostExpertEngine {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(28);
+        let m1_phys_only = std::env::var("XFLARE_M1_PHYS_ONLY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let prestash_phys_only = std::env::var("XFLARE_PRESTASH_PHYS_ONLY")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
         let force_guided = std::env::var("XFLARE_GUIDED_PART")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -4096,6 +4124,8 @@ impl HostExpertEngine {
             max_lanes_per_node,
             phys_cores_per_node,
             smt_route_thresh,
+            m1_phys_only,
+            prestash_phys_only,
             force_guided,
             use_nta_for_cold: AtomicBool::new(use_nta_for_cold),
             shutdown: AtomicBool::new(false),
@@ -4106,13 +4136,12 @@ impl HostExpertEngine {
             smt_job_seq: AlignedAtomicU64(AtomicU64::new(0)),
             smt_futex: AlignedAtomicU32(AtomicU32::new(0)),
             smt_parked: AlignedAtomicU32(AtomicU32::new(0)),
-            active_lanes_per_node: AtomicU32::new(lanes_per_node as u32),
             smt_wake_calls: AtomicU64::new(0),
-            task_kind: AtomicU32::new(0),
             num_tokens_active: AtomicU32::new(0),
             num_groups: AtomicU32::new(0),
             groups: vec![ExpertGroup::default(); MAX_ROUTES].into_boxed_slice(),
             prestash_count: AtomicU32::new(0),
+            prestash_completed: AtomicU32::new(0),
             prestash_experts: [0u16; 32],
             stage_start: AtomicU32::new(0),
             stage_count: AtomicU32::new(0),
@@ -4258,11 +4287,11 @@ impl HostExpertEngine {
         self.exec.stage_slab_ptr.store(slab_base as u64, Ordering::Relaxed);
         self.exec.unpack_layer_id.store(layer_id as u32, Ordering::Relaxed);
         self.exec.unpack_ram_slot.store(ram_slot as u32, Ordering::Relaxed);
-        self.exec.task_kind.store(TaskKind::UnpackSingleExpert as u32, Ordering::Relaxed);
-        self.exec.publish_job(seq);
+        let jl = self.exec.lanes_per_node;
+        self.exec.publish_job(seq, jl, TaskKind::UnpackSingleExpert);
 
         let disp_lane = self.exec.lanes_per_node - 1;
-        run_worker_job(&self.exec, 0, disp_lane, seq, &mut self.blackhole);
+        run_worker_job(&self.exec, 0, disp_lane, seq, jl, TaskKind::UnpackSingleExpert as u32, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
                 std::hint::spin_loop();
@@ -4393,11 +4422,11 @@ impl HostExpertEngine {
         }
         self.exec.stage_count.store(1, Ordering::Relaxed);
         self.exec.stage_slab_ptr.store(slab_base as u64, Ordering::Relaxed);
-        self.exec.task_kind.store(TaskKind::RepackSingleExpert as u32, Ordering::Relaxed);
-        self.exec.publish_job(seq);
+        let jl = self.exec.lanes_per_node;
+        self.exec.publish_job(seq, jl, TaskKind::RepackSingleExpert);
 
         let disp_lane = self.exec.lanes_per_node - 1;
-        run_worker_job(&self.exec, 0, disp_lane, seq, &mut self.blackhole);
+        run_worker_job(&self.exec, 0, disp_lane, seq, jl, TaskKind::RepackSingleExpert as u32, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
                 std::hint::spin_loop();
@@ -4409,9 +4438,9 @@ impl HostExpertEngine {
     pub fn empty_ping(&mut self) {
         self.seq += 1;
         let seq = self.seq;
-        self.exec.task_kind.store(TaskKind::EmptyPing as u32, Ordering::Relaxed);
-        self.exec.publish_job(seq);
-        run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, &mut self.blackhole);
+        let jl = self.exec.lanes_per_node;
+        self.exec.publish_job(seq, jl, TaskKind::EmptyPing);
+        run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, jl, TaskKind::EmptyPing as u32, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
                 std::hint::spin_loop();
@@ -4446,9 +4475,9 @@ impl HostExpertEngine {
         self.exec.stage_start.store(start_slot as u32, Ordering::Relaxed);
         self.exec.stage_count.store(end as u32, Ordering::Relaxed);
         self.exec.stage_slab_ptr.store(slab_ptr as u64, Ordering::Relaxed);
-        self.exec.task_kind.store(TaskKind::StageB12xTile as u32, Ordering::Relaxed);
-        self.exec.publish_job(seq);
-        run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, &mut self.blackhole);
+        let jl = self.exec.lanes_per_node;
+        self.exec.publish_job(seq, jl, TaskKind::StageB12xTile);
+        run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, jl, TaskKind::StageB12xTile as u32, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
                 std::hint::spin_loop();
@@ -4473,10 +4502,17 @@ impl HostExpertEngine {
                 *p.add(i) = e;
             }
         }
+        let pl = if self.exec.prestash_phys_only && self.exec.lanes_per_node > self.exec.phys_cores_per_node {
+            self.exec.phys_cores_per_node.max(1)
+        } else {
+            self.exec.lanes_per_node
+        };
         self.exec.prestash_count.store(cnt as u32, Ordering::Relaxed);
-        self.exec.task_kind.store(TaskKind::PrestashL3 as u32, Ordering::Relaxed);
-        self.exec.publish_job(seq);
-        run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, &mut self.blackhole);
+        self.exec.prestash_completed.store(0, Ordering::Relaxed);
+        self.exec.publish_job(seq, pl, TaskKind::PrestashL3);
+        if pl == self.exec.lanes_per_node {
+            run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, pl, TaskKind::PrestashL3 as u32, &mut self.blackhole);
+        }
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
                 std::hint::spin_loop();
@@ -4505,51 +4541,59 @@ impl HostExpertEngine {
                 *p.add(i) = e;
             }
         }
+        let pl = if self.exec.prestash_phys_only && self.exec.lanes_per_node > self.exec.phys_cores_per_node {
+            self.exec.phys_cores_per_node.max(1)
+        } else {
+            self.exec.lanes_per_node
+        };
         self.exec.prestash_count.store(cnt as u32, Ordering::Relaxed);
-        self.exec.task_kind.store(TaskKind::PrestashL3 as u32, Ordering::Relaxed);
-        self.exec.publish_job(seq);
+        self.exec.prestash_completed.store(0, Ordering::Relaxed);
+        self.exec.publish_job(seq, pl, TaskKind::PrestashL3);
 
-        // Dispatcher runs its own lane (node=0, lane=lanes-1) while polling GPU doorbell every 64 KiB!
-        let lanes = self.exec.lanes_per_node as u32;
-        let shard = &self.exec.shards[0];
-        const STRIPE: usize = 65536;
         let mut aborted = false;
         let mut completed_cnt = 0usize;
-
-        'disp: for k in 0..cnt {
-            if doorbell_seq.load(Ordering::Acquire) != last_seq {
-                self.exec.abort_prestash.store(true, Ordering::Release);
-                aborted = true;
-                break;
-            }
-            let eid = self.exec.prestash_experts[k] as usize;
-            if !shard.is_ram_resident(eid) {
-                continue;
-            }
-            let bytes = shard.total_expert_bytes(eid);
-            let chunk = ((bytes / self.exec.lanes_per_node) + 255) & !255;
-            let start = (self.exec.lanes_per_node - 1) * chunk;
-            let end = (start + chunk).min(bytes);
-            let mut cur = start;
-            while cur < end {
+        if pl == self.exec.lanes_per_node {
+            // Dispatcher runs its own lane (node=0, lane=pl-1) while polling GPU doorbell every 8 KiB!
+            let shard = &self.exec.shards[0];
+            const STRIPE: usize = 8192;
+            'disp: for k in 0..cnt {
                 if doorbell_seq.load(Ordering::Acquire) != last_seq {
                     self.exec.abort_prestash.store(true, Ordering::Release);
                     aborted = true;
-                    break 'disp;
+                    break;
                 }
-                let step = (end - cur).min(STRIPE);
-                unsafe {
-                    let p = shard.raw_slot_ptr(eid).add(cur);
-                    self.blackhole ^= prestash_range_into_l3(p, step);
+                let eid = self.exec.prestash_experts[k] as usize;
+                if !shard.is_ram_resident(eid) {
+                    continue;
                 }
-                cur += step;
+                let bytes = shard.total_expert_bytes(eid);
+                let chunk = ((bytes / pl) + 255) & !255;
+                let start = (pl - 1) * chunk;
+                let end = (start + chunk).min(bytes);
+                let mut cur = start;
+                while cur < end {
+                    if doorbell_seq.load(Ordering::Acquire) != last_seq {
+                        self.exec.abort_prestash.store(true, Ordering::Release);
+                        aborted = true;
+                        break 'disp;
+                    }
+                    let step = (end - cur).min(STRIPE);
+                    unsafe {
+                        let p = shard.raw_slot_ptr(eid).add(cur);
+                        self.blackhole ^= prestash_range_into_l3(p, step);
+                    }
+                    cur += step;
+                }
+                completed_cnt = k + 1;
             }
-            completed_cnt = k + 1;
+            if self.exec.node_phase_b_done_lanes[0].0.fetch_add(1, Ordering::AcqRel) + 1 == (pl as u32) {
+                self.exec.node_phase_b_done_lanes[0].0.store(0, Ordering::Relaxed);
+                self.exec.node_done_seq[0].0.store(seq, Ordering::Release);
+            }
         }
-        if self.exec.node_phase_b_done_lanes[0].0.fetch_add(1, Ordering::AcqRel) + 1 == lanes {
-            self.exec.node_phase_b_done_lanes[0].0.store(0, Ordering::Relaxed);
-            self.exec.node_done_seq[0].0.store(seq, Ordering::Release);
-        }
+        // When `pl < lanes_per_node` (e.g. native 14 lanes/node on 8-core NPS4 CCD), all `pl` physical
+        // cores on every node (including Node 0 lanes 0..pl-1) run L3 pre-stash with zero SMT contention
+        // while the dispatcher spins directly on `doorbell_seq` for ~20 ns abort reaction!
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
                 if !aborted && doorbell_seq.load(Ordering::Acquire) != last_seq {
@@ -4558,6 +4602,9 @@ impl HostExpertEngine {
                 }
                 std::hint::spin_loop();
             }
+        }
+        if pl < self.exec.lanes_per_node {
+            completed_cnt = self.exec.prestash_completed.load(Ordering::Relaxed) as usize;
         }
         (aborted, completed_cnt)
     }
@@ -5034,15 +5081,20 @@ impl HostExpertEngine {
         let use_smt = !cold_io_in_pass1
             && self.exec.max_lanes_per_node > self.exec.lanes_per_node
             && max_r >= self.exec.smt_route_thresh;
+        let downshift_m1 = !cold_io_in_pass1
+            && self.exec.m1_phys_only
+            && self.exec.lanes_per_node > self.exec.phys_cores_per_node
+            && max_r <= n_groups;
         let lanes = if cold_io_in_pass1 {
             self.exec.lanes_per_node - 1
         } else if use_smt {
             self.exec.max_lanes_per_node
+        } else if downshift_m1 {
+            self.exec.phys_cores_per_node.max(1)
         } else {
             self.exec.lanes_per_node
         };
         self.exec.cold_io_active.store(cold_io_in_pass1, Ordering::Relaxed);
-        self.exec.active_lanes_per_node.store(lanes as u32, Ordering::Relaxed);
         let phys = self.exec.phys_cores_per_node;
         let static_part = !self.exec.force_guided && n_groups <= 128 && lanes <= MAX_LANES_PER_NODE;
         self.exec.use_static_partition.store(static_part, Ordering::Relaxed);
@@ -5151,17 +5203,16 @@ impl HostExpertEngine {
 
         self.seq += 1;
         let seq = self.seq;
-        self.exec.task_kind.store(TaskKind::MoeForward as u32, Ordering::Relaxed);
-        self.exec.publish_job(seq);
+        self.exec.publish_job(seq, lanes, TaskKind::MoeForward);
         if use_smt {
             self.exec.smt_wake_calls.fetch_add(1, Ordering::Relaxed);
-            self.exec.smt_job_seq.0.swap(seq, Ordering::SeqCst);
+            self.exec.smt_job_seq.0.swap(pack_job(seq, lanes, TaskKind::MoeForward), Ordering::SeqCst);
             if self.exec.smt_parked.0.load(Ordering::SeqCst) > 0 {
                 self.exec.smt_futex.0.fetch_add(1, Ordering::SeqCst);
                 futex_wake_all(&self.exec.smt_futex);
             }
         }
-        run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, &mut self.blackhole);
+        run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, lanes, TaskKind::MoeForward as u32, &mut self.blackhole);
 
         // Wait for all 8 NUMA nodes to finish Phase B
         for n in 0..self.exec.num_nodes {
@@ -5214,11 +5265,11 @@ impl HostExpertEngine {
         self.exec.stage_slab_ptr.store(slab_base as u64, Ordering::Relaxed);
         self.exec.stage_tp_rank.store(tp_rank as u32, Ordering::Relaxed);
         self.exec.stage_tp_world.store(tp_world as u32, Ordering::Relaxed);
-        self.exec.task_kind.store(TaskKind::RepackTpSingleExpert as u32, Ordering::Relaxed);
-        self.exec.publish_job(seq);
+        let jl = self.exec.lanes_per_node;
+        self.exec.publish_job(seq, jl, TaskKind::RepackTpSingleExpert);
 
         let disp_lane = self.exec.lanes_per_node - 1;
-        run_worker_job(&self.exec, 0, disp_lane, seq, &mut self.blackhole);
+        run_worker_job(&self.exec, 0, disp_lane, seq, jl, TaskKind::RepackTpSingleExpert as u32, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
                 std::hint::spin_loop();
@@ -5388,6 +5439,9 @@ impl HostExpertEngine {
         let mut last_prestashed_layer: usize = usize::MAX;
         let mut last_prestashed = [u16::MAX; 32];
         let mut last_prestashed_cnt: usize = 0;
+        let l3_hot_first = std::env::var("XFLARE_L3_HOT_FIRST")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
 
         // Telemetry counters
         let mut total_calls: u64 = 0;
@@ -6266,6 +6320,10 @@ impl HostExpertEngine {
                         let out_len = num_tokens * h;
                         let layer_off = layer_id * num_experts;
                         let mut active_tok_mask = [0u64; 4]; // bitset up to 256 tokens
+                        let ps_hot_match = l3_hot_first
+                            && is_decode_step
+                            && last_prestashed_layer == layer_id
+                            && last_prestashed_cnt > 0;
                         for i in 0..num_routes {
                             let mut r = if use_routes_ext { mb.routes_ext[i] } else { mb.routes[i] };
                             let tid = r.token_id as usize;
@@ -6273,6 +6331,9 @@ impl HostExpertEngine {
                                 active_tok_mask[tid >> 6] |= 1u64 << (tid & 63);
                             }
                             let local_e = r.expert_id as usize;
+                            if ps_hot_match && last_prestashed[..last_prestashed_cnt].contains(&(local_e as u16)) {
+                                r.flags |= 1;
+                            }
                             r.expert_id = (local_e + layer_off) as u16;
                             routes_local[i] = r;
                         }
@@ -8239,6 +8300,76 @@ mod p64_tests {
                 "[GLM53-NVFP4 lanes=16] {:12} | avg={:6.1}us p50={:6.1}us p95={:6.1}us | {:5.1} GB/s",
                 names[kind], avg, p50, p95, bw
             );
+        }
+        drop(eng);
+    }
+
+    #[test]
+    fn test_smt_phys_only_prestash_and_m1_downshift_parity() {
+        let topo = NumaTopology::detect();
+        let phys = detect_phys_cores_on_node(&topo.node_cpus[0]);
+        let max_node_cpus = topo.node_cpus.iter().map(|c| c.len()).min().unwrap_or(phys);
+        let lanes = if max_node_cpus > phys {
+            (phys + 2).min(max_node_cpus).min(14)
+        } else {
+            phys.max(2)
+        };
+        let geom = MoeGeometry {
+            hidden: 512,
+            inter: 256,
+            num_experts: 8,
+            act: GatedAct::ClampedSwiGlu { limit: 7.0 },
+        };
+        let fmts = [ExpertFormat::Mxfp4Block32];
+        unsafe {
+            std::env::set_var("XFLARE_M1_PHYS_ONLY", "1");
+            std::env::set_var("XFLARE_PRESTASH_PHYS_ONLY", "1");
+        }
+        let mut eng = HostExpertEngine::new_synthetic_with_formats(geom, &fmts, 8, lanes, false, false).unwrap();
+        unsafe {
+            std::env::remove_var("XFLARE_M1_PHYS_ONLY");
+            std::env::remove_var("XFLARE_PRESTASH_PHYS_ONLY");
+        }
+
+        // 1. Verify phys-only PrestashL3 completes cleanly without deadlock and reports completed_cnt.
+        let door = AtomicU64::new(7);
+        let (aborted, completed) = eng.prestash_l3_interruptible(&[0, 1, 2, 3], &door, 7);
+        assert!(!aborted);
+        assert_eq!(completed, 4);
+
+        // 2. Verify M=1 downshift (`max_r == n_groups`) and M>=2 full-SMT (`max_r > n_groups`) both match scalar ref.
+        let num_tokens = 6usize;
+        let mut x_bf16 = vec![0u16; num_tokens * geom.hidden];
+        for (i, w) in x_bf16.iter_mut().enumerate() {
+            *w = f32_to_bf16((((i * 11 + 3) % 37) as f32 - 18.0) * 0.04);
+        }
+        let routes_m1 = vec![
+            CpuRoute { expert_id: 0, token_id: 0, flags: 1, weight: 0.4 },
+            CpuRoute { expert_id: 1, token_id: 1, flags: 0, weight: 0.3 },
+            CpuRoute { expert_id: 2, token_id: 2, flags: 1, weight: 0.25 },
+            CpuRoute { expert_id: 3, token_id: 3, flags: 0, weight: 0.35 },
+        ];
+        let routes_m2 = vec![
+            CpuRoute { expert_id: 0, token_id: 0, flags: 1, weight: 0.4 },
+            CpuRoute { expert_id: 0, token_id: 1, flags: 1, weight: 0.3 },
+            CpuRoute { expert_id: 2, token_id: 2, flags: 0, weight: 0.25 },
+            CpuRoute { expert_id: 2, token_id: 3, flags: 0, weight: 0.35 },
+            CpuRoute { expert_id: 4, token_id: 4, flags: 0, weight: 0.2 },
+            CpuRoute { expert_id: 4, token_id: 5, flags: 0, weight: 0.15 },
+        ];
+        for routes in [&routes_m1, &routes_m2] {
+            let ref_out = eng.forward_bf16_scalar_ref(&x_bf16, routes, num_tokens);
+            let mut simd_out = vec![0.0f32; num_tokens * geom.hidden];
+            eng.forward_bf16(num_tokens, &x_bf16, routes, &mut simd_out);
+            let mut err = 0.0f64;
+            let mut norm = 0.0f64;
+            for (&a, &b) in ref_out.iter().zip(simd_out.iter()) {
+                let d = (a - b) as f64;
+                err += d * d;
+                norm += (a as f64) * (a as f64);
+            }
+            let rel = (err / norm.max(1e-30)).sqrt();
+            assert!(rel < 1e-5, "SMT/M1 parity failed: rel_l2={rel}");
         }
         drop(eng);
     }

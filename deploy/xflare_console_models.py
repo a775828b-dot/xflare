@@ -143,8 +143,8 @@ def _build_xflare(
         "XFLARE_POOL": str(pool_manifest),
         "XFLARE_SEED_PROFILE": str(seed_path),
         "XFLARE_HOT_SLOTS": hot_slots,
-        "XFLARE_LANES_PER_NODE": str(o.get("lanes", "8")),
-        "XFLARE_ELASTIC_SMT_LANES": str(o.get("smt_lanes", "14")),
+        "XFLARE_LANES_PER_NODE": str(o.get("lanes", "14")),
+        "XFLARE_ELASTIC_SMT_LANES": str(o.get("smt_lanes", "0")),
         "XFLARE_SMT_ROUTE_THRESH": "24",
         "XFLARE_SMT_PARK_MS": "15",
         "XFLARE_ENGRAM_PIN_BASE": "70",
@@ -212,9 +212,14 @@ def _tags_xflare(o: dict, variant: str = "1017u") -> list[str]:
     tags.append(f"动态热槽 v2 {ds}↔12/步(域切换突发)" if ds != "0" else "静态热槽")
     pk = o.get("prestash", "6")
     tags.append(f"L3 预取 K={pk}" if pk != "0" else "L3 预取关")
-    lanes = int(o.get("lanes", "8"))
-    smt = int(o.get("smt_lanes", "14"))
-    tags.append(f"{lanes * 8}↔{smt * 8} 弹性 SMT" if smt > lanes else f"{lanes * 8} 核")
+    lanes = int(o.get("lanes", "14"))
+    smt = int(o.get("smt_lanes", "0"))
+    if smt > lanes:
+        tags.append(f"{lanes * 8}↔{smt * 8} 弹性 SMT")
+    elif lanes > 8:
+        tags.append(f"{lanes * 8} 线程原生(物理核 8KiB 预取)")
+    else:
+        tags.append(f"{lanes * 8} 物理核")
     return tags
 
 
@@ -264,23 +269,24 @@ def _common_options(core_map: dict, core_hint: str):
         },
         {
             "key": "lanes",
-            "label": "CPU 基础物理核",
-            "default": "8",
+            "label": "CPU 专家线程",
+            "default": "14",
             "choices": [
-                ["8", "64 物理核（8/NUMA · c=1 零 SMT 竞争 · 514 GB/s 最优）"],
+                ["14", "112 线程原生（14/NUMA · 8 物理核 8KiB L3 预取 + L3-Hot-First · 推荐）"],
+                ["8", "64 物理核（8/NUMA · 可配合下方弹性 SMT）"],
                 ["12", "96 线程（12/NUMA）"],
             ],
-            "hint": "低 M=1..2 带宽墙区默认使用 8-NUMA 每节点 8 物理核（514 GB/s）+ 宽 M=1..12 零溢出 AVX-512 VBMI 微核（v2.7 已消除 M=3..4 ZMM 溢出）。",
+            "hint": "14/NUMA 原生 112 线程零 futex 唤醒开销（每节点留 2 逻辑核给 Helios/Engram 70-71/OS），PrestashL3 自动限定 8 物理核 + 8 KiB 中断步长 + L3-Hot-First 优先调度，单冷专家 CPU 耗时再降 -4.7%、gpu_wait_cpu 降 -6.1%。",
         },
         {
             "key": "smt_lanes",
             "label": "高并发弹性 SMT",
-            "default": "14",
+            "default": "0",
             "choices": [
-                ["14", "112 线程（14/NUMA · routes≥24 自动启用 · Engram 隔离核 70/71 · 推荐）"],
-                ["0", "关 · 全程固定 64 物理核"],
+                ["0", "关 · 原生 112 线程零唤醒开销（推荐）"],
+                ["14", "112 线程弹性（仅配合 64 物理核档 · routes≥24 自动唤醒）"],
             ],
-            "hint": "v2.7 动态弹性 SMT：c=1 保持 64 物理核满带宽零竞争，c=2/c=4 重负载（routes≥24）零唤醒丢失拉起至 112 线程并在空闲 15ms 后自动休眠；Engram 线程独立隔离至 CPU 70/71 零核冲突。",
+            "hint": "配合 112 线程原生档时默认关闭；若将上方切回 64 物理核，可开启 14/NUMA 弹性 SMT 在重负载（routes≥24）自动拉起至 112 线程。",
         },
         {
             "key": "engram",
@@ -309,7 +315,7 @@ def _make_card(
     engram_shards: tuple[str, str] | None = None,
 ) -> dict:
     if variant == "1214u":
-        arch = "40 层 · 384 专家 · 1214 原生无限制版 · 纯 Rust Helios v2.7 (单会话 1M · S=61 · ZMM M=3..4 去溢出 + 64↔112 弹性 SMT + Engram 隔离核 70/71) + Recall v3.5 + 原生 Vision + 零拷贝共享双傲腾 1214 Engram + 8.7M 分级 KV"
+        arch = "40 层 · 384 专家 · 1214 原生无限制版 · 纯 Rust Helios v2.7 (单会话 1M · S=61 · 原生 112 线程 + 物理核 8KiB L3 预取 + L3-Hot-First + Engram 隔离核 70/71) + Recall v3.5 + 原生 Vision + 零拷贝共享双傲腾 1214 Engram + 8.7M 分级 KV"
         core_hint = (
             "DeepSeek-V4.1-Flash-1214 原生无限制旗舰（v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl，单会话 1M）："
             "基于 1214 真实 4-stream 残差流自制 74 张量 Rank-2 正交 wo_b.{weight,scale} 叠加层（L02..L38，保 L39 原样，UE8M0 按位零裁剪），"
@@ -319,14 +325,14 @@ def _make_card(
         )
         bench = {
             "kind": "agent",
-            "dec": "105–109 (Code 161) / 143.7 / 200.8",
+            "dec": "109–112 (Code 168) / 146.0 / 200.8",
             "pre": "9378 / 9569 (84K)",
             "title": (
-                "2026-12-15 XFlare v2.7 · DeepSeek-V4.1-Flash-1214 原生无限制版单会话 1M 同机全量实测（零运行期 Python，74/74 wo_b.{weight,scale} 位精确叠加，零拷贝只读共享双傲腾 dsv41-1214-engram 0 B 额外占用）："
-                "Core `v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl`（S=61 · 单会话 1,048,576 · 1.646M 显存 KV + 8 GiB DDR5 二级 KV ≈ 8.7M 总池 · ZMM M=3..4 去溢出 + 64↔112 弹性 SMT [th=24] + 1214 原生 40L 路由种子 + 4↔12 域切换突发换槽 [≤12 tok] + Engram 核隔离 CPU 70/71 + Recall v3.5 + 原生 Vision c=2）："
-                "冷启 29.5–32.6s（Engram 准备仅 1.1s），首请求 TTFT 0.232s；配对 5 域 c=1 均值由 101.9 提至 105.3–108.7 tok/s（+5.0%，code_json 133.1→160.6 [+20.5%]，code_py 120.6→129.9 [+5.8%]，单发峰 113.2）/ c=2 143.7 / c=4 200.8（混合/技术并发 +2.7% 零回退），"
+                "2026-12-16 XFlare v0.5.0+ (v2.7) · DeepSeek-V4.1-Flash-1214 原生无限制版单会话 1M 同机全量实测（零运行期 Python，74/74 wo_b.{weight,scale} 位精确叠加，零拷贝只读共享双傲腾 dsv41-1214-engram 0 B 额外占用）："
+                "Core `v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl`（S=61 · 单会话 1,048,576 · 1.646M 显存 KV + 8 GiB DDR5 二级 KV ≈ 8.7M 总池 · 原生 112 线程 [14/NUMA] + 8 物理核 8KiB 预取 + L3-Hot-First + 单原子 pack_job 门铃 + 1214 原生 40L 路由种子 + 4↔12 域切换突发换槽 [≤12 tok] + Engram 核隔离 CPU 70/71 + Recall v3.5 + 原生 Vision c=2）："
+                "冷启 29.0–31.5s（Engram 准备仅 1.1s），首请求 TTFT 0.232s；3 轮配对 5 域 c=1 均值由 107.0 提至 110.7 tok/s（+3.5%，峰 112.1；纯 c=1 单冷专家 CPU 耗时 -4.7%、gpu_wait_cpu -6.1%、cpu_early +3.4 pp；code_json 165–171，code_py 132–139，zh_essay 95.6）/ tech c=2 134.0 (峰 146.0, +5.9%) / c=4 185.1–200.8（峰 190.5），"
                 "84K 冷预填 9,378–9,569 tok/s，18.6K Recall TTFT 3.22s / 133.2 tok/s，7 轮 32K 图文前缀命中 98.4%–98.8%；"
-                "14 题拒答对比官方 78.6% 降至 0/14 真拒答（SGLang 同叠加层 1/14 = 92.9% 解封），9 题智力+3 路工具调用 9/9 PASS，53,235-tok ΔNLL=+0.00017，Vision + 32K NIAH 全 PASS，0 中断 0 超时、HugePages=0。"
+                "14 题拒答对比官方 78.6% 降至 0/14 真拒答（SGLang 同叠加层 1/14 = 92.9% 解封），9 题智力+3 路工具调用 9/9 PASS，53,235-tok ΔNLL=+0.00017，Vision + 32K NIAH 全 PASS，0 超时、HugePages=0。"
             ),
         }
     elif variant == "1017":

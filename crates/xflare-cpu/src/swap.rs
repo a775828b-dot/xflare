@@ -643,6 +643,7 @@ pub struct DynamicHotSwapper {
     burst_ratio: f32,
     burst_bias: f32,
     burst_max_tokens: usize,
+    burst_reset_lfu: bool,
     has_seed_priors: bool,
     step_hot_hits: u64,
     step_cold_misses: u64,
@@ -752,6 +753,8 @@ impl DynamicHotSwapper {
             .ok().and_then(|s| s.parse().ok()).unwrap_or(0.45f32).clamp(0.0, 4.0);
         let burst_max_tokens = std::env::var("XFLARE_SWAP_BURST_MAX_TOKENS")
             .ok().and_then(|s| s.parse().ok()).unwrap_or(12usize);
+        let burst_reset_lfu = std::env::var("XFLARE_SWAP_BURST_RESET_LFU")
+            .ok().map(|s| s == "1" || s.eq_ignore_ascii_case("true")).unwrap_or(false);
         let dk_words = (num_experts + 63) / 64;
         let layers = (0..num_layers)
             .map(|_| LayerState {
@@ -802,6 +805,7 @@ impl DynamicHotSwapper {
             burst_ratio,
             burst_bias,
             burst_max_tokens,
+            burst_reset_lfu,
             has_seed_priors: false,
             step_hot_hits: 0,
             step_cold_misses: 0,
@@ -964,15 +968,32 @@ impl DynamicHotSwapper {
             if self.burst_cooldown_rem > 0 {
                 self.burst_cooldown_rem -= 1;
                 if self.recent_hit_ema < sharp_drop {
-                    self.burst_active = true;
-                    self.burst_steps_run = 0;
-                    self.burst_cooldown_rem = 0;
-                    self.total_burst_episodes += 1;
+                    self.enter_burst_episode();
                 }
             } else if self.recent_hit_ema < target_low {
-                self.burst_active = true;
-                self.burst_steps_run = 0;
-                self.total_burst_episodes += 1;
+                self.enter_burst_episode();
+            }
+        }
+    }
+
+    #[inline]
+    fn enter_burst_episode(&mut self) {
+        self.burst_active = true;
+        self.burst_steps_run = 0;
+        self.burst_cooldown_rem = 0;
+        self.total_burst_episodes += 1;
+        if self.burst_reset_lfu && self.use_doorkeeper {
+            // Halve W-TinyLFU aging sketch on domain-shift entry so stale old-domain hot experts
+            // (saturated at sketch=7) cannot freeze post-burst steady-state adaptation, while
+            // preserving freshly-missed step-T doorkeeper bits for 0-step burst admission.
+            for st in self.layers.iter_mut() {
+                for (ei, cnt) in st.lfu_sketch.iter_mut().enumerate() {
+                    *cnt >>= 1;
+                    if *cnt == 0 && (st.cold_recent_steps[ei] & 1) == 0 {
+                        st.doorkeeper[ei >> 6] &= !(1u64 << (ei & 63));
+                    }
+                }
+                st.lfu_age_steps = 0;
             }
         }
     }
@@ -4455,5 +4476,42 @@ mod tests {
         assert!((sw.layers[0].ema[19] - 0.8).abs() < 1e-6);
         assert_eq!(sw.layers[0].lfu_sketch[19], 0);
         assert_eq!(sw.layers[0].doorkeeper[0] & (1u64 << 19), 0);
+    }
+
+    #[test]
+    fn burst_entry_halves_lfu_sketch_and_preserves_fresh_misses() {
+        let mut sw = test_swapper(4);
+        sw.use_doorkeeper = true;
+        sw.burst_reset_lfu = true;
+        sw.zipf_floor = 0.70;
+        // Expert 2: stale old-domain hot expert saturated at sketch=7.
+        sw.layers[0].lfu_sketch[2] = 7;
+        sw.layers[0].doorkeeper[0] |= 1u64 << 2;
+        sw.layers[0].cold_recent_steps[2] = 0;
+        // Expert 9: stale 1-hit cold expert (sketch=1, not missed on trigger step).
+        sw.layers[0].lfu_sketch[9] = 1;
+        sw.layers[0].doorkeeper[0] |= 1u64 << 9;
+        sw.layers[0].cold_recent_steps[9] = 0;
+        // Expert 15: freshly missed new-domain cold expert on trigger step (bit 0 set).
+        sw.layers[0].lfu_sketch[15] = 0;
+        sw.layers[0].doorkeeper[0] |= 1u64 << 15;
+        sw.layers[0].cold_recent_steps[15] = 1;
+        sw.layers[0].lfu_age_steps = 45;
+
+        sw.step_hot_hits = 45;
+        sw.step_cold_misses = 55;
+        sw.update_burst_state();
+
+        assert!(sw.burst_active);
+        assert_eq!(sw.layers[0].lfu_sketch[2], 3, "stale sketch=7 must halve to 3");
+        assert_ne!(sw.layers[0].doorkeeper[0] & (1u64 << 2), 0);
+        assert_eq!(sw.layers[0].lfu_sketch[9], 0, "stale sketch=1 must halve to 0");
+        assert_eq!(sw.layers[0].doorkeeper[0] & (1u64 << 9), 0, "stale unmissed doorkeeper must clear");
+        assert_ne!(
+            sw.layers[0].doorkeeper[0] & (1u64 << 15),
+            0,
+            "freshly missed step-T doorkeeper bit must stay armed for 0-step admission"
+        );
+        assert_eq!(sw.layers[0].lfu_age_steps, 0);
     }
 }

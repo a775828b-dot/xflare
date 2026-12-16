@@ -8,9 +8,9 @@
 #   XFLARE_POOL              Path to 4x9100 PRO striped XFW1 pool manifest.json
 #   XFLARE_SEED_PROFILE      Path to 40-layer hot/cold-tail profile JSON
 #   XFLARE_HOT_SLOTS         GPU-resident hot slots/layer in the Core (default 61)
-#   XFLARE_LANES_PER_NODE    CPU worker threads per NUMA node (default 8 = 64 physical cores)
-#   XFLARE_ELASTIC_SMT_LANES v2.6 dynamic SMT lanes/node for heavy c=2/c=4 bursts (default 14 = 112 threads; 0 disables)
-#   XFLARE_SMT_ROUTE_THRESH  v2.6 cold-route threshold to wake SMT lanes (default 16)
+#   XFLARE_LANES_PER_NODE    CPU worker threads per NUMA node (default 14 = 112 native threads; PrestashL3 auto-caps to 8 physical cores/node)
+#   XFLARE_ELASTIC_SMT_LANES Dynamic SMT lanes/node when base lanes <= phys cores (default 0 = off with native 14 lanes/node)
+#   XFLARE_SMT_ROUTE_THRESH  Cold-route threshold when elastic SMT is enabled (default 24)
 #   XFLARE_SMT_PARK_MS       v2.6 SMT spin-before-futex-park timeout in ms (default 15, bridges ~4ms DSpark gap)
 #   XFLARE_PRESTASH_K        L3 attention-window pre-stash experts/layer (default 6)
 #   XFLARE_DYN_SWAPS         DynamicHotSwapper v2 async DMA swaps/step (default 4, fits inside DSpark gap)
@@ -36,8 +36,8 @@ if [[ ! -f "${SEED}" && -f "${ENV_ROOT}/xflare-seed-40l.json" ]]; then
   SEED="${ENV_ROOT}/xflare-seed-40l.json"
 fi
 HOT_SLOTS="${XFLARE_HOT_SLOTS:-61}"
-LANES="${XFLARE_LANES_PER_NODE:-8}"
-export XFLARE_ELASTIC_SMT_LANES="${XFLARE_ELASTIC_SMT_LANES:-14}"
+LANES="${XFLARE_LANES_PER_NODE:-14}"
+export XFLARE_ELASTIC_SMT_LANES="${XFLARE_ELASTIC_SMT_LANES:-0}"
 export XFLARE_SMT_ROUTE_THRESH="${XFLARE_SMT_ROUTE_THRESH:-24}"
 export XFLARE_SMT_PARK_MS="${XFLARE_SMT_PARK_MS:-15}"
 export XFLARE_ENGRAM_PIN_BASE="${XFLARE_ENGRAM_PIN_BASE:-70}"
