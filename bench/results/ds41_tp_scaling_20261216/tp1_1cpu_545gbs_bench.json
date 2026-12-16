@@ -1,0 +1,745 @@
+{
+  "tag": "tp1_1cpu_545gbs",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "salt": "tp1_1cpu_545gbs-1797356745",
+  "gpu_snapshot_start": [
+    {
+      "gpu": 0,
+      "mem_used_mib": 72517,
+      "mem_total_mib": 73415,
+      "temp_c": 33,
+      "power_w": 86.47
+    },
+    {
+      "gpu": 1,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 28,
+      "power_w": 7.66
+    },
+    {
+      "gpu": 2,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 29,
+      "power_w": 22.03
+    },
+    {
+      "gpu": 3,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 28,
+      "power_w": 16.47
+    },
+    {
+      "gpu": 4,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 29,
+      "power_w": 30.15
+    },
+    {
+      "gpu": 5,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 28,
+      "power_w": 5.69
+    },
+    {
+      "gpu": 6,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 29,
+      "power_w": 11.38
+    },
+    {
+      "gpu": 7,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 28,
+      "power_w": 21.98
+    }
+  ],
+  "metrics_start": {
+    "total_pages": 15420,
+    "page_tokens": 128,
+    "vram_kv_tokens": 1973760,
+    "free_pages": 15415,
+    "learned_drafter": true
+  },
+  "probes": {
+    "sanity_math": {
+      "prompt_tokens": 47,
+      "cached_tokens": 0,
+      "completion_tokens": 34,
+      "ttft_s": 0.9299,
+      "decode_s": 0.5775,
+      "total_s": 1.5074,
+      "net_decode_tps": 57.14,
+      "wall_tps": 22.56,
+      "itl_p50_ms": 0.01,
+      "itl_p95_ms": 52.3,
+      "itl_p99_ms": 73.91,
+      "preview": "We need answer number and one short sentence. 17*23=391. Need concise.391. That is the product of 17 and 23."
+    },
+    "vision_smoke": {
+      "prompt_tokens": 230,
+      "cached_tokens": 0,
+      "completion_tokens": 64,
+      "ttft_s": 1.5445,
+      "decode_s": 0.9046,
+      "total_s": 2.4491,
+      "net_decode_tps": 69.64,
+      "wall_tps": 26.13,
+      "itl_p50_ms": 0.01,
+      "itl_p95_ms": 39.41,
+      "itl_p99_ms": 76.27,
+      "preview": "1.  **Identify the core question:** The user wants to know the two main colors in the provided image, concisely.\n2.  **Analyze the image:** The image consists of a solid red background/border and a solid blue square in the center.\n3.  **Ide"
+    },
+    "decode_c1_512": {
+      "mean_net_tps": 83.87,
+      "peak_net_tps": 88.93,
+      "mean_wall_tps": 79.68,
+      "mean_accept": 2.607,
+      "mean_step_ms": 32.75,
+      "runs": [
+        {
+          "concurrency": 1,
+          "max_tokens": 512,
+          "wall_s": 6.571,
+          "total_completion_tokens": 512,
+          "sum_net_decode_tps": 82.15,
+          "agg_wall_tps": 77.92,
+          "mean_per_req_net_tps": 82.15,
+          "mean_ttft_s": 0.3491,
+          "mean_accept": 2.485,
+          "est_step_ms": 31.9,
+          "d_gen": 512,
+          "d_ver": 206,
+          "d_acc": 305,
+          "reqs": [
+            {
+              "prompt_tokens": 106,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 0.3491,
+              "decode_s": 6.2206,
+              "total_s": 6.5697,
+              "net_decode_tps": 82.15,
+              "wall_tps": 77.93,
+              "itl_p50_ms": 0.01,
+              "itl_p95_ms": 34.39,
+              "itl_p99_ms": 38.15,
+              "preview": "The user wants a production-quality lock-free ring buffer in Rust for a multi-NUMA inference engine. Let me design this properly.\n\nKey requirements:\n1. Lock-free SPSC (single producer single consumer) ring buffer - most common for inference"
+            }
+          ]
+        },
+        {
+          "concurrency": 1,
+          "max_tokens": 512,
+          "wall_s": 6.698,
+          "total_completion_tokens": 512,
+          "sum_net_decode_tps": 80.53,
+          "agg_wall_tps": 76.44,
+          "mean_per_req_net_tps": 80.53,
+          "mean_ttft_s": 0.3524,
+          "mean_accept": 2.626,
+          "est_step_ms": 34.35,
+          "d_gen": 512,
+          "d_ver": 195,
+          "d_acc": 316,
+          "reqs": [
+            {
+              "prompt_tokens": 129,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 0.3524,
+              "decode_s": 6.3452,
+              "total_s": 6.6976,
+              "net_decode_tps": 80.53,
+              "wall_tps": 76.45,
+              "itl_p50_ms": 0.01,
+              "itl_p95_ms": 36.31,
+              "itl_p99_ms": 40.33,
+              "preview": "我们需要回答中文。用户要求详细分析 PCIe 5.0 x16 通道在多 NUMA 节点 AMD EPYC 服务器上的 DMA 传输特性，包括 Root Complex 拓扑、XGMI 跨 Die 转发、大页内存钉扎、AVX-512 非临时存储指令（vmovntdq）以及双缓冲流水线重叠设计的工程最佳实践。需要技术准确，可能涉及 AMD EPYC 多 NUMA。需要详细但不过度虚构。需要指出具体型号差异。需要解释 PCIe 5 x16 64GB/s raw? PCIe5 x16"
+            }
+          ]
+        },
+        {
+          "concurrency": 1,
+          "max_tokens": 512,
+          "wall_s": 6.047,
+          "total_completion_tokens": 512,
+          "sum_net_decode_tps": 88.93,
+          "agg_wall_tps": 84.67,
+          "mean_per_req_net_tps": 88.93,
+          "mean_ttft_s": 0.3007,
+          "mean_accept": 2.709,
+          "est_step_ms": 32.0,
+          "d_gen": 512,
+          "d_ver": 189,
+          "d_acc": 322,
+          "reqs": [
+            {
+              "prompt_tokens": 90,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 0.3007,
+              "decode_s": 5.7458,
+              "total_s": 6.0464,
+              "net_decode_tps": 88.93,
+              "wall_tps": 84.68,
+              "itl_p50_ms": 0.01,
+              "itl_p95_ms": 37.49,
+              "itl_p99_ms": 42.01,
+              "preview": "The user wants a complete B+ tree implementation in Python with:\n- Node splitting\n- Range queries\n- Deletion with underflow borrowing/merging\n- Comprehensive invariant verifier\n- Time and space complexity explanation\n\nLet me build a proper "
+            }
+          ]
+        }
+      ]
+    },
+    "decode_c2_512": {
+      "mean_sum_net_tps": 94.76,
+      "mean_agg_wall_tps": 87.97,
+      "mean_per_req_net_tps": 47.38,
+      "mean_accept": 2.636,
+      "mean_step_ms": 29.97,
+      "runs": [
+        {
+          "concurrency": 2,
+          "max_tokens": 512,
+          "wall_s": 11.816,
+          "total_completion_tokens": 1024,
+          "sum_net_decode_tps": 92.15,
+          "agg_wall_tps": 86.66,
+          "mean_per_req_net_tps": 46.08,
+          "mean_ttft_s": 0.6777,
+          "mean_accept": 2.612,
+          "est_step_ms": 30.14,
+          "d_gen": 1024,
+          "d_ver": 392,
+          "d_acc": 630,
+          "reqs": [
+            {
+              "prompt_tokens": 106,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 0.6615,
+              "decode_s": 11.0595,
+              "total_s": 11.721,
+              "net_decode_tps": 46.2,
+              "wall_tps": 43.68,
+              "itl_p50_ms": 0.01,
+              "itl_p95_ms": 64.65,
+              "itl_p99_ms": 86.78,
+              "preview": "The user wants a lock-free ring buffer design in Rust for multi-NUMA inference engine. They want explanation of memory ordering, cache-line padding, batching doorbell writes, and production-quality code.\n\nLet me think about this carefully.\n"
+            },
+            {
+              "prompt_tokens": 129,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 0.6939,
+              "decode_s": 11.1209,
+              "total_s": 11.8148,
+              "net_decode_tps": 45.95,
+              "wall_tps": 43.34,
+              "itl_p50_ms": 0.01,
+              "itl_p95_ms": 64.81,
+              "itl_p99_ms": 96.36,
+              "preview": "我们需要回答中文。用户问题很技术。需要详细分析 PCIe 5.0 x16 在多 NUMA AMD EPYC 服务器上的 DMA 传输特性，包括 Root Complex 拓扑、XGMI 跨 Die 转发、大页钉扎、AVX-512 NT store vmovntdq、双缓冲流水线重叠设计工程最佳实践。需要准确。可能是某种 benchmark id。需要分析。要避免过度绝对，因为具体 EPYC 代际、BIOS、IOMMU、ACS、拓扑不同。需要涵盖：PCIe 5.0 x16 理论"
+            }
+          ]
+        },
+        {
+          "concurrency": 2,
+          "max_tokens": 512,
+          "wall_s": 11.471,
+          "total_completion_tokens": 1024,
+          "sum_net_decode_tps": 97.37,
+          "agg_wall_tps": 89.27,
+          "mean_per_req_net_tps": 48.69,
+          "mean_ttft_s": 0.6056,
+          "mean_accept": 2.66,
+          "est_step_ms": 29.8,
+          "d_gen": 1024,
+          "d_ver": 385,
+          "d_acc": 637,
+          "reqs": [
+            {
+              "prompt_tokens": 106,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 0.6222,
+              "decode_s": 10.1363,
+              "total_s": 10.7586,
+              "net_decode_tps": 50.41,
+              "wall_tps": 47.59,
+              "itl_p50_ms": 0.01,
+              "itl_p95_ms": 62.56,
+              "itl_p99_ms": 83.87,
+              "preview": "The user wants a production-quality lock-free ring buffer in Rust for a multi-NUMA inference engine. They want explanation of memory ordering, cache-line padding, batching doorbell writes, and complete Rust code.\n\nLet me design this properl"
+            },
+            {
+              "prompt_tokens": 129,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 0.5889,
+              "decode_s": 10.881,
+              "total_s": 11.4698,
+              "net_decode_tps": 46.96,
+              "wall_tps": 44.64,
+              "itl_p50_ms": 0.01,
+              "itl_p95_ms": 62.41,
+              "itl_p99_ms": 70.71,
+              "preview": "我们需要回答中文。用户要求详细分析 PCIe 5.0 x16 DMA 在多 NUMA 节点 AMD EPYC 服务器上的传输特性，包括 Root Complex 拓扑、XGMI 跨 Die 转发、大页内存钉扎、AVX-512 非临时存储 vmovntdq、双缓冲流水线重叠设计工程最佳实践。需要技术深度。注意安全? 这是硬件性能调优，合法。需要解释。要避免过度承诺。需要提到具体EPYC架构：Zen2/Zen3/Zen4? 多NUMA节点 AMD EPYC。PCIe 5.0 x1"
+            }
+          ]
+        }
+      ]
+    },
+    "decode_c4_512": {
+      "mean_sum_net_tps": 163.79,
+      "mean_agg_wall_tps": 144.41,
+      "mean_per_req_net_tps": 40.95,
+      "mean_accept": 2.093,
+      "mean_step_ms": 14.49,
+      "runs": [
+        {
+          "concurrency": 4,
+          "max_tokens": 512,
+          "wall_s": 14.108,
+          "total_completion_tokens": 2048,
+          "sum_net_decode_tps": 166.52,
+          "agg_wall_tps": 145.16,
+          "mean_per_req_net_tps": 41.63,
+          "mean_ttft_s": 1.254,
+          "mean_accept": 1.905,
+          "est_step_ms": 13.12,
+          "d_gen": 2048,
+          "d_ver": 1075,
+          "d_acc": 969,
+          "reqs": [
+            {
+              "prompt_tokens": 106,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 1.4554,
+              "decode_s": 12.6522,
+              "total_s": 14.1075,
+              "net_decode_tps": 40.39,
+              "wall_tps": 36.29,
+              "itl_p50_ms": 38.65,
+              "itl_p95_ms": 56.48,
+              "itl_p99_ms": 89.27,
+              "preview": "The user wants a production-quality lock-free ring buffer in Rust for a multi-NUMA inference engine. Let me design this properly.\n\nKey requirements:\n1. Lock-free ring buffer\n2. Multi-NUMA inference engine context\n3. Memory ordering explanat"
+            },
+            {
+              "prompt_tokens": 129,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 1.1535,
+              "decode_s": 12.5799,
+              "total_s": 13.7334,
+              "net_decode_tps": 40.62,
+              "wall_tps": 37.28,
+              "itl_p50_ms": 38.62,
+              "itl_p95_ms": 54.9,
+              "itl_p99_ms": 78.36,
+              "preview": "我们需要回答中文。用户问题很具体：详细分析 PCIe 5.0 x16 通道在多 NUMA 节点 AMD EPYC 服务器上的 DMA 传输特性，包括 Root Complex 拓扑、XGMI 跨 Die 转发、大页内存钉扎、AVX-512 非临时存储指令（vmovntdq）以及双缓冲流水线重叠设计的工程最佳实践。需要技术深度。注意可能涉及硬件细节。需要准确。EPYC 多 NUMA 节点: AMD EPYC 7003/9004/9005? PCIe 5.0 x16 约 64 G"
+            },
+            {
+              "prompt_tokens": 90,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 1.2217,
+              "decode_s": 11.1177,
+              "total_s": 12.3394,
+              "net_decode_tps": 45.96,
+              "wall_tps": 41.49,
+              "itl_p50_ms": 0.01,
+              "itl_p95_ms": 56.55,
+              "itl_p99_ms": 89.83,
+              "preview": "The user wants a complete B+ tree implementation in Python with:\n- Node splitting\n- Range queries\n- Deletion with underflow borrowing/merging\n- Comprehensive invariant verifier\n- Complexity explanation\n\nLet me build this carefully. B+ tree "
+            },
+            {
+              "prompt_tokens": 116,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 1.1854,
+              "decode_s": 12.9203,
+              "total_s": 14.1056,
+              "net_decode_tps": 39.55,
+              "wall_tps": 36.3,
+              "itl_p50_ms": 38.83,
+              "itl_p95_ms": 55.26,
+              "itl_p99_ms": 78.54,
+              "preview": "The user wants a detailed engineering post-mortem and redesign proposal for a distributed KV-cache offload tier. Let me think about what this actually is.\n\nContext: This appears to be a real systems problem in LLM serving. KV cache is the k"
+            }
+          ]
+        },
+        {
+          "concurrency": 4,
+          "max_tokens": 512,
+          "wall_s": 14.255,
+          "total_completion_tokens": 2048,
+          "sum_net_decode_tps": 161.06,
+          "agg_wall_tps": 143.67,
+          "mean_per_req_net_tps": 40.27,
+          "mean_ttft_s": 1.2264,
+          "mean_accept": 2.281,
+          "est_step_ms": 15.87,
+          "d_gen": 2048,
+          "d_ver": 898,
+          "d_acc": 1146,
+          "reqs": [
+            {
+              "prompt_tokens": 106,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 1.3329,
+              "decode_s": 12.6377,
+              "total_s": 13.9706,
+              "net_decode_tps": 40.43,
+              "wall_tps": 36.65,
+              "itl_p50_ms": 0.01,
+              "itl_p95_ms": 67.04,
+              "itl_p99_ms": 77.23,
+              "preview": "The user wants a lock-free ring buffer in Rust for multi-NUMA inference engine. They want explanation of memory ordering, cache-line padding, batching doorbell writes, and complete production-quality Rust code with comments.\n\nLet me design "
+            },
+            {
+              "prompt_tokens": 129,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 1.1604,
+              "decode_s": 13.0929,
+              "total_s": 14.2533,
+              "net_decode_tps": 39.03,
+              "wall_tps": 35.92,
+              "itl_p50_ms": 0.01,
+              "itl_p95_ms": 69.97,
+              "itl_p99_ms": 80.44,
+              "preview": "我们需要回答中文。用户问题很技术，要求详细分析 PCIe 5.0 x16 在多 NUMA AMD EPYC 服务器上的 DMA 传输特性，包括 Root Complex 拓扑、XGMI 跨 Die 转发、大页内存钉扎、AVX-512 非临时存储 vmovntdq、双缓冲流水线重叠设计工程最佳实践。需要分析。注意可能涉及具体服务器标识 [tp1_1cpu_545gbs-...] 看起来像 benchmark ID。需要给详细但不臆造。要覆盖 PCIe 5.0 x16 带宽理论 "
+            },
+            {
+              "prompt_tokens": 90,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 1.2226,
+              "decode_s": 12.6079,
+              "total_s": 13.8305,
+              "net_decode_tps": 40.53,
+              "wall_tps": 37.02,
+              "itl_p50_ms": 0.01,
+              "itl_p95_ms": 67.04,
+              "itl_p99_ms": 78.03,
+              "preview": "We need answer implement complete B+ tree in Python with node splitting, range queries, deletion underflow borrowing/merging, comprehensive invariant verifier, explain complexity. Need produce code likely complete, correct. Need think caref"
+            },
+            {
+              "prompt_tokens": 116,
+              "cached_tokens": 0,
+              "completion_tokens": 512,
+              "ttft_s": 1.1895,
+              "decode_s": 12.4434,
+              "total_s": 13.6329,
+              "net_decode_tps": 41.07,
+              "wall_tps": 37.56,
+              "itl_p50_ms": 0.01,
+              "itl_p95_ms": 71.62,
+              "itl_p99_ms": 84.34,
+              "preview": "The user wants a detailed engineering post-mortem and redesign proposal for a distributed KV-cache offload tier. This is a technical writing task. Let me structure this comprehensively.\n\nKey areas to cover:\n1. Prefix hashing (for KV cache d"
+            }
+          ]
+        }
+      ]
+    },
+    "decode_c1_1024": {
+      "concurrency": 1,
+      "max_tokens": 1024,
+      "wall_s": 10.7,
+      "total_completion_tokens": 1024,
+      "sum_net_decode_tps": 98.46,
+      "agg_wall_tps": 95.7,
+      "mean_per_req_net_tps": 98.46,
+      "mean_ttft_s": 0.3091,
+      "mean_accept": 3.21,
+      "est_step_ms": 33.54,
+      "d_gen": 1024,
+      "d_ver": 319,
+      "d_acc": 704,
+      "reqs": [
+        {
+          "prompt_tokens": 107,
+          "cached_tokens": 0,
+          "completion_tokens": 1024,
+          "ttft_s": 0.3091,
+          "decode_s": 10.39,
+          "total_s": 10.6991,
+          "net_decode_tps": 98.46,
+          "wall_tps": 95.71,
+          "itl_p50_ms": 0.01,
+          "itl_p95_ms": 37.04,
+          "itl_p99_ms": 40.92,
+          "preview": "The user wants a production-quality lock-free ring buffer in Rust for multi-NUMA inference engines, with explanation of memory ordering, cache-line padding, and batching doorbell writes. This is a technical question.\n\nLet me design this pro"
+        }
+      ]
+    },
+    "decode_c4_1024": {
+      "concurrency": 4,
+      "max_tokens": 1024,
+      "wall_s": 27.69,
+      "total_completion_tokens": 4096,
+      "sum_net_decode_tps": 163.33,
+      "agg_wall_tps": 147.93,
+      "mean_per_req_net_tps": 40.83,
+      "mean_ttft_s": 1.3389,
+      "mean_accept": 1.827,
+      "est_step_ms": 12.35,
+      "d_gen": 4096,
+      "d_ver": 2242,
+      "d_acc": 1850,
+      "reqs": [
+        {
+          "prompt_tokens": 107,
+          "cached_tokens": 0,
+          "completion_tokens": 1024,
+          "ttft_s": 1.4029,
+          "decode_s": 22.8834,
+          "total_s": 24.2863,
+          "net_decode_tps": 44.7,
+          "wall_tps": 42.16,
+          "itl_p50_ms": 0.01,
+          "itl_p95_ms": 55.05,
+          "itl_p99_ms": 91.01,
+          "preview": "The user is asking for a lock-free ring buffer design in Rust for a multi-NUMA inference engine. They want:\n1. Explanation of memory ordering (Acquire/Release/SeqCst)\n2. Cache-line padding to prevent false sharing\n3. Batching doorbell write"
+        },
+        {
+          "prompt_tokens": 130,
+          "cached_tokens": 0,
+          "completion_tokens": 1024,
+          "ttft_s": 1.2503,
+          "decode_s": 25.3388,
+          "total_s": 26.589,
+          "net_decode_tps": 40.37,
+          "wall_tps": 38.51,
+          "itl_p50_ms": 35.8,
+          "itl_p95_ms": 54.39,
+          "itl_p99_ms": 90.56,
+          "preview": "我们需要回答中文。用户问题很具体：分析 PCIe 5.0 x16 通道在多 NUMA 节点 AMD EPYC 服务器上的 DMA 传输特性，包括 Root Complex 拓扑、XGMI 跨 Die 转发、大页内存钉扎、AVX-512 非临时存储指令 vmovntdq、双缓冲流水线重叠设计工程最佳实践。需要详细。我们需注意这是技术分析。需要准确、避免幻觉。要讨论 AMD EPYC 多 NUMA (NPS1/2/4, CCD/CCX? EPYC 9004 Genoa: 12 C"
+        },
+        {
+          "prompt_tokens": 91,
+          "cached_tokens": 0,
+          "completion_tokens": 1024,
+          "ttft_s": 1.3692,
+          "decode_s": 25.9367,
+          "total_s": 27.3059,
+          "net_decode_tps": 39.44,
+          "wall_tps": 37.5,
+          "itl_p50_ms": 35.97,
+          "itl_p95_ms": 54.37,
+          "itl_p99_ms": 90.61,
+          "preview": "We need answer code. Need implement complete B+ tree in Python with splitting, range queries, deletion underflow borrowing/merging, invariant verifier. Need explain complexity. Need be robust. Need choose order. Need write full code.\n\nNeed "
+        },
+        {
+          "prompt_tokens": 117,
+          "cached_tokens": 0,
+          "completion_tokens": 1024,
+          "ttft_s": 1.3333,
+          "decode_s": 26.3537,
+          "total_s": 27.687,
+          "net_decode_tps": 38.82,
+          "wall_tps": 36.98,
+          "itl_p50_ms": 35.98,
+          "itl_p95_ms": 54.39,
+          "itl_p99_ms": 90.55,
+          "preview": "We need answer. Need parse prompt. It asks \"Write a detailed engineering post-mortem and redesign proposal for a distributed KV-cache offload tier spanning GPU HBM, host DDR5 DRAM, and NVMe SSDs. Cover prefix hashing, eviction policies, asy"
+        }
+      ]
+    },
+    "cold_prefill": {
+      "16k": {
+        "prompt_tokens": 14726,
+        "cached_tokens": 0,
+        "completion_tokens": 16,
+        "ttft_s": 3.4128,
+        "decode_s": 0.2455,
+        "total_s": 3.6583,
+        "net_decode_tps": 61.11,
+        "wall_tps": 4.37,
+        "itl_p50_ms": 28.14,
+        "itl_p95_ms": 33.06,
+        "itl_p99_ms": 35.37,
+        "preview": "The user wants a 2-sentence summary of key architectural patterns in the provided",
+        "prefill_tps": 4314.9
+      },
+      "64k": {
+        "prompt_tokens": 56060,
+        "cached_tokens": 0,
+        "completion_tokens": 16,
+        "ttft_s": 5.9463,
+        "decode_s": 0.1613,
+        "total_s": 6.1077,
+        "net_decode_tps": 92.97,
+        "wall_tps": 2.62,
+        "itl_p50_ms": 0.01,
+        "itl_p95_ms": 39.73,
+        "itl_p99_ms": 42.66,
+        "preview": "The user gave a huge code dump and asked: \"Summarize the key architectural",
+        "prefill_tps": 9427.7
+      },
+      "84k": {
+        "prompt_tokens": 73858,
+        "cached_tokens": 0,
+        "completion_tokens": 16,
+        "ttft_s": 8.6632,
+        "decode_s": 0.2036,
+        "total_s": 8.8667,
+        "net_decode_tps": 73.68,
+        "wall_tps": 1.8,
+        "itl_p50_ms": 0.01,
+        "itl_p95_ms": 44.19,
+        "itl_p99_ms": 45.1,
+        "preview": "The user pasted a huge codebase and asks: \"Summarize the key",
+        "prefill_tps": 8525.5
+      }
+    },
+    "recall_18k": {
+      "prompt_tokens": 16602,
+      "cached_tokens": 1,
+      "completion_tokens": 512,
+      "ttft_s": 3.3742,
+      "decode_s": 4.1947,
+      "total_s": 7.569,
+      "net_decode_tps": 121.82,
+      "wall_tps": 67.64,
+      "itl_p50_ms": 0.01,
+      "itl_p95_ms": 46.87,
+      "itl_p99_ms": 51.92,
+      "preview": "We need answer reproduce last 40 lines of provided excerpt verbatim, adding concise inline comments explaining each step. Need identify last 40 lines exactly. The excerpt ends mid-file. Need count last 40 lines. We must reproduce verbatim w",
+      "mean_accept": 4.376
+    }
+  },
+  "metrics_end": {
+    "prefill_tokens": 164009,
+    "generated_tokens": 13662,
+    "draft_steps": 13784,
+    "verify_steps": 2666,
+    "verification_drafts": 14578,
+    "verification_rounds": 6143,
+    "accepted_drafts": 7486,
+    "draft_rounds": 4831,
+    "active": 0,
+    "pending": 0,
+    "completed": 33,
+    "reasoning_budget_cuts": 0,
+    "failed": 0,
+    "replay_gpu_ns": 138527061130,
+    "replay_readiness_wait_ns": 5558592704,
+    "replay_readiness_samples": 2734,
+    "reused_tokens": 1,
+    "cached_pages": 1371,
+    "free_pages": 11827,
+    "total_pages": 15420,
+    "page_tokens": 128,
+    "host_hits": 0,
+    "host_reused_tokens": 0,
+    "host_memory_records": 34,
+    "host_disk_records": 0,
+    "host_bytes_out": 247029760,
+    "host_bytes_in": 0,
+    "decode_weight_bytes": 0,
+    "learned_drafter": true,
+    "first_response": {
+      "median_seconds": 2.3878337495,
+      "samples": 8,
+      "window_seconds": 60,
+      "capacity": 4096,
+      "truncated": false
+    },
+    "input_decoded_images_total": 1,
+    "input_prepared_images_total": 1,
+    "input_decoded_source_bytes": 0,
+    "input_decoded_source_capacity": 37748736,
+    "input_cache_metadata_hits_total": 0,
+    "input_cache_metadata_misses_total": 1,
+    "input_cache_payload_hits_total": 0,
+    "input_cache_payload_misses_total": 1,
+    "input_cache_memory_hits_total": 0,
+    "input_cache_disk_hits_total": 0,
+    "input_cache_failures_total": 0,
+    "input_cache_stored_total": 0,
+    "input_cache_skipped_total": 0,
+    "input_cache_queued": 0,
+    "input_cache_pending_writes": 0,
+    "input_cache_staging_bytes": 0,
+    "input_cache_staging_limit": 21864468,
+    "input_cache_index_bytes": 0,
+    "input_cache_memory_limit": 1073741824,
+    "input_cache_memory_records": 2,
+    "input_cache_memory_bytes": 3602627,
+    "input_cache_disk_records": 0,
+    "input_cache_disk_bytes": 0,
+    "sleep": {
+      "is_sleeping": false,
+      "level": null
+    }
+  },
+  "gpu_snapshot_end": [
+    {
+      "gpu": 0,
+      "mem_used_mib": 72517,
+      "mem_total_mib": 73415,
+      "temp_c": 61,
+      "power_w": 172.72
+    },
+    {
+      "gpu": 1,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 27,
+      "power_w": 9.34
+    },
+    {
+      "gpu": 2,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 28,
+      "power_w": 21.09
+    },
+    {
+      "gpu": 3,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 27,
+      "power_w": 16.51
+    },
+    {
+      "gpu": 4,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 28,
+      "power_w": 30.37
+    },
+    {
+      "gpu": 5,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 27,
+      "power_w": 5.84
+    },
+    {
+      "gpu": 6,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 28,
+      "power_w": 11.16
+    },
+    {
+      "gpu": 7,
+      "mem_used_mib": 3,
+      "mem_total_mib": 73415,
+      "temp_c": 28,
+      "power_w": 21.72
+    }
+  ]
+}
