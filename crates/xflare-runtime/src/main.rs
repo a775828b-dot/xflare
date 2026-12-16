@@ -9,6 +9,7 @@
 //! 4. Starts the native Helios OpenAI-compatible HTTP server (`Server::start`) and drains cleanly
 //!    on `SIGINT` / `SIGTERM`.
 
+use flare_helios::execution::RankPeers;
 use flare_helios::runtime_core::{LoadOptions, NativeModel, Publisher, VerifiedCore};
 use flare_helios::server::{Bootstrap, Server};
 use flare_helios::startup::StartupProgress;
@@ -21,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use xflare_cpu::mailbox::{MAILBOX_ABI_VERSION, MAILBOX_ALLOC_BYTES, XFlareMailbox};
+use xflare_cpu::swap::TpPeerRankDesc;
 use xflare_cpu::{HostExpertEngine, MailboxServeConfig};
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -225,6 +227,21 @@ fn validate_core_mailbox_abi(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+
+fn gpu_numa_node_hint(dev_id: usize, numa_nodes: usize) -> Option<usize> {
+    if numa_nodes <= 1 {
+        return Some(0);
+    }
+    if numa_nodes == 2 {
+        // Dual-socket 8-GPU topology: GPUs 0..3 -> Socket 0 (Node 0), GPUs 4..7 -> Socket 1 (Node 1)
+        return Some(if dev_id >= 4 { 1 } else { 0 });
+    }
+    if numa_nodes == 8 {
+        return Some(if dev_id >= 4 { 4 } else { 0 });
+    }
+    Some(dev_id % numa_nodes)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let mut core_path: Option<PathBuf> = None;
@@ -253,6 +270,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut vram_exclusive = false;
     let mut cold_tail_pct: f64 = 0.0;
     let mut publisher_keys: Vec<PathBuf> = Vec::new();
+    let mut devices: Vec<usize> = vec![0];
+    let mut max_concurrency_arg: Option<usize> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -278,6 +297,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--vram-exclusive" => { vram_exclusive = true; }
             "--cold-tail-pct" => { i += 1; cold_tail_pct = args[i].parse()?; }
             "--publisher-keys" => { i += 1; publisher_keys.push(PathBuf::from(&args[i])); }
+            "--devices" => {
+                i += 1;
+                devices = args[i]
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().parse::<usize>())
+                    .collect::<Result<Vec<_>, _>>()?;
+                if devices.is_empty() {
+                    return Err("--devices must specify at least one GPU index".into());
+                }
+            }
+            "--max-concurrency" => { i += 1; max_concurrency_arg = Some(args[i].parse()?); }
             "--no-nta" => { use_nta = false; }
             "--verify-weights" => { verify_weights = true; }
             "--inspect-only" => { inspect_only = true; }
@@ -300,7 +331,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         publishers.len()
     );
 
-    let verified = VerifiedCore::open(&core_path, &publishers, Some(0))?;
+    let world_size = devices.len();
+    let verified = if world_size > 1 {
+        VerifiedCore::open_tensor_parallel(&core_path, &publishers, world_size as u32, None)?
+    } else {
+        VerifiedCore::open(&core_path, &publishers, Some(0))?
+    };
     let ns = verified.publisher().namespace.clone();
     eprintln!(
         "[xflare-serve] Verified Core publisher={} (fingerprint={}, ranks={})",
@@ -361,6 +397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stage_addr_slot = Arc::new(AtomicUsize::new(0));
     let stage_nbytes_slot = Arc::new(AtomicUsize::new(0));
     let cuda_ctx_slot = Arc::new(AtomicUsize::new(0));
+    let tp_peers_slot: Arc<std::sync::Mutex<Vec<TpPeerRankDesc>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let cuda_ready_flag = Arc::new(AtomicBool::new(false));
     let pool_ready = Arc::new(AtomicBool::new(false));
     let pool_failed = Arc::new(AtomicBool::new(false));
@@ -377,6 +414,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let stg_addr_slot = Arc::clone(&stage_addr_slot);
             let stg_len_slot = Arc::clone(&stage_nbytes_slot);
             let ctx_slot = Arc::clone(&cuda_ctx_slot);
+            let peers_slot = Arc::clone(&tp_peers_slot);
+            let r0_numa = if world_size > 1 { gpu_numa_node_hint(devices[0], numa_nodes) } else { None };
             let ctx_ready = Arc::clone(&cuda_ready_flag);
             let ready_flag = Arc::clone(&pool_ready);
             let fail_flag = Arc::clone(&pool_failed);
@@ -529,6 +568,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         while !stop_flag.load(Ordering::Acquire) {
                             let addr = mb_slot.load(Ordering::Acquire);
                             if addr != 0 {
+                                let tp_peers = peers_slot.lock().unwrap().clone();
                                 let cfg = MailboxServeConfig {
                                     num_layers: xfw_manifest.num_layers,
                                     hot_slots,
@@ -540,6 +580,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     dyn_swaps_per_step: dyn_swaps,
                                     cuda_context: ctx_slot.load(Ordering::Acquire),
                                     cuda_ready: Some(ctx_ready),
+                                    tp_world: world_size,
+                                    tp_peers,
+                                    rank0_numa_node: r0_numa,
                                 };
                                 let mb = unsafe { &*(addr as *const XFlareMailbox) };
                                 engine.serve_mailbox_loop_with_config(mb, &stop_flag, cfg);
@@ -575,13 +618,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(dt) = mtp_draft_tokens {
         load_options.mtp_draft_tokens = Some(dt);
     }
+    if let Some(mc) = max_concurrency_arg {
+        load_options.max_concurrency = Some(mc);
+    }
 
     if console_telemetry {
-        eprintln!("[{}] [xtier] xflare-0.2.0: hooks installed", local_timestamp());
-        eprintln!("[{}] Load weight begin (GPU Core + 4x9100 PRO XFW1 pool)", local_timestamp());
+        eprintln!("[{}] [xtier] xflare-0.4.0: hooks installed (world_size={}, devices={:?})", local_timestamp(), world_size, devices);
+        eprintln!("[{}] Load weight begin (GPU Core + XFW pool)", local_timestamp());
     }
     let progress = StartupProgress::stderr();
-    let owner = unsafe { NativeModel::load(authorized, &[0], &load_options, &progress)? };
+    let devices_i32: Vec<i32> = devices.iter().map(|&d| d as i32).collect();
+    let owner = unsafe { NativeModel::load(authorized, &devices_i32, &load_options, &progress)? };
     if console_telemetry {
         eprintln!("[{}] Load weight begin (MTP draft + CUDA graphs ready)", local_timestamp());
         eprintln!("[{}] KV Cache is allocated (native paged KV)", local_timestamp());
@@ -613,7 +660,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut manifests = owner.manifests()?;
+    if manifests.len() != world_size {
+        return Err(format!(
+            "NativeModel::manifests() returned {} ranks, expected world_size={world_size} (devices={:?})",
+            manifests.len(),
+            devices
+        )
+        .into());
+    }
     let mut manifest = manifests.remove(0);
+    let peer_manifests = manifests;
 
     let buffer_refs: Vec<(&str, usize)> = manifest
         .buffers
@@ -677,11 +733,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             stage_addr_slot.store(stg_desc.address, Ordering::Release);
             stage_nbytes_slot.store(stg_desc.nbytes, Ordering::Release);
         }
-        // Initialize header (publishes MAILBOX_MAGIC) and hand Helios CUcontext + mailbox UVA to pinned CPU dispatcher!
+        // Initialize mailbox headers (Rank 0: DECODE_CPU+STAGE_DMA; Peer ranks 1..W-1: STAGE_DMA only!)
         cuda_ctx_slot.store(manifest.context, Ordering::Release);
-        unsafe {
-            let mb = &*(mb_desc.address as *const XFlareMailbox);
-            mb.init_header();
+        if world_size > 1 {
+            let mut peer_descs = Vec::with_capacity(peer_manifests.len());
+            for (idx, pm) in peer_manifests.iter().enumerate() {
+                let rank_id = idx + 1;
+                let p_refs: Vec<(&str, usize)> = pm.buffers.iter().map(|b| (b.name.as_str(), b.nbytes)).collect();
+                let (p_mb_idx, p_fb) = find_mailbox_buffer_index(&p_refs, XFlareMailbox::byte_size(), MAILBOX_ALLOC_BYTES)?;
+                let p_mb_desc = &pm.buffers[p_mb_idx];
+                let p_numa = gpu_numa_node_hint(devices[rank_id], numa_nodes);
+                eprintln!(
+                    "[xflare-serve] Mapped TP{} rank {} (GPU {}, NUMA {:?}) `xflare_mailbox` (`{}`) at UVA=0x{:x} ({} B){}",
+                    world_size,
+                    rank_id,
+                    devices[rank_id],
+                    p_numa,
+                    p_mb_desc.name,
+                    p_mb_desc.address,
+                    p_mb_desc.nbytes,
+                    if p_fb { " [host-0 fallback]" } else { "" }
+                );
+                unsafe {
+                    let pmb = &*(p_mb_desc.address as *const XFlareMailbox);
+                    pmb.init_header_tp(rank_id as u32, world_size as u32, false, true);
+                }
+                peer_descs.push(TpPeerRankDesc {
+                    rank_id,
+                    mailbox_addr: p_mb_desc.address,
+                    cuda_context: pm.context,
+                    numa_node: p_numa,
+                });
+            }
+            *tp_peers_slot.lock().unwrap() = peer_descs;
+            unsafe {
+                let mb = &*(mb_desc.address as *const XFlareMailbox);
+                mb.init_header_tp(0, world_size as u32, true, true);
+            }
+        } else {
+            unsafe {
+                let mb = &*(mb_desc.address as *const XFlareMailbox);
+                mb.init_header();
+            }
         }
         mb_addr_slot.store(mb_desc.address, Ordering::Release);
         // Wait for eager CUDA stream + Socket-0 DMA slab registration while GPU is 100% idle!
@@ -874,6 +967,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let max_ctx = bootstrap.model.limits.max_sequence_tokens;
+    let rank_peers = if peer_manifests.is_empty() {
+        None
+    } else {
+        Some(RankPeers::Threads(peer_manifests))
+    };
     let server = match unsafe {
         Server::start(
             manifest,
@@ -881,7 +979,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bootstrap.frontend,
             bootstrap.images,
             bootstrap.server,
-            None,
+            rank_peers,
         )
     } {
         Ok(s) => {

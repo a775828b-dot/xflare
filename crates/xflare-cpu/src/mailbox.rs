@@ -23,6 +23,8 @@ pub const MAX_MAILBOX_ROUTES: usize = 1536;
 pub const MAX_MAILBOX_ROUTES_V9: usize = 4096;
 pub const MAX_HOT_LAYERS: usize = 80;
 pub const MAX_HOT_SLOTS_TRACKED: usize = 128;
+pub const MAX_HOT_SLOTS_EXT: usize = 512;
+pub const LEGACY_MAILBOX_V10_BYTES: usize = 6_519_360;
 pub const MAILBOX_ALLOC_BYTES: usize = 8 * 1024 * 1024; // 8 MiB (4 THP pages on Node 0; 4x faster prefill chunks!)
 
 pub const MAILBOX_FLAG_HOT_HITS: u32 = 1 << 0;
@@ -31,6 +33,9 @@ pub const MAILBOX_FLAG_ROUTES_EXT: u32 = 1 << 2;
 pub const MAILBOX_FLAG_STAGE_V9: u32 = 1 << 3;
 pub const MAILBOX_FLAG_STAGE_RING_V9: u32 = 1 << 4;
 pub const MAILBOX_FLAG_MISS_GPU_STOLEN: u32 = 1 << 5;
+pub const MAILBOX_FLAG_HOT_HITS_EXT: u32 = 1 << 6;
+pub const TP_COOP_FLAG_DECODE_CPU: u32 = 1 << 0;
+pub const TP_COOP_FLAG_STAGE_DMA: u32 = 1 << 1;
 pub const MAX_MISS_GPU_SLOTS: usize = 2;
 pub const MAX_MISS_GPU_EXPERTS: usize = 256;
 pub const MISS_GPU_UNPINNED: u32 = 0xFFFF_FFFF;
@@ -284,6 +289,25 @@ pub struct MissGpuDesc {
     pub _pad3: [u32; 12],
 }
 
+
+/// Multi-GPU TP cooperative control + extended hot-slot hit counters (appended strictly after
+/// `miss_gpu` inside the existing 8 MiB `MAILBOX_ALLOC_BYTES` region so all legacy TP1 ABI v10
+/// Cores keep 100% identical byte offsets in `0..6_519_360`!).
+#[repr(C, align(64))]
+pub struct TpCoopDesc {
+    /// `0` on legacy TP1 Cores (treated identically to `1`), or active tensor-parallel world size (`1/2/4/8`).
+    pub world_size: AtomicU32,
+    /// Local TP rank (`0..world_size-1`).
+    pub rank_id: AtomicU32,
+    /// Bitmask of `TP_COOP_FLAG_*` (`DECODE_CPU` active on Rank 0, `STAGE_DMA` active on all ranks).
+    pub flags: AtomicU32,
+    /// Number of valid entries in `hot_hits_ext` written by the current decode dispatch (`0..=512`).
+    pub hot_slots_ext: u32,
+    pub _pad: [u32; 12],
+    /// Extended per-slot hot hit counts supporting `S > 128` (e.g. TP2 `S=150`, TP4 `S=264`).
+    pub hot_hits_ext: [u32; MAX_HOT_SLOTS_EXT],
+}
+
 #[repr(C, align(64))]
 pub struct XFlareMailbox {
     pub door: DoorbellLine,
@@ -312,6 +336,8 @@ pub struct XFlareMailbox {
     pub stage_ring_v9: StageRingDescV9,
     // ABI v10.1 Decode Miss-GPU adaptive steal tail (appended strictly after `stage_ring_v9` inside existing 8 MiB!)
     pub miss_gpu: MissGpuDesc,
+    // ABI v10.2 Multi-GPU TP cooperative control & extended hot-slot counters (strictly appended after `miss_gpu`!)
+    pub tp_coop: TpCoopDesc,
 }
 
 impl XFlareMailbox {
@@ -319,8 +345,13 @@ impl XFlareMailbox {
         std::mem::size_of::<Self>()
     }
 
-    /// Initialize header fields on startup (called once by `xflare-runtime` before serving).
+    /// Initialize header fields on startup for TP1 (backward-compatible default).
     pub fn init_header(&self) {
+        self.init_header_tp(0, 1, true, true);
+    }
+
+    /// Initialize header fields on startup with explicit TP rank/world cooperative flags.
+    pub fn init_header_tp(&self, rank_id: u32, world_size: u32, decode_cpu: bool, stage_dma: bool) {
         self.door.doorbell_seq.store(0, Ordering::Relaxed);
         self.done.done_seq.store(0, Ordering::Relaxed);
         self.done.status.store(0, Ordering::Relaxed);
@@ -346,7 +377,18 @@ impl XFlareMailbox {
             }
             (*p).miss_gpu.active_stolen_eids = [u16::MAX; 4];
             (*p).miss_gpu.active_stolen_page_off = [MISS_GPU_UNPINNED; 4];
+            std::ptr::write_bytes(&mut (*p).tp_coop as *mut TpCoopDesc, 0, 1);
         }
+        let mut tp_flags = 0u32;
+        if decode_cpu {
+            tp_flags |= TP_COOP_FLAG_DECODE_CPU;
+        }
+        if stage_dma {
+            tp_flags |= TP_COOP_FLAG_STAGE_DMA;
+        }
+        self.tp_coop.rank_id.store(rank_id, Ordering::Relaxed);
+        self.tp_coop.flags.store(tp_flags, Ordering::Relaxed);
+        self.tp_coop.world_size.store(world_size.max(1), Ordering::Release);
         // Publish magic with Release so GPU kernels enable live CPU mailbox handshakes.
         self.abort.magic.store(MAILBOX_MAGIC, Ordering::Release);
     }
@@ -368,6 +410,8 @@ const _: () = {
     assert!(std::mem::offset_of!(XFlareMailbox, elastic_ctrl) == 6_421_120);
     assert!(std::mem::offset_of!(XFlareMailbox, miss_gpu) == 6_431_872);
     assert!(std::mem::size_of::<MissGpuDesc>() == 87_488);
-    assert!(std::mem::size_of::<XFlareMailbox>() == 6_519_360);
+    assert!(std::mem::offset_of!(XFlareMailbox, tp_coop) == LEGACY_MAILBOX_V10_BYTES);
+    assert!(std::mem::size_of::<TpCoopDesc>() == 2_112);
+    assert!(std::mem::size_of::<XFlareMailbox>() == 6_521_472);
     assert!(std::mem::size_of::<XFlareMailbox>() <= MAILBOX_ALLOC_BYTES);
 };

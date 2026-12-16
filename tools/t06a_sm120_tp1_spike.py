@@ -90,7 +90,7 @@ def main() -> int:
     max_active = args.max_active if args.max_active is not None else (1 if is_spike else 4)
     use_dspark = args.dspark if args.dspark is not None else (not is_spike)
 
-    env_root = Path("/data/fast/nvme1/xflare-env")
+    env_root = Path(os.environ.get("XFLARE_ENV_ROOT", "/data/fast/nvme1/xflare-env"))
     kernel_cache = env_root / "kernel-cache"
     core_cache = Path(args.core_cache_dir)
     staging_dir = Path(args.staging_dir)

@@ -806,7 +806,7 @@ pub fn load_pool_tiered(
     let manifest: XfwPoolManifest = serde_json::from_str(&text)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let topo = NumaTopology::detect();
-    if manifest.shard_files.len() != topo.num_nodes {
+    if manifest.shard_files.is_empty() || manifest.shard_files.len() > topo.num_nodes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Manifest has {} shards, host has {} NUMA nodes", manifest.shard_files.len(), topo.num_nodes),

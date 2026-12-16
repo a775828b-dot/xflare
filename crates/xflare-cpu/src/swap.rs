@@ -20,7 +20,7 @@
 use crate::mailbox::{
     CpuShareDesc, ElasticCtrlLine, LayerHotDesc, LayerHotDescV9, LayerTileDesc, StageBufDesc,
     StageBufDescV9, StageRingDescV9, XFlareMailbox, MAX_CPUSHARE_BATCH_ROWS, MAX_CPUSHARE_EXPERTS,
-    MAX_HOT_LAYERS, MAX_HOT_SLOTS_TRACKED, MAX_STAGE_RING_BUFS,
+    MAX_HOT_LAYERS, MAX_HOT_SLOTS_EXT, MAX_STAGE_RING_BUFS,
 };
 use crate::stage::{StageSlabLayout, STAGE_TILE_EXPERTS};
 use crate::{CpuRoute, ExpertFormat, MoeGeometry};
@@ -36,6 +36,17 @@ const MPOL_INTERLEAVE: i32 = 3;
 const SYS_MBIND: libc::c_long = 237;
 pub const MAX_SWAPS_PER_STEP: usize = 48;
 const MAX_STAGE_CACHE_SLABS: usize = 12; // up to 12 slabs (dynamically capped to <= 4 GiB when slab_bytes > 640 MiB!)
+
+/// Descriptor for a peer TP rank (`rank_id >= 1`) driven in lockstep by `DynamicHotSwapper`
+/// and parallel `TpPeerStageWorker` threads.
+#[derive(Clone, Debug)]
+pub struct TpPeerRankDesc {
+    pub rank_id: usize,
+    pub mailbox_addr: usize,
+    pub cuda_context: usize,
+    pub numa_node: Option<usize>,
+}
+
 const MAX_CONST_SCALARS: usize = 512; // covers -1 and 0..511 (all expert IDs & slot IDs!)
 
 /// Format-agnostic GPU hot-slot plane pointers (unifies ABI v4..v8 `LayerHotDesc` and ABI v9 `LayerHotDescV9`).
@@ -205,9 +216,10 @@ unsafe fn resolve_cuda_ctx(
 
 struct CudaDriver {
     _lib: *mut c_void,
-    _ctx: *mut c_void,
+    ctx: *mut c_void,
     native_ctx: bool,
     stream: *mut c_void,
+    cu_ctx_set_current: CuCtxSetCurrent,
     cu_stream_destroy: CuStreamDestroy,
     cu_stream_synchronize: CuStreamSynchronize,
     cu_stream_query: CuStreamQuery,
@@ -342,9 +354,10 @@ impl CudaDriver {
             }
             Ok(Self {
                 _lib: lib,
-                _ctx: ctx,
+                ctx,
                 native_ctx,
                 stream,
+                cu_ctx_set_current,
                 cu_stream_destroy,
                 cu_stream_synchronize,
                 cu_stream_query,
@@ -518,13 +531,24 @@ impl CudaDriver {
     }
 
     #[inline(always)]
+    fn bind_ctx(&self) {
+        unsafe {
+            let _ = (self.cu_ctx_set_current)(self.ctx);
+        }
+    }
+
+    #[inline(always)]
     fn is_idle(&self) -> bool {
         unsafe { (self.cu_stream_query)(self.stream) == CUDA_SUCCESS }
     }
 
     fn sync(&self) {
-        unsafe {
-            let _ = (self.cu_stream_synchronize)(self.stream);
+        let t0 = std::time::Instant::now();
+        while !self.is_idle() {
+            if t0.elapsed() >= std::time::Duration::from_millis(50) {
+                break;
+            }
+            std::hint::spin_loop();
         }
     }
 }
@@ -580,6 +604,17 @@ struct SwapItem {
     d2h_slab_idx: u16,
 }
 
+
+struct PeerSwapRank {
+    rank_id: usize,
+    mailbox_addr: usize,
+    cuda_context: usize,
+    driver: Option<CudaDriver>,
+    layers: Vec<Option<(HotLayerPlanes, Option<LayerTileDesc>)>>,
+}
+
+unsafe impl Send for PeerSwapRank {}
+
 pub struct DynamicHotSwapper {
     geom: MoeGeometry,
     vram_exclusive: bool,
@@ -623,6 +658,9 @@ pub struct DynamicHotSwapper {
     max_single_slab_bytes: usize,
     driver: Option<CudaDriver>,
     driver_failed: bool,
+    tp_world: usize,
+    slice_geom: MoeGeometry,
+    peers: Vec<PeerSwapRank>,
     layers: Vec<LayerState>,
     /// Stage 1 -> Stage 2a queue (`vram_exclusive` only): `old_eid` D2H copy in flight (`old_eid` still hot on GPU!).
     d2h_queue: Vec<SwapItem>,
@@ -779,6 +817,9 @@ impl DynamicHotSwapper {
             max_single_slab_bytes,
             driver: None,
             driver_failed: false,
+            tp_world: 1,
+            slice_geom: geom,
+            peers: Vec::new(),
             layers,
             d2h_queue: Vec::with_capacity(MAX_SWAPS_PER_STEP / 2),
             evicted_queue: Vec::with_capacity(MAX_SWAPS_PER_STEP),
@@ -995,6 +1036,43 @@ impl DynamicHotSwapper {
 
     /// Eagerly initialize CUDA stream & pinned staging slab on Helios's native `CUcontext`
     /// while the GPU is 100% idle (before serving any requests -> zero CUPTI / context-lock deadlock!).
+
+    /// Configure multi-GPU lockstep swapping for `tp_world > 1` (TP2/TP4).
+    /// Must be called BEFORE `eager_init()`. For TP1 (`tp_world <= 1`), this is a no-op.
+    pub fn configure_tp_peers(&mut self, tp_world: usize, peer_descs: &[TpPeerRankDesc]) {
+        if tp_world <= 1 || peer_descs.is_empty() {
+            return;
+        }
+        self.tp_world = tp_world;
+        let inter_shard = self.geom.inter / tp_world;
+        self.slice_geom = MoeGeometry {
+            inter: inter_shard,
+            ..self.geom
+        };
+        self.max_single_slab_bytes =
+            StageSlabLayout::for_mxfp4_b12x_slice(self.slice_geom.hidden, inter_shard, 1).slab_bytes;
+        self.peers = peer_descs
+            .iter()
+            .map(|p| PeerSwapRank {
+                rank_id: p.rank_id,
+                mailbox_addr: p.mailbox_addr,
+                cuda_context: p.cuda_context,
+                driver: None,
+                layers: vec![None; self.num_layers],
+            })
+            .collect();
+    }
+
+    #[inline]
+    fn layer_peers_ready(&self, layer: usize) -> bool {
+        if self.peers.is_empty() {
+            return true;
+        }
+        self.peers
+            .iter()
+            .all(|p| p.driver.is_some() && p.layers.get(layer).and_then(|x| x.as_ref()).is_some())
+    }
+
     pub fn eager_init(&mut self) {
         if !self.is_enabled() || self.driver.is_some() || self.cuda_context == 0 {
             return;
@@ -1010,6 +1088,44 @@ impl DynamicHotSwapper {
                     (drv.slot_stride * drv.num_slabs) as f64 / (1024.0 * 1024.0)
                 );
                 self.driver = Some(drv);
+                if !self.peers.is_empty() {
+                    let mut all_ok = true;
+                    for peer in &mut self.peers {
+                        if peer.cuda_context == 0 {
+                            all_ok = false;
+                            break;
+                        }
+                        match CudaDriver::load(self.max_single_slab_bytes, want_slabs, peer.cuda_context, 0) {
+                            Ok(pdrv) => {
+                                peer.driver = Some(pdrv);
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[xflare-swap] WARNING: peer rank {} driver init failed ({e}); disabling multi-GPU swapper",
+                                    peer.rank_id
+                                );
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(ref drv0) = self.driver {
+                        drv0.bind_ctx();
+                    }
+                    if all_ok {
+                        eprintln!(
+                            "[xflare-swap] Activated lockstep TP{} multi-GPU dynamic hot-slot swapper ({} peer ranks, slice_inter={}, {:.1} MiB/rank)",
+                            self.tp_world,
+                            self.peers.len(),
+                            self.slice_geom.inter,
+                            (self.max_single_slab_bytes * want_slabs) as f64 / (1024.0 * 1024.0)
+                        );
+                    } else {
+                        self.peers.clear();
+                        self.driver = None;
+                        self.driver_failed = true;
+                    }
+                }
             }
             Err(e) => {
                 eprintln!("[xflare-swap] WARNING: disabled ({e})");
@@ -1024,7 +1140,7 @@ impl DynamicHotSwapper {
         layer_desc: &LayerHotDesc,
         tile_desc: &LayerTileDesc,
         has_hot_hits: bool,
-        hot_hits: &[u32; MAX_HOT_SLOTS_TRACKED],
+        hot_hits: &[u32],
         miss_eids: &[u16],
     ) {
         if let Some(planes) = HotLayerPlanes::from_v8(layer_desc) {
@@ -1039,7 +1155,7 @@ impl DynamicHotSwapper {
         v9_desc: &LayerHotDescV9,
         tile_desc: &LayerTileDesc,
         has_hot_hits: bool,
-        hot_hits: &[u32; MAX_HOT_SLOTS_TRACKED],
+        hot_hits: &[u32],
         miss_eids: &[u16],
     ) {
         self.observe_layer_auto_elastic(
@@ -1062,7 +1178,7 @@ impl DynamicHotSwapper {
         elastic_v9_desc: Option<&LayerHotDescV9>,
         tile_desc: &LayerTileDesc,
         has_hot_hits: bool,
-        hot_hits: &[u32; MAX_HOT_SLOTS_TRACKED],
+        hot_hits: &[u32],
         miss_eids: &[u16],
     ) {
         if let Some(planes) = HotLayerPlanes::from_v9(v9_desc).or_else(|| HotLayerPlanes::from_v8(v8_desc)) {
@@ -1085,7 +1201,7 @@ impl DynamicHotSwapper {
         layer_desc: HotLayerPlanes,
         tile_desc: &LayerTileDesc,
         has_hot_hits: bool,
-        hot_hits: &[u32; MAX_HOT_SLOTS_TRACKED],
+        hot_hits: &[u32],
         miss_eids: &[u16],
     ) {
         self.observe_layer_planes_with_elastic(
@@ -1106,7 +1222,7 @@ impl DynamicHotSwapper {
         elastic_desc: Option<HotLayerPlanes>,
         tile_desc: &LayerTileDesc,
         has_hot_hits: bool,
-        hot_hits: &[u32; MAX_HOT_SLOTS_TRACKED],
+        hot_hits: &[u32],
         miss_eids: &[u16],
     ) {
         if !self.is_enabled() || layer >= self.num_layers || layer >= MAX_HOT_LAYERS {
@@ -1137,14 +1253,30 @@ impl DynamicHotSwapper {
                 }
             }
         }
+        if !self.peers.is_empty() {
+            for peer in &mut self.peers {
+                if peer.layers[layer].is_none() && peer.mailbox_addr != 0 {
+                    let pmb = unsafe { &*(peer.mailbox_addr as *const XFlareMailbox) };
+                    if let Some(p_hot) = HotLayerPlanes::from_v9(&pmb.layer_hot_v9[layer]).or_else(|| HotLayerPlanes::from_v8(&pmb.layer_hot[layer])) {
+                        let p_td = pmb.layer_tiles[layer];
+                        let p_tile = if p_td.initialized != 0 && p_td.tile_eids_ptr != 0 && p_td.num_tiles > 0 {
+                            Some(p_td)
+                        } else {
+                            None
+                        };
+                        peer.layers[layer] = Some((p_hot, p_tile));
+                    }
+                }
+            }
+        }
         let Some(drv) = self.driver.as_ref() else { return };
         let st = &mut self.layers[layer];
         if st.desc.is_none() {
-            let s_base = (layer_desc.hot_slots as usize).min(MAX_HOT_SLOTS_TRACKED);
+            let s_base = (layer_desc.hot_slots as usize).min(MAX_HOT_SLOTS_EXT);
             let s_elas = elastic_desc
                 .map(|ed| ed.hot_slots as usize)
                 .unwrap_or(0)
-                .min(MAX_HOT_SLOTS_TRACKED.saturating_sub(s_base));
+                .min(MAX_HOT_SLOTS_EXT.saturating_sub(s_base));
             let s = s_base + s_elas;
             let mut gpu_map = vec![-1i32; self.num_experts];
             if !drv.read_hot_slot_map(layer_desc.hot_slot_map_ptr, &mut gpu_map) {
@@ -1195,7 +1327,7 @@ impl DynamicHotSwapper {
             }
         } else if st.elastic_desc.is_none() {
             if let Some(ed) = elastic_desc {
-                let s_elas = (ed.hot_slots as usize).min(MAX_HOT_SLOTS_TRACKED.saturating_sub(st.base_hot_slots));
+                let s_elas = (ed.hot_slots as usize).min(MAX_HOT_SLOTS_EXT.saturating_sub(st.base_hot_slots));
                 if s_elas > 0 {
                     let new_tot = st.base_hot_slots + s_elas;
                     st.slot_to_eid.resize(new_tot, -1);
@@ -1326,7 +1458,19 @@ impl DynamicHotSwapper {
     pub fn try_flush_pending(&mut self, sync_wait: bool, _miss_scores: Option<&mut [Vec<f32>]>) {
         if sync_wait {
             if let Some(ref drv) = self.driver {
+                if !self.peers.is_empty() {
+                    drv.bind_ctx();
+                }
                 drv.sync();
+                for peer in &self.peers {
+                    if let Some(ref pdrv) = peer.driver {
+                        pdrv.bind_ctx();
+                        pdrv.sync();
+                    }
+                }
+                if !self.peers.is_empty() {
+                    drv.bind_ctx();
+                }
             }
         }
     }
@@ -1510,13 +1654,49 @@ impl DynamicHotSwapper {
         active_elastic_count: Option<&AtomicU32>,
         miss_scores: &mut [Vec<f32>],
         mut repack_one_expert: FRepack,
+        is_ram_resident: FRes,
+        alloc_swap_ram_slot: FAlloc,
+        free_swap_ram_slot: FFree,
+        unpack_evicted_to_ram: FUnpack,
+        reclaim_promoted_ram: FReclaim,
+    ) where
+        FRepack: FnMut(usize, *mut u8),
+        FRes: FnMut(usize, usize) -> bool,
+        FAlloc: FnMut(usize) -> Option<u16>,
+        FFree: FnMut(usize, u16),
+        FUnpack: FnMut(usize, usize, u16, *const u8),
+        FReclaim: FnMut(usize, usize),
+    {
+        self.run_inter_step_swaps_tp(
+            doorbell_seq,
+            last_seq,
+            active_elastic_count,
+            miss_scores,
+            |_rank, global_eid, slab_ptr| repack_one_expert(global_eid, slab_ptr),
+            is_ram_resident,
+            alloc_swap_ram_slot,
+            free_swap_ram_slot,
+            unpack_evicted_to_ram,
+            reclaim_promoted_ram,
+        );
+    }
+
+    /// Multi-GPU lockstep inter-step 3-stage async DMA swapper (`repack_rank_expert(tp_rank, global_eid, dst)`).
+    /// Identical zero-overhead path when `self.peers.is_empty()` (TP1).
+    pub fn run_inter_step_swaps_tp<FRepackRank, FRes, FAlloc, FFree, FUnpack, FReclaim>(
+        &mut self,
+        doorbell_seq: &AtomicU64,
+        last_seq: u64,
+        active_elastic_count: Option<&AtomicU32>,
+        miss_scores: &mut [Vec<f32>],
+        mut repack_rank_expert: FRepackRank,
         mut is_ram_resident: FRes,
         mut alloc_swap_ram_slot: FAlloc,
         mut free_swap_ram_slot: FFree,
         mut unpack_evicted_to_ram: FUnpack,
         mut reclaim_promoted_ram: FReclaim,
     ) where
-        FRepack: FnMut(usize, *mut u8),
+        FRepackRank: FnMut(usize, usize, *mut u8),
         FRes: FnMut(usize, usize) -> bool,
         FAlloc: FnMut(usize) -> Option<u16>,
         FFree: FnMut(usize, u16),
@@ -1527,8 +1707,33 @@ impl DynamicHotSwapper {
             return;
         }
         self.update_burst_state();
-        if doorbell_seq.load(Ordering::Acquire) != last_seq || !self.driver.as_ref().unwrap().is_idle() {
+        if doorbell_seq.load(Ordering::Acquire) != last_seq {
             return;
+        }
+        {
+            let drv0 = self.driver.as_ref().unwrap();
+            if !self.peers.is_empty() {
+                drv0.bind_ctx();
+            }
+            if !drv0.is_idle() {
+                return;
+            }
+            if !self.peers.is_empty() {
+                let mut peers_idle = true;
+                for peer in &self.peers {
+                    if let Some(ref pdrv) = peer.driver {
+                        pdrv.bind_ctx();
+                        if !pdrv.is_idle() {
+                            peers_idle = false;
+                            break;
+                        }
+                    }
+                }
+                drv0.bind_ctx();
+                if !peers_idle {
+                    return;
+                }
+            }
         }
         let drv_slabs = self.driver.as_ref().unwrap().num_slabs;
         let d2h_base = drv_slabs / 2;
@@ -1564,13 +1769,39 @@ impl DynamicHotSwapper {
                                 let _ = drv.enqueue_u32_write(td.tile_maps_ptr, (ct as usize) * e_tot + item.old_eid, cp as i32);
                                 let _ = drv.enqueue_u32_write(td.tile_maps_ptr, (sp_t as usize) * e_tot + item.old_eid, -1);
                                 let _ = drv.enqueue_u32_write(td.tile_eids_ptr, (sp_t as usize) * ts + (sp_p as usize), -1);
+                                if !self.peers.is_empty() {
+                                    for peer in &self.peers {
+                                        if let (Some(pdrv), Some((_, Some(ptd)))) = (&peer.driver, &peer.layers[item.layer]) {
+                                            pdrv.bind_ctx();
+                                            let pts = ptd.tile_size as usize;
+                                            let _ = pdrv.enqueue_u32_write(ptd.tile_maps_ptr, (ct as usize) * e_tot + item.new_eid, -1);
+                                            let _ = pdrv.enqueue_u32_write(ptd.tile_eids_ptr, (ct as usize) * pts + (cp as usize), item.old_eid as i32);
+                                            let _ = pdrv.enqueue_u32_write(ptd.tile_maps_ptr, (ct as usize) * e_tot + item.old_eid, cp as i32);
+                                            let _ = pdrv.enqueue_u32_write(ptd.tile_maps_ptr, (sp_t as usize) * e_tot + item.old_eid, -1);
+                                            let _ = pdrv.enqueue_u32_write(ptd.tile_eids_ptr, (sp_t as usize) * pts + (sp_p as usize), -1);
+                                        }
+                                    }
+                                    drv.bind_ctx();
+                                }
                                 st.cold_loc[item.old_eid] = (ct, cp);
                                 st.cold_loc[item.new_eid] = (u16::MAX, u16::MAX);
                                 st.spare_locs.push((sp_t, sp_p));
                             }
                         }
                     }
-                    if drv.enqueue_map_write(desc.hot_slot_map_ptr, item.new_eid, item.slot as i32) {
+                    let mut pub_ok = drv.enqueue_map_write(desc.hot_slot_map_ptr, item.new_eid, item.slot as i32);
+                    if pub_ok && !self.peers.is_empty() {
+                        for peer in &self.peers {
+                            if let (Some(pdrv), Some((pdesc, _))) = (&peer.driver, &peer.layers[item.layer]) {
+                                pdrv.bind_ctx();
+                                if !pdrv.enqueue_map_write(pdesc.hot_slot_map_ptr, item.new_eid, item.slot as i32) {
+                                    pub_ok = false;
+                                }
+                            }
+                        }
+                        drv.bind_ctx();
+                    }
+                    if pub_ok {
                         st.slot_to_eid[item.slot] = item.new_eid as i32;
                         st.eid_to_slot[item.new_eid] = item.slot as i32;
                         st.ema[item.new_eid] += 2.5;
@@ -1718,15 +1949,34 @@ impl DynamicHotSwapper {
                 let slab_ptr = self.driver.as_ref().unwrap().slab_ptr(slot_idx);
                 let t_r = std::time::Instant::now();
                 let global_eid = item.layer * self.num_experts + item.new_eid;
-                repack_one_expert(global_eid, slab_ptr);
+                repack_rank_expert(0, global_eid, slab_ptr);
+                if !self.peers.is_empty() {
+                    for peer in &self.peers {
+                        if let Some(ref pdrv) = peer.driver {
+                            repack_rank_expert(peer.rank_id, global_eid, pdrv.slab_ptr(slot_idx));
+                        }
+                    }
+                }
                 self.repack_ns += t_r.elapsed().as_nanos() as u64;
 
                 let t_d = std::time::Instant::now();
-                let ok = self
-                    .driver
-                    .as_ref()
-                    .unwrap()
-                    .enqueue_expert_dma(&target_desc, local_slot, self.geom, slot_idx);
+                let drv0 = self.driver.as_ref().unwrap();
+                if !self.peers.is_empty() {
+                    drv0.bind_ctx();
+                }
+                let mut ok = drv0.enqueue_expert_dma(&target_desc, local_slot, self.slice_geom, slot_idx);
+                if ok && !self.peers.is_empty() {
+                    for peer in &self.peers {
+                        if let (Some(pdrv), Some((pdesc, _))) = (&peer.driver, &peer.layers[item.layer]) {
+                            pdrv.bind_ctx();
+                            if !pdrv.enqueue_expert_dma(pdesc, local_slot, self.slice_geom, slot_idx) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    drv0.bind_ctx();
+                }
                 self.dma_enq_ns += t_d.elapsed().as_nanos() as u64;
                 if ok {
                     self.dma_queue.push(item);
@@ -1800,7 +2050,7 @@ impl DynamicHotSwapper {
         let mut hot_bot: Vec<(f32, usize, usize)> = Vec::with_capacity(8);
         for l in 0..self.num_layers {
             let st = &self.layers[l];
-            if st.desc.is_none() || st.hot_slots == 0 {
+            if st.desc.is_none() || st.hot_slots == 0 || !self.layer_peers_ready(l) {
                 continue;
             }
             let has_elastic = st.elastic_desc.is_some() && st.hot_slots > st.base_hot_slots;
@@ -1951,11 +2201,34 @@ impl DynamicHotSwapper {
                         let e_tot = self.num_experts;
                         let _ = drv.enqueue_u32_write(td.tile_eids_ptr, (sp_t as usize) * ts + (sp_p as usize), old_eid as i32);
                         let _ = drv.enqueue_u32_write(td.tile_maps_ptr, (sp_t as usize) * e_tot + old_eid, sp_p as i32);
+                        if !self.peers.is_empty() {
+                            for peer in &self.peers {
+                                if let (Some(pdrv), Some((_, Some(ptd)))) = (&peer.driver, &peer.layers[layer]) {
+                                    pdrv.bind_ctx();
+                                    let pts = ptd.tile_size as usize;
+                                    let _ = pdrv.enqueue_u32_write(ptd.tile_eids_ptr, (sp_t as usize) * pts + (sp_p as usize), old_eid as i32);
+                                    let _ = pdrv.enqueue_u32_write(ptd.tile_maps_ptr, (sp_t as usize) * e_tot + old_eid, sp_p as i32);
+                                }
+                            }
+                            drv.bind_ctx();
+                        }
                         Some((sp_t, sp_p))
                     } else {
                         None
                     };
-                    if drv.enqueue_map_write(desc.hot_slot_map_ptr, old_eid, -1) {
+                    let mut ev_ok = drv.enqueue_map_write(desc.hot_slot_map_ptr, old_eid, -1);
+                    if ev_ok && !self.peers.is_empty() {
+                        for peer in &self.peers {
+                            if let (Some(pdrv), Some((pdesc, _))) = (&peer.driver, &peer.layers[layer]) {
+                                pdrv.bind_ctx();
+                                if !pdrv.enqueue_map_write(pdesc.hot_slot_map_ptr, old_eid, -1) {
+                                    ev_ok = false;
+                                }
+                            }
+                        }
+                        drv.bind_ctx();
+                    }
+                    if ev_ok {
                         st.eid_to_slot[old_eid] = -1;
                         st.slot_to_eid[victim_slot] = -1;
                         st.slot_in_flight[victim_slot] = true;
@@ -2043,6 +2316,16 @@ impl StageDmaEngine {
         explicit_ctx: usize,
         dev_ptr_hint: u64,
     ) -> Result<Self, String> {
+        Self::init_with_max_slab_on_numa(geom, max_tile_slab_bytes, explicit_ctx, dev_ptr_hint, None)
+    }
+
+    pub fn init_with_max_slab_on_numa(
+        geom: MoeGeometry,
+        max_tile_slab_bytes: usize,
+        explicit_ctx: usize,
+        dev_ptr_hint: u64,
+        preferred_numa: Option<usize>,
+    ) -> Result<Self, String> {
         let slab_stride = (max_tile_slab_bytes + 4095) & !4095;
         // Keep 12 slabs for <= 640 MiB/slab (DS4.1 573.75 MiB), and allocate ~5.25 GiB interleaved across 7 NUMA
         // nodes (`0xEF`, <= 0.75 GiB/node!) for mixed-format pools (5 slabs of 1.00 GiB MXFP8 = 9 slabs of 596 MiB NVFP4;
@@ -2058,7 +2341,7 @@ impl StageDmaEngine {
         } else {
             ((5376usize << 20) / slab_stride).clamp(4, MAX_STAGE_CACHE_SLABS)
         };
-        let raw_len = (slab_stride * num_slabs + (2 * 1024 * 1024 - 1))
+        let raw_len = (slab_stride * num_slabs + 4096 + (2 * 1024 * 1024 - 1))
             & !(2 * 1024 * 1024 - 1);
         unsafe {
             let lib = libc::dlopen(b"libcuda.so.1\0".as_ptr() as *const i8, libc::RTLD_LAZY);
@@ -2142,7 +2425,13 @@ impl StageDmaEngine {
                 .unwrap_or(1);
             // On 8-NUMA hosts with > 2.0 GiB stage caches, interleave across 7 nodes `{0,1,2,3,5,6,7}` (`0xEF`,
             // ~0.36–0.75 GiB/node), preserving full 57.5 GB/s DMA while leaving Node 4 completely untouched.
-            let nodemask: libc::c_ulong = if n_nodes >= 8 && raw_len > (2usize << 30) {
+            let nodemask: libc::c_ulong = if let Some(pnode) = preferred_numa {
+                if pnode < n_nodes.min(63) {
+                    (1u64 << pnode) as libc::c_ulong
+                } else {
+                    0x01
+                }
+            } else if n_nodes >= 8 && raw_len > (2usize << 30) {
                 0xEF
             } else if n_nodes >= 4 {
                 0x0E
@@ -2175,8 +2464,9 @@ impl StageDmaEngine {
                 return Err(format!("cuMemHostRegister({raw_len}) failed: rc={rc}"));
             }
             eprintln!(
-                "[xflare-stage-dma] Activated v2 Zero-Contention Layer-Ahead DMA Engine (ctx={}, Socket-0 0x0F, {} slabs = {:.1} MiB pinned, 57.5 GB/s)",
+                "[xflare-stage-dma] Activated v2 Zero-Contention Layer-Ahead DMA Engine (ctx={}, numa_mask=0x{:x}, {} slabs = {:.1} MiB pinned, 57.5 GB/s)",
                 if native_ctx { "helios-native" } else { "primary-fallback" },
+                nodemask,
                 num_slabs,
                 raw_len as f64 / (1024.0 * 1024.0)
             );
@@ -2273,20 +2563,37 @@ impl StageDmaEngine {
             if td.initialized != 0 && td.tile_eids_ptr != 0 && td.num_tiles > 0 {
                 let nt = (td.num_tiles as usize).min(32);
                 let ts = (td.tile_size as usize).min(STAGE_TILE_EXPERTS);
-                let mut flat = vec![-1i32; nt * (td.tile_size as usize)];
+                let elems = (nt * (td.tile_size as usize)).min(1024);
+                let mut flat = vec![-1i32; elems];
                 let rc = unsafe {
+                    // Use PINNED scratch tail (`slab_stride * num_slabs`) so `cuMemcpyDtoHAsync` is 100% async
+                    // and NEVER triggers an implicit synchronous driver lock on Blackwell while a CUDA graph runs!
+                    let pinned_dst = self.slab_ptr(self.num_slabs) as *mut i32;
                     let r = (self.cu_memcpy_dtoh_async)(
-                        flat.as_mut_ptr() as *mut c_void,
+                        pinned_dst as *mut c_void,
                         td.tile_eids_ptr,
-                        flat.len() * std::mem::size_of::<i32>(),
+                        elems * std::mem::size_of::<i32>(),
                         self.stream,
                     );
                     if r == CUDA_SUCCESS {
-                        while (self.cu_stream_query)(self.stream) != CUDA_SUCCESS {
+                        let t_q = std::time::Instant::now();
+                        let mut done = false;
+                        while t_q.elapsed() < std::time::Duration::from_millis(50) {
+                            if (self.cu_stream_query)(self.stream) == CUDA_SUCCESS {
+                                done = true;
+                                break;
+                            }
                             std::hint::spin_loop();
                         }
+                        if done {
+                            std::ptr::copy_nonoverlapping(pinned_dst, flat.as_mut_ptr(), elems);
+                            CUDA_SUCCESS
+                        } else {
+                            999
+                        }
+                    } else {
+                        r
                     }
-                    r
                 };
                 if rc == CUDA_SUCCESS {
                     let layer_off = (layer_id * num_experts) as u16;
@@ -2367,8 +2674,8 @@ impl StageDmaEngine {
         cur_ids: &[u16; STAGE_TILE_EXPERTS],
         next_ids: Option<&[u16; STAGE_TILE_EXPERTS]>,
         next_layer_hint: Option<usize>,
-        layer_tiles: &[LayerTileDesc; MAX_HOT_LAYERS],
-        num_experts: usize,
+        _layer_tiles: &[LayerTileDesc; MAX_HOT_LAYERS],
+        _num_experts: usize,
         doorbell_seq: &AtomicU64,
         last_seq: u64,
         dst: &StagePlanes,
@@ -2502,7 +2809,11 @@ impl StageDmaEngine {
 
         if !signaled {
             unsafe {
-                while (self.cu_stream_query)(self.stream) != CUDA_SUCCESS {
+                loop {
+                    let qrc = (self.cu_stream_query)(self.stream);
+                    if qrc == CUDA_SUCCESS || qrc != 600 {
+                        break;
+                    }
                     if !on_dma_wait_step() {
                         std::hint::spin_loop();
                     }
@@ -2539,7 +2850,9 @@ impl StageDmaEngine {
             if doorbell_seq.load(Ordering::Acquire) == last_seq {
                 let t_rep0 = std::time::Instant::now();
                 let mut next_tiles = Vec::with_capacity(self.num_slabs);
-                self.fetch_layer_tiles(next_l, layer_tiles, num_experts, &mut next_tiles);
+                if next_l < self.recorded_layer_tiles.len() {
+                    next_tiles.extend_from_slice(&self.recorded_layer_tiles[next_l]);
+                }
                 if next_tiles.is_empty() {
                     if let Some(nids) = next_ids {
                         next_tiles.push(*nids);

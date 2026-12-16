@@ -82,6 +82,7 @@ class HybridMoeConfig:
     dynamic_hot_swap: bool = False  # Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swap
     cpushare_prefill: bool = False  # v2.3 zero-VRAM cooperative Prefill CPU-Share (offload last 2 cold tiles)
     elastic_hot_slots: int = 0  # Read-only DDR5-backed elastic GPU hot slots sharing the prefill/stage arena
+    tp_world_size: int = 1  # Tensor-parallel world size (1=TP1, 2=TP2, 4=TP4)
 
     def resolved_stage_layer_end(self) -> int:
         return self.num_layers if self.stage_layer_end is None else int(self.stage_layer_end)
@@ -1435,7 +1436,7 @@ class PreparedHybridRoutedExperts:
                 )
                 return out + shared_out if shared_out is not None else out
             route_count = self.tokens * self.top_k
-            if route_count > 1536 or (self.hot_tensors_v9 is not None and self.expert_format == EXPERT_FMT_B12X_NVFP4):
+            if route_count > 1536 or self.hot_slots > 128 or getattr(self.runtime.config, "tp_world_size", 1) > 1 or (self.hot_tensors_v9 is not None and self.expert_format == EXPERT_FMT_B12X_NVFP4):
                 if self.hot_tensors_v9 is not None:
                     hw1, hs1, hg1, hw2, hs2, hg2 = self.hot_tensors_v9
                 else:

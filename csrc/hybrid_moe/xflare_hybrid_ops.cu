@@ -35,12 +35,16 @@ constexpr uint32_t MAX_MAILBOX_ROUTES = 1536u;
 constexpr uint32_t MAX_MAILBOX_ROUTES_V9 = 4096u;
 constexpr uint32_t MAX_HOT_LAYERS = 80u;
 constexpr uint32_t MAX_HOT_SLOTS_TRACKED = 128u;
+constexpr uint32_t MAX_HOT_SLOTS_EXT = 512u;
+constexpr uint32_t TP_COOP_FLAG_DECODE_CPU = 1u << 0;
+constexpr uint32_t TP_COOP_FLAG_STAGE_DMA = 1u << 1;
 constexpr uint32_t MAILBOX_FLAG_HOT_HITS = 1u << 0;
 constexpr uint32_t MAILBOX_FLAG_ACTIVE_TOK_MASK = 1u << 1;
 constexpr uint32_t MAILBOX_FLAG_ROUTES_EXT = 1u << 2;
 constexpr uint32_t MAILBOX_FLAG_STAGE_V9 = 1u << 3;
 constexpr uint32_t MAILBOX_FLAG_STAGE_RING_V9 = 1u << 4;
 constexpr uint32_t MAILBOX_FLAG_MISS_GPU_STOLEN = 1u << 5;
+constexpr uint32_t MAILBOX_FLAG_HOT_HITS_EXT = 1u << 6;
 constexpr uint32_t MAX_MISS_GPU_SLOTS = 2u;
 constexpr uint32_t MAX_MISS_GPU_EXPERTS = 256u;
 constexpr uint32_t MISS_GPU_UNPINNED = 0xFFFFFFFFu;
@@ -229,6 +233,15 @@ struct alignas(64) MissGpuDesc {
     uint32_t _pad3[12];
 };
 
+struct alignas(64) TpCoopDesc {
+    uint32_t world_size;
+    uint32_t rank_id;
+    uint32_t flags;
+    uint32_t hot_slots_ext;
+    uint32_t _pad[12];
+    uint32_t hot_hits_ext[MAX_HOT_SLOTS_EXT];
+};
+
 struct alignas(64) XFlareMailbox {
     DoorbellLine door;
     DoneLine done;
@@ -252,6 +265,8 @@ struct alignas(64) XFlareMailbox {
     StageRingDescV9 stage_ring_v9;
     // ABI v10.1 Decode Miss-GPU adaptive steal tail (strictly appended inside existing 8 MiB!)
     MissGpuDesc miss_gpu;
+    // ABI v10.2 Multi-GPU TP cooperative control & extended hot-slot counters (strictly appended after miss_gpu!)
+    TpCoopDesc tp_coop;
 };
 
 static_assert(sizeof(DoorbellLine) == 64, "DoorbellLine must be 64B");
@@ -269,7 +284,9 @@ static_assert(sizeof(MissGpuDesc) == 87488, "MissGpuDesc must be 87488B");
 static_assert(offsetof(XFlareMailbox, routes_ext) == 6377984u, "ABI v10 routes_ext offset");
 static_assert(offsetof(XFlareMailbox, elastic_ctrl) == 6421120u, "ABI v10 elastic_ctrl offset");
 static_assert(offsetof(XFlareMailbox, miss_gpu) == 6431872u, "ABI v10.1 miss_gpu offset");
-static_assert(sizeof(XFlareMailbox) == 6519360u, "XFlareMailbox ABI v10.1 size mismatch");
+static_assert(offsetof(XFlareMailbox, tp_coop) == 6519360u, "ABI v10.2 tp_coop offset");
+static_assert(sizeof(TpCoopDesc) == 2112u, "TpCoopDesc must be 2112B");
+static_assert(sizeof(XFlareMailbox) == 6521472u, "XFlareMailbox ABI v10.2 size mismatch");
 static_assert(sizeof(XFlareMailbox) <= 8 * 1024 * 1024, "XFlareMailbox must fit 8 MiB");
 
 __device__ __forceinline__ uint64_t read_globaltimer_ns() {
@@ -287,6 +304,20 @@ __device__ __forceinline__ uint32_t ld_acq_sys_u32(const uint32_t* ptr) {
 __device__ __forceinline__ bool mailbox_is_ready(const XFlareMailbox* mb) {
     return ld_acq_sys_u32(&mb->abort.magic) == MAILBOX_MAGIC
         && ld_acq_sys_u32(&mb->abort.abi_version) == MAILBOX_ABI_VERSION;
+}
+
+__device__ __forceinline__ bool decode_cpu_enabled(const XFlareMailbox* mb) {
+    if (!mailbox_is_ready(mb)) return false;
+    const uint32_t ws = ld_acq_sys_u32(&mb->tp_coop.world_size);
+    if (ws <= 1u) return true;
+    return (ld_acq_sys_u32(&mb->tp_coop.flags) & TP_COOP_FLAG_DECODE_CPU) != 0u;
+}
+
+__device__ __forceinline__ bool stage_dma_enabled(const XFlareMailbox* mb) {
+    if (!mailbox_is_ready(mb)) return false;
+    const uint32_t ws = ld_acq_sys_u32(&mb->tp_coop.world_size);
+    if (ws <= 1u) return true;
+    return (ld_acq_sys_u32(&mb->tp_coop.flags) & TP_COOP_FLAG_STAGE_DMA) != 0u;
 }
 
 __device__ __forceinline__ uint64_t ld_acq_sys_u64(const uint64_t* ptr) {
@@ -2720,13 +2751,15 @@ __global__ void hybrid_moe_dispatch_v9_kernel(
 ) {
     const int tid = threadIdx.x;
     __shared__ uint32_t s_cpu_count;
-    __shared__ uint32_t s_hot_hits[MAX_HOT_SLOTS_TRACKED];
+    __shared__ uint32_t s_cpu_active;
+    __shared__ uint32_t s_hot_hits[MAX_HOT_SLOTS_EXT];
     __shared__ uint32_t s_tok_mask[8];
     if (tid < 8) {
         s_tok_mask[tid] = 0u;
     }
     if (tid == 0) {
         s_cpu_count = 0;
+        s_cpu_active = decode_cpu_enabled(mb) ? 1u : 0u;
         if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)) {
             const bool need_hot = (mb->layer_hot_v9[layer_id].initialized == 0u);
             const bool need_tiles = (num_tiles > 0 && mb->layer_tiles[layer_id].initialized == 0u);
@@ -2756,9 +2789,13 @@ __global__ void hybrid_moe_dispatch_v9_kernel(
             }
         }
     }
-    const int tracked = min(hot_slots, static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
-    for (int s = tid; s < tracked; s += blockDim.x) {
-        s_hot_hits[s] = 0u;
+    const int tracked = min(hot_slots, static_cast<int32_t>(MAX_HOT_SLOTS_EXT));
+    __syncthreads();
+    const bool cpu_active = (s_cpu_active != 0u);
+    if (cpu_active) {
+        for (int s = tid; s < tracked; s += blockDim.x) {
+            s_hot_hits[s] = 0u;
+        }
     }
     __syncthreads();
 
@@ -2773,13 +2810,13 @@ __global__ void hybrid_moe_dispatch_v9_kernel(
         if (slot >= 0) {
             local_ids[idx] = slot;
             local_weights[idx] = wt;
-            if (slot < tracked && wt != 0.0f) {
+            if (cpu_active && slot < tracked && wt != 0.0f) {
                 atomicAdd(&s_hot_hits[slot], 1u);
             }
         } else {
             local_ids[idx] = -1;
             local_weights[idx] = 0.0f;
-            if (eid >= 0 && eid < E && wt != 0.0f) {
+            if (cpu_active && eid >= 0 && eid < E && wt != 0.0f) {
                 uint32_t pos = atomicAdd(&s_cpu_count, 1u);
                 if (pos < MAX_MAILBOX_ROUTES_V9) {
                     const uint32_t tok = static_cast<uint32_t>(idx / K);
@@ -2798,14 +2835,21 @@ __global__ void hybrid_moe_dispatch_v9_kernel(
     }
     __syncthreads();
 
-    const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES_V9);
-    if (n_cpu == 0 || !mailbox_is_ready(mb)) {
+    const uint32_t n_cpu = cpu_active ? min(s_cpu_count, MAX_MAILBOX_ROUTES_V9) : 0u;
+    if (!cpu_active || n_cpu == 0u) {
         if (tid == 0) dev_seq_state[1] = 0ULL;
         return;
     }
 
-    for (int s = tid; s < tracked; s += blockDim.x) {
+    const int tracked_base = min(tracked, static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
+    for (int s = tid; s < tracked_base; s += blockDim.x) {
         mb->hot_hits[s] = s_hot_hits[s];
+    }
+    const bool use_ext_hits = (tracked > static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
+    if (use_ext_hits) {
+        for (int s = tid; s < tracked; s += blockDim.x) {
+            mb->tp_coop.hot_hits_ext[s] = s_hot_hits[s];
+        }
     }
 
     const int row_vec16 = H >> 3;
@@ -2829,7 +2873,12 @@ __global__ void hybrid_moe_dispatch_v9_kernel(
         mb->door.num_tokens = static_cast<uint32_t>(T);
         mb->door.num_routes = n_cpu;
         mb->door.hidden_size = static_cast<uint32_t>(H);
-        mb->door.flags = MAILBOX_FLAG_HOT_HITS | MAILBOX_FLAG_ACTIVE_TOK_MASK | MAILBOX_FLAG_ROUTES_EXT;
+        uint32_t dflags = MAILBOX_FLAG_HOT_HITS | MAILBOX_FLAG_ACTIVE_TOK_MASK | MAILBOX_FLAG_ROUTES_EXT;
+        if (use_ext_hits) {
+            mb->tp_coop.hot_slots_ext = static_cast<uint32_t>(tracked);
+            dflags |= MAILBOX_FLAG_HOT_HITS_EXT;
+        }
+        mb->door.flags = dflags;
         for (int w = 0; w < 4; ++w) {
             mb->door.active_tok_mask[w] =
                 static_cast<uint64_t>(s_tok_mask[2 * w]) |
@@ -2861,7 +2910,7 @@ __global__ void hybrid_moe_chunked_cpu_v9_kernel(
     __shared__ uint32_t s_cpu_count;
     __shared__ int s_ok;
 
-    if (!mailbox_is_ready(mb)) return;
+    if (!decode_cpu_enabled(mb)) return;
 
     for (int32_t t0 = 0; t0 < T; t0 += static_cast<int32_t>(MAX_MAILBOX_TOKENS)) {
         const int32_t chunk_t = min(static_cast<int32_t>(MAX_MAILBOX_TOKENS), T - t0);
@@ -2959,7 +3008,7 @@ __global__ void hybrid_stage_dma_request_v9_kernel(
     int32_t buf_id
 ) {
     if (threadIdx.x != 0) return;
-    if (!mailbox_is_ready(mb) || n_experts <= 0) {
+    if (!stage_dma_enabled(mb) || n_experts <= 0) {
         dev_seq_state[1] = 0ULL;
         return;
     }
