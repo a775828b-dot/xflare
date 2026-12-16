@@ -407,12 +407,13 @@ pub fn load_node_shard_xfw_tiered(
     node_cpus: &[usize],
     plan: Option<&TieredPoolPlan>,
 ) -> io::Result<(XfwHeader, Option<XfwHeaderV2Ext>, NodeWeightShard)> {
-    load_node_shard_xfw_tiered_with_reserve(path, expected_node, node_cpus, plan, 0)
+    load_node_shard_xfw_tiered_with_reserve(path, expected_node, expected_node, node_cpus, plan, 0)
 }
 
 fn load_node_shard_xfw_tiered_with_reserve(
     path: &Path,
     expected_node: usize,
+    bind_phys_node: usize,
     node_cpus: &[usize],
     plan: Option<&TieredPoolPlan>,
     node0_reserve_bytes: usize,
@@ -456,7 +457,7 @@ fn load_node_shard_xfw_tiered_with_reserve(
         let total_payload = hdr.total_payload_bytes as usize;
         let payload_off = hdr.payload_offset as i64;
         let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve(
-            expected_node,
+            bind_phys_node,
             total_payload,
             hdr.num_nodes as usize,
             if expected_node == 0 { node0_reserve_bytes } else { 0 },
@@ -667,7 +668,7 @@ fn load_node_shard_xfw_tiered_with_reserve(
 
     let total_ram_bytes = cur_ram_base.max(4096);
     let buf = NumaBuffer::alloc_on_node_unfaulted_with_reserve(
-        expected_node,
+        bind_phys_node,
         total_ram_bytes,
         hdr.num_nodes as usize,
         if expected_node == 0 { node0_reserve_bytes } else { 0 },
@@ -821,12 +822,14 @@ pub fn load_pool_tiered(
     for (n, p_str) in manifest.shard_files.iter().enumerate() {
         let path = PathBuf::from(p_str);
         let cpus = topo.node_cpus[n].clone();
+        let bind_phys_node = topo.phys_node_ids[n];
         let plan_n = Arc::clone(&plan);
         handles.push(thread::spawn(move || {
             crate::pin_current_thread(cpus[0]);
             load_node_shard_xfw_tiered_with_reserve(
                 &path,
                 n,
+                bind_phys_node,
                 &cpus,
                 if use_plan { Some(&plan_n) } else { None },
                 if n == 0 { node0_reserve } else { 0 },

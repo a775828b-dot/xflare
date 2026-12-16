@@ -228,18 +228,18 @@ fn validate_core_mailbox_abi(path: &Path) -> Result<(), String> {
 }
 
 
-fn gpu_numa_node_hint(dev_id: usize, numa_nodes: usize) -> Option<usize> {
-    if numa_nodes <= 1 {
-        return Some(0);
+fn gpu_numa_node_hint(dev_id: usize, topo: &xflare_cpu::NumaTopology) -> Option<usize> {
+    if topo.num_nodes <= 1 {
+        return Some(topo.phys_node_ids.first().copied().unwrap_or(0));
     }
-    if numa_nodes == 2 {
+    if topo.num_nodes == 2 {
         // Dual-socket 8-GPU topology: GPUs 0..3 -> Socket 0 (Node 0), GPUs 4..7 -> Socket 1 (Node 1)
-        return Some(if dev_id >= 4 { 1 } else { 0 });
+        return Some(if dev_id >= 4 { topo.phys_node_ids[1] } else { topo.phys_node_ids[0] });
     }
-    if numa_nodes == 8 {
-        return Some(if dev_id >= 4 { 4 } else { 0 });
+    if topo.num_nodes == 8 {
+        return Some(if dev_id >= 4 { topo.phys_node_ids[4] } else { topo.phys_node_ids[0] });
     }
-    Some(dev_id % numa_nodes)
+    Some(topo.phys_node_ids[dev_id % topo.num_nodes])
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -261,9 +261,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut console_telemetry = false;
     let mut boot_warmup = true;
     let mut engram_cache_gib: f64 = 0.0;
+    let mut engram_storage: Option<String> = None;
     let mut engram_workers: Option<usize> = None;
     let mut host_kv_gib: f64 = 0.0;
+    let mut kv_compression: Option<String> = None;
+    let mut prefix_cache_bg_batch_mib: Option<usize> = None;
     let mut mtp_draft_tokens: Option<usize> = None;
+    let mut mtp_token_budget: Option<usize> = None;
+    let mut gpu_reserve_gib: Option<f64> = None;
     let mut scheduler_policy: Option<String> = None;
     let mut spec_fixed_width: Option<usize> = None;
     let mut adaptive_alpha: Option<f64> = None;
@@ -281,6 +286,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--bind" => { i += 1; bind = args[i].clone(); }
             "--served-model-name" => { i += 1; served_name = Some(args[i].clone()); }
             "--api-key" => { i += 1; api_key = Some(args[i].clone()); }
+            "--api-key-file" => {
+                i += 1;
+                let raw = std::fs::read_to_string(&args[i])
+                    .map_err(|e| format!("failed to read --api-key-file '{}': {}", args[i], e))?;
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(format!("--api-key-file '{}' is empty", args[i]).into());
+                }
+                api_key = Some(trimmed);
+            }
             "--lanes-per-node" => { i += 1; lanes_per_node = args[i].parse()?; }
             "--hot-slots" => { i += 1; hot_slots = args[i].parse()?; }
             "--prestash-k" => { i += 1; prestash_k = args[i].parse()?; }
@@ -288,9 +303,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--seed-profile" => { i += 1; seed_profile = Some(PathBuf::from(&args[i])); }
             "--dump-profile" => { i += 1; dump_profile = Some(PathBuf::from(&args[i])); }
             "--engram-cache-gib" => { i += 1; engram_cache_gib = args[i].parse()?; }
+            "--engram-storage" => { i += 1; engram_storage = Some(args[i].clone()); }
             "--engram-workers" => { i += 1; engram_workers = Some(args[i].parse()?); }
             "--host-kv-gib" => { i += 1; host_kv_gib = args[i].parse()?; }
+            "--kv-compression" => { i += 1; kv_compression = Some(args[i].clone()); }
+            "--prefix-cache-bg-batch-mib" => { i += 1; prefix_cache_bg_batch_mib = Some(args[i].parse()?); }
             "--mtp-draft-tokens" => { i += 1; mtp_draft_tokens = Some(args[i].parse()?); }
+            "--mtp-token-budget" => { i += 1; mtp_token_budget = Some(args[i].parse()?); }
+            "--gpu-reserve-gib" => { i += 1; gpu_reserve_gib = Some(args[i].parse()?); }
             "--scheduler-policy" => { i += 1; scheduler_policy = Some(args[i].clone()); }
             "--spec-fixed-width" => { i += 1; spec_fixed_width = Some(args[i].parse()?); }
             "--adaptive-alpha" => { i += 1; adaptive_alpha = Some(args[i].parse()?); }
@@ -349,18 +369,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Interleave host heap allocations (`cpu_thread` + Helios Host-RAM KV Offload + Frontend/Vision)
     // across NUMA Nodes 1..7 (`0xFE` or `XFLARE_HOST_NUMA_MASK`) BEFORE spawning threads, while every
     // per-node `NumaBuffer` weight shard still binds strictly to its own node via `SYS_mbind(MPOL_BIND)`!
-    let numa_nodes = std::fs::read_dir("/sys/devices/system/node")
-        .ok()
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter(|e| {
-                    e.file_name()
-                        .to_str()
-                        .is_some_and(|s| s.starts_with("node") && s[4..].chars().all(|c| c.is_ascii_digit()))
-                })
-                .count()
-        })
-        .unwrap_or(1);
+    let host_topo = xflare_cpu::NumaTopology::detect();
+    let numa_nodes = host_topo.num_nodes;
+    eprintln!(
+        "[xflare-serve] Active NUMA topology: {} node(s), phys_node_ids={:?}",
+        numa_nodes, host_topo.phys_node_ids
+    );
     const MPOL_DEFAULT: libc::c_int = 0;
     const MPOL_INTERLEAVE: libc::c_int = 3;
     const SYS_SET_MEMPOLICY: libc::c_long = 238;
@@ -368,7 +382,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Interleave Helios heap, Host-RAM KV, and Engram cache across all non-Node-0 NUMA nodes
         // (`0xFE` on 8-NUMA) to maximize aggregate DDR5 channel bandwidth while keeping Node 0
         // clean for CUDA driver + mapped-host mailbox (empirically beats 3-node `0x0E` on c=1/c=4).
-        let default_mask: u64 = ((1u64 << numa_nodes.min(64)) - 1) & !1u64;
+        let default_mask: u64 = if numa_nodes == 2 { 0x03 } else { ((1u64 << numa_nodes.min(64)) - 1) & !1u64 };
         let mask: u64 = std::env::var("XFLARE_HOST_NUMA_MASK")
             .ok()
             .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
@@ -415,7 +429,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let stg_len_slot = Arc::clone(&stage_nbytes_slot);
             let ctx_slot = Arc::clone(&cuda_ctx_slot);
             let peers_slot = Arc::clone(&tp_peers_slot);
-            let r0_numa = if world_size > 1 { gpu_numa_node_hint(devices[0], numa_nodes) } else { None };
+            let r0_numa = if world_size > 1 { gpu_numa_node_hint(devices[0], &host_topo) } else { None };
             let ctx_ready = Arc::clone(&cuda_ready_flag);
             let ready_flag = Arc::clone(&pool_ready);
             let fail_flag = Arc::clone(&pool_failed);
@@ -601,6 +615,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut load_options = LoadOptions::default();
+    if let Some(ref st) = engram_storage {
+        let parsed = match st.to_ascii_lowercase().as_str() {
+            "ram" => flare_helios::engram::Storage::Ram,
+            "disk" => flare_helios::engram::Storage::Disk,
+            other => return Err(format!("invalid --engram-storage '{}', expected 'ram' or 'disk'", other).into()),
+        };
+        load_options.embedding_table_storage = Some(parsed);
+        eprintln!("[xflare-serve] Enabled Helios Engram storage mode: {}", st);
+    }
     if engram_cache_gib > 0.0 {
         load_options.embedding_table_cache_bytes = Some((engram_cache_gib * (1u64 << 30) as f64) as u64);
     }
@@ -615,8 +638,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             host_kv_gib, bytes
         );
     }
+    if let Some(ref kc) = kv_compression {
+        let parsed: flare_helios::offload::KvCompression = kc.to_ascii_lowercase().parse()
+            .map_err(|e: &str| format!("invalid --kv-compression '{}': {}", kc, e))?;
+        load_options.prefix_cache.compression = parsed;
+        eprintln!("[xflare-serve] Enabled Helios lossless KV compression: {}", parsed);
+    }
+    if let Some(bg_mib) = prefix_cache_bg_batch_mib {
+        load_options.prefix_cache_background_batch_bytes = Some(bg_mib * (1usize << 20));
+        eprintln!("[xflare-serve] Set prefix-cache background D2H batch: {} MiB", bg_mib);
+    }
     if let Some(dt) = mtp_draft_tokens {
         load_options.mtp_draft_tokens = Some(dt);
+    }
+    if let Some(tb) = mtp_token_budget {
+        load_options.mtp_verification_token_budget = Some(tb);
+        eprintln!("[xflare-serve] Set MTP verification token budget: {}", tb);
+    }
+    if let Some(res_gib) = gpu_reserve_gib {
+        let bytes = (res_gib * (1u64 << 30) as f64) as u64;
+        load_options.memory_limit = Some(flare_helios::runtime_core::MemoryLimit::Reserve(bytes));
+        eprintln!("[xflare-serve] Set GPU VRAM reserve: {:.2} GiB ({} B)", res_gib, bytes);
     }
     if let Some(mc) = max_concurrency_arg {
         load_options.max_concurrency = Some(mc);
@@ -742,7 +784,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let p_refs: Vec<(&str, usize)> = pm.buffers.iter().map(|b| (b.name.as_str(), b.nbytes)).collect();
                 let (p_mb_idx, p_fb) = find_mailbox_buffer_index(&p_refs, XFlareMailbox::byte_size(), MAILBOX_ALLOC_BYTES)?;
                 let p_mb_desc = &pm.buffers[p_mb_idx];
-                let p_numa = gpu_numa_node_hint(devices[rank_id], numa_nodes);
+                let p_numa = gpu_numa_node_hint(devices[rank_id], &host_topo);
                 eprintln!(
                     "[xflare-serve] Mapped TP{} rank {} (GPU {}, NUMA {:?}) `xflare_mailbox` (`{}`) at UVA=0x{:x} ({} B){}",
                     world_size,
@@ -987,6 +1029,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s
         }
         Err(err) => {
+            eprintln!("[xflare-serve] ERROR: Server::start failed (drained={}): {}", err.drained, err.message);
             cpu_guard.stop_and_join();
             if !err.drained {
                 std::mem::forget(owner);

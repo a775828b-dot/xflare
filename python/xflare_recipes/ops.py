@@ -33,7 +33,7 @@ def get_elastic_stream(device: torch.device | int = 0) -> torch.cuda.Stream:
         _ELASTIC_STREAMS[idx] = st
     return st
 
-_DEFAULT_EXT_BUILD = Path(os.environ.get("XFLARE_EXT_BUILD_DIR", "/data/fast/nvme1/xflare-env/ext/hybrid_moe"))
+_DEFAULT_EXT_BUILD = Path(os.environ.get("XFLARE_EXT_BUILD_DIR", str(Path(os.environ.get("XFLARE_ENV_ROOT", "/data/fast/nvme1/xflare-env")) / "ext" / "hybrid_moe")))
 _CU_SOURCE = Path(__file__).resolve().parent.parent.parent / "csrc" / "hybrid_moe" / "xflare_hybrid_ops.cu"
 
 

@@ -80,12 +80,14 @@ def estimate_ds41_hybrid_device_bytes(
     hot_slots: int,
     world_size: int,
     stage_tile_experts: int = 32,
+    stage_ring_bufs: int = 2,
 ) -> int:
     """Total multi-GPU `device_bytes` estimate for Ignition's pre-flight VRAM planner."""
     per_exp = b12x_mxfp4_expert_bytes(world_size)
     # Upstream DS4.1 `device_bytes` (306.56 GB) = `offloaded_expert_bytes` (288.78 GB) + ~17.78 GB non-routed.
     non_routed_total = 18_500_000_000
-    routed_total = int(world_size) * (int(hot_slots) * DS41_NUM_MOE_LAYERS + 2 * max(0, int(stage_tile_experts))) * per_exp
+    n_bufs = max(2, int(stage_ring_bufs))
+    routed_total = int(world_size) * (int(hot_slots) * DS41_NUM_MOE_LAYERS + n_bufs * max(0, int(stage_tile_experts))) * per_exp
     return non_routed_total + routed_total
 
 
@@ -242,6 +244,7 @@ def xflare_ds41_tp_prepare_rank(
         max_moe_chunk_tokens=eff_max_chunk,
         dynamic_hot_swap=eff_dyn,
         tp_world_size=world,
+        stage_ring_bufs=max(2, min(8, int(os.environ.get("XFLARE_STAGE_RING_BUFS", "2")))),
     )
     rt = HybridMoeRuntime(hcfg, device=dev, core_storage=core_storage)
     if eff_stage:

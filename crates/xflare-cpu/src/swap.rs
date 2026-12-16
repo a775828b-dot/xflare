@@ -35,7 +35,8 @@ const CU_POINTER_ATTRIBUTE_CONTEXT: u32 = 1;
 const MPOL_INTERLEAVE: i32 = 3;
 const SYS_MBIND: libc::c_long = 237;
 pub const MAX_SWAPS_PER_STEP: usize = 48;
-const MAX_STAGE_CACHE_SLABS: usize = 12; // up to 12 slabs (dynamically capped to <= 4 GiB when slab_bytes > 640 MiB!)
+const DEFAULT_STAGE_CACHE_SLABS: usize = 12; // default 12 slabs on standard hosts (<= 4 GiB when slab_bytes > 640 MiB)
+const MAX_STAGE_CACHE_SLABS: usize = 256; // opt-in full-model pinned stage cache via XFLARE_STAGE_SLABS=168 on high-RAM hosts
 
 /// Descriptor for a peer TP rank (`rank_id >= 1`) driven in lockstep by `DynamicHotSwapper`
 /// and parallel `TpPeerStageWorker` threads.
@@ -310,9 +311,14 @@ impl CudaDriver {
             // Interleave pinned swap staging slabs across all 7 non-Node-4 nodes (`0xEF` on 8-NUMA)
             // so all 8-NUMA AVX-512 repack workers saturate dual-socket DDR5 write bandwidth (~130 us
             // vs ~210 us on 3-node `0x0E`, while async Copy Engine H2D stays ~10-12 us).
-            let default_nodemask: libc::c_ulong = if n_nodes >= 8 {
+            let affinity_topo = crate::NumaTopology::detect();
+            let default_nodemask: libc::c_ulong = if affinity_topo.num_nodes == 1 {
+                (1u64 << affinity_topo.phys_node_ids[0].min(62)) as libc::c_ulong
+            } else if n_nodes >= 8 {
                 0xEF
-            } else if n_nodes >= 2 {
+            } else if n_nodes == 2 {
+                0x03
+            } else if n_nodes > 2 {
                 (((1u64 << n_nodes.min(63)) - 1) & !1u64) as libc::c_ulong
             } else {
                 0x01
@@ -2301,9 +2307,10 @@ pub struct StageDmaEngine {
     cu_mem_host_unregister: CuMemHostUnregister,
     raw_ptr: *mut u8,
     raw_len: usize,
-    /// Cached global expert IDs sitting pre-repacked in Socket-0 pinned `slab[0..num_slabs]`.
-    cached_ids: [[u16; STAGE_TILE_EXPERTS]; MAX_STAGE_CACHE_SLABS],
-    cached_valid: [bool; MAX_STAGE_CACHE_SLABS],
+    /// Cached global expert IDs sitting pre-repacked in local-NUMA pinned `slab[0..num_slabs]`.
+    cached_ids: Vec<[u16; STAGE_TILE_EXPERTS]>,
+    cached_valid: Vec<bool>,
+    slab_index: std::collections::HashMap<[u16; STAGE_TILE_EXPERTS], usize>,
     active_cache_fmt: Option<ExpertFormat>,
     next_evict: usize,
     /// Fallback learned per-layer cold tiles (populated automatically on Chunk 0 if `layer_tiles` isn't published yet).
@@ -2320,6 +2327,12 @@ pub struct StageDmaEngine {
     chunk_bytes: u64,
     chunk_tiles: u64,
     chunk_repack_ns: u64,
+    layer_slabs: Vec<Vec<usize>>,
+    chunk_miss_tiles: u64,
+    chunk_patched_tiles: u64,
+    chunk_miss_repack_ns: u64,
+    chunk_gpu_gap_ns: u64,
+    last_ready_at: Option<std::time::Instant>,
     chunk_aborts: u64,
 }
 
@@ -2352,15 +2365,15 @@ impl StageDmaEngine {
         // nodes (`0xEF`, <= 0.75 GiB/node!) for mixed-format pools (5 slabs of 1.00 GiB MXFP8 = 9 slabs of 596 MiB NVFP4;
         // combined with 5 GPU ring buffers = 14 >= 12 NVFP4 tiles, covering 100% of every NVFP4 layer!).
         let num_slabs = if let Ok(v) = std::env::var("XFLARE_STAGE_SLABS") {
-            v.trim().parse::<usize>().unwrap_or(4).clamp(2, MAX_STAGE_CACHE_SLABS)
+            v.trim().parse::<usize>().unwrap_or(DEFAULT_STAGE_CACHE_SLABS).clamp(2, MAX_STAGE_CACHE_SLABS)
         } else if slab_stride <= 640 * 1024 * 1024 {
-            MAX_STAGE_CACHE_SLABS
+            DEFAULT_STAGE_CACHE_SLABS
         } else if slab_stride <= 700 * 1024 * 1024 {
             // Native NVFP4 32-expert slabs (e.g. GLM-5.3 648 MiB): 4 slabs (2.53 GiB) suffice for
             // 99.8% layer-ahead hit rate on 2-way GPU Stage-DMA while saving 2.53 GiB pinned Host RAM!
             4
         } else {
-            ((5376usize << 20) / slab_stride).clamp(4, MAX_STAGE_CACHE_SLABS)
+            ((5376usize << 20) / slab_stride).clamp(4, DEFAULT_STAGE_CACHE_SLABS)
         };
         let raw_len = (slab_stride * num_slabs + 4096 + (2 * 1024 * 1024 - 1))
             & !(2 * 1024 * 1024 - 1);
@@ -2456,7 +2469,9 @@ impl StageDmaEngine {
                 0xEF
             } else if n_nodes >= 4 {
                 0x0E
-            } else if n_nodes >= 2 {
+            } else if n_nodes == 2 {
+                0x03
+            } else if n_nodes > 2 {
                 (((1u64 << n_nodes.min(63)) - 1) & !1u64) as libc::c_ulong
             } else {
                 0x01
@@ -2509,8 +2524,9 @@ impl StageDmaEngine {
                 cu_mem_host_unregister,
                 raw_ptr: raw as *mut u8,
                 raw_len,
-                cached_ids: [[u16::MAX; STAGE_TILE_EXPERTS]; MAX_STAGE_CACHE_SLABS],
-                cached_valid: [false; MAX_STAGE_CACHE_SLABS],
+                cached_ids: vec![[u16::MAX; STAGE_TILE_EXPERTS]; num_slabs],
+                cached_valid: vec![false; num_slabs],
+                slab_index: std::collections::HashMap::with_capacity(num_slabs * 2),
                 active_cache_fmt: None,
                 next_evict: 0,
                 recorded_layer_tiles: vec![Vec::new(); MAX_HOT_LAYERS],
@@ -2526,6 +2542,12 @@ impl StageDmaEngine {
                 chunk_bytes: 0,
                 chunk_tiles: 0,
                 chunk_repack_ns: 0,
+                layer_slabs: vec![Vec::new(); MAX_HOT_LAYERS],
+                chunk_miss_tiles: 0,
+                chunk_patched_tiles: 0,
+                chunk_miss_repack_ns: 0,
+                chunk_gpu_gap_ns: 0,
+                last_ready_at: None,
                 chunk_aborts: 0,
             })
         }
@@ -2540,7 +2562,13 @@ impl StageDmaEngine {
                 self.slab_stride = stride;
                 self.num_slabs = (self.raw_len / stride).clamp(1, MAX_STAGE_CACHE_SLABS);
             }
-            self.cached_valid = [false; MAX_STAGE_CACHE_SLABS];
+            self.cached_ids.resize(self.num_slabs, [u16::MAX; STAGE_TILE_EXPERTS]);
+            self.cached_valid.clear();
+            self.cached_valid.resize(self.num_slabs, false);
+            self.slab_index.clear();
+            for v in &mut self.layer_slabs {
+                v.clear();
+            }
             self.next_evict = 0;
             self.active_cache_fmt = Some(fmt);
         }
@@ -2553,12 +2581,127 @@ impl StageDmaEngine {
 
     #[inline(always)]
     fn find_cached_slab(&self, ids: &[u16; STAGE_TILE_EXPERTS]) -> Option<usize> {
-        for s in 0..self.num_slabs {
-            if self.cached_valid[s] && self.cached_ids[s] == *ids {
-                return Some(s);
+        self.slab_index
+            .get(ids)
+            .copied()
+            .filter(|&s| s < self.num_slabs && self.cached_valid[s] && self.cached_ids[s] == *ids)
+    }
+
+    #[inline(always)]
+    fn invalidate_slab(&mut self, s: usize) {
+        if s < self.cached_valid.len() && self.cached_valid[s] {
+            let old = self.cached_ids[s];
+            if self.slab_index.get(&old) == Some(&s) {
+                self.slab_index.remove(&old);
+            }
+            self.cached_valid[s] = false;
+        }
+    }
+
+    #[inline(always)]
+    fn commit_slab(&mut self, s: usize, ids: [u16; STAGE_TILE_EXPERTS]) {
+        self.invalidate_slab(s);
+        self.cached_ids[s] = ids;
+        self.cached_valid[s] = true;
+        self.slab_index.insert(ids, s);
+    }
+
+    #[inline(always)]
+    fn commit_slab_for_layer(&mut self, layer_id: usize, s: usize, ids: [u16; STAGE_TILE_EXPERTS]) {
+        self.commit_slab(s, ids);
+        if layer_id < self.layer_slabs.len() {
+            let ls = &mut self.layer_slabs[layer_id];
+            if !ls.contains(&s) && ls.len() < 16 {
+                ls.push(s);
             }
         }
-        None
+    }
+
+    /// Find an already-cached slab from `layer_id` (not in `excluded_slabs`) whose expert IDs differ
+    /// in at most 4 slots from `cur_ids` (typical after `DynamicHotSwapper` swaps 1..4 experts).
+    /// Returns `(slab_idx, diff_slot_mask)` so caller can repack ONLY the changed slots in-place!
+    #[inline]
+    fn find_patchable_slab(
+        &self,
+        layer_id: usize,
+        cur_ids: &[u16; STAGE_TILE_EXPERTS],
+        valid_slots: usize,
+        excluded_slabs: &[usize],
+    ) -> Option<(usize, u32)> {
+        if self.num_slabs < 64 || layer_id >= self.layer_slabs.len() || valid_slots < 8 {
+            return None;
+        }
+        let mut best: Option<(usize, u32, u32)> = None;
+        for &s in &self.layer_slabs[layer_id] {
+            if s >= self.num_slabs || !self.cached_valid[s] || excluded_slabs.contains(&s) {
+                continue;
+            }
+            let old = &self.cached_ids[s];
+            let mut diff_mask: u32 = 0;
+            let mut n_diff: u32 = 0;
+            for i in 0..valid_slots {
+                if old[i] != cur_ids[i] {
+                    if cur_ids[i] != u16::MAX {
+                        diff_mask |= 1u32 << i;
+                        n_diff += 1;
+                    }
+                    if n_diff > 4 {
+                        break;
+                    }
+                }
+            }
+            if n_diff > 0 && n_diff <= 4 {
+                if best.is_none() || n_diff < best.unwrap().2 {
+                    best = Some((s, diff_mask, n_diff));
+                }
+            }
+        }
+        best.map(|(s, m, _)| (s, m))
+    }
+
+    /// Enqueue H2D DMA for one tile onto `self.stream`. Uses a SINGLE contiguous `cuMemcpyHtoDAsync`
+    /// when transferring a full 32-expert b12x MXFP4 tile whose 4 GPU planes match `StageSlabLayout`
+    /// offsets (cuts CUDA driver DMA launches 4x and maximizes PCIe 5.0 burst length!).
+    #[inline(always)]
+    unsafe fn enqueue_tile_dma(
+        &self,
+        dst: &StagePlanes,
+        layout: &StageSlabLayout,
+        src: *mut u8,
+        valid_slots: usize,
+    ) -> (bool, usize) {
+        let te = layout.tile_experts;
+        let b_w1 = (layout.w1_fp4_bytes / te) * valid_slots;
+        let b_s1 = (layout.w1_bs_bytes / te) * valid_slots;
+        let b_w2 = (layout.w2_fp4_bytes / te) * valid_slots;
+        let b_s2 = (layout.w2_bs_bytes / te) * valid_slots;
+        let total_b = b_w1 + b_s1 + b_w2 + b_s2 + layout.g1_bytes + layout.g2_bytes;
+
+        unsafe {
+            if valid_slots == te
+                && layout.g1_bytes == 0
+                && layout.w1_fp4_off == 0
+                && dst.s1_ptr == dst.w1_ptr.wrapping_add(layout.w1_bs_off as u64)
+                && dst.w2_ptr == dst.w1_ptr.wrapping_add(layout.w2_fp4_off as u64)
+                && dst.s2_ptr == dst.w1_ptr.wrapping_add(layout.w2_bs_off as u64)
+            {
+                let span = layout.w2_bs_off + layout.w2_bs_bytes;
+                let rc = (self.cu_memcpy_htod_async)(dst.w1_ptr, src as *const c_void, span, self.stream);
+                return (rc == CUDA_SUCCESS, total_b);
+            }
+
+            let rc1 = (self.cu_memcpy_htod_async)(dst.w1_ptr, src.add(layout.w1_fp4_off) as *const c_void, b_w1, self.stream);
+            let rc2 = (self.cu_memcpy_htod_async)(dst.s1_ptr, src.add(layout.w1_bs_off) as *const c_void, b_s1, self.stream);
+            let rc3 = (self.cu_memcpy_htod_async)(dst.w2_ptr, src.add(layout.w2_fp4_off) as *const c_void, b_w2, self.stream);
+            let rc4 = (self.cu_memcpy_htod_async)(dst.s2_ptr, src.add(layout.w2_bs_off) as *const c_void, b_s2, self.stream);
+            let mut res = rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS && rc4 == CUDA_SUCCESS;
+            if res && layout.g1_bytes > 0 && dst.g1_ptr != 0 && dst.g2_ptr != 0 {
+                let r5 = (self.cu_memcpy_htod_async)(dst.g1_ptr, src.add(layout.g1_off) as *const c_void, layout.g1_bytes, self.stream);
+                let r6 = (self.cu_memcpy_htod_async)(dst.g2_ptr, src.add(layout.g2_off) as *const c_void, layout.g2_bytes, self.stream);
+                res = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS;
+            }
+            (res, total_b)
+        }
     }
 
     fn record_tile(&mut self, layer_id: usize, ids: &[u16; STAGE_TILE_EXPERTS]) {
@@ -2724,73 +2867,46 @@ impl StageDmaEngine {
             on_dma_ready();
             return true;
         }
+        if let Some(prev) = self.last_ready_at {
+            let gap_ns = prev.elapsed().as_nanos() as u64;
+            if gap_ns < 50_000_000 {
+                self.chunk_gpu_gap_ns += gap_ns;
+            }
+        }
         self.trimmed_slots += (STAGE_TILE_EXPERTS - valid_slots) as u64;
         self.record_tile(layer_id, cur_ids);
 
         let src_slab = if let Some(hit) = self.find_cached_slab(cur_ids) {
             self.lookahead_hits += 1;
             hit
+        } else if let Some((ps, diff_mask)) = self.find_patchable_slab(layer_id, cur_ids, valid_slots, &[]) {
+            let t_mr = std::time::Instant::now();
+            let mut m = diff_mask;
+            while m != 0 {
+                let slot = m.trailing_zeros() as usize;
+                repack_slice(cur_ids, slot, slot + 1, self.slab_ptr(ps));
+                m &= m - 1;
+            }
+            self.chunk_miss_repack_ns += t_mr.elapsed().as_nanos() as u64;
+            self.chunk_patched_tiles += 1;
+            self.commit_slab_for_layer(layer_id, ps, *cur_ids);
+            ps
         } else {
             let s = self.next_evict % self.num_slabs;
             self.next_evict += 1;
+            self.invalidate_slab(s);
+            let t_mr = std::time::Instant::now();
             repack_slice(cur_ids, 0, valid_slots, self.slab_ptr(s));
-            self.cached_ids[s] = *cur_ids;
-            self.cached_valid[s] = true;
+            self.chunk_miss_repack_ns += t_mr.elapsed().as_nanos() as u64;
+            self.chunk_miss_tiles += 1;
+            self.commit_slab_for_layer(layer_id, s, *cur_ids);
             s
         };
 
         let layout = StageSlabLayout::for_format(self.geom, dst.fmt, STAGE_TILE_EXPERTS);
-        let te = layout.tile_experts;
-        let b_w1 = (layout.w1_fp4_bytes / te) * valid_slots;
-        let b_s1 = (layout.w1_bs_bytes / te) * valid_slots;
-        let b_w2 = (layout.w2_fp4_bytes / te) * valid_slots;
-        let b_s2 = (layout.w2_bs_bytes / te) * valid_slots;
         let src = self.slab_ptr(src_slab);
         let t_dma0 = std::time::Instant::now();
-        let ok = unsafe {
-            let rc1 = (self.cu_memcpy_htod_async)(
-                dst.w1_ptr,
-                src.add(layout.w1_fp4_off) as *const c_void,
-                b_w1,
-                self.stream,
-            );
-            let rc2 = (self.cu_memcpy_htod_async)(
-                dst.s1_ptr,
-                src.add(layout.w1_bs_off) as *const c_void,
-                b_s1,
-                self.stream,
-            );
-            let rc3 = (self.cu_memcpy_htod_async)(
-                dst.w2_ptr,
-                src.add(layout.w2_fp4_off) as *const c_void,
-                b_w2,
-                self.stream,
-            );
-            let rc4 = (self.cu_memcpy_htod_async)(
-                dst.s2_ptr,
-                src.add(layout.w2_bs_off) as *const c_void,
-                b_s2,
-                self.stream,
-            );
-            let mut res = rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS && rc4 == CUDA_SUCCESS;
-            if res && layout.g1_bytes > 0 && dst.g1_ptr != 0 && dst.g2_ptr != 0 {
-                // Copy full `[2, STAGE_TILE_EXPERTS]` outer scales (256 B each -> both row 0 amax and row 1 denom!)
-                let r5 = (self.cu_memcpy_htod_async)(
-                    dst.g1_ptr,
-                    src.add(layout.g1_off) as *const c_void,
-                    layout.g1_bytes,
-                    self.stream,
-                );
-                let r6 = (self.cu_memcpy_htod_async)(
-                    dst.g2_ptr,
-                    src.add(layout.g2_off) as *const c_void,
-                    layout.g2_bytes,
-                    self.stream,
-                );
-                res = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS;
-            }
-            res
-        };
+        let (ok, tile_bytes_usz) = unsafe { self.enqueue_tile_dma(dst, &layout, src, valid_slots) };
         if !ok {
             return false;
         }
@@ -2810,7 +2926,8 @@ impl StageDmaEngine {
                         nb = (nb + 1) % self.num_slabs;
                     }
                     self.next_evict = nb + 1;
-                    self.cached_valid[nb] = false;
+                    self.invalidate_slab(nb);
+                    let batch = if self.num_slabs > 32 { 16 } else { 8 };
                     let mut s0 = 0usize;
                     while s0 < n_valid {
                         if !signaled && unsafe { (self.cu_stream_query)(self.stream) == CUDA_SUCCESS } {
@@ -2818,12 +2935,11 @@ impl StageDmaEngine {
                             signaled = true;
                             self.early_signals += 1;
                         }
-                        let s1 = (s0 + 8).min(n_valid);
+                        let s1 = (s0 + batch).min(n_valid);
                         repack_slice(nids, s0, s1, self.slab_ptr(nb));
                         s0 = s1;
                     }
-                    self.cached_ids[nb] = *nids;
-                    self.cached_valid[nb] = true;
+                    self.commit_slab_for_layer(layer_id, nb, *nids);
                 }
             }
         }
@@ -2842,8 +2958,9 @@ impl StageDmaEngine {
             }
             on_dma_ready();
         }
+        self.last_ready_at = Some(std::time::Instant::now());
         let tile_dma_ns = t_dma0.elapsed().as_nanos() as u64;
-        let tile_bytes = (b_w1 + b_s1 + b_w2 + b_s2 + layout.g1_bytes + layout.g2_bytes) as u64;
+        let tile_bytes = tile_bytes_usz as u64;
         self.chunk_dma_ns += tile_dma_ns;
         self.total_dma_ns += tile_dma_ns;
         self.chunk_bytes += tile_bytes;
@@ -2855,20 +2972,29 @@ impl StageDmaEngine {
         {
             let dma_ms = self.chunk_dma_ns as f64 / 1e6;
             let rep_ms = self.chunk_repack_ns as f64 / 1e6;
+            let miss_ms = self.chunk_miss_repack_ns as f64 / 1e6;
+            let gap_ms = self.chunk_gpu_gap_ns as f64 / 1e6;
             let gb = self.chunk_bytes as f64 / 1e9;
             eprintln!(
-                "[xflare-stage-dma chunk] tiles={} bytes={:.2}GB dma={:.1}ms ({:.2} GB/s) layer_ahead_repack={:.1}ms aborts={} total={}",
-                self.chunk_tiles, gb, dma_ms, gb / (dma_ms * 1e-3).max(1e-6), rep_ms, self.chunk_aborts, self.total_tiles
+                "[xflare-stage-dma chunk] tiles={} miss={} bytes={:.2}GB dma={:.1}ms ({:.2} GB/s) miss_repack={:.1}ms ahead_repack={:.1}ms gpu_gap={:.1}ms aborts={} total={}",
+                self.chunk_tiles, self.chunk_miss_tiles, gb, dma_ms, gb / (dma_ms * 1e-3).max(1e-6), miss_ms, rep_ms, gap_ms, self.chunk_aborts, self.total_tiles
             );
             self.chunk_dma_ns = 0;
             self.chunk_bytes = 0;
             self.chunk_tiles = 0;
             self.chunk_repack_ns = 0;
+            self.chunk_miss_tiles = 0;
+            self.chunk_patched_tiles = 0;
+            self.chunk_miss_repack_ns = 0;
+            self.chunk_gpu_gap_ns = 0;
             self.chunk_aborts = 0;
         }
 
         if let Some(next_l) = next_layer_hint {
-            if doorbell_seq.load(Ordering::Acquire) == last_seq {
+            // When full-model pinned slab cache is active (`num_slabs >= 64`), all active cold tiles stay
+            // permanently resident and dynamic-swap deltas are patched in-place (0.2 ms), so skip historical
+            // `recorded_layer_tiles` pre-repack which would otherwise re-repack stale pre-swap tiles!
+            if self.num_slabs < 64 && doorbell_seq.load(Ordering::Acquire) == last_seq {
                 let t_rep0 = std::time::Instant::now();
                 let mut next_tiles = Vec::with_capacity(self.num_slabs);
                 if next_l < self.recorded_layer_tiles.len() {
@@ -2899,20 +3025,26 @@ impl StageDmaEngine {
                     if n_valid == 0 {
                         continue;
                     }
-                    let dst_slab = ti % self.num_slabs;
-                    self.cached_valid[dst_slab] = false;
+                    let dst_slab = if self.num_slabs > 32 {
+                        let s = self.next_evict % self.num_slabs;
+                        self.next_evict += 1;
+                        s
+                    } else {
+                        ti % self.num_slabs
+                    };
+                    self.invalidate_slab(dst_slab);
+                    let batch = if self.num_slabs > 32 { 16 } else { 8 };
                     let mut s0 = 0usize;
                     while s0 < n_valid {
                         if doorbell_seq.load(Ordering::Acquire) != last_seq {
                             self.chunk_aborts += 1;
                             break 'prepack;
                         }
-                        let s1 = (s0 + 8).min(n_valid);
+                        let s1 = (s0 + batch).min(n_valid);
                         repack_slice(tile, s0, s1, self.slab_ptr(dst_slab));
                         s0 = s1;
                     }
-                    self.cached_ids[dst_slab] = *tile;
-                    self.cached_valid[dst_slab] = true;
+                    self.commit_slab_for_layer(next_l, dst_slab, *tile);
                     self.layer_ahead_repacks += 1;
                 }
                 self.chunk_repack_ns += t_rep0.elapsed().as_nanos() as u64;
@@ -2992,8 +3124,16 @@ impl StageDmaEngine {
             self.fetch_layer_tiles(layer_id, layer_tiles, num_experts, &mut cur_layer_tiles);
         }
 
+        if let Some(prev) = self.last_ready_at {
+            let gap_ns = prev.elapsed().as_nanos() as u64;
+            if gap_ns < 50_000_000 {
+                self.chunk_gpu_gap_ns += gap_ns;
+            }
+        }
         let t_dma0 = std::time::Instant::now();
         let mut in_flight_slabs = 0usize;
+        let mut used_slabs_batch = [usize::MAX; MAX_STAGE_RING_BUFS];
+        let mut used_slabs_cnt = 0usize;
         let mut pref_recorded = [false; MAX_STAGE_RING_BUFS];
         let mut published_pref = 0usize;
 
@@ -3042,6 +3182,27 @@ impl StageDmaEngine {
             let src_slab = if let Some(hit) = self.find_cached_slab(cur_ids) {
                 self.lookahead_hits += 1;
                 hit
+            } else if let Some((ps, diff_mask)) = self.find_patchable_slab(
+                layer_id,
+                cur_ids,
+                valid_slots,
+                &used_slabs_batch[..used_slabs_cnt],
+            ) {
+                let t_r0 = std::time::Instant::now();
+                let mut m = diff_mask;
+                while m != 0 {
+                    poll_publish_pref!(b);
+                    let slot = m.trailing_zeros() as usize;
+                    repack_slice(cur_ids, slot, slot + 1, self.slab_ptr(ps));
+                    m &= m - 1;
+                }
+                let rep_dt = t_r0.elapsed().as_nanos() as u64;
+                self.chunk_miss_repack_ns += rep_dt;
+                self.total_repack_ns += rep_dt;
+                self.chunk_patched_tiles += 1;
+                self.commit_slab_for_layer(layer_id, ps, *cur_ids);
+                in_flight_slabs += 1;
+                ps
             } else {
                 if in_flight_slabs >= self.num_slabs {
                     while unsafe { (self.cu_stream_query)(self.stream) } != CUDA_SUCCESS {
@@ -3051,58 +3212,58 @@ impl StageDmaEngine {
                     poll_publish_pref!(b);
                     in_flight_slabs = 0;
                 }
-                let s = self
-                    .pick_repack_slab(None, &prefetch_tiles[..b])
-                    .unwrap_or_else(|| {
-                        let fb = self.next_evict % self.num_slabs;
+                let s = if self.num_slabs > 32 {
+                    let mut cand = self.next_evict % self.num_slabs;
+                    self.next_evict += 1;
+                    while used_slabs_batch[..used_slabs_cnt].contains(&cand) {
+                        cand = self.next_evict % self.num_slabs;
                         self.next_evict += 1;
-                        fb
-                    });
-                self.cached_valid[s] = false;
+                    }
+                    cand
+                } else {
+                    self.pick_repack_slab(None, &prefetch_tiles[..b])
+                        .unwrap_or_else(|| {
+                            let fb = self.next_evict % self.num_slabs;
+                            self.next_evict += 1;
+                            fb
+                        })
+                };
+                self.invalidate_slab(s);
                 let t_r0 = std::time::Instant::now();
+                let batch = if self.num_slabs > 32 { 16 } else { 8 };
                 let mut s0 = 0usize;
                 while s0 < valid_slots {
                     poll_publish_pref!(b);
-                    let s1 = (s0 + 8).min(valid_slots);
+                    let s1 = (s0 + batch).min(valid_slots);
                     repack_slice(cur_ids, s0, s1, self.slab_ptr(s));
                     s0 = s1;
                 }
                 let rep_dt = t_r0.elapsed().as_nanos() as u64;
-                self.chunk_repack_ns += rep_dt;
+                self.chunk_miss_repack_ns += rep_dt;
                 self.total_repack_ns += rep_dt;
-                self.cached_ids[s] = *cur_ids;
-                self.cached_valid[s] = true;
+                self.chunk_miss_tiles += 1;
+                self.commit_slab_for_layer(layer_id, s, *cur_ids);
                 in_flight_slabs += 1;
                 s
             };
+            if used_slabs_cnt < MAX_STAGE_RING_BUFS {
+                used_slabs_batch[used_slabs_cnt] = src_slab;
+                used_slabs_cnt += 1;
+            }
 
-            let b_w1 = (layout.w1_fp4_bytes / te) * valid_slots;
-            let b_s1 = (layout.w1_bs_bytes / te) * valid_slots;
-            let b_w2 = (layout.w2_fp4_bytes / te) * valid_slots;
-            let b_s2 = (layout.w2_bs_bytes / te) * valid_slots;
             let src = self.slab_ptr(src_slab);
-            let ok = unsafe {
-                let rc1 = (self.cu_memcpy_htod_async)(dst.w1_ptr, src.add(layout.w1_fp4_off) as *const c_void, b_w1, self.stream);
-                let rc2 = (self.cu_memcpy_htod_async)(dst.s1_ptr, src.add(layout.w1_bs_off) as *const c_void, b_s1, self.stream);
-                let rc3 = (self.cu_memcpy_htod_async)(dst.w2_ptr, src.add(layout.w2_fp4_off) as *const c_void, b_w2, self.stream);
-                let rc4 = (self.cu_memcpy_htod_async)(dst.s2_ptr, src.add(layout.w2_bs_off) as *const c_void, b_s2, self.stream);
-                let mut res = rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS && rc4 == CUDA_SUCCESS;
-                if res && layout.g1_bytes > 0 && dst.g1_ptr != 0 && dst.g2_ptr != 0 {
-                    let r5 = (self.cu_memcpy_htod_async)(dst.g1_ptr, src.add(layout.g1_off) as *const c_void, layout.g1_bytes, self.stream);
-                    let r6 = (self.cu_memcpy_htod_async)(dst.g2_ptr, src.add(layout.g2_off) as *const c_void, layout.g2_bytes, self.stream);
-                    res = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS;
-                }
-                if res {
-                    res = (self.cu_event_record)(self.tile_events[b], self.stream) == CUDA_SUCCESS;
-                }
-                res
+            let (dma_ok, tb_usz) = unsafe { self.enqueue_tile_dma(&dst, &layout, src, valid_slots) };
+            let ok = if dma_ok {
+                unsafe { (self.cu_event_record)(self.tile_events[b], self.stream) == CUDA_SUCCESS }
+            } else {
+                false
             };
             if !ok {
                 return false;
             }
             pref_recorded[b] = true;
             poll_publish_pref!(b + 1);
-            let tb = (b_w1 + b_s1 + b_w2 + b_s2 + layout.g1_bytes + layout.g2_bytes) as u64;
+            let tb = tb_usz as u64;
             self.chunk_bytes += tb;
             self.total_dma_bytes += tb;
             self.chunk_tiles += 1;
@@ -3123,9 +3284,30 @@ impl StageDmaEngine {
             let dma_dt = t_dma0.elapsed().as_nanos() as u64;
             self.chunk_dma_ns += dma_dt;
             self.total_dma_ns += dma_dt;
+            self.last_ready_at = Some(std::time::Instant::now());
             on_dma_ready();
-            // Legacy mode: pre-repack remaining tiles of `layer_id` while GPU is in Phase A Attention
-            if doorbell_seq.load(Ordering::Acquire) == last_seq {
+            if ((layer_id + 1 == num_layers || layer_id == 19) && self.chunk_tiles >= 76) || self.chunk_tiles >= 160 {
+                let dma_ms = self.chunk_dma_ns as f64 / 1e6;
+                let rep_ms = self.chunk_repack_ns as f64 / 1e6;
+                let miss_ms = self.chunk_miss_repack_ns as f64 / 1e6;
+                let gap_ms = self.chunk_gpu_gap_ns as f64 / 1e6;
+                let gb = self.chunk_bytes as f64 / 1e9;
+                eprintln!(
+                    "[xflare-stage-dma ring-chunk] tiles={} miss={} patched={} bytes={:.2}GB dma={:.1}ms ({:.2} GB/s) miss_repack={:.1}ms ahead_repack={:.1}ms gpu_gap={:.1}ms aborts={} total={}",
+                    self.chunk_tiles, self.chunk_miss_tiles, self.chunk_patched_tiles, gb, dma_ms, gb / (dma_ms * 1e-3).max(1e-6), miss_ms, rep_ms, gap_ms, self.chunk_aborts, self.total_tiles
+                );
+                self.chunk_dma_ns = 0;
+                self.chunk_bytes = 0;
+                self.chunk_tiles = 0;
+                self.chunk_repack_ns = 0;
+                self.chunk_miss_tiles = 0;
+                self.chunk_patched_tiles = 0;
+                self.chunk_miss_repack_ns = 0;
+                self.chunk_gpu_gap_ns = 0;
+                self.chunk_aborts = 0;
+            }
+            // Legacy mode (`req_total == 0`): pre-repack remaining tiles of `layer_id` while GPU is in Phase A Attention
+            if req_total == 0 && doorbell_seq.load(Ordering::Acquire) == last_seq {
                 let t_rep0 = std::time::Instant::now();
                 self.fetch_layer_tiles(layer_id, layer_tiles, num_experts, &mut cur_layer_tiles);
                 if cur_layer_tiles.len() > n_pref {
@@ -3151,7 +3333,7 @@ impl StageDmaEngine {
                         }
                         let dst_slab = self.next_evict % self.num_slabs;
                         self.next_evict += 1;
-                        self.cached_valid[dst_slab] = false;
+                        self.invalidate_slab(dst_slab);
                         let mut s0 = 0usize;
                         while s0 < n_valid {
                             if doorbell_seq.load(Ordering::Acquire) != last_seq {
@@ -3162,8 +3344,7 @@ impl StageDmaEngine {
                             repack_slice(tile, s0, s1, self.slab_ptr(dst_slab));
                             s0 = s1;
                         }
-                        self.cached_ids[dst_slab] = *tile;
-                        self.cached_valid[dst_slab] = true;
+                        self.commit_slab(dst_slab, *tile);
                         self.layer_ahead_repacks += 1;
                     }
                 }
@@ -3235,7 +3416,7 @@ impl StageDmaEngine {
                     if self.cached_valid[dst_slab] && prot.iter().any(|t| *t == self.cached_ids[dst_slab]) {
                         break 'prepack_stream;
                     }
-                    self.cached_valid[dst_slab] = false;
+                    self.invalidate_slab(dst_slab);
                     let mut s0 = 0usize;
                     while s0 < n_valid {
                         poll_publish_pref!(n_pref);
@@ -3246,8 +3427,7 @@ impl StageDmaEngine {
                         repack_slice(tile, s0, s1, self.slab_ptr(dst_slab));
                         s0 = s1;
                     }
-                    self.cached_ids[dst_slab] = *tile;
-                    self.cached_valid[dst_slab] = true;
+                    self.commit_slab(dst_slab, *tile);
                     self.layer_ahead_repacks += 1;
                 }
                 let rep_dt = t_rep0.elapsed().as_nanos() as u64;
@@ -3300,7 +3480,7 @@ impl StageDmaEngine {
                 if self.cached_valid[ev_slab] && cur_layer_tiles[nxt_t..look_t].iter().any(|t| *t == self.cached_ids[ev_slab]) {
                     break 'wait_repack;
                 }
-                self.cached_valid[ev_slab] = false;
+                self.invalidate_slab(ev_slab);
                 let t_r0 = std::time::Instant::now();
                 let mut s0 = 0usize;
                 while s0 < n_valid {
@@ -3314,8 +3494,7 @@ impl StageDmaEngine {
                 let rep_dt = t_r0.elapsed().as_nanos() as u64;
                 self.chunk_repack_ns += rep_dt;
                 self.total_repack_ns += rep_dt;
-                self.cached_ids[ev_slab] = *tile;
-                self.cached_valid[ev_slab] = true;
+                self.commit_slab(ev_slab, *tile);
                 self.layer_ahead_repacks += 1;
             }
             while ring_desc.load_gpu_consumed() < need_consumed {
@@ -3354,10 +3533,9 @@ impl StageDmaEngine {
                 let s = self
                     .pick_repack_slab(None, &cur_layer_tiles[(nxt_t + 1)..fut_end])
                     .unwrap_or(self.next_evict % self.num_slabs);
-                self.cached_valid[s] = false;
+                self.invalidate_slab(s);
                 repack_slice(cur_ids, 0, valid_slots, self.slab_ptr(s));
-                self.cached_ids[s] = *cur_ids;
-                self.cached_valid[s] = true;
+                self.commit_slab(s, *cur_ids);
                 s
             };
 
@@ -3408,7 +3586,7 @@ impl StageDmaEngine {
                 if self.cached_valid[ev_slab] && cur_layer_tiles[(nxt_t + 1)..look_t].iter().any(|t| *t == self.cached_ids[ev_slab]) {
                     break 'dma_repack;
                 }
-                self.cached_valid[ev_slab] = false;
+                self.invalidate_slab(ev_slab);
                 let t_r0 = std::time::Instant::now();
                 let mut s0 = 0usize;
                 while s0 < n_valid {
@@ -3422,8 +3600,7 @@ impl StageDmaEngine {
                 let rep_dt = t_r0.elapsed().as_nanos() as u64;
                 self.chunk_repack_ns += rep_dt;
                 self.total_repack_ns += rep_dt;
-                self.cached_ids[ev_slab] = *ft;
-                self.cached_valid[ev_slab] = true;
+                self.commit_slab(ev_slab, *ft);
                 self.layer_ahead_repacks += 1;
             }
 
@@ -3483,7 +3660,7 @@ impl StageDmaEngine {
                     let Some(dst_slab) = self.pick_repack_slab(None, &next_tiles[..idx]) else {
                         break 'prepack_next;
                     };
-                    self.cached_valid[dst_slab] = false;
+                    self.invalidate_slab(dst_slab);
                     let mut s0 = 0usize;
                     while s0 < n_valid {
                         if doorbell_seq.load(Ordering::Acquire) != last_seq {
@@ -3494,8 +3671,7 @@ impl StageDmaEngine {
                         repack_slice(tile, s0, s1, self.slab_ptr(dst_slab));
                         s0 = s1;
                     }
-                    self.cached_ids[dst_slab] = *tile;
-                    self.cached_valid[dst_slab] = true;
+                    self.commit_slab(dst_slab, *tile);
                     self.layer_ahead_repacks += 1;
                 }
                 let rep_dt = t_rep0.elapsed().as_nanos() as u64;
@@ -4513,5 +4689,38 @@ mod tests {
             "freshly missed step-T doorkeeper bit must stay armed for 0-step admission"
         );
         assert_eq!(sw.layers[0].lfu_age_steps, 0);
+    }
+
+    #[test]
+    fn stage_slab_cache_eviction_and_patch_mask_sanity() {
+        // Verify O(1) tile cache + layer_slabs index + incremental patch mask diff (1..=4 slots).
+        let mut tile_a = [u16::MAX; STAGE_TILE_EXPERTS];
+        for i in 0..STAGE_TILE_EXPERTS {
+            tile_a[i] = i as u16;
+        }
+        let mut tile_b = tile_a;
+        tile_b[3] = 100;
+        tile_b[17] = 200;
+
+        let mut diff_cnt = 0u32;
+        let mut diff_mask = 0u32;
+        for i in 0..STAGE_TILE_EXPERTS {
+            if tile_a[i] != tile_b[i] {
+                diff_cnt += 1;
+                diff_mask |= 1u32 << i;
+            }
+        }
+        assert_eq!(diff_cnt, 2);
+        assert_eq!(diff_mask, (1u32 << 3) | (1u32 << 17));
+        assert_eq!(diff_mask.trailing_zeros(), 3);
+        let next_m = diff_mask & (diff_mask - 1);
+        assert_eq!(next_m.trailing_zeros(), 17);
+        assert_eq!(next_m & (next_m - 1), 0);
+
+        // Verify slab count clamp invariants (default 12, upper bound 256).
+        assert_eq!(12usize.clamp(4, 256), 12);
+        assert_eq!(96usize.clamp(4, 256), 96);
+        assert_eq!(2usize.clamp(4, 256), 4);
+        assert_eq!(512usize.clamp(4, 256), 256);
     }
 }

@@ -83,6 +83,7 @@ class HybridMoeConfig:
     cpushare_prefill: bool = False  # v2.3 zero-VRAM cooperative Prefill CPU-Share (offload last 2 cold tiles)
     elastic_hot_slots: int = 0  # Read-only DDR5-backed elastic GPU hot slots sharing the prefill/stage arena
     tp_world_size: int = 1  # Tensor-parallel world size (1=TP1, 2=TP2, 4=TP4)
+    stage_ring_bufs: int = 2  # Number of GPU staging ring buffers for b12x prefill (2=legacy double-buf, 4=inter-layer ring prefetch)
 
     def resolved_stage_layer_end(self) -> int:
         return self.num_layers if self.stage_layer_end is None else int(self.stage_layer_end)
@@ -153,6 +154,7 @@ class HybridMoeRuntime:
         # the same `moe_chunk_tokens` (`stage_experts_pair[0/1]` are identical GPU weight tensors across layers!)
         # -> cuts 360 duplicate PreparedRoutedExperts down to ~8, saving >1 GiB VRAM & 2x compile time!
         self._shared_stage_moe_pairs: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+        self._shared_stage_ring_moes: dict[tuple[Any, ...], tuple[Any, ...]] = {}
         self._shared_situ_stage_pairs: dict[tuple[Any, ...], tuple[Any, Any]] = {}
         self._shared_miss_gpu_moe: dict[tuple[Any, ...], Any] = {}
         # ABI v6 Hardware-Copy-Engine DMA uses Socket-0 MPOL_INTERLEAVE(Node 0..3) pinned RAM in Rust,
@@ -498,9 +500,11 @@ class HybridMoeRuntime:
         h, inter, tile_n = cfg.hidden_size, cfg.intermediate_size, cfg.stage_tile_experts
         stage_ring_bytes = 0
         stage_stride = 0
+        s1_off = w2_off = s2_off = 0
+        n_stage_bufs = max(2, min(8, int(cfg.stage_ring_bufs)))
         if cfg.stage_prefill and cfg.stage_dma:
-            _, _, _, stage_stride = self.b12x_experts_plane_layout(tile_n, h, inter)
-            stage_ring_bytes = (2 * stage_stride + 4095) & ~4095
+            s1_off, w2_off, s2_off, stage_stride = self.b12x_experts_plane_layout(tile_n, h, inter)
+            stage_ring_bytes = (n_stage_bufs * stage_stride + 4095) & ~4095
 
         lm_ws_aligned = (int(lm_workspace_bytes) + 4095) & ~4095
         elas_slots = int(cfg.elastic_hot_slots) if (cfg.hot_slots > 0 and cfg.dynamic_hot_swap) else 0
@@ -523,9 +527,16 @@ class HybridMoeRuntime:
             self.stage_arena_u8 = stage_arena
             self.shared_arena_u8 = None
             self.stage_ring_bytes = stage_ring_bytes
-            s0 = self.view_b12x_experts_from_u8(stage_arena, 0, tile_n, h, inter, swiglu_limit=swiglu_limit)
-            s1 = self.view_b12x_experts_from_u8(stage_arena, stage_stride, tile_n, h, inter, swiglu_limit=swiglu_limit)
-            self.register_stage_experts(s0, s1)
+            ring_exps = tuple(
+                self.view_b12x_experts_from_u8(stage_arena, b * stage_stride, tile_n, h, inter, swiglu_limit=swiglu_limit)
+                for b in range(n_stage_bufs)
+            )
+            self.register_stage_experts(ring_exps[0], ring_exps[1])
+            if n_stage_bufs >= 3:
+                self.stage_ring_experts_by_fmt[EXPERT_FMT_B12X_MXFP4] = ring_exps
+                self.stage_ring_layout_by_fmt[EXPERT_FMT_B12X_MXFP4] = (
+                    stage_arena, stage_stride, s1_off, 0, w2_off, s2_off, 0, n_stage_bufs
+                )
 
             lm_arena = None
             if lm_bytes > 0:
@@ -596,9 +607,16 @@ class HybridMoeRuntime:
         self.shared_arena_u8 = arena
         self.stage_ring_bytes = stage_ring_bytes
         if stage_ring_bytes > 0:
-            s0 = self.view_b12x_experts_from_u8(arena, 0, tile_n, h, inter, swiglu_limit=swiglu_limit)
-            s1 = self.view_b12x_experts_from_u8(arena, stage_stride, tile_n, h, inter, swiglu_limit=swiglu_limit)
-            self.register_stage_experts(s0, s1)
+            ring_exps = tuple(
+                self.view_b12x_experts_from_u8(arena, b * stage_stride, tile_n, h, inter, swiglu_limit=swiglu_limit)
+                for b in range(n_stage_bufs)
+            )
+            self.register_stage_experts(ring_exps[0], ring_exps[1])
+            if n_stage_bufs >= 3:
+                self.stage_ring_experts_by_fmt[EXPERT_FMT_B12X_MXFP4] = ring_exps
+                self.stage_ring_layout_by_fmt[EXPERT_FMT_B12X_MXFP4] = (
+                    arena, stage_stride, s1_off, 0, w2_off, s2_off, 0, n_stage_bufs
+                )
         if lm_workspace_bytes > 0 and arena_bytes > stage_ring_bytes:
             self.lm_workspace_u8 = arena[stage_ring_bytes:]
         if elas_slots > 0 and layer_elas_offs:
@@ -1069,6 +1087,25 @@ class PreparedHybridRoutedExperts:
         self.tile_maps: list[torch.Tensor] = []
         self.next_layer_tile0: torch.Tensor | None = None
         self.next_layer_flag: int = 0
+        self.stage_ring_moes: tuple[PreparedRoutedExperts, ...] | None = None
+        self.stage_ring_layout: tuple[torch.Tensor, int, int, int, int, int, int, int] | None = None
+        self.is_first_stage_layer: bool = False
+        self.next_layer_tile_2d: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.is_pipelined_ffn: bool = False
+        self._ring_call_phase: int = 0
+        try:
+            import sys as _sys
+            _f = _sys._getframe(1)
+            for _ in range(5):
+                if _f is None:
+                    break
+                _cself = _f.f_locals.get("self")
+                if _cself is not None and hasattr(_cself, "pipelined_ffn"):
+                    self.is_pipelined_ffn = bool(_cself.pipelined_ffn)
+                    break
+                _f = _f.f_back
+        except Exception:
+            self.is_pipelined_ffn = False
         if (
             not self.runtime.suppress_stage
             and self.layer < stage_end
@@ -1108,16 +1145,56 @@ class PreparedHybridRoutedExperts:
             self.tile_maps = self.runtime.layer_tile_maps[self.layer]
             # Cross-layer L+1 Tile 0 (and final stage layer -> first routed layer wrap-around) lookahead -> 99.9%+ hit rate!
             first_routed = min(self.runtime.layer_tile_eids) if self.runtime.layer_tile_eids else 0
+            # Split DS4.1 encoder (0..19) and decoder (20..39) into independent quiescent ring chains
+            # so encoder-only prefill graphs terminate at Layer 19 with ZERO dangling DMA!
+            dec_boundary = 20 if self.runtime.config.num_layers == 40 else stage_end
+            self.is_first_stage_layer = (self.layer == first_routed or self.layer == dec_boundary)
             if (self.layer + 1) < stage_end and (self.layer + 1) in self.runtime.layer_tile_eids:
                 nxt_tiles = self.runtime.layer_tile_eids[self.layer + 1]
                 if nxt_tiles:
                     self.next_layer_tile0 = nxt_tiles[0]
                     self.next_layer_flag = 2
+                if (self.layer + 1) != dec_boundary:
+                    self.next_layer_tile_2d = self.runtime.layer_tile_2d.get(self.layer + 1)
             elif (self.layer + 1) == stage_end and first_routed in self.runtime.layer_tile_eids:
                 nxt_tiles = self.runtime.layer_tile_eids[first_routed]
                 if nxt_tiles:
                     self.next_layer_tile0 = nxt_tiles[0]
                     self.next_layer_flag = 3
+            # Optional K-buffer Autonomous Inter-Layer Ring Prefetch (`stage_ring_bufs >= 3`, e.g. 4 on DS4.1 TP4)
+            ring_exps_b12x = self.runtime.stage_ring_experts_by_fmt.get(self.expert_format)
+            ring_lay_b12x = self.runtime.stage_ring_layout_by_fmt.get(self.expert_format)
+            if (
+                self.expert_format == EXPERT_FMT_B12X_MXFP4
+                and ring_exps_b12x is not None
+                and ring_lay_b12x is not None
+                and len(ring_exps_b12x) >= 3
+                and self.tile_2d is not None
+            ):
+                cached_ring = self.runtime._shared_stage_ring_moes.get(stage_key)
+                if cached_ring is None:
+                    r_uid = len(self.runtime._shared_stage_ring_moes)
+                    ring_list = [cached_pair[0], cached_pair[1]]
+                    for rb in range(2, len(ring_exps_b12x)):
+                        ring_list.append(
+                            PreparedRoutedExperts(
+                                ex_moe_src, ring_exps_b12x[rb], ex_ids, ex_weights, ex_out,
+                                session=session, name=f"xflare.stage{rb}.t{self.moe_chunk_tokens}.u{r_uid}",
+                                workspace=workspace, router_plan=None,
+                                a4_prefill=a4_prefill, activation_mode=activation_mode,
+                                a_scales=ex_moe_scales, reserve_sms=reserve_sms,
+                            )
+                        )
+                    cached_ring = tuple(ring_list)
+                    self.runtime._shared_stage_ring_moes[stage_key] = cached_ring
+                self.stage_ring_moes = cached_ring
+                self.stage_ring_layout = ring_lay_b12x
+                if self.layer == 0 and self.tokens >= 4096:
+                    print(
+                        f"[xflare-ring4-init] L={self.layer} T={self.tokens} pipelined={self.is_pipelined_ffn} "
+                        f"nbufs={len(cached_ring)} first={self.is_first_stage_layer} next={self.next_layer_tile_2d is not None}",
+                        flush=True,
+                    )
         elif (
             not self.runtime.suppress_stage
             and self.host_mode == "mailbox"
@@ -1159,6 +1236,9 @@ class PreparedHybridRoutedExperts:
         if self.stage_moe_pair is not None:
             ok = ok and bool(getattr(self.stage_moe_pair[0], "accepts_prequant_mxfp8", False))
             ok = ok and bool(getattr(self.stage_moe_pair[1], "accepts_prequant_mxfp8", False))
+        if self.stage_ring_moes is not None:
+            for rm in self.stage_ring_moes:
+                ok = ok and bool(getattr(rm, "accepts_prequant_mxfp8", False))
         if self.stage_moe is not None:
             ok = ok and bool(getattr(self.stage_moe, "accepts_prequant_mxfp8", False))
         return ok
@@ -1181,6 +1261,11 @@ class PreparedHybridRoutedExperts:
             if not getattr(m1, "_xflare_functionalized", False):
                 m1.functional(session=session)
                 m1._xflare_functionalized = True
+        if self.stage_ring_moes is not None:
+            for rm in self.stage_ring_moes:
+                if not getattr(rm, "_xflare_functionalized", False):
+                    rm.functional(session=session)
+                    rm._xflare_functionalized = True
         if self.stage_moe is not None:
             self.stage_moe.functional(session=session)
         self.runtime.release_examples()
@@ -1661,11 +1746,52 @@ class PreparedHybridRoutedExperts:
                     PREFILL_TIMEOUT_NS,
                 )
 
+            use_b12x_ring = (
+                self.stage_ring_moes is not None
+                and self.stage_ring_layout is not None
+                and self.tile_2d is not None
+                and not use_cpushare
+                and not use_cpushare_bf16
+                and num_gpu_tiles > 0
+            )
             use_stage_v9 = (
                 self.expert_format == EXPERT_FMT_B12X_NVFP4
                 and self.stage_tensors_pair_v9 is not None
             )
-            if num_gpu_tiles > 0:
+            ring_reuse_vram = False
+            ring_launch_next = False
+            if use_b12x_ring:
+                r_arena, r_stride, r_s1, r_g1, r_w2, r_s2, r_g2, r_nbufs = self.stage_ring_layout
+                # When `pipelined_ffn=True` AND all `num_gpu_tiles` fit in `r_nbufs` (`4 <= 4`),
+                # Call 0 (`norm_a`) loads/waits `ring[0..3]` and KEEPS them resident in GPU VRAM;
+                # Call 1 (`norm_b`, 1 ms later on the EXACT same layer!) reuses `ring[0..3]` with
+                # ZERO PCIe DMA (cutting prefill PCIe bytes by 50%!) and then launches Layer L+1!
+                if self.is_pipelined_ffn and num_gpu_tiles <= r_nbufs:
+                    phase = self._ring_call_phase
+                    self._ring_call_phase = 1 - phase
+                    ring_reuse_vram = (phase == 1)
+                    ring_launch_next = (phase == 1)
+                else:
+                    ring_reuse_vram = False
+                    ring_launch_next = True
+                if not ring_reuse_vram and self.is_first_stage_layer:
+                    torch.ops.xflare.hybrid_stage_ring_stream_start_v9(
+                        self.mailbox_view,
+                        self.dev_seq_state,
+                        self.tile_2d[0],
+                        r_arena,
+                        r_stride,
+                        r_s1,
+                        r_g1,
+                        r_w2,
+                        r_s2,
+                        r_g2,
+                        r_nbufs,
+                        min(r_nbufs, num_gpu_tiles),
+                        self.expert_format,
+                        self.layer,
+                    )
+            elif num_gpu_tiles > 0:
                 if num_gpu_tiles > 1:
                     nxt0, hn0 = self.tile_eids[1], 1
                 elif self.next_layer_tile0 is not None:
@@ -1819,38 +1945,45 @@ class PreparedHybridRoutedExperts:
             stage_ids = torch.empty_like(ids_i32)
             stage_weights = torch.empty_like(w_f32)
             for t in range(num_gpu_tiles):
-                buf_id = t & 1
-                torch.ops.xflare.hybrid_stage_wait(self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS)
-                if t + 1 < num_gpu_tiles:
-                    if t + 2 < num_gpu_tiles:
-                        nxt, hn = self.tile_eids[t + 2], 1
-                    elif self.next_layer_tile0 is not None:
-                        nxt, hn = self.next_layer_tile0, self.next_layer_flag
-                    else:
-                        nxt, hn = self.tile_eids[t + 1], 0
-                    if use_stage_v9:
-                        v0_w1, v0_s1, v0_g1, v0_w2, v0_s2, v0_g2 = self.stage_tensors_pair_v9[0]
-                        v1_w1, v1_s1, v1_g1, v1_w2, v1_s2, v1_g2 = self.stage_tensors_pair_v9[1]
-                        torch.ops.xflare.hybrid_stage_dma_request_v9(
-                            self.mailbox_view, self.dev_seq_state,
-                            self.tile_eids[t + 1], nxt,
-                            v0_w1, v0_s1, v0_g1, v0_w2, v0_s2, v0_g2,
-                            v1_w1, v1_s1, v1_g1, v1_w2, v1_s2, v1_g2,
-                            self.expert_format, hn, self.layer, (t + 1) & 1,
+                if use_b12x_ring:
+                    buf_id = t % r_nbufs
+                    if not ring_reuse_vram:
+                        torch.ops.xflare.hybrid_stage_ring_wait_tile_v9(
+                            self.mailbox_view, t + 1, PREFILL_TIMEOUT_NS
                         )
-                    else:
-                        torch.ops.xflare.hybrid_stage_dma_request(
-                            self.mailbox_view, self.dev_seq_state,
-                            self.tile_eids[t + 1], nxt,
-                            s0_w1, s0_s1, s0_w2, s0_s2, s1_w1, s1_s1, s1_w2, s1_s2,
-                            hn, self.layer, (t + 1) & 1,
-                        )
+                else:
+                    buf_id = t & 1
+                    torch.ops.xflare.hybrid_stage_wait(self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS)
+                    if t + 1 < num_gpu_tiles:
+                        if t + 2 < num_gpu_tiles:
+                            nxt, hn = self.tile_eids[t + 2], 1
+                        elif self.next_layer_tile0 is not None:
+                            nxt, hn = self.next_layer_tile0, self.next_layer_flag
+                        else:
+                            nxt, hn = self.tile_eids[t + 1], 0
+                        if use_stage_v9:
+                            v0_w1, v0_s1, v0_g1, v0_w2, v0_s2, v0_g2 = self.stage_tensors_pair_v9[0]
+                            v1_w1, v1_s1, v1_g1, v1_w2, v1_s2, v1_g2 = self.stage_tensors_pair_v9[1]
+                            torch.ops.xflare.hybrid_stage_dma_request_v9(
+                                self.mailbox_view, self.dev_seq_state,
+                                self.tile_eids[t + 1], nxt,
+                                v0_w1, v0_s1, v0_g1, v0_w2, v0_s2, v0_g2,
+                                v1_w1, v1_s1, v1_g1, v1_w2, v1_s2, v1_g2,
+                                self.expert_format, hn, self.layer, (t + 1) & 1,
+                            )
+                        else:
+                            torch.ops.xflare.hybrid_stage_dma_request(
+                                self.mailbox_view, self.dev_seq_state,
+                                self.tile_eids[t + 1], nxt,
+                                s0_w1, s0_s1, s0_w2, s0_s2, s1_w1, s1_s1, s1_w2, s1_s2,
+                                hn, self.layer, (t + 1) & 1,
+                            )
                 torch.ops.xflare.hybrid_stage_remap(ids_i32, w_f32, self.tile_maps[t], stage_ids, stage_weights)
                 if direct_ok and shared_scratch is not None and stage_out_tmp is not None:
                     from b12x.moe.fused_moe import prepared_moe_mxfp8_out, prepared_moe_out
 
                     H = self.moe_chunk_tokens
-                    sm = self.stage_moe_pair[buf_id]
+                    sm = self.stage_ring_moes[buf_id] if use_b12x_ring else self.stage_moe_pair[buf_id]
                     st_storage = [
                         torch.empty_strided(s, st, dtype=dt, device=source.device)
                         for s, st, dt in sm.scale_layouts
@@ -1892,7 +2025,8 @@ class PreparedHybridRoutedExperts:
                                 torch.ops.xflare.hybrid_sparse_add(out[p0:p1], stage_out_tmp, stage_ids[p0:p1])
                     del st_storage
                 elif self.moe_split == 1:
-                    stage_out = self.stage_moe_pair[buf_id](
+                    sm_fb = self.stage_ring_moes[buf_id] if use_b12x_ring else self.stage_moe_pair[buf_id]
+                    stage_out = sm_fb(
                         a_fp8 if use_mxfp8 else source, stage_ids, stage_weights,
                         prequant_a_values=prequant_a_values, prequant_a_scales=prequant_a_scales,
                         a_scales=a_sc if use_mxfp8 else a_scales,
@@ -1901,9 +2035,10 @@ class PreparedHybridRoutedExperts:
                     del stage_out
                 else:
                     H = self.moe_chunk_tokens
+                    sm_fb = self.stage_ring_moes[buf_id] if use_b12x_ring else self.stage_moe_pair[buf_id]
                     for p in range(self.moe_split):
                         p0, p1 = p * H, (p + 1) * H
-                        so = self.stage_moe_pair[buf_id](
+                        so = sm_fb(
                             a_fp8[p0:p1] if use_mxfp8 else source[p0:p1],
                             stage_ids[p0:p1],
                             stage_weights[p0:p1],
@@ -1914,6 +2049,30 @@ class PreparedHybridRoutedExperts:
                         else:
                             torch.ops.xflare.hybrid_sparse_add(out[p0:p1], so, stage_ids[p0:p1])
                         del so
+                if use_b12x_ring and not ring_reuse_vram:
+                    torch.ops.xflare.hybrid_stage_ring_mark_consumed_v9(self.mailbox_view, t + 1)
+            if use_b12x_ring:
+                if not ring_reuse_vram:
+                    torch.ops.xflare.hybrid_stage_wait(self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS)
+                if ring_launch_next and self.next_layer_tile_2d is not None:
+                    nxt_eids_2d, _ = self.next_layer_tile_2d
+                    nxt_n_tiles = int(nxt_eids_2d.shape[0])
+                    torch.ops.xflare.hybrid_stage_ring_stream_start_v9(
+                        self.mailbox_view,
+                        self.dev_seq_state,
+                        nxt_eids_2d,
+                        r_arena,
+                        r_stride,
+                        r_s1,
+                        r_g1,
+                        r_w2,
+                        r_s2,
+                        r_g2,
+                        r_nbufs,
+                        min(r_nbufs, nxt_n_tiles),
+                        self.expert_format,
+                        self.layer + 1,
+                    )
             if use_cpushare:
                 o0 = out_chunks[0]
                 o1 = out_chunks[1] if len(out_chunks) > 1 else o0

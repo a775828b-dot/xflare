@@ -589,11 +589,31 @@ pub unsafe fn unpack_mxfp8_32_to_bf16(p: *const u8, scale: u8, dst: *mut u16) {
     }
 }
 
-/// NUMA topology detected from `/sys/devices/system/node`.
+/// NUMA topology detected from `/sys/devices/system/node` filtered by process affinity.
 #[derive(Clone, Debug)]
 pub struct NumaTopology {
     pub num_nodes: usize,
     pub node_cpus: Vec<Vec<usize>>, // physical cores first, then SMT siblings
+    pub phys_node_ids: Vec<usize>,  // physical Linux NUMA node ID for each entry in `node_cpus`
+}
+
+fn read_allowed_cpu_set() -> Option<std::collections::HashSet<usize>> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Cpus_allowed_list:") {
+            let list = parse_cpu_list(rest.trim());
+            if !list.is_empty() {
+                return Some(list.into_iter().collect());
+            }
+        }
+    }
+    None
+}
+
+fn read_env_numa_filter() -> Option<std::collections::HashSet<usize>> {
+    let v = std::env::var("XFLARE_NUMA_NODE").ok()?;
+    let list = parse_cpu_list(&v);
+    if list.is_empty() { None } else { Some(list.into_iter().collect()) }
 }
 
 fn parse_cpu_list(s: &str) -> Vec<usize> {
@@ -654,7 +674,9 @@ fn order_node_cpus_phys_ccd_strided(cpus: &[usize]) -> Vec<usize> {
 
 impl NumaTopology {
     pub fn detect() -> Self {
-        let mut node_cpus = Vec::new();
+        let allowed = read_allowed_cpu_set();
+        let env_nodes = read_env_numa_filter();
+        let mut all_nodes: Vec<(usize, Vec<usize>)> = Vec::new();
         for n in 0..MAX_NODES {
             let path = format!("/sys/devices/system/node/node{n}/cpulist");
             let Ok(text) = std::fs::read_to_string(&path) else {
@@ -664,10 +686,41 @@ impl NumaTopology {
             if raw_cpus.is_empty() {
                 break;
             }
-            node_cpus.push(order_node_cpus_phys_ccd_strided(&raw_cpus));
+            all_nodes.push((n, raw_cpus));
+        }
+        let mut node_cpus = Vec::new();
+        let mut phys_node_ids = Vec::new();
+        for (n, raw_cpus) in &all_nodes {
+            if let Some(ref nf) = env_nodes {
+                if !nf.contains(n) {
+                    continue;
+                }
+            }
+            let filtered: Vec<usize> = match allowed {
+                Some(ref set) => raw_cpus.iter().copied().filter(|c| set.contains(c)).collect(),
+                None => raw_cpus.clone(),
+            };
+            if !filtered.is_empty() {
+                node_cpus.push(order_node_cpus_phys_ccd_strided(&filtered));
+                phys_node_ids.push(*n);
+            }
+        }
+        if node_cpus.is_empty() {
+            for (n, raw_cpus) in all_nodes {
+                node_cpus.push(order_node_cpus_phys_ccd_strided(&raw_cpus));
+                phys_node_ids.push(n);
+            }
         }
         assert!(!node_cpus.is_empty(), "No NUMA nodes detected");
-        Self { num_nodes: node_cpus.len(), node_cpus }
+        Self { num_nodes: node_cpus.len(), node_cpus, phys_node_ids }
+    }
+
+    /// Map a physical Linux NUMA node ID to its local index in `self.node_cpus`.
+    pub fn index_for_phys_node(&self, phys_node: usize) -> usize {
+        if let Some(idx) = self.phys_node_ids.iter().position(|&p| p == phys_node) {
+            return idx;
+        }
+        phys_node.min(self.node_cpus.len().saturating_sub(1))
     }
 }
 
@@ -3896,6 +3949,187 @@ impl Drop for MissGpuPinner {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TpRepackJob {
+    shards_ptr: *const NodeWeightShard,
+    shards_len: usize,
+    geom: MoeGeometry,
+    layout: stage::StageSlabLayout,
+    tp_rank: usize,
+    tp_world: usize,
+    slab_addr: usize,
+    jobs_ptr: *const (usize, usize),
+    jobs_len: usize,
+    active_workers: usize,
+}
+
+struct TpRepackPoolShared {
+    epoch: AtomicU64,
+    done: AtomicUsize,
+    job: std::cell::UnsafeCell<TpRepackJob>,
+}
+
+unsafe impl Sync for TpRepackPoolShared {}
+unsafe impl Send for TpRepackPoolShared {}
+
+/// Persistent pre-pinned thread pool for lock-free Stage-DMA TP slice repacking.
+pub struct TpRepackPool {
+    shared: Arc<TpRepackPoolShared>,
+    handles: Vec<thread::JoinHandle<()>>,
+    epoch: u64,
+}
+
+impl TpRepackPool {
+    pub fn new(worker_cpus: &[usize]) -> Self {
+        let n_workers = worker_cpus.len().clamp(1, 24);
+        let dummy = TpRepackJob {
+            shards_ptr: std::ptr::null(),
+            shards_len: 0,
+            geom: MoeGeometry { hidden: 64, inter: 64, num_experts: 1, act: GatedAct::SwiGlu },
+            layout: stage::StageSlabLayout::for_mxfp4_b12x_slice(256, 256, stage::STAGE_TILE_EXPERTS),
+            tp_rank: 0,
+            tp_world: 1,
+            slab_addr: 0,
+            jobs_ptr: std::ptr::null(),
+            jobs_len: 0,
+            active_workers: 0,
+        };
+        let shared = Arc::new(TpRepackPoolShared {
+            epoch: AtomicU64::new(0),
+            done: AtomicUsize::new(0),
+            job: std::cell::UnsafeCell::new(dummy),
+        });
+        let mut handles = Vec::with_capacity(n_workers);
+        for tid in 0..n_workers {
+            let cpu_opt = worker_cpus.get(tid).copied();
+            let sh = Arc::clone(&shared);
+            let h = thread::Builder::new()
+                .name(format!("xflare-tprepack-{tid}"))
+                .spawn(move || {
+                    if let Some(c) = cpu_opt {
+                        pin_current_thread(c);
+                    }
+                    let mut seen_gen = 0u64;
+                    let mut idle_spins = 0u32;
+                    loop {
+                        let g = sh.epoch.load(Ordering::Acquire);
+                        if g == u64::MAX {
+                            break;
+                        }
+                        if g == seen_gen {
+                            idle_spins = idle_spins.saturating_add(1);
+                            if idle_spins > 400_000 {
+                                thread::sleep(Duration::from_micros(200));
+                            } else {
+                                std::hint::spin_loop();
+                            }
+                            continue;
+                        }
+                        idle_spins = 0;
+                        seen_gen = g;
+                        let job = unsafe { *sh.job.get() };
+                        if tid < job.active_workers {
+                            let shards = unsafe { std::slice::from_raw_parts(job.shards_ptr, job.shards_len) };
+                            let jobs = unsafe { std::slice::from_raw_parts(job.jobs_ptr, job.jobs_len) };
+                            let a = (tid * jobs.len()) / job.active_workers;
+                            let b = ((tid + 1) * jobs.len()) / job.active_workers;
+                            for &(slot, gid) in &jobs[a..b] {
+                                unsafe {
+                                    stage::repack_expert_tp_slice_mxfp4_b12x(
+                                        shards,
+                                        job.geom,
+                                        &job.layout,
+                                        gid,
+                                        slot,
+                                        job.slab_addr as *mut u8,
+                                        job.tp_rank,
+                                        job.tp_world,
+                                    );
+                                }
+                            }
+                            sh.done.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                })
+                .expect("spawn xflare-tprepack worker");
+            handles.push(h);
+        }
+        Self { shared, handles, epoch: 0 }
+    }
+
+    #[inline]
+    pub fn repack_tile_range(
+        &mut self,
+        shards: &[NodeWeightShard],
+        geom: MoeGeometry,
+        tp_rank: usize,
+        tp_world: usize,
+        ids: &[u16; stage::STAGE_TILE_EXPERTS],
+        s0: usize,
+        s1: usize,
+        slab_base: *mut u8,
+    ) {
+        let mut jobs_buf = [(0usize, 0usize); stage::STAGE_TILE_EXPERTS];
+        let mut n_jobs = 0usize;
+        for slot in s0..s1.min(stage::STAGE_TILE_EXPERTS) {
+            let gid = ids[slot];
+            if gid != u16::MAX {
+                jobs_buf[n_jobs] = (slot, gid as usize);
+                n_jobs += 1;
+            }
+        }
+        if n_jobs == 0 {
+            return;
+        }
+        let inter_shard = geom.inter / tp_world;
+        let layout = stage::StageSlabLayout::for_mxfp4_b12x_slice(
+            geom.hidden,
+            inter_shard,
+            stage::STAGE_TILE_EXPERTS,
+        );
+        let active = n_jobs.min(self.handles.len());
+        if active <= 1 {
+            for &(slot, gid) in &jobs_buf[..n_jobs] {
+                unsafe {
+                    stage::repack_expert_tp_slice_mxfp4_b12x(
+                        shards, geom, &layout, gid, slot, slab_base, tp_rank, tp_world,
+                    );
+                }
+            }
+            return;
+        }
+        unsafe {
+            *self.shared.job.get() = TpRepackJob {
+                shards_ptr: shards.as_ptr(),
+                shards_len: shards.len(),
+                geom,
+                layout,
+                tp_rank,
+                tp_world,
+                slab_addr: slab_base as usize,
+                jobs_ptr: jobs_buf.as_ptr(),
+                jobs_len: n_jobs,
+                active_workers: active,
+            };
+        }
+        self.shared.done.store(0, Ordering::Relaxed);
+        self.epoch += 1;
+        self.shared.epoch.store(self.epoch, Ordering::Release);
+        while self.shared.done.load(Ordering::Acquire) < active {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl Drop for TpRepackPool {
+    fn drop(&mut self) {
+        self.shared.epoch.store(u64::MAX, Ordering::Release);
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Top-level 8-NUMA CPU Expert Engine handle.
 /// The dispatcher thread participates inline as `(node = 0, lane = lanes_per_node - 1)`,
 /// eliminating SMT contention with worker cores and achieving 100% physical core utilization.
@@ -5295,6 +5529,13 @@ impl HostExpertEngine {
         }
     }
 
+    /// Persistent pre-pinned worker pool for Stage-DMA TP tile repacking.
+    /// Eliminates per-tile OS thread creation (`pthread_create` + `sched_setaffinity`) overhead
+    /// across 40-layer x 4-GPU concurrent prefill streams.
+    pub fn create_tp_repack_pool(worker_cpus: &[usize]) -> TpRepackPool {
+        TpRepackPool::new(worker_cpus)
+    }
+
     /// Parallel multi-thread repack of `[s0..s1)` experts for TP rank `tp_rank` during Stage-DMA prefill.
     /// Explicitly assigns worker threads across `worker_cpus` (never inheriting the dispatcher's 1-core pin!).
     pub fn repack_tp_tile_range(
@@ -5514,6 +5755,7 @@ impl HostExpertEngine {
         let mut peer_stage_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
         let peer_stop = Arc::new(AtomicBool::new(false));
         let mut r0_stage_cpus: Vec<usize> = Vec::new();
+        let mut r0_repack_pool: Option<TpRepackPool> = None;
         if cfg.cuda_context != 0 {
             swapper.eager_init();
             match swap::StageDmaEngine::init_with_max_slab_on_numa(
@@ -5530,8 +5772,19 @@ impl HostExpertEngine {
                 }
             }
             let tp_topo = NumaTopology::detect();
+            let stage_slabs_env: usize = std::env::var("XFLARE_STAGE_SLABS")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(12);
+            let per_rank_repack = if tp_world >= 4 && stage_slabs_env >= 64 {
+                16
+            } else if tp_world >= 4 {
+                24
+            } else {
+                32
+            };
             let pick_spare_cpus = |numa_opt: Option<usize>, rank_idx: usize| -> (Option<usize>, Vec<usize>) {
-                let n = numa_opt.unwrap_or(0).min(tp_topo.node_cpus.len().saturating_sub(1));
+                let n = numa_opt.map(|pn| tp_topo.index_for_phys_node(pn)).unwrap_or(0);
                 let cpus = &tp_topo.node_cpus[n];
                 let used_end = self.exec.lanes_per_node;
                 let spare: Vec<usize> = if cpus.len() > used_end + 8 {
@@ -5544,9 +5797,9 @@ impl HostExpertEngine {
                     return (None, cpus.clone());
                 }
                 let ded = spare[rank_idx % spare.len()];
-                let slice_start = (4 + rank_idx * 32) % spare.len();
-                let mut pool = Vec::with_capacity(32.min(spare.len()));
-                for k in 0..32.min(spare.len()) {
+                let slice_start = (4 + rank_idx * per_rank_repack) % spare.len();
+                let mut pool = Vec::with_capacity(per_rank_repack.min(spare.len()));
+                for k in 0..per_rank_repack.min(spare.len()) {
                     let c = spare[(slice_start + k) % spare.len()];
                     if c != ded {
                         pool.push(c);
@@ -5558,6 +5811,9 @@ impl HostExpertEngine {
                 (Some(ded), pool)
             };
             let (_r0_ded, r0_pool) = pick_spare_cpus(cfg.rank0_numa_node, 0);
+            if tp_world > 1 {
+                r0_repack_pool = Some(TpRepackPool::new(&r0_pool));
+            }
             r0_stage_cpus = r0_pool;
             if tp_world > 1 {
                 for peer in &cfg.tp_peers {
@@ -5591,6 +5847,7 @@ impl HostExpertEngine {
                                     None
                                 }
                             };
+                            let mut p_repack_pool = TpRepackPool::new(&p_stage_cpus);
                             p_ready_w.store(true, Ordering::Release);
                             let pmb = unsafe { &*(p_mb_addr as *const mailbox::XFlareMailbox) };
                             let mut p_last_seq = pmb.door.doorbell_seq.load(Ordering::Acquire);
@@ -5643,7 +5900,7 @@ impl HostExpertEngine {
                                             &pmb.abort.abort_flag,
                                             p_last_seq,
                                             |ids, s0, s1, slab_ptr| {
-                                                HostExpertEngine::repack_tp_tile_range(
+                                                p_repack_pool.repack_tile_range(
                                                     &p_exec.shards,
                                                     p_exec.geom,
                                                     p_rank,
@@ -5652,7 +5909,6 @@ impl HostExpertEngine {
                                                     s0,
                                                     s1,
                                                     slab_ptr,
-                                                    &p_stage_cpus,
                                                 );
                                             },
                                             || {
@@ -5727,7 +5983,7 @@ impl HostExpertEngine {
                                             p_last_seq,
                                             &planes,
                                             |ids, s0, s1, slab_ptr| {
-                                                HostExpertEngine::repack_tp_tile_range(
+                                                p_repack_pool.repack_tile_range(
                                                     &p_exec.shards,
                                                     p_exec.geom,
                                                     p_rank,
@@ -5736,7 +5992,6 @@ impl HostExpertEngine {
                                                     s0,
                                                     s1,
                                                     slab_ptr,
-                                                    &p_stage_cpus,
                                                 );
                                             },
                                             || false,
@@ -6014,17 +6269,30 @@ impl HostExpertEngine {
                             last_seq,
                             |ids, s0, s1, slab_ptr| unsafe {
                                 if tp_world > 1 {
-                                    HostExpertEngine::repack_tp_tile_range(
-                                        &(&(*eng_ptr).exec).shards,
-                                        (&(*eng_ptr).exec).geom,
-                                        0,
-                                        tp_world,
-                                        ids,
-                                        s0,
-                                        s1,
-                                        slab_ptr,
-                                        &r0_stage_cpus,
-                                    );
+                                    if let Some(ref mut pool) = r0_repack_pool {
+                                        pool.repack_tile_range(
+                                            &(&(*eng_ptr).exec).shards,
+                                            (&(*eng_ptr).exec).geom,
+                                            0,
+                                            tp_world,
+                                            ids,
+                                            s0,
+                                            s1,
+                                            slab_ptr,
+                                        );
+                                    } else {
+                                        HostExpertEngine::repack_tp_tile_range(
+                                            &(&(*eng_ptr).exec).shards,
+                                            (&(*eng_ptr).exec).geom,
+                                            0,
+                                            tp_world,
+                                            ids,
+                                            s0,
+                                            s1,
+                                            slab_ptr,
+                                            &r0_stage_cpus,
+                                        );
+                                    }
                                 } else {
                                     (*eng_ptr).stage_b12x_tile_range(ids, s0, s1, slab_ptr)
                                 }
@@ -6159,17 +6427,30 @@ impl HostExpertEngine {
                             &planes,
                             |ids, s0, s1, slab_ptr| unsafe {
                                 if tp_world > 1 {
-                                    HostExpertEngine::repack_tp_tile_range(
-                                        &(&(*eng_ptr).exec).shards,
-                                        (&(*eng_ptr).exec).geom,
-                                        0,
-                                        tp_world,
-                                        ids,
-                                        s0,
-                                        s1,
-                                        slab_ptr,
-                                        &r0_stage_cpus,
-                                    );
+                                    if let Some(ref mut pool) = r0_repack_pool {
+                                        pool.repack_tile_range(
+                                            &(&(*eng_ptr).exec).shards,
+                                            (&(*eng_ptr).exec).geom,
+                                            0,
+                                            tp_world,
+                                            ids,
+                                            s0,
+                                            s1,
+                                            slab_ptr,
+                                        );
+                                    } else {
+                                        HostExpertEngine::repack_tp_tile_range(
+                                            &(&(*eng_ptr).exec).shards,
+                                            (&(*eng_ptr).exec).geom,
+                                            0,
+                                            tp_world,
+                                            ids,
+                                            s0,
+                                            s1,
+                                            slab_ptr,
+                                            &r0_stage_cpus,
+                                        );
+                                    }
                                 } else {
                                     (*eng_ptr).stage_b12x_tile_range(ids, s0, s1, slab_ptr)
                                 }
@@ -6582,9 +6863,20 @@ impl HostExpertEngine {
                             } else {
                                 0.0
                             };
+                            let comb_c = mb.abort.combine_calls.load(Ordering::Relaxed);
+                            let wait_us = if comb_c > 0 {
+                                (mb.abort.gpu_wait_ns.load(Ordering::Relaxed) as f64) / (comb_c as f64 * 1000.0)
+                            } else {
+                                0.0
+                            };
+                            let early_pct = if comb_c > 0 {
+                                100.0 * (mb.abort.cpu_early_calls.load(Ordering::Relaxed) as f64) / (comb_c as f64)
+                            } else {
+                                0.0
+                            };
                             eprintln!(
-                                "[xflare-cpu] decode_calls={} avg_cpu={:.1}us max={:.1}us avg_routes={:.2} avg_uniq={:.2} prestash={}(aborts={},hits={}) dyn_swaps={}(hit={:.1}%,burst={}/{},aborts={})",
-                                decode_calls, avg_us, decode_max_us, avg_r, avg_u, prestash_calls, prestash_aborts, prestash_hits,
+                                "[xflare-cpu] decode_calls={} avg_cpu={:.1}us gpu_wait_cpu={:.1}us(early={:.1}%) max={:.1}us avg_routes={:.2} avg_uniq={:.2} prestash={}(aborts={},hits={}) dyn_swaps={}(hit={:.1}%,burst={}/{},aborts={})",
+                                decode_calls, avg_us, wait_us, early_pct, decode_max_us, avg_r, avg_u, prestash_calls, prestash_aborts, prestash_hits,
                                 swapper.total_swaps, hit_pct, swapper.total_burst_steps, swapper.total_burst_episodes, swapper.total_aborts
                             );
                         }
@@ -6597,6 +6889,10 @@ impl HostExpertEngine {
             }
         }
 
+        peer_stop.store(true, Ordering::SeqCst);
+        for hdl in peer_stage_handles.drain(..) {
+            let _ = hdl.join();
+        }
         if total_calls > 0 {
             let dc = decode_calls.max(1) as f64;
             let avg_us = (decode_cpu_ns as f64) / (dc * 1000.0);
@@ -6619,10 +6915,6 @@ impl HostExpertEngine {
             } else {
                 (0.0, 0.0, 0.0)
             };
-            peer_stop.store(true, Ordering::SeqCst);
-            for hdl in peer_stage_handles.drain(..) {
-                let _ = hdl.join();
-            }
             swapper.try_flush_pending(true, None);
             self.complete_cold_lookahead_if_any();
             if let Some(ref ct) = self.cold_tier {

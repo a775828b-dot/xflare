@@ -183,7 +183,8 @@ def main(cli_args: list[str] | None = None) -> int:
 
     per_exp = b12x_mxfp4_expert_bytes(ws)
     hot_gib = (hot_slots * 40 * per_exp) / (1024**3)
-    stage_gib = (2 * args.stage_tile_experts * per_exp) / (1024**3)
+    stage_ring_bufs = max(2, min(8, int(os.environ.get("XFLARE_STAGE_RING_BUFS", "2"))))
+    stage_gib = (stage_ring_bufs * args.stage_tile_experts * per_exp) / (1024**3)
     tot_dev_bytes = estimate_ds41_hybrid_device_bytes(
         hot_slots=hot_slots,
         world_size=ws,
