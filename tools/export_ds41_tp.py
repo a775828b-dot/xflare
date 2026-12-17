@@ -103,6 +103,10 @@ def main(cli_args: list[str] | None = None) -> int:
     ap.add_argument("--no-dyn-swap", action="store_true", default=False)
     ap.add_argument("--no-packed-prefill", action="store_true", default=False)
     ap.add_argument("--no-vp-sampling", action="store_true", default=False)
+    ap.add_argument("--context-recall", dest="context_recall", action="store_true", default=True,
+                    help="Attach lossless vocabulary-parallel GPU Context Recall v3.5 (default: on)")
+    ap.add_argument("--no-context-recall", dest="context_recall", action="store_false",
+                    help="Disable GPU Context Recall v3.5 for A/B baselines")
     ap.add_argument("--dry-run", action="store_true", default=False)
     args = ap.parse_args(cli_args)
 
@@ -136,6 +140,7 @@ def main(cli_args: list[str] | None = None) -> int:
     os.environ["XFLARE_DS41_TP_STAGE_LAYER_END"] = str(args.stage_layer_end)
     os.environ["XFLARE_DS41_TP_MAX_MOE_CHUNK"] = str(args.max_moe_chunk)
     os.environ["XFLARE_DS41_TP_DYN_SWAP"] = "0" if args.no_dyn_swap else "1"
+    os.environ["XFLARE_DS41_TP_CONTEXT_RECALL"] = "1" if args.context_recall else "0"
     if args.hot_profile:
         os.environ["XFLARE_DS41_TP_HOT_PROFILE"] = str(args.hot_profile)
     if args.headroom_mib is not None:
@@ -200,7 +205,7 @@ def main(cli_args: list[str] | None = None) -> int:
     print(
         f"[export_ds41_tp] DS4.1-1214 TP{ws} (phys_gpus={phys_devices}, CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')}) "
         f"| S={hot_slots}/384 ({hot_gib:.2f} GiB/GPU hot + {stage_gib:.2f} GiB/GPU stage, est_total={tot_dev_bytes/1024**3:.1f} GiB) "
-        f"| c={max_conc}, chunk={args.prefill_chunk}, vision={args.image_concurrency}, dspark={args.draft_tokens}"
+        f"| c={max_conc}, chunk={args.prefill_chunk}, vision={args.image_concurrency}, dspark={args.draft_tokens}, recall={args.context_recall}"
     )
     print("[export_ds41_tp] ignition argv:", " ".join(cli_argv), flush=True)
 
@@ -225,6 +230,7 @@ def main(cli_args: list[str] | None = None) -> int:
         stage_layer_end=args.stage_layer_end,
         max_moe_chunk_tokens=args.max_moe_chunk,
         dynamic_hot_swap=not args.no_dyn_swap,
+        context_recall=bool(args.context_recall),
     )
 
     # Track newly created core directory under `cache_root`
@@ -280,6 +286,7 @@ def main(cli_args: list[str] | None = None) -> int:
         hot_ids_per_layer=info["hot_ids_per_layer"],
         stage_tile_experts=0 if args.no_stage_prefill else args.stage_tile_experts,
         devices=phys_devices,
+        context_recall=bool(args.context_recall),
     )
     if out_path.is_symlink() or out_path.exists():
         if out_path.is_symlink():

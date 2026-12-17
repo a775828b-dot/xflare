@@ -647,6 +647,54 @@ def ensure_custom_ops_registered() -> None:
         return None
 
     @torch.library.custom_op(
+        "xflare::hybrid_recall_ingest_prefill_packed",
+        mutates_args=("ring_tokens", "ring_meta", "ht_5gram", "ht_3gram", "slot_tail", "slot_meta"),
+    )
+    def _hybrid_recall_ingest_prefill_packed(
+        ring_tokens: torch.Tensor,
+        ring_meta: torch.Tensor,
+        ht_5gram: torch.Tensor,
+        ht_3gram: torch.Tensor,
+        slot_tail: torch.Tensor,
+        slot_meta: torch.Tensor,
+        token_ids: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        lengths: torch.Tensor,
+        row_slot_ids: torch.Tensor,
+        row_generations: torch.Tensor,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_recall_ingest_prefill_packed(
+            ring_tokens,
+            ring_meta,
+            ht_5gram,
+            ht_3gram,
+            slot_tail,
+            slot_meta,
+            token_ids.to(torch.int64).contiguous(),
+            query_start_loc.to(torch.int32).contiguous(),
+            lengths.to(torch.int32).contiguous(),
+            row_slot_ids.to(torch.int32).contiguous(),
+            row_generations.to(torch.int64).contiguous(),
+        )
+
+    @_hybrid_recall_ingest_prefill_packed.register_fake
+    def _hybrid_recall_ingest_prefill_packed_fake(
+        ring_tokens: torch.Tensor,
+        ring_meta: torch.Tensor,
+        ht_5gram: torch.Tensor,
+        ht_3gram: torch.Tensor,
+        slot_tail: torch.Tensor,
+        slot_meta: torch.Tensor,
+        token_ids: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        lengths: torch.Tensor,
+        row_slot_ids: torch.Tensor,
+        row_generations: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
         "xflare::hybrid_recall_propose_override",
         mutates_args=("ring_meta", "candidates", "drafts", "valid", "probabilities", "confidence"),
     )
@@ -690,6 +738,87 @@ def ensure_custom_ops_registered() -> None:
         valid: torch.Tensor,
         probabilities: torch.Tensor,
         confidence: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_recall_propose_override_vp",
+        mutates_args=(
+            "ring_meta",
+            "candidates",
+            "drafts",
+            "valid",
+            "probabilities",
+            "confidence",
+            "tile_masses",
+            "norm_stats",
+        ),
+    )
+    def _hybrid_recall_propose_override_vp(
+        ring_tokens: torch.Tensor,
+        ring_meta: torch.Tensor,
+        ht_5gram: torch.Tensor,
+        ht_3gram: torch.Tensor,
+        slot_tail: torch.Tensor,
+        slot_meta: torch.Tensor,
+        row_slot_ids: torch.Tensor,
+        row_generations: torch.Tensor,
+        submitted: torch.Tensor,
+        candidates: torch.Tensor,
+        drafts: torch.Tensor,
+        valid: torch.Tensor,
+        probabilities: torch.Tensor,
+        confidence: torch.Tensor,
+        vocab_offset: torch.Tensor,
+        tile_masses: torch.Tensor,
+        norm_stats: torch.Tensor,
+        full_vocab_size: int,
+        deferred_norm: bool,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_recall_propose_override_vp(
+            ring_tokens,
+            ring_meta,
+            ht_5gram,
+            ht_3gram,
+            slot_tail,
+            slot_meta,
+            row_slot_ids.to(torch.int32).contiguous(),
+            row_generations.to(torch.int64).contiguous(),
+            submitted.to(torch.bool).contiguous(),
+            candidates,
+            drafts,
+            valid,
+            probabilities,
+            confidence,
+            vocab_offset.to(torch.int32).contiguous(),
+            tile_masses,
+            norm_stats,
+            int(full_vocab_size),
+            bool(deferred_norm),
+        )
+
+    @_hybrid_recall_propose_override_vp.register_fake
+    def _hybrid_recall_propose_override_vp_fake(
+        ring_tokens: torch.Tensor,
+        ring_meta: torch.Tensor,
+        ht_5gram: torch.Tensor,
+        ht_3gram: torch.Tensor,
+        slot_tail: torch.Tensor,
+        slot_meta: torch.Tensor,
+        row_slot_ids: torch.Tensor,
+        row_generations: torch.Tensor,
+        submitted: torch.Tensor,
+        candidates: torch.Tensor,
+        drafts: torch.Tensor,
+        valid: torch.Tensor,
+        probabilities: torch.Tensor,
+        confidence: torch.Tensor,
+        vocab_offset: torch.Tensor,
+        tile_masses: torch.Tensor,
+        norm_stats: torch.Tensor,
+        full_vocab_size: int,
+        deferred_norm: bool,
     ) -> None:
         return None
 
