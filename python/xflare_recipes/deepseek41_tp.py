@@ -245,6 +245,7 @@ def xflare_ds41_tp_prepare_rank(
         dynamic_hot_swap=eff_dyn,
         tp_world_size=world,
         stage_ring_bufs=max(2, min(8, int(os.environ.get("XFLARE_STAGE_RING_BUFS", "2")))),
+        stage_double_bank=(os.environ.get("XFLARE_STAGE_DOUBLE_BANK", "0") == "1"),
     )
     rt = HybridMoeRuntime(hcfg, device=dev, core_storage=core_storage)
     if eff_stage:
