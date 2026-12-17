@@ -11,19 +11,20 @@ Uses upstream `hyperflare_recipes` (`deepseek41`) + `ignition` with XFlare's zer
 - ABI v10.2 Mapped-Host mailbox (`6,521,472 B`, 100% backward-compatible with TP1 Cores!)
 
 Example usage:
-  # TP2 evenly split across Socket 0 + Socket 1 (GPUs 0,4):
+  # TP2 Ultra evenly split across Socket 0 + Socket 1 (GPUs 0,4):
+  # S=129 aligns (384-129)+1_spare = 256 = 8x32 tiles cleanly to ring8 (0 extra DMA tiles).
   CUDA_VISIBLE_DEVICES=0,4 python3 tools/export_ds41_tp.py \\
-      --world-size 2 --devices 0,4 --hot-slots 140 --max-concurrency 4 \\
-      --prefill-chunk 16384 --image-concurrency 2 \\
+      --world-size 2 --devices 0,4 --hot-slots 129 --max-concurrency 4 \\
+      --prefill-chunk 12288 --stage-ring-bufs 8 --image-concurrency 2 \\
       --model /data/models/deepseek-ai/DeepSeek-V4.1-Flash-1214 \\
-      --output /data/workspaces/xflare-env/cores/ds41-1214-tp2-s140-vl
+      --output /data/workspaces/xflare-env/cores/ds41-1214-tp2-s129-c4-12k-ring8-vl
 
-  # TP4 evenly split across Socket 0 + Socket 1 (GPUs 0,1,4,5) with c=16 & 10M+ VRAM KV:
-  CUDA_VISIBLE_DEVICES=0,1,4,5 python3 tools/export_ds41_tp.py \\
-      --world-size 4 --devices 0,1,4,5 --hot-slots 240 --max-concurrency 16 \\
-      --prefill-chunk 16384 --image-concurrency 2 \\
+  # TP4 Ultra (single-socket 4-GPU unit for 4+4 c=48) with Double-Bank ring8 (2x4 ping-pong):
+  CUDA_VISIBLE_DEVICES=0,1,2,3 python3 tools/export_ds41_tp.py \\
+      --world-size 4 --devices 0,1,2,3 --hot-slots 264 --max-concurrency 24 \\
+      --prefill-chunk 16384 --stage-ring-bufs 8 --stage-double-bank --image-concurrency 2 \\
       --model /data/models/deepseek-ai/DeepSeek-V4.1-Flash-1214 \\
-      --output /data/workspaces/xflare-env/cores/ds41-1214-tp4-s240-c16-vl
+      --output /data/workspaces/xflare-env/cores/ds41-1214-tp4-s264-c24-16k-ring8db-vl
 """
 from __future__ import annotations
 
@@ -84,6 +85,8 @@ def main(cli_args: list[str] | None = None) -> int:
     ap.add_argument("--max-concurrency", type=int, default=None, help="Max concurrent requests (default: 4 TP2, 16 TP4)")
     ap.add_argument("--prefill-chunk", type=int, default=16384, help="Prefill chunk size (default: 16384)")
     ap.add_argument("--stage-tile-experts", type=int, default=32, help="Double-buffered Stage-DMA tile size (default: 32)")
+    ap.add_argument("--stage-ring-bufs", type=int, choices=(2, 4, 8), default=None, help="GPU Stage-DMA ring buffers (2=legacy, 4=TP4 0-DMA norm_b, 8=TP2 0-DMA norm_b; default: XFLARE_STAGE_RING_BUFS or 2)")
+    ap.add_argument("--stage-double-bank", action="store_true", help="Enable 2x(K/2) ping-pong GPU stage banks (requires --stage-ring-bufs 8; overlaps L+1 DMA across norm_b)")
     ap.add_argument("--stage-min-tokens", type=int, default=1024, help="Min tokens to engage Stage-DMA (default: 1024)")
     ap.add_argument("--stage-layer-end", type=int, default=DS41_DECODER_START, help="Stage-DMA layer end (default: 20)")
     ap.add_argument("--max-moe-chunk", type=int, default=16384, help="Max MoE chunk tokens (default: 16384)")
@@ -125,6 +128,10 @@ def main(cli_args: list[str] | None = None) -> int:
     os.environ["XFLARE_DS41_TP_HOT_SLOTS"] = str(hot_slots)
     os.environ["XFLARE_DS41_TP_STAGE_PREFILL"] = "0" if args.no_stage_prefill else "1"
     os.environ["XFLARE_DS41_TP_STAGE_TILE"] = str(args.stage_tile_experts)
+    if args.stage_ring_bufs is not None:
+        os.environ["XFLARE_STAGE_RING_BUFS"] = str(args.stage_ring_bufs)
+    if args.stage_double_bank:
+        os.environ["XFLARE_STAGE_DOUBLE_BANK"] = "1"
     os.environ["XFLARE_DS41_TP_STAGE_MIN_TOKENS"] = str(args.stage_min_tokens)
     os.environ["XFLARE_DS41_TP_STAGE_LAYER_END"] = str(args.stage_layer_end)
     os.environ["XFLARE_DS41_TP_MAX_MOE_CHUNK"] = str(args.max_moe_chunk)

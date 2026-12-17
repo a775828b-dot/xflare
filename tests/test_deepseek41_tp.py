@@ -58,3 +58,35 @@ def test_hot_init_manifest_roundtrip(tmp_path: Path):
     assert data["mailbox_abi_version"] == MAILBOX_ABI_VERSION
     assert data["mailbox_struct_bytes"] == MAILBOX_STRUCT_BYTES
     assert len(data["hot_eids"]) == DS41_NUM_MOE_LAYERS
+
+
+def test_tp2_ring8_and_tp4_double_bank_geometry():
+    from xflare_recipes.hybrid_moe import HybridMoeConfig
+
+    # TP2 Ultra S=129: 384 - 129 = 255 cold + 1 swap spare = exact 8 x 32 tiles (fits ring8 0-DMA norm_b!)
+    tp2_cold = DS41_NUM_EXPERTS - 129
+    tp2_tiles = (tp2_cold + 1 + 31) // 32
+    assert tp2_tiles == 8
+    tp2_bytes = estimate_ds41_hybrid_device_bytes(hot_slots=129, world_size=2, stage_tile_experts=32, stage_ring_bufs=8)
+    assert 95 * (1024**3) < tp2_bytes < 120 * (1024**3)
+
+    # TP4 Ultra c=24 S=264 + Double-Bank 2x4 ring8: 384 - 264 = 120 cold + 1 spare = 4 tiles -> 2 * 4 == 8
+    tp4_cold = DS41_NUM_EXPERTS - 264
+    tp4_tiles = (tp4_cold + 1 + 31) // 32
+    assert tp4_tiles == 4
+    assert 2 * tp4_tiles <= 8
+    tp4_bytes = estimate_ds41_hybrid_device_bytes(hot_slots=264, world_size=4, stage_tile_experts=32, stage_ring_bufs=8)
+    assert 185 * (1024**3) < tp4_bytes < 215 * (1024**3)
+
+    cfg = HybridMoeConfig(
+        num_layers=DS41_NUM_MOE_LAYERS,
+        num_experts=DS41_NUM_EXPERTS,
+        hidden_size=5120,
+        intermediate_size=576,
+        top_k=8,
+        hot_slots=264,
+        stage_ring_bufs=8,
+        stage_double_bank=True,
+    )
+    assert cfg.stage_ring_bufs == 8
+    assert cfg.stage_double_bank is True

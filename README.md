@@ -8,10 +8,10 @@
 - **100% 模型无关运行期底座（方便快速接入新模型）**：运行期核心（`crates/xflare-cpu/src/{lib,mailbox,swap}.rs`、`crates/xflare-runtime/`、`csrc/`）含 **`0` 模型特化字符串**，全链路参数化于 `(hidden, inter, num_experts, top_k, per-layer format, activation)`，原生支持单模型层间混合精度（`MXFP4` / `NVFP4` / `MXFP8`）与 `SwiGLU` / `ClampedSwiGLU` / `SiTU` 激活；在 **ABI v10**（`hidden ≤ 6144` / 热层 `≤ 80`）范围内，新增 MoE 模型无需修改任何 Rust/CUDA 核心，只需在 `python/xflare_recipes/` 新增编译期 Ignition 导出配方即可接入。
 - **运行期零 Python & 零侵入上游**：服务进程是单一纯 Rust 二进制 `xflare-serve`，冷启 `~30 s` 就绪，停机 `~4 s` 全清零；不修改上游 `hyperflare-inference`、`hyperflare-recipes` 或同机 `xtier` 源码，内置 `tools/check_upstream.py --strict` 上游契约零漂移守卫。
 
-**当前版本：`v0.5.1`**（新增 **DS4.1 `TP4 Ultra` 跨层 `ring4` 零重复 DMA 预填 + 零跨 CPU `4+4 Ultra` 架构**，向后兼容 ABI v10.2，`TP1` 零回归）。已完成三大异构超大 MoE 模型实机验证（详细数据见各专题报告）：
+**当前版本：`v0.5.2`**（新增 **DS4.1 `TP2 Ultra (S=129 + ring8)` 预填 `+57.5%`、TP4 `Double-Bank ring8 (2×4)` 乒乓预填与 `4+4 Ultra c=48 (840 GiB ZKV1)`**，向后兼容 ABI v10.2，`TP1` 零回归）。已完成三大异构超大 MoE 模型实机验证（详细数据见各专题报告）：
 
 - **`DeepSeek-V4.1-Flash`（`1214 / 1017`，支持 `TP1 / TP2 / TP4 / 4+4 Ultra`，原生 Vision 全开）**：
-  - **多卡 `TP2 / TP4` & `4+4 Ultra`**（零侵入上游、复用单卡 `XFW1` 池）：`TP2 (S=120, 16.11M KV)` `c=1/2/4` 达 `166.7 / 253.8 / 368.3 tok/s`；优化后的零跨 CPU **`TP4 Ultra (S=276, ring4, 12.22M 显存 KV + 175 GiB ZKV1)`** `c=1/2/4` 达 **`258.9 (1024t 352.2) / 476.2 / 710.4 tok/s`**，`84K` 冷预填 **`23,160 tok/s (+104%)`**，`512K` ZKV1 DDR5 驱逐回载 TTFT **`0.247 s (98.5×)`**；整机 **`4+4 Ultra`** 在 48 格 `8K..1M × C=1..32` 矩阵中预填峰 **`49.0K tok/s`**，并在 **`512K–1M` 中高并发 Decode 直接反超同机 8 卡全显存 TP8**（`512Kx32` 重叠 `3,194.7` `+12.0%`、`1Mx8/16/32` 全部反超），详见 [TP1/TP2/TP4/4+4 测速与升级评估报告](docs/DS41_TP1_TP2_TP4_BENCHMARK_REPORT.md)。
+  - **多卡 `TP2 Ultra / TP4 Ultra` & `4+4 Ultra (c=48)`**（零侵入上游、复用单卡 `XFW1` 池）：**`TP2 Ultra (S=129, ring8, 12K, 9.87M KV)`** 激活 `norm_b` 零重复 DMA 与 192 块本地 NUMA 固定缓存，**`84K` 冷预填 `6,127 → 9,652 tok/s (+57.5%)`**，`c=1/2/4` 提至 **`164.3 (1024t 183.4 / 峰 190.7) / 257.4 / 392.8 (峰 394.7) tok/s`**；零跨 CPU **`TP4 Ultra (S=264/276, Double-Bank ring8 / ring4)`** 16K 预填再提 **`+11.0%`（`21,223 tok/s`）**、`84K` **`23,083–23,160 tok/s`**、`c=1/2/4` **`258.9 (1024t 352.2) / 476.2 / 710.4 tok/s`**；整机 **`4+4 Ultra c=48 (24+24, 840 GiB ZKV1)`** 在 `8K–512K × C=32..48` 全面反超同机 8 卡全显存 TP8 `c=48`（**`8Kx48 4,203.5 (+8.6%)`、`64Kx48 4,088.4 (+7.8%)`、`128Kx48 4,166.3 (+10.4%)`、`512Kx32 3,331.6 (+7.0%)`**，且整机功耗低 `387–414 W`），详见 [TP1/TP2/TP4/4+4 测速与升级评估报告](docs/DS41_TP1_TP2_TP4_BENCHMARK_REPORT.md)。
   - **单卡 `TP1`（`1214` / `1017`，`S=61` + `1.646M` 显存 KV + `1M` 单会话）**：支持 `--weight-overlay` 外部权重叠加（`ΔNLL=+0.00017`、零拷贝共享双傲腾 Engram）+ 域切换突发换槽 + 原生 112 线程 L3 预取，单卡 5 域 `c=1` 均值 **`110.7 tok/s`**（峰 `113.2`）、`c=2/4` **`134.0 / 185.1`**（`1017` `152.2 / 209.9`）、`84K` 预填 **`9,569 tok/s`**，详见 [优化方法论](docs/HYBRID_MOE_METHODOLOGY.md)。
 - **`GLM-5.3-NVFP4`（`v2.8-glm53`，79 层 / 256 专家 + L78 MTP）**：72 GB 单卡原生无损 `Native-NVFP4` + `587K` 纯显存 NVFP4 KV + `12 GiB` DDR5 二级 KV（`≈960K` 总池，`40K` 回载 `0.507 s`），`64K/520K` 预填 **`1,201 / 1,133 tok/s`**，Decode **`30.7–32.6 tok/s`**；兼容 96 GB 单卡 `c=2 46.33 tok/s`，详见 [GLM-5.3 部署指南](docs/glm53-deployment.md)。
 - **`Inkling-2-Small`（594B 混合 `NVFP4 + MXFP8` + `SiTU` + 23L ViT）**：通用多精度 `XFW v2`、Scheme A/B 与 4×NVMe `io_uring` 冷专家尾标杆，`64K NIAH` **`3,788 tok/s`**、`500K` 冷预填 **`1,616 tok/s`**、`ΔNLL=-0.00342` 无损通过。
@@ -126,13 +126,20 @@ XFLARE_SWAP_DOORKEEPER=1 XFLARE_SWAP_GPU_GUARD_US=170 \
 
 ### 2.1 多卡导出与运行 `DeepSeek-V4.1-Flash-1214`（`TP2 / TP4 / 4+4 Ultra`，复用既有单卡 `XFW1` 池）
 ```bash
-# TP4 Ultra（S=276 + ring4 跨层预取 + norm_b 零 DMA 复用，12.22M 纯显存 KV + ZKV1 内存 KV）离线导出
-XFLARE_STAGE_RING_BUFS=4 \
+# TP2 Ultra（S=129 + ring8 精确 8×32 tile + 12K 预填 + norm_b 零 DMA 复用，9.87M 纯显存 KV）离线导出
+python tools/export_ds41_tp.py \
+  --world-size 2 --devices 0,4 --model /path/to/DeepSeek-V4.1-Flash-1214 \
+  --hot-slots 129 --max-concurrency 4 --context 1048576 --prefill-chunk 12288 \
+  --stage-ring-bufs 8 --headroom-mib 768 --image-concurrency 2 --draft-tokens 7 \
+  --output /path/to/cores/ds41-1214-tp2-s129-c4-12k-ring8-vl
+
+# TP4 Ultra c=24（S=264 + Double-Bank 2×4 ring8 乒乓预填，12.66M 显存 KV/组，4+4=48 并发）离线导出
 python tools/export_ds41_tp.py \
   --world-size 4 --devices 0,1,2,3 --model /path/to/DeepSeek-V4.1-Flash-1214 \
-  --hot-slots 276 --max-concurrency 16 --context 1048576 --prefill-chunk 16384 \
+  --hot-slots 264 --max-concurrency 24 --graph-budget 80 --token-capacity 192 \
+  --context 1048576 --prefill-chunk 16384 --stage-ring-bufs 8 --stage-double-bank \
   --image-concurrency 2 --draft-tokens 7 \
-  --output /path/to/cores/ds41-1214-tp4-s276-c16-16k-ring4-vl
+  --output /path/to/cores/ds41-1214-tp4-s264-c24-16k-ring8db-vl
 
 # 单实例 4 卡启动（绑定单 Socket NUMA 0，避免跨 CPU 流量；TP2 用 --world-size 2 --devices 0,4 --hot-slots 120）
 XFLARE_STAGE_SLABS=96 XFLARE_SWAP_DOORKEEPER=0 XFLARE_SWAP_BURST_RESET_LFU=1 \
@@ -145,7 +152,12 @@ numactl --cpunodebind=0 --membind=0 ./target/release/xflare-serve \
   --engram-storage ram --host-kv-gib 200 --kv-compression cpu \
   --prestash-k 4 --dyn-swaps 8 --gpu-reserve-gib 0.5 --no-nta
 
-# 8 卡双路零跨 CPU 4+4 Ultra 一键拉起（双份本地 RAM Engram/XFW1 + 前缀粘滞路由）
+# TP2 Ultra 一键拉起（双路 NUMA 本地 192 块固定 Stage-DMA 缓存 + 96 lanes/node）
+XFLARE_TP2_CORE=/path/to/cores/ds41-1214-tp2-s129-c4-12k-ring8-vl \
+XFLARE_PUB_KEY=/path/to/development-publisher.json XFLARE_POOL=/path/to/xfw1-pool/manifest.json \
+./scripts/run-xflare-ds41-tp2-ultra.sh
+
+# 8 卡双路零跨 CPU 4+4 Ultra (c=48, 840 GiB ZKV1) 一键拉起（双份本地 RAM Engram/XFW1 + 前缀粘滞路由）
 XFLARE_ENV_ROOT=/path/to/xflare-env ./scripts/run-xflare-ds41-4x2-ultra.sh
 ```
 
@@ -260,7 +272,8 @@ XFLARE_SWAP_DECAY=0.97 XFLARE_SWAP_COOLDOWN=12 XFLARE_SWAP_SUBLINEAR=1 \
 | 配置（均开 Vision + DSpark `d=7`） | 热槽 / 纯显存 KV (+ 二级 KV) | `c=1` 均 (1024t / 峰) | `c=2` 合计 | `c=4` 合计 | `84K` 冷预填 | 精度 / 稳定性 |
 |---|---|---:|---:|---:|---:|---|
 | **单卡 `TP1` · 双 CPU**（`1214` / `1017`） | `S=61` / `1.646M` + `8G` DDR5 | **`110.7`** (峰 `113.2`) | **`134.0`** (`1017 152.2`) | **`185.1`** (`1017 209.9`) | **`9,569`** | `53K ΔNLL=+0.00017` · 9/9 智力+工具 · `0` 超时 |
-| **`TP4 Ultra` (`v0.5.1 ring4`)**（单组 4 卡，零跨 CPU） | `S=276` / **`12.22M`** + **`175G`** ZKV1 | **`258.9`** (`352.2`) | **`476.2`** | **`710.4`** (峰 `713.8`) | **`23,160`** (`+104%`) | 热命中 **`97.5%`** · `18K` Recall `0.791s` · `512K` ZKV1 回载 **`0.247s (98.5×)`** |
+| **`TP2 Ultra` (`v0.5.2 ring8`)**（2 卡双 CPU，GPU `0,4`） | `S=129` / **`9.87M`** 纯显存 | **`164.3`** (`183.4` / 峰 `190.7`) | **`257.4`** | **`392.8`** (峰 `394.7`) | **`9,652`** (`+57.5%`) | `192` slab/卡 0 miss · `53.5 GB/s` DMA · `18K` Recall `2.36s (-12%)` |
+| **`TP4 Ultra` (`v0.5.2 ring8db / ring4`)**（单组 4 卡，零跨 CPU） | `S=264/276` / **`12.66M–13.17M`** + **`420G`** ZKV1 | **`258.9`** (`316.7–352.2`) | **`476.2`** | **`710.4`** (`c=24`: `685.5`) | **`23,083–23,160`** (`16K 21.2K`) | 热命中 **`97.5–98.2%`** · `ring8db` `gpu_gap -55%` · `512K` ZKV1 回载 **`0.247s (98.5×)`** |
 
 #### 长上下文高并发实测：`TP4 Ultra`（`4+4 ÷ 2` 折算单组）vs `4+4 Ultra` vs 同机 8 卡全显存 TP8
 
@@ -272,6 +285,10 @@ XFLARE_SWAP_DECAY=0.97 XFLARE_SWAP_COOLDOWN=12 XFLARE_SWAP_SUBLINEAR=1 \
 | **`512K × C=32`**（单组 `C=16`，16.8M KV） | `21,395` / `1,266.6` (**`1,597.4`**) | `42,790` / **`2,533.2` (`3,194.7`)** | `76,294` / `2,442.5` (`2,853.0`) | **`112.0%`（反超）** |
 | **`1M × C=16`**（单组 `C=8`，16.7M KV） | `18,555` / `865.5` (**`1,027.6`**) | `37,110` / **`1,731.0` (`2,055.1`)** | `70,755` / `1,634.1` (`1,936.8`) | **`106.1%`（反超）** |
 | **`1M × C=32`**（`2×16` 波次） | `18,539` / `785.0` (**`978.7`**) | `37,078` / **`1,570.0` (`1,957.3`)** | `70,485` / `1,524.3` (`1,906.3`) | **`102.7%`（反超）** |
+| **`8K × C=48`**（`v0.5.2 c=24+24`，`840G` ZKV1） | `16,100` / `1,597.5` (**`2,101.8`**) | `32,199` / `3,194.9` (**`4,203.5`**) | `62,240` / `3,335.2` (`3,872.0`) | **`108.6%`（反超，低 `409W`）** |
+| **`64K × C=48`**（`v0.5.2 c=24+24`，`840G` ZKV1） | `23,659` / `1,687.5` (**`2,044.2`**) | `47,318` / **`3,374.9` (`4,088.4`)** | `81,097` / `3,300.4` (`3,792.9`) | **`107.8%`（反超，低 `362W`）** |
+| **`128K × C=48`**（6.29M KV，`c=24+24`） | `23,605` / `1,668.9` (**`2,083.2`**) | `47,210` / **`3,337.8` (`4,166.3`)** | `80,970` / `3,216.9` (`3,773.7`) | **`110.4%`（反超，低 `387W`）** |
+| **`512K × C=48`**（25.17M KV，ZKV1 无缝接力） | `20,982` / `622.8` (`622.8`) | `41,964` / **`1,245.6`**（`hit 100%`, `wTTFT 1.59s`） | `75,453` / `120.0`（`hit 45.8%`, `wTTFT 192.9s`） | **`10.4×` 墙钟（纯显存+ZKV1 完胜）** |
 
 > 全 48 格（`8K..1M × C=1..32`）`4+4 Ultra` 零驱逐 `0` OOM、NUMA 本地化 `99.999% / 99.996%`，Decode 均值达 8 卡 TP8 的 **`88.6%`**（Overlap **`89.5%`**），在 `512K–1M` 中高并发全面反超 8 卡 TP8；ZKV1 宿主 DDR5 无损压缩 **`4.97×`**（`452.2 GiB` 卸载 `0` CRC 错），`128K / 512K` 驱逐回载 TTFT 仅 **`0.098 s (55.5×)` / `0.247 s (98.5×)`**。TP2 与更多单/双 CPU 细表见[详细报告](docs/DS41_TP1_TP2_TP4_BENCHMARK_REPORT.md)。
 ### 2. Inkling-2-Small（594B 混合精度 `NVFP4 + MXFP8` · 4×NVMe `io_uring` 冷专家）

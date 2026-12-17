@@ -84,6 +84,7 @@ class HybridMoeConfig:
     elastic_hot_slots: int = 0  # Read-only DDR5-backed elastic GPU hot slots sharing the prefill/stage arena
     tp_world_size: int = 1  # Tensor-parallel world size (1=TP1, 2=TP2, 4=TP4)
     stage_ring_bufs: int = 2  # Number of GPU staging ring buffers for b12x prefill (2=legacy double-buf, 4=inter-layer ring prefetch)
+    stage_double_bank: bool = False  # 2x(K/2) ping-pong GPU stage banks (e.g. 2x4 on TP4) overlapping L+1 DMA across norm_b
 
     def resolved_stage_layer_end(self) -> int:
         return self.num_layers if self.stage_layer_end is None else int(self.stage_layer_end)
@@ -139,6 +140,8 @@ class HybridMoeRuntime:
         self.elastic_layer_end_bytes: dict[int, int] = {}
         self.shared_arena_u8: torch.Tensor | None = None
         self.stage_arena_u8: torch.Tensor | None = None
+        self.stage_arena_b_u8: torch.Tensor | None = None
+        self.stage_ring_bank_arenas: tuple[torch.Tensor, torch.Tensor] | None = None
         self.lm_arena_u8: torch.Tensor | None = None
         self.lm_workspace_u8: torch.Tensor | None = None
         self.stage_ring_bytes: int = 0
@@ -404,6 +407,8 @@ class HybridMoeRuntime:
             buffers["xflare_shared_arena"] = self.shared_arena_u8
         if self.stage_arena_u8 is not None:
             buffers["xflare_stage_arena"] = self.stage_arena_u8
+        if self.stage_arena_b_u8 is not None:
+            buffers["xflare_stage_arena_b"] = self.stage_arena_b_u8
         if self.lm_arena_u8 is not None:
             buffers["xflare_lm_arena"] = self.lm_arena_u8
 
@@ -598,6 +603,36 @@ class HybridMoeRuntime:
                 layer_elas_offs.append((l, total_elastic_bytes, elas_slots))
                 total_elastic_bytes += e_stride
                 self.elastic_layer_end_bytes[l] = total_elastic_bytes
+
+        if (
+            cfg.stage_double_bank
+            and stage_ring_bytes > 0
+            and n_stage_bufs >= 4
+            and (n_stage_bufs % 2 == 0)
+            and elas_slots == 0
+            and lm_workspace_bytes == 0
+        ):
+            bank_bufs = n_stage_bufs // 2
+            bank_bytes = (bank_bufs * stage_stride + 4095) & ~4095
+            arena0 = torch.zeros((bank_bytes,), dtype=torch.uint8, device=self.device)
+            arena1 = torch.zeros((bank_bytes,), dtype=torch.uint8, device=self.device)
+            self.shared_arena_u8 = arena0
+            self.stage_arena_b_u8 = arena1
+            self.stage_ring_bank_arenas = (arena0, arena1)
+            self.stage_ring_bytes = 2 * bank_bytes
+            ring_exps = tuple(
+                self.view_b12x_experts_from_u8(arena0, b * stage_stride, tile_n, h, inter, swiglu_limit=swiglu_limit)
+                for b in range(bank_bufs)
+            ) + tuple(
+                self.view_b12x_experts_from_u8(arena1, b * stage_stride, tile_n, h, inter, swiglu_limit=swiglu_limit)
+                for b in range(bank_bufs)
+            )
+            self.register_stage_experts(ring_exps[0], ring_exps[1])
+            self.stage_ring_experts_by_fmt[EXPERT_FMT_B12X_MXFP4] = ring_exps
+            self.stage_ring_layout_by_fmt[EXPERT_FMT_B12X_MXFP4] = (
+                arena0, stage_stride, s1_off, 0, w2_off, s2_off, 0, n_stage_bufs
+            )
+            return 2 * bank_bytes
 
         arena_bytes = max(prefill_total, total_elastic_bytes)
         if arena_bytes <= 0:
@@ -1089,6 +1124,7 @@ class PreparedHybridRoutedExperts:
         self.next_layer_flag: int = 0
         self.stage_ring_moes: tuple[PreparedRoutedExperts, ...] | None = None
         self.stage_ring_layout: tuple[torch.Tensor, int, int, int, int, int, int, int] | None = None
+        self.stage_ring_bank_arenas: tuple[torch.Tensor, torch.Tensor] | None = None
         self.is_first_stage_layer: bool = False
         self.next_layer_tile_2d: tuple[torch.Tensor, torch.Tensor] | None = None
         self.is_pipelined_ffn: bool = False
@@ -1189,10 +1225,12 @@ class PreparedHybridRoutedExperts:
                     self.runtime._shared_stage_ring_moes[stage_key] = cached_ring
                 self.stage_ring_moes = cached_ring
                 self.stage_ring_layout = ring_lay_b12x
+                self.stage_ring_bank_arenas = self.runtime.stage_ring_bank_arenas
                 if self.layer == 0 and self.tokens >= 4096:
                     print(
                         f"[xflare-ring4-init] L={self.layer} T={self.tokens} pipelined={self.is_pipelined_ffn} "
-                        f"nbufs={len(cached_ring)} first={self.is_first_stage_layer} next={self.next_layer_tile_2d is not None}",
+                        f"nbufs={len(cached_ring)} double_bank={self.stage_ring_bank_arenas is not None} "
+                        f"first={self.is_first_stage_layer} next={self.next_layer_tile_2d is not None}",
                         flush=True,
                     )
         elif (
@@ -1753,6 +1791,7 @@ class PreparedHybridRoutedExperts:
                 and not use_cpushare
                 and not use_cpushare_bf16
                 and num_gpu_tiles > 0
+                and (not self.is_pipelined_ffn or num_gpu_tiles <= len(self.stage_ring_moes))
             )
             use_stage_v9 = (
                 self.expert_format == EXPERT_FMT_B12X_NVFP4
@@ -1760,34 +1799,68 @@ class PreparedHybridRoutedExperts:
             )
             ring_reuse_vram = False
             ring_launch_next = False
+            use_double_bank = False
+            bank_moe_off = 0
+            eff_ring_nbufs = 0
+            cur_ring_arena = None
+            nxt_ring_arena = None
             if use_b12x_ring:
                 r_arena, r_stride, r_s1, r_g1, r_w2, r_s2, r_g2, r_nbufs = self.stage_ring_layout
-                # When `pipelined_ffn=True` AND all `num_gpu_tiles` fit in `r_nbufs` (`4 <= 4`),
-                # Call 0 (`norm_a`) loads/waits `ring[0..3]` and KEEPS them resident in GPU VRAM;
-                # Call 1 (`norm_b`, 1 ms later on the EXACT same layer!) reuses `ring[0..3]` with
-                # ZERO PCIe DMA (cutting prefill PCIe bytes by 50%!) and then launches Layer L+1!
-                if self.is_pipelined_ffn and num_gpu_tiles <= r_nbufs:
-                    phase = self._ring_call_phase
-                    self._ring_call_phase = 1 - phase
-                    ring_reuse_vram = (phase == 1)
-                    ring_launch_next = (phase == 1)
+                use_double_bank = (
+                    self.stage_ring_bank_arenas is not None
+                    and r_nbufs >= 4
+                    and (r_nbufs % 2 == 0)
+                    and (2 * num_gpu_tiles <= r_nbufs)
+                )
+                if use_double_bank:
+                    eff_ring_nbufs = r_nbufs // 2
+                    cur_bank = (self.layer - first_routed) & 1
+                    nxt_bank = 1 - cur_bank
+                    cur_ring_arena = self.stage_ring_bank_arenas[cur_bank]
+                    nxt_ring_arena = self.stage_ring_bank_arenas[nxt_bank]
+                    bank_moe_off = cur_bank * eff_ring_nbufs
+                    if self.is_pipelined_ffn:
+                        # Double-bank ping-pong (`2x4` on TP4):
+                        # Call 0 (`norm_a`): consumes `bank(L)`, finishes `hybrid_stage_wait()`, and
+                        # IMMEDIATELY launches `L+1` DMA into `bank(L+1)` BEFORE `norm_b` runs!
+                        # Call 1 (`norm_b`): zero-DMA read from `bank(L)` while PCIe overlaps `L+1` into `bank(L+1)`!
+                        phase = self._ring_call_phase
+                        self._ring_call_phase = 1 - phase
+                        ring_reuse_vram = (phase == 1)
+                        ring_launch_next = (phase == 0)
+                    else:
+                        ring_reuse_vram = False
+                        ring_launch_next = True
                 else:
-                    ring_reuse_vram = False
-                    ring_launch_next = True
+                    eff_ring_nbufs = r_nbufs
+                    cur_ring_arena = r_arena
+                    nxt_ring_arena = r_arena
+                    bank_moe_off = 0
+                    # Single-bank (`ring4` on TP4 / `ring8` on TP2):
+                    # Call 0 (`norm_a`) loads/waits `ring[0..K-1]` and keeps them resident;
+                    # Call 1 (`norm_b`) reuses `ring[0..K-1]` with 0-DMA and then launches Layer L+1.
+                    if self.is_pipelined_ffn and num_gpu_tiles <= r_nbufs:
+                        phase = self._ring_call_phase
+                        self._ring_call_phase = 1 - phase
+                        ring_reuse_vram = (phase == 1)
+                        ring_launch_next = (phase == 1)
+                    else:
+                        ring_reuse_vram = False
+                        ring_launch_next = True
                 if not ring_reuse_vram and self.is_first_stage_layer:
                     torch.ops.xflare.hybrid_stage_ring_stream_start_v9(
                         self.mailbox_view,
                         self.dev_seq_state,
                         self.tile_2d[0],
-                        r_arena,
+                        cur_ring_arena,
                         r_stride,
                         r_s1,
                         r_g1,
                         r_w2,
                         r_s2,
                         r_g2,
-                        r_nbufs,
-                        min(r_nbufs, num_gpu_tiles),
+                        eff_ring_nbufs,
+                        min(eff_ring_nbufs, num_gpu_tiles),
                         self.expert_format,
                         self.layer,
                     )
@@ -1946,7 +2019,7 @@ class PreparedHybridRoutedExperts:
             stage_weights = torch.empty_like(w_f32)
             for t in range(num_gpu_tiles):
                 if use_b12x_ring:
-                    buf_id = t % r_nbufs
+                    buf_id = bank_moe_off + (t % eff_ring_nbufs)
                     if not ring_reuse_vram:
                         torch.ops.xflare.hybrid_stage_ring_wait_tile_v9(
                             self.mailbox_view, t + 1, PREFILL_TIMEOUT_NS
@@ -2061,15 +2134,15 @@ class PreparedHybridRoutedExperts:
                         self.mailbox_view,
                         self.dev_seq_state,
                         nxt_eids_2d,
-                        r_arena,
+                        nxt_ring_arena,
                         r_stride,
                         r_s1,
                         r_g1,
                         r_w2,
                         r_s2,
                         r_g2,
-                        r_nbufs,
-                        min(r_nbufs, nxt_n_tiles),
+                        eff_ring_nbufs,
+                        min(eff_ring_nbufs, nxt_n_tiles),
                         self.expert_format,
                         self.layer + 1,
                     )
