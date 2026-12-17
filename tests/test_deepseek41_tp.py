@@ -57,6 +57,7 @@ def test_hot_init_manifest_roundtrip(tmp_path: Path):
     assert data["stage_tile_experts"] == 32
     assert data["mailbox_abi_version"] == MAILBOX_ABI_VERSION
     assert data["mailbox_struct_bytes"] == MAILBOX_STRUCT_BYTES
+    assert data["context_recall"] is True
     assert len(data["hot_eids"]) == DS41_NUM_MOE_LAYERS
 
 

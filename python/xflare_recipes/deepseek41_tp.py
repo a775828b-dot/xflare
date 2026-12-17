@@ -220,6 +220,7 @@ def xflare_ds41_tp_prepare_rank(
     eff_stage_end = info["stage_layer_end"]
     eff_max_chunk = int(info["max_moe_chunk_tokens"])
     eff_dyn = bool(info["dynamic_hot_swap"])
+    eff_recall = bool(info.get("context_recall", True))
 
     world = len(config.devices)
     dev = torch.device("cuda", int(config.devices[rank]))
@@ -254,9 +255,46 @@ def xflare_ds41_tp_prepare_rank(
             swiglu_limit=DS41_SWIGLU_LIMIT,
         )
 
+    recall_state = None
+    if eff_recall:
+        from .recall import RecallState, wrap_recall_prefill, wrap_recall_speculative
+
+        recall_state = RecallState(dev)
+
     _ACTIVE_RANK_RUNTIME["runtime"] = rt
     _ACTIVE_RANK_RUNTIME["rank"] = int(rank)
     _ACTIVE_RANK_RUNTIME["core_storage"] = core_storage
+    import hyperflare_recipes.recipes.deepseek41.bootstrap as ds_boot
+
+    orig_capture_forwards = ds_boot.capture_forwards
+    if recall_state is not None:
+        def _recall_capture_forwards(forwards: Any, signatures: Any, *c_args: Any, **c_kwargs: Any) -> Any:
+            wrapped_prefill = 0
+            wrapped_spec = 0
+            for gname in list(forwards.keys()):
+                sig = signatures.get(gname)
+                gkind = getattr(sig, "kind", None)
+                if gkind in ("prefill", "terminal_prefill"):
+                    new_fwd = wrap_recall_prefill(forwards[gname], recall_state, gkind)
+                    if new_fwd is not forwards[gname]:
+                        forwards[gname] = new_fwd
+                        wrapped_prefill += 1
+                elif gkind == "speculative":
+                    new_fwd = wrap_recall_speculative(forwards[gname], recall_state, gkind)
+                    if new_fwd is not forwards[gname]:
+                        forwards[gname] = new_fwd
+                        wrapped_spec += 1
+            if progress is not None and rank == 0:
+                progress(
+                    f"Attached VP Context Recall v3.5 ({recall_state.nbytes / (1 << 20):.2f} MiB/rank) "
+                    f"to {wrapped_prefill} prefill + {wrapped_spec} speculative graphs"
+                )
+            res = orig_capture_forwards(forwards, signatures, *c_args, **c_kwargs)
+            recall_state.reset_for_export()
+            return res
+
+        ds_boot.capture_forwards = _recall_capture_forwards
+
     try:
         # Optional headroom override for maximizing pure-VRAM KV pages (e.g., 10M+ KV on TP4 c=16)
         hb_override = os.environ.get("XFLARE_DS41_TP_HEADROOM_MIB")
@@ -276,14 +314,18 @@ def xflare_ds41_tp_prepare_rank(
         new_buffers = dict(model._buffers)
         rt.register_buffers(new_buffers)
         model._buffers = MappingProxyType(new_buffers)
-        # Keep `rt` alive in `model._resources` so tensors stay anchored through Core snapshot serialization.
-        model._resources = (*model._resources, rt)
+        # Keep `rt` (and `recall_state`) alive in `model._resources` through Core snapshot serialization.
+        extra_res = (rt, recall_state) if recall_state is not None else (rt,)
+        model._resources = (*model._resources, *extra_res)
         # Annotate `memory_report` with hybrid TP metadata so `xflare-serve --inspect-only` reports them cleanly.
         if isinstance(model.memory_report, dict):
             model.memory_report.setdefault("hot_slots", eff_hot)
             model.memory_report.setdefault("mapped_host_bytes", hcfg.mailbox_bytes)
+            model.memory_report["context_recall"] = recall_state is not None
+            model.memory_report["recall_bytes"] = 0 if recall_state is None else recall_state.nbytes
         return model
     finally:
+        ds_boot.capture_forwards = orig_capture_forwards
         _ACTIVE_RANK_RUNTIME.clear()
 
 
@@ -431,6 +473,7 @@ def enable_ds41_tp_hybrid_hook_global(
     stage_layer_end: int | None = ...,  # type: ignore[assignment]
     max_moe_chunk_tokens: int | None = None,
     dynamic_hot_swap: bool | None = None,
+    context_recall: bool | None = None,
 ) -> dict[str, Any]:
     """Install the zero-intrusion DS4.1 TP2/TP4 Hybrid hook process-wide (spawn-safe)."""
     if _HYBRID_GLOBAL_STATE.get("active"):
@@ -452,6 +495,7 @@ def enable_ds41_tp_hybrid_hook_global(
         max_moe_chunk_tokens if max_moe_chunk_tokens is not None else os.environ.get("XFLARE_DS41_TP_MAX_MOE_CHUNK", "16384")
     )
     eff_dyn = dynamic_hot_swap if dynamic_hot_swap is not None else (os.environ.get("XFLARE_DS41_TP_DYN_SWAP", "1") != "0")
+    eff_recall = context_recall if context_recall is not None else (os.environ.get("XFLARE_DS41_TP_CONTEXT_RECALL", "1") != "0")
 
     import hyperflare_recipes.recipes.deepseek41.bootstrap as ds_boot
     import hyperflare_recipes.recipes.deepseek41.recipe as ds_recipe
@@ -535,6 +579,7 @@ def enable_ds41_tp_hybrid_hook_global(
         "stage_layer_end": eff_stage_end,
         "max_moe_chunk_tokens": eff_max_chunk,
         "dynamic_hot_swap": eff_dyn,
+        "context_recall": eff_recall,
         "hot_ids_per_layer": hot_ids_per_layer,
         "mailbox_abi_version": MAILBOX_ABI_VERSION,
         "mailbox_struct_bytes": MAILBOX_STRUCT_BYTES,
@@ -556,6 +601,7 @@ def write_ds41_tp_hot_init_manifest(
     hot_ids_per_layer: Sequence[Sequence[int]],
     stage_tile_experts: int = 32,
     devices: Sequence[int] | None = None,
+    context_recall: bool = True,
 ) -> Path:
     """Write `xflare_hot_init.json` into exported Core directory with TP2/TP4 & ABI v10.2 metadata."""
     out_dir = Path(core_dir)
@@ -571,6 +617,7 @@ def write_ds41_tp_hot_init_manifest(
         "hot_slots": len(hot_ids_per_layer[0]) if hot_ids_per_layer else 0,
         "elastic_hot_slots": 0,
         "stage_tile_experts": int(stage_tile_experts),
+        "context_recall": bool(context_recall),
         "mailbox_abi_version": MAILBOX_ABI_VERSION,
         "mailbox_struct_bytes": MAILBOX_STRUCT_BYTES,
         "mailbox_alloc_bytes": MAILBOX_ALLOC_BYTES,

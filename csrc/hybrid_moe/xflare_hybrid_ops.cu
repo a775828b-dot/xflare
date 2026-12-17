@@ -2157,6 +2157,236 @@ void hybrid_recall_ingest_prefill(
     );
 }
 
+// Multi-row packed prefill ingestion (TP2/TP4 `--packed-prefill`, zero allocations, `-1` inter-row sentinels):
+// Each row r in [first_r..last_r] maps deterministically to `base0 + query_start_loc[r] + r`,
+// reserving a `-1` sentinel at `row_base - 1` between distinct rows so cross-request n-grams never bridge.
+__global__ void hybrid_recall_prefill_packed_reserve_kernel(
+    int32_t* __restrict__ ring_tokens,
+    uint32_t* __restrict__ ring_meta,
+    int32_t* __restrict__ slot_tail,
+    int64_t* __restrict__ slot_meta,
+    const int64_t* __restrict__ token_ids,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ lengths,
+    const int32_t* __restrict__ row_slot_ids,
+    const int64_t* __restrict__ row_generations,
+    int32_t num_rows,
+    int32_t max_tokens
+) {
+    if (threadIdx.x != 0) return;
+    uint32_t head = ring_meta[0];
+    if (head < 16u) head = 16u;
+
+    int32_t first_r = -1;
+    int32_t last_r = -1;
+    for (int32_t r = 0; r < num_rows; ++r) {
+        const int32_t q0 = query_start_loc[r];
+        const int32_t len = lengths[r];
+        if (len > 0 && q0 >= 0 && q0 < max_tokens) {
+            if (first_r < 0) first_r = r;
+            last_r = r;
+        }
+    }
+    if (first_r < 0) {
+        ring_meta[1] = head;
+        ring_meta[2] = 0u;
+        ring_meta[13] = 0u;
+        ring_meta[14] = 0u;
+        return;
+    }
+
+    const int32_t slot0 = row_slot_ids[first_r];
+    const int64_t gen0 = row_generations[first_r];
+    const uint32_t tag0 = static_cast<uint32_t>(gen0 ^ (gen0 >> 32)) ^ (static_cast<uint32_t>(slot0 + 1) * 0x9e3779b9u) | 1u;
+    if (first_r == 0 && head > 16u && ring_meta[12] != tag0) {
+        ring_tokens[recall_prefill_idx(head++)] = -1;
+    }
+    const uint32_t base0 = head;
+    const int32_t last_q0 = query_start_loc[last_r];
+    const int32_t last_len = min(lengths[last_r], max_tokens - last_q0);
+    const uint32_t new_head = base0 + static_cast<uint32_t>(last_q0) + static_cast<uint32_t>(last_r) + static_cast<uint32_t>(last_len);
+
+    const int32_t last_slot = row_slot_ids[last_r];
+    const int64_t last_gen = row_generations[last_r];
+    const uint32_t last_tag = static_cast<uint32_t>(last_gen ^ (last_gen >> 32)) ^ (static_cast<uint32_t>(last_slot + 1) * 0x9e3779b9u) | 1u;
+    ring_meta[12] = last_tag;
+    ring_meta[1] = base0;
+    ring_meta[2] = new_head - base0;
+    ring_meta[0] = new_head;
+    ring_meta[13] = static_cast<uint32_t>(first_r);
+    ring_meta[14] = static_cast<uint32_t>(last_r);
+
+    // Update per-slot 16-token tail for every active row and plant inter-row `-1` sentinels.
+    for (int32_t r = 0; r <= last_r; ++r) {
+        const int32_t q0 = query_start_loc[r];
+        const int32_t len = (q0 >= 0 && q0 < max_tokens) ? min(lengths[r], max_tokens - q0) : 0;
+        const uint32_t r_base = base0 + static_cast<uint32_t>(max(q0, 0)) + static_cast<uint32_t>(r);
+        if (r > 0) {
+            ring_tokens[recall_prefill_idx(r_base - 1u)] = -1;
+        }
+        const int32_t slot = row_slot_ids[r];
+        if (len <= 0 || slot < 0 || slot >= RECALL_MAX_SLOTS) continue;
+        const int64_t gen = row_generations[r];
+        int32_t* tail = slot_tail + slot * RECALL_TAIL_LEN;
+        int64_t cur_gen = slot_meta[slot * 2 + 0];
+        int32_t cur_len = (cur_gen == gen) ? static_cast<int32_t>(slot_meta[slot * 2 + 1]) : 0;
+        if (cur_len < 0 || cur_len > RECALL_TAIL_LEN) cur_len = 0;
+        if (len >= RECALL_TAIL_LEN) {
+            for (int j = 0; j < RECALL_TAIL_LEN; ++j) {
+                tail[j] = static_cast<int32_t>(token_ids[q0 + len - RECALL_TAIL_LEN + j]);
+            }
+            cur_len = RECALL_TAIL_LEN;
+        } else {
+            int32_t keep = min(cur_len, RECALL_TAIL_LEN - len);
+            int32_t shift = cur_len - keep;
+            for (int j = 0; j < keep; ++j) tail[j] = tail[shift + j];
+            for (int j = 0; j < len; ++j) tail[keep + j] = static_cast<int32_t>(token_ids[q0 + j]);
+            cur_len = keep + len;
+        }
+        slot_meta[slot * 2 + 0] = gen;
+        slot_meta[slot * 2 + 1] = static_cast<int64_t>(cur_len);
+    }
+}
+
+__global__ void hybrid_recall_prefill_packed_write_kernel(
+    int32_t* __restrict__ ring_tokens,
+    const uint32_t* __restrict__ ring_meta,
+    const int64_t* __restrict__ token_ids,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ lengths,
+    int32_t num_rows,
+    int32_t max_tokens
+) {
+    if (ring_meta[2] == 0u) return;
+    const int32_t r = blockIdx.y;
+    if (r >= num_rows) return;
+    const int32_t q0 = query_start_loc[r];
+    if (q0 < 0 || q0 >= max_tokens) return;
+    const int32_t len = min(lengths[r], max_tokens - q0);
+    if (len <= 0) return;
+    const uint32_t r_base = ring_meta[1] + static_cast<uint32_t>(q0) + static_cast<uint32_t>(r);
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = tid; i < static_cast<uint32_t>(len); i += stride) {
+        ring_tokens[recall_prefill_idx(r_base + i)] = static_cast<int32_t>(token_ids[q0 + i]);
+    }
+}
+
+__global__ void hybrid_recall_prefill_packed_index_kernel(
+    const int32_t* __restrict__ ring_tokens,
+    const uint32_t* __restrict__ ring_meta,
+    uint32_t* __restrict__ ht_5gram,
+    uint32_t* __restrict__ ht_3gram,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ lengths,
+    int32_t num_rows,
+    int32_t max_tokens
+) {
+    if (ring_meta[2] == 0u) return;
+    const int32_t r = blockIdx.y;
+    if (r >= num_rows) return;
+    const int32_t q0 = query_start_loc[r];
+    if (q0 < 0 || q0 >= max_tokens) return;
+    const int32_t len = min(lengths[r], max_tokens - q0);
+    if (len <= 0) return;
+    const uint32_t r_base = ring_meta[1] + static_cast<uint32_t>(q0) + static_cast<uint32_t>(r);
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = tid; i < static_cast<uint32_t>(len); i += stride) {
+        const uint32_t pos = r_base + i;
+        if (pos >= 21u && pos < RECALL_TAG_DEC) {
+            const int32_t t0 = ring_tokens[recall_prefill_idx(pos - 3u)];
+            const int32_t t1 = ring_tokens[recall_prefill_idx(pos - 2u)];
+            const int32_t t2 = ring_tokens[recall_prefill_idx(pos - 1u)];
+            const int32_t t3 = ring_tokens[recall_prefill_idx(pos)];
+            if (t0 >= 0 && t1 >= 0 && t2 >= 0 && t3 >= 0) {
+                const uint32_t h4 = recall_hash4(t0, t1, t2, t3);
+                const uint32_t b4 = h4 & RECALL_HT3_MASK;
+                const int32_t p1 = ring_tokens[recall_prefill_idx(pos - 4u)];
+                const int32_t p2 = ring_tokens[recall_prefill_idx(pos - 5u)];
+                uint32_t* bkt4 = ht_3gram + (b4 << 3);
+                bool placed4 = false;
+                for (uint32_t w = 0u; w < 7u; ++w) {
+                    if (bkt4[w] == 0u && atomicCAS(&bkt4[w], 0u, pos) == 0u) {
+                        placed4 = true;
+                        break;
+                    }
+                }
+                if (!placed4) bkt4[recall_way7(p1, p2)] = pos;
+                atomicMax(&bkt4[7], pos);
+                if (p1 >= 0) {
+                    const uint32_t h5 = recall_hash5(p1, t0, t1, t2, t3);
+                    const uint32_t b5 = h5 & RECALL_HT5_MASK;
+                    const int32_t p3 = ring_tokens[recall_prefill_idx(pos - 6u)];
+                    uint32_t* bkt5 = ht_5gram + (b5 << 3);
+                    bool placed5 = false;
+                    for (uint32_t w = 0u; w < 7u; ++w) {
+                        if (bkt5[w] == 0u && atomicCAS(&bkt5[w], 0u, pos) == 0u) {
+                            placed5 = true;
+                            break;
+                        }
+                    }
+                    if (!placed5) bkt5[recall_way7(p2, p3)] = pos;
+                    atomicMax(&bkt5[7], pos);
+                }
+            }
+        }
+    }
+}
+
+void hybrid_recall_ingest_prefill_packed(
+    torch::Tensor ring_tokens,
+    torch::Tensor ring_meta,
+    torch::Tensor ht_5gram,
+    torch::Tensor ht_3gram,
+    torch::Tensor slot_tail,
+    torch::Tensor slot_meta,
+    torch::Tensor token_ids,
+    torch::Tensor query_start_loc,
+    torch::Tensor lengths,
+    torch::Tensor row_slot_ids,
+    torch::Tensor row_generations
+) {
+    const int32_t max_tokens = static_cast<int32_t>(token_ids.numel());
+    const int32_t num_rows = static_cast<int32_t>(lengths.numel());
+    if (max_tokens <= 0 || num_rows <= 0) return;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    uint32_t* meta_ptr = reinterpret_cast<uint32_t*>(ring_meta.data_ptr<int32_t>());
+    int32_t* ring_ptr = ring_tokens.data_ptr<int32_t>();
+    hybrid_recall_prefill_packed_reserve_kernel<<<1, 32, 0, stream>>>(
+        ring_ptr,
+        meta_ptr,
+        slot_tail.data_ptr<int32_t>(),
+        slot_meta.data_ptr<int64_t>(),
+        token_ids.data_ptr<int64_t>(),
+        query_start_loc.data_ptr<int32_t>(),
+        lengths.data_ptr<int32_t>(),
+        row_slot_ids.data_ptr<int32_t>(),
+        row_generations.data_ptr<int64_t>(),
+        num_rows,
+        max_tokens
+    );
+    const int gx = min((max_tokens + 255) / 256, 256);
+    const dim3 grid(gx, static_cast<uint32_t>(num_rows), 1);
+    hybrid_recall_prefill_packed_write_kernel<<<grid, 256, 0, stream>>>(
+        ring_ptr, meta_ptr,
+        token_ids.data_ptr<int64_t>(),
+        query_start_loc.data_ptr<int32_t>(),
+        lengths.data_ptr<int32_t>(),
+        num_rows,
+        max_tokens
+    );
+    hybrid_recall_prefill_packed_index_kernel<<<grid, 256, 0, stream>>>(
+        ring_ptr, meta_ptr,
+        reinterpret_cast<uint32_t*>(ht_5gram.data_ptr<int32_t>()),
+        reinterpret_cast<uint32_t*>(ht_3gram.data_ptr<int32_t>()),
+        query_start_loc.data_ptr<int32_t>(),
+        lengths.data_ptr<int32_t>(),
+        num_rows,
+        max_tokens
+    );
+}
+
 // Propose override inside PreparedPackedSpeculativeRound (1 block per active row b in 0..B-1).
 // v2.4.2 Context Recall v3 (Chain Suffix Grafting + 8-Way Context-Diversified LCS + T>0 Optimal Merge):
 //   1. Slides `d_start = 0 .. D-2` along `[slot_tail..., pending, draft[0..d_start-1]]` so Recall
@@ -2182,11 +2412,17 @@ __global__ void hybrid_recall_propose_override_kernel(
     int64_t* __restrict__ candidates,   // [B, W]
     int64_t* __restrict__ drafts,       // [B, D]
     bool* __restrict__ valid,           // [B, D]
-    float* __restrict__ probabilities,  // [B, D, V]
+    float* __restrict__ probabilities,  // [B, D, V_local] (probs OR unnormalized log-scores if deferred_norm)
     float* __restrict__ confidence,     // [B, D]
+    const int32_t* __restrict__ vocab_offset_ptr, // nullptr -> 0; else 1-elem persistent device tensor
+    float* __restrict__ tile_masses,    // [B, D, n_tiles] or nullptr
+    float* __restrict__ norm_stats,     // [B, D, 4] or nullptr
     int32_t B,
     int32_t D,
-    int32_t V
+    int32_t V_local,
+    int32_t V_full,
+    int32_t n_tiles,
+    bool deferred_norm
 ) {
     const int32_t b = blockIdx.x;
     if (b >= B) return;
@@ -2208,7 +2444,7 @@ __global__ void hybrid_recall_propose_override_kernel(
             const int32_t tail_len = (slot_meta[slot * 2 + 0] == gen)
                 ? static_cast<int32_t>(slot_meta[slot * 2 + 1]) : 0;
             const int32_t pending = static_cast<int32_t>(candidates[b * (D + 1)]);
-            if (tail_len >= 3 && tail_len <= RECALL_TAIL_LEN && pending >= 0 && pending < V) {
+            if (tail_len >= 3 && tail_len <= RECALL_TAIL_LEN && pending >= 0 && pending < V_full) {
                 const int32_t* tail = slot_tail + slot * RECALL_TAIL_LEN;
                 // Assemble contiguous local context window: [slot_tail[0..tail_len), pending, drafts[0..D)]
                 int32_t ctx[32];
@@ -2218,7 +2454,7 @@ __global__ void hybrid_recall_propose_override_kernel(
                 const int32_t d_cap = min(D, 15);
                 for (int32_t d = 0; d < d_cap; ++d) {
                     const int32_t dt = static_cast<int32_t>(drafts[b * D + d]);
-                    if (valid[b * D + d] && dt >= 0 && dt < V) {
+                    if (valid[b * D + d] && dt >= 0 && dt < V_full) {
                         ctx[tail_len + 1 + d] = dt;
                         d_chain_ok = d + 1;
                     } else {
@@ -2342,7 +2578,7 @@ __global__ void hybrid_recall_propose_override_kernel(
                                 ent_read(ent, -1) == ctx[end_idx - 1] &&
                                 ent_read(ent,  0) == ctx[end_idx]) {
                                 const int32_t nxt = ent_read(ent, 1);
-                                if (nxt < 0 || nxt >= V) continue;
+                                if (nxt < 0 || nxt >= V_full) continue;
                                 int32_t lcs = 4;
                                 const int32_t lim = min(end_idx, ent_max_back(ent));
                                 while (lcs <= lim && lcs < 16) {
@@ -2403,14 +2639,14 @@ __global__ void hybrid_recall_propose_override_kernel(
                         const bool agrees0 = (first_rec >= 0 && first_rec == draft_tok);
                         const float conf_gate = (d_start == 0) ? 0.85f : 0.75f;
                         const bool allow = (chosen_lcs >= 4) || agrees0 || (draft_conf < conf_gate);
-                        if (allow && first_rec >= 0 && first_rec < V) {
+                        if (allow && first_rec >= 0 && first_rec < V_full) {
                             const uint32_t rem = ent_rem(chosen_ent);
                             const int32_t max_k = D - d_start;
                             const int32_t k = static_cast<int32_t>(min(static_cast<uint32_t>(max_k), rem));
                             int32_t valid_k = 0;
                             for (int32_t j = 0; j < k && j < 16; ++j) {
                                 const int32_t tok = ent_read(chosen_ent, 1 + j);
-                                if (tok < 0 || tok >= V) break;
+                                if (tok < 0 || tok >= V_full) break;
                                 s_recalled[valid_k++] = tok;
                             }
                             const int32_t min_k = (d_start == 0 && chosen_lcs >= 6) ? 1 : 2;
@@ -2446,18 +2682,33 @@ __global__ void hybrid_recall_propose_override_kernel(
     const int32_t graft_end = d_start + graft_k;
     const int32_t first_div = s_first_div;
 
-    // Zero probabilities ONLY for positions [first_div .. graft_end) where the grafted chain diverged
-    // from the proposer's trajectory! Consensus prefix [d_start .. first_div) keeps smooth distribution!
-    const int32_t v4 = V >> 2;
-    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // Zero probabilities (or fill exact IEEE -inf log-scores in deferred_norm mode) ONLY for positions
+    // [first_div .. graft_end) where the grafted chain diverged from the proposer's trajectory!
+    // Consensus prefix [d_start .. first_div) keeps proposer's smooth distribution & stats untouched!
+    const int32_t v_off = (vocab_offset_ptr != nullptr) ? vocab_offset_ptr[0] : 0;
+    const float fill_val = deferred_norm ? __int_as_float(0xff800000u) : 0.0f;
+    const float4 fill4 = make_float4(fill_val, fill_val, fill_val, fill_val);
+    const int32_t v4 = V_local >> 2;
     for (int32_t d = first_div; d < graft_end; ++d) {
-        float* row_p = probabilities + (static_cast<int64_t>(b) * D + d) * V;
-        float4* row_p4 = reinterpret_cast<float4*>(row_p);
-        for (int32_t i = threadIdx.x; i < v4; i += blockDim.x) {
-            row_p4[i] = z4;
+        float* row_p = probabilities + (static_cast<int64_t>(b) * D + d) * V_local;
+        if ((reinterpret_cast<uintptr_t>(row_p) & 15u) == 0u) {
+            float4* row_p4 = reinterpret_cast<float4*>(row_p);
+            for (int32_t i = threadIdx.x; i < v4; i += blockDim.x) {
+                row_p4[i] = fill4;
+            }
+            for (int32_t i = (v4 << 2) + threadIdx.x; i < V_local; i += blockDim.x) {
+                row_p[i] = fill_val;
+            }
+        } else {
+            for (int32_t i = threadIdx.x; i < V_local; i += blockDim.x) {
+                row_p[i] = fill_val;
+            }
         }
-        for (int32_t i = (v4 << 2) + threadIdx.x; i < V; i += blockDim.x) {
-            row_p[i] = 0.0f;
+        if (!deferred_norm && tile_masses != nullptr && n_tiles > 0) {
+            float* row_m = tile_masses + (static_cast<int64_t>(b) * D + d) * n_tiles;
+            for (int32_t i = threadIdx.x; i < n_tiles; i += blockDim.x) {
+                row_m[i] = 0.0f;
+            }
         }
     }
     __syncthreads();
@@ -2465,8 +2716,31 @@ __global__ void hybrid_recall_propose_override_kernel(
         for (int32_t d = d_start; d < graft_end; ++d) {
             const int32_t tok = s_recalled[d - d_start];
             if (d >= first_div) {
-                float* row_p = probabilities + (static_cast<int64_t>(b) * D + d) * V;
-                row_p[tok] = 1.0f;
+                const int32_t local_tok = tok - v_off;
+                const bool in_shard = (local_tok >= 0 && local_tok < V_local);
+                float* row_p = probabilities + (static_cast<int64_t>(b) * D + d) * V_local;
+                if (deferred_norm) {
+                    if (in_shard) {
+                        row_p[local_tok] = 0.0f;
+                    }
+                    if (norm_stats != nullptr) {
+                        float* ns = norm_stats + (static_cast<int64_t>(b) * D + d) * 4;
+                        ns[0] = 0.0f;                    // q_max
+                        ns[1] = 1.0f;                    // q_total (never 0 -> avoids 0/0 NaN)
+                        ns[2] = in_shard ? 1.0f : 0.0f;  // q_mass (sums to 1.0 across W ranks)
+                        ns[3] = static_cast<float>(tok); // q_winner (global token ID)
+                    }
+                } else {
+                    if (in_shard) {
+                        row_p[local_tok] = 1.0f;
+                        if (tile_masses != nullptr && n_tiles > 0) {
+                            const int32_t tile_idx = local_tok >> 8;
+                            if (tile_idx < n_tiles) {
+                                tile_masses[(static_cast<int64_t>(b) * D + d) * n_tiles + tile_idx] = 1.0f;
+                            }
+                        }
+                    }
+                }
                 drafts[b * D + d] = static_cast<int64_t>(tok);
                 candidates[b * (D + 1) + d + 1] = static_cast<int64_t>(tok);
                 valid[b * D + d] = true;
@@ -2519,7 +2793,63 @@ void hybrid_recall_propose_override(
         valid.data_ptr<bool>(),
         probabilities.data_ptr<float>(),
         confidence.data_ptr<float>(),
-        B, D, V
+        nullptr,
+        nullptr,
+        nullptr,
+        B, D, V, V, 0, false
+    );
+}
+
+void hybrid_recall_propose_override_vp(
+    torch::Tensor ring_tokens,
+    torch::Tensor ring_meta,
+    torch::Tensor ht_5gram,
+    torch::Tensor ht_3gram,
+    torch::Tensor slot_tail,
+    torch::Tensor slot_meta,
+    torch::Tensor row_slot_ids,
+    torch::Tensor row_generations,
+    torch::Tensor submitted,
+    torch::Tensor candidates,
+    torch::Tensor drafts,
+    torch::Tensor valid,
+    torch::Tensor probabilities,
+    torch::Tensor confidence,
+    torch::Tensor vocab_offset,
+    torch::Tensor tile_masses,
+    torch::Tensor norm_stats,
+    int64_t full_vocab_size,
+    bool deferred_norm
+) {
+    const int32_t B = static_cast<int32_t>(drafts.size(0));
+    const int32_t D = static_cast<int32_t>(drafts.size(1));
+    const int32_t V_local = static_cast<int32_t>(probabilities.size(2));
+    const int32_t V_full = static_cast<int32_t>(full_vocab_size > 0 ? full_vocab_size : V_local);
+    if (B <= 0 || D <= 0 || V_local <= 0 || V_full <= 0) return;
+    const int32_t* v_off_ptr = (vocab_offset.numel() > 0) ? vocab_offset.data_ptr<int32_t>() : nullptr;
+    float* tm_ptr = (tile_masses.dim() >= 3 && tile_masses.numel() > 0) ? tile_masses.data_ptr<float>() : nullptr;
+    const int32_t n_tiles = (tm_ptr != nullptr) ? static_cast<int32_t>(tile_masses.size(2)) : 0;
+    float* ns_ptr = (norm_stats.dim() >= 3 && norm_stats.numel() > 0) ? norm_stats.data_ptr<float>() : nullptr;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_recall_propose_override_kernel<<<B, 512, 0, stream>>>(
+        ring_tokens.data_ptr<int32_t>(),
+        reinterpret_cast<uint32_t*>(ring_meta.data_ptr<int32_t>()),
+        reinterpret_cast<const uint32_t*>(ht_5gram.data_ptr<int32_t>()),
+        reinterpret_cast<const uint32_t*>(ht_3gram.data_ptr<int32_t>()),
+        slot_tail.data_ptr<int32_t>(),
+        slot_meta.data_ptr<int64_t>(),
+        row_slot_ids.data_ptr<int32_t>(),
+        row_generations.data_ptr<int64_t>(),
+        submitted.data_ptr<bool>(),
+        candidates.data_ptr<int64_t>(),
+        drafts.data_ptr<int64_t>(),
+        valid.data_ptr<bool>(),
+        probabilities.data_ptr<float>(),
+        confidence.data_ptr<float>(),
+        v_off_ptr,
+        tm_ptr,
+        ns_ptr,
+        B, D, V_local, V_full, n_tiles, deferred_norm
     );
 }
 
@@ -4806,7 +5136,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("hybrid_cpushare_start_mxfp8", &xflare::hybrid_cpushare_start_mxfp8, "XFlare v2.4 Compact Zipf MXFP8 Cooperative Prefill CPU-Share Start");
     m.def("hybrid_cpushare_collect_batch", &xflare::hybrid_cpushare_collect_batch, "XFlare v2.3 Cooperative Prefill CPU-Share Batch Scatter-Add");
     m.def("hybrid_recall_ingest_prefill", &xflare::hybrid_recall_ingest_prefill, "XFlare v2.3 GPU Context Recall Prefill Ingest");
+    m.def("hybrid_recall_ingest_prefill_packed", &xflare::hybrid_recall_ingest_prefill_packed, "XFlare v0.5.2 Multi-Row Packed Prefill GPU Context Recall Ingest");
     m.def("hybrid_recall_propose_override", &xflare::hybrid_recall_propose_override, "XFlare v2.3 Lossless GPU Context Recall Proposal Override");
+    m.def("hybrid_recall_propose_override_vp", &xflare::hybrid_recall_propose_override_vp, "XFlare v0.5.2 Vocabulary-Parallel (tile_masses + deferred_norm) GPU Context Recall Override");
     m.def("hybrid_recall_ingest_decode", &xflare::hybrid_recall_ingest_decode, "XFlare v2.3 GPU Context Recall Decode Ingest");
     m.def("hybrid_fast_copy_requests", &xflare::hybrid_fast_copy_requests, "XFlare Round 5 Vectorized uint4 Engram Mailbox Copy (50.85 GB/s)");
 }
