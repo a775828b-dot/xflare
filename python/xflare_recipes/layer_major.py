@@ -2119,7 +2119,7 @@ class LayerMajorPreparedDecoder:
         # into one block instead of holding separate 768 MiB + 792 MiB blocks simultaneously.
         # When `ws_u8 is None` on TP2/TP4 (`world_size > 1`, Inductor `pool0`), scope Engram
         # and MoE scratch tightly inside Step A / Step C so Inductor overlaps them with Step B.
-        if ws_u8 is not None or (not torch.compiler.is_compiling() and self.weights.shard.world_size == 1):
+        if ws_u8 is not None or (not torch.compiler.is_compiling() and getattr(getattr(getattr(self, "weights", None), "shard", None), "world_size", 0) == 1):
             shared_work_buf = _carve((work_bytes,), torch.uint8) if work_bytes > 0 else None
             engram_step_view = (
                 shared_work_buf[:engram_bytes].view(torch.bfloat16).view(T, engram_cols)

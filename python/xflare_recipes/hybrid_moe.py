@@ -1117,6 +1117,8 @@ class PreparedHybridRoutedExperts:
             mkey = (id(session), self.tokens, bool(a4_prefill), activation_mode, int(reserve_sms), raw_prequant)
             cached_mg = self.runtime._shared_miss_gpu_moe.get(mkey)
             if cached_mg is None:
+                mg_uid = len(self.runtime._shared_miss_gpu_moe)
+                mg_sfx = "" if mg_uid == 0 else f".u{mg_uid}"
                 ex_m_ids, ex_m_w = self.runtime.get_example_routes(self.tokens, 2)
                 cached_mg = PreparedRoutedExperts(
                     source,
@@ -1125,7 +1127,7 @@ class PreparedHybridRoutedExperts:
                     ex_m_w,
                     output,
                     session=session,
-                    name=f"xflare.miss_gpu.t{self.tokens}",
+                    name=f"xflare.miss_gpu.t{self.tokens}{mg_sfx}",
                     workspace=workspace,
                     router_plan=None,
                     a4_prefill=a4_prefill,
@@ -1186,15 +1188,17 @@ class PreparedHybridRoutedExperts:
             )
             cached_pair = self.runtime._shared_stage_moe_pairs.get(stage_key)
             if cached_pair is None:
+                st_uid = len(self.runtime._shared_stage_moe_pairs)
+                st_sfx = "" if st_uid == 0 else f".u{st_uid}"
                 m0 = PreparedRoutedExperts(
                     ex_moe_src, self.runtime.stage_experts_pair[0], ex_ids, ex_weights, ex_out,
-                    session=session, name=f"xflare.stage0.t{self.moe_chunk_tokens}", workspace=workspace, router_plan=None,
+                    session=session, name=f"xflare.stage0.t{self.moe_chunk_tokens}{st_sfx}", workspace=workspace, router_plan=None,
                     a4_prefill=a4_prefill, activation_mode=activation_mode, a_scales=ex_moe_scales, reserve_sms=reserve_sms,
                     **hot_prequant_kw,
                 )
                 m1 = PreparedRoutedExperts(
                     ex_moe_src, self.runtime.stage_experts_pair[1], ex_ids, ex_weights, ex_out,
-                    session=session, name=f"xflare.stage1.t{self.moe_chunk_tokens}", workspace=workspace, router_plan=None,
+                    session=session, name=f"xflare.stage1.t{self.moe_chunk_tokens}{st_sfx}", workspace=workspace, router_plan=None,
                     a4_prefill=a4_prefill, activation_mode=activation_mode, a_scales=ex_moe_scales, reserve_sms=reserve_sms,
                     **hot_prequant_kw,
                 )
@@ -3859,3 +3863,33 @@ def install_prepared_situ_experts_hook() -> None:
 
     PreparedSiTUExperts.__new__ = staticmethod(_xflare_situ_new)  # type: ignore[method-assign]
     _SITU_HOOK_INSTALLED = True
+
+
+def _xflare_side_stream_require_open(self) -> None:
+    """Guard `side_streams.Task._require_open` against unbacked SymInt `self.handle` in Ignition AOT workers.
+
+    `ignition.preparation.aot.aot_forward` patches `unbacked_sources` to match `.*handle`, turning
+    `Task.handle` into an unbacked SymInt during TorchDynamo tracing inside spawned compile workers
+    (where `_TASKS` is also empty). Skip the `_TASKS` dict membership check strictly while
+    `torch.compiler.is_compiling()` is True, preserving full eager/runtime validation.
+    """
+    from hyperflare_recipes.components import side_streams as _ss
+
+    if getattr(self, "_closed", False) or self.run is None:
+        raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
+    if not torch.compiler.is_compiling() and self.handle not in _ss._TASKS:
+        raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
+
+
+def _install_side_stream_compile_guard() -> None:
+    try:
+        from hyperflare_recipes.components import side_streams as _ss
+
+        task_cls = getattr(_ss, "Task", None)
+        if task_cls is not None and getattr(task_cls, "_require_open", None) is not _xflare_side_stream_require_open:
+            task_cls._require_open = _xflare_side_stream_require_open
+    except Exception:
+        pass
+
+
+_install_side_stream_compile_guard()

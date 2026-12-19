@@ -368,6 +368,7 @@ def xflare_ds41_tp_prepare_rank(
             experts: int = 384,
             top_k: int = 6,
             candidate_tokens: int | None = None,
+            **extra_scratch_kw: Any,
         ) -> Any:
             # Shrink `prefill_storage` from `prefill_chunk_size` (e.g. 64K) to `lm_sub_chunk` (2K),
             # saving ~5-8 GiB/GPU of unused Scratch VRAM while preserving `scored_storage` & `packed_prefill`.
@@ -388,6 +389,7 @@ def xflare_ds41_tp_prepare_rank(
                 experts=experts,
                 top_k=top_k,
                 candidate_tokens=candidate_tokens,
+                **extra_scratch_kw,
             )
 
         def _lm_forward_factories(
@@ -544,6 +546,33 @@ def xflare_ds41_tp_prepare_rank(
         ds_boot.capture_forwards = _xflare_capture_forwards
 
     try:
+        # Sanitize upstream DeepSeek41TP3Policy for hybrid CPU/GPU MoE:
+        # 1. Disable `staged_compile`: upstream `Staged*Forward` assumes homogeneous resident
+        #    `PreparedDecoder.layers` and crashes on `LayerMajorPreparedDecoder` or collapses
+        #    per-layer `PreparedHybridRoutedExperts` (`layer`, `hot_slot_map`, `stage_dma`).
+        # 2. Disable `use_cute_megakernel` & `prune_wide_p64`: hybrid MoE does not run all 384
+        #    experts inside a resident megakernel, so disabling avoids dropping `wo.values_tiled`
+        #    on TP2, avoids unused Push-v2 IPC inbox VRAM, and preserves explicit `--token-capacity`.
+        # All other upstream decode/prefill policy optimizations stay enabled!
+        pol = getattr(config, "policy", None)
+        if pol is not None:
+            pol_updates: dict[str, Any] = {}
+            if hasattr(pol, "prefill") and getattr(pol.prefill, "staged_compile", False):
+                pol_updates["prefill"] = replace(pol.prefill, staged_compile=False)
+            if hasattr(pol, "decode"):
+                dec_updates: dict[str, Any] = {}
+                for _attr in (
+                    "use_cute_megakernel",
+                    "cute_megakernel_full_layer",
+                    "cute_megakernel_draft",
+                    "prune_wide_p64",
+                ):
+                    if getattr(pol.decode, _attr, False):
+                        dec_updates[_attr] = False
+                if dec_updates:
+                    pol_updates["decode"] = replace(pol.decode, **dec_updates)
+            if pol_updates:
+                config = replace(config, policy=replace(pol, **pol_updates))
         # Optional headroom override for maximizing pure-VRAM KV pages (e.g., 10M+ KV on TP4 c=16)
         hb_override = os.environ.get("XFLARE_DS41_TP_HEADROOM_MIB")
         if hb_override is not None and hb_override.strip() != "":

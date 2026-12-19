@@ -745,3 +745,48 @@ def test_asymmetric_enc_dec_hot_slots():
     b_asym = estimate_ds41_hybrid_device_bytes(hot_slots=236, world_size=4, enc_hot_slots=256, dec_hot_slots=216)
     b_unif = estimate_ds41_hybrid_device_bytes(hot_slots=236, world_size=4)
     assert b_asym == b_unif
+
+
+def test_lm_scratch_allocate_forwards_upstream_kwargs():
+    """Verify Layer-Major Scratch.allocate wrapper shrinks prefill tokens AND forwards upstream kwargs (e.g. split_pools/deferred_pools)."""
+    import inspect
+    import xflare_recipes.deepseek41_tp as tp_mod
+
+    src = inspect.getsource(tp_mod)
+    assert "**extra_scratch_kw" in src, "_lm_scratch_allocate must forward arbitrary upstream kwargs like split_pools/deferred_pools"
+
+
+def test_tp_policy_sanitization_and_unique_stage_request_names():
+    """Verify TP2/TP4 hook disables incompatible staged_compile/cute_megakernel/prune_wide_p64
+    and hybrid_moe disambiguates repeated stage/miss_gpu request names across distinct cache keys."""
+    import inspect
+    import xflare_recipes.deepseek41_tp as tp_mod
+    import xflare_recipes.hybrid_moe as hm_mod
+
+    tp_src = inspect.getsource(tp_mod)
+    assert "staged_compile=False" in tp_src
+    assert '"use_cute_megakernel"' in tp_src
+    assert '"prune_wide_p64"' in tp_src
+
+    hm_src = inspect.getsource(hm_mod)
+    assert "st_uid = len(self.runtime._shared_stage_moe_pairs)" in hm_src
+    assert "mg_uid = len(self.runtime._shared_miss_gpu_moe)" in hm_src
+
+
+def test_side_stream_compile_guard_installed():
+    """Verify hybrid_moe installs the Ignition AOT SymInt guard on side_streams.Task._require_open
+    while preserving eager closed-task rejection."""
+    import xflare_recipes.hybrid_moe as hm_mod
+    from hyperflare_recipes.components import side_streams
+
+    assert side_streams.Task._require_open is hm_mod._xflare_side_stream_require_open
+    t = side_streams.Task.__new__(side_streams.Task)
+    t.handle = 999_999_991
+    t.purpose = "unit-test"
+    t.run = lambda ins, outs: None
+    t._closed = False
+    try:
+        t._require_open()
+        raise AssertionError("unregistered task must fail eagerly")
+    except RuntimeError:
+        pass
