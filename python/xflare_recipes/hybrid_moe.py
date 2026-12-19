@@ -1311,6 +1311,52 @@ class PreparedHybridRoutedExperts:
 
     supports_shared_overlap: ClassVar[bool] = True
 
+    def start_stage_ring_prefetch(self) -> bool:
+        """Pre-launch Layer 0's autonomous K-tile Stage-DMA ring before Step B Attention."""
+        if (
+            self.stage_ring_moes is None
+            or self.stage_ring_layout is None
+            or self.tile_2d is None
+            or not self.is_first_stage_layer
+            or self.is_pipelined_ffn
+            or not self.tile_eids
+            or bool(getattr(self.runtime.config, "cpushare_prefill", False))
+        ):
+            return False
+        num_gpu_tiles = len(self.tile_eids)
+        r_arena, r_stride, r_s1, r_g1, r_w2, r_s2, r_g2, r_nbufs = self.stage_ring_layout
+        use_double_bank = (
+            self.stage_ring_bank_arenas is not None
+            and r_nbufs >= 4
+            and (r_nbufs % 2 == 0)
+            and (2 * num_gpu_tiles <= r_nbufs)
+        )
+        if use_double_bank:
+            eff_ring_nbufs = r_nbufs // 2
+            first_routed = min(self.runtime.layer_tile_eids) if self.runtime.layer_tile_eids else 0
+            cur_bank = (self.layer - first_routed) & 1
+            cur_ring_arena = self.stage_ring_bank_arenas[cur_bank]
+        else:
+            eff_ring_nbufs = r_nbufs
+            cur_ring_arena = r_arena
+        torch.ops.xflare.hybrid_stage_ring_stream_start_v9(
+            self.mailbox_view,
+            self.dev_seq_state,
+            self.tile_2d[0],
+            cur_ring_arena,
+            r_stride,
+            r_s1,
+            r_g1,
+            r_w2,
+            r_s2,
+            r_g2,
+            eff_ring_nbufs,
+            min(eff_ring_nbufs, num_gpu_tiles),
+            self.expert_format,
+            self.layer,
+        )
+        return True
+
     @property
     def uses_stage_dma_chunks(self) -> bool:
         """True when ``__call__`` executes the Stage-DMA path that honors ``shared_into_chunks_fn``."""
@@ -1339,6 +1385,7 @@ class PreparedHybridRoutedExperts:
         shared_fn: Any = None,
         shared_into_chunks_fn: Any = None,
         elastic_invalidated: bool = False,
+        ring_prestarted: bool = False,
     ) -> torch.Tensor:
         del router_logits, selected_logits, image_mask, num_valid_tokens
         if shared_fn is not None and out_chunks is not None and len(out_chunks) == self.moe_split:
@@ -1847,7 +1894,7 @@ class PreparedHybridRoutedExperts:
                     else:
                         ring_reuse_vram = False
                         ring_launch_next = True
-                if not ring_reuse_vram and self.is_first_stage_layer:
+                if not ring_reuse_vram and self.is_first_stage_layer and not ring_prestarted:
                     torch.ops.xflare.hybrid_stage_ring_stream_start_v9(
                         self.mailbox_view,
                         self.dev_seq_state,
