@@ -81,15 +81,21 @@ def main(cli_args: list[str] | None = None) -> int:
         help="Physical GPU IDs (e.g. 0,4 or 0,1,4,5) recorded in metadata; also sets CUDA_VISIBLE_DEVICES if unset",
     )
     ap.add_argument("--hot-slots", type=int, default=None, help="GPU-hot experts/layer (default: 120 TP2, 240 TP4)")
+    ap.add_argument("--enc-hot-slots", type=int, default=None, help="Optional asymmetric hot slots for Encoder L0..19 (e.g. 256 -> exact 4 tiles)")
+    ap.add_argument("--dec-hot-slots", type=int, default=None, help="Optional asymmetric hot slots for Decoder L20..39 (e.g. 216)")
     ap.add_argument("--hot-profile", default=None, help="Optional routing frequency seed JSON or knapsack safetensors")
     ap.add_argument("--max-concurrency", type=int, default=None, help="Max concurrent requests (default: 4 TP2, 16 TP4)")
     ap.add_argument("--prefill-chunk", type=int, default=16384, help="Prefill chunk size (default: 16384)")
     ap.add_argument("--stage-tile-experts", type=int, default=32, help="Double-buffered Stage-DMA tile size (default: 32)")
-    ap.add_argument("--stage-ring-bufs", type=int, choices=(2, 4, 8), default=None, help="GPU Stage-DMA ring buffers (2=legacy, 4=TP4 0-DMA norm_b, 8=TP2 0-DMA norm_b; default: XFLARE_STAGE_RING_BUFS or 2)")
+    ap.add_argument("--stage-ring-bufs", type=int, choices=(2, 3, 4, 8), default=None, help="GPU Stage-DMA ring buffers (2=legacy, 4=TP4 0-DMA norm_b, 8=TP2 0-DMA norm_b; default: XFLARE_STAGE_RING_BUFS or 2)")
     ap.add_argument("--stage-double-bank", action="store_true", help="Enable 2x(K/2) ping-pong GPU stage banks (requires --stage-ring-bufs 8; overlaps L+1 DMA across norm_b)")
     ap.add_argument("--stage-min-tokens", type=int, default=1024, help="Min tokens to engage Stage-DMA (default: 1024)")
     ap.add_argument("--stage-layer-end", type=int, default=DS41_DECODER_START, help="Stage-DMA layer end (default: 20)")
     ap.add_argument("--max-moe-chunk", type=int, default=16384, help="Max MoE chunk tokens (default: 16384)")
+    ap.add_argument("--layer-major-prefill", action="store_true", default=False,
+                    help="Enable Layer-Major superblock prefill for T > lm_sub_chunk (e.g. 64K chunk with ring2 double-buf)")
+    ap.add_argument("--lm-sub-chunk", type=int, default=2048,
+                    help="Attention/mHC/Engram/AllReduce micro-chunk size for --layer-major-prefill (default: 2048)")
     ap.add_argument("--draft-tokens", type=int, default=7, help="DSpark speculative draft tokens (default: 7)")
     ap.add_argument("--graph-budget", type=int, default=None, help="Speculative graph budget (default: 32 TP2, 64 TP4)")
     ap.add_argument("--token-capacity", type=int, default=None, help="Speculative token capacity (default: 64 TP2, 128 TP4)")
@@ -122,6 +128,13 @@ def main(cli_args: list[str] | None = None) -> int:
     )
     if len(phys_devices) != ws:
         raise SystemExit(f"--devices {phys_devices} length != --world-size {ws}")
+    if args.layer_major_prefill:
+        if args.lm_sub_chunk < 512 or args.lm_sub_chunk % 128 != 0:
+            raise SystemExit(f"--lm-sub-chunk must be >= 512 and divisible by 128, got {args.lm_sub_chunk}")
+        if args.prefill_chunk > args.lm_sub_chunk and args.prefill_chunk % args.lm_sub_chunk != 0:
+            raise SystemExit(
+                f"--prefill-chunk ({args.prefill_chunk}) must be divisible by --lm-sub-chunk ({args.lm_sub_chunk})"
+            )
 
     if args.devices and "CUDA_VISIBLE_DEVICES" not in os.environ:
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(d) for d in phys_devices)
@@ -129,7 +142,13 @@ def main(cli_args: list[str] | None = None) -> int:
     # Set spawn-safe env vars BEFORE importing torch / ignition so mp.spawn workers auto-install the hook!
     os.environ["XFLARE_DS41_TP_HYBRID"] = "1"
     os.environ["XFLARE_DS41_TP_WORLD_SIZE"] = str(ws)
+    enc_hot = int(args.enc_hot_slots) if args.enc_hot_slots is not None else None
+    dec_hot = int(args.dec_hot_slots) if args.dec_hot_slots is not None else None
     os.environ["XFLARE_DS41_TP_HOT_SLOTS"] = str(hot_slots)
+    if enc_hot is not None:
+        os.environ["XFLARE_DS41_TP_ENC_HOT_SLOTS"] = str(enc_hot)
+    if dec_hot is not None:
+        os.environ["XFLARE_DS41_TP_DEC_HOT_SLOTS"] = str(dec_hot)
     os.environ["XFLARE_DS41_TP_STAGE_PREFILL"] = "0" if args.no_stage_prefill else "1"
     os.environ["XFLARE_DS41_TP_STAGE_TILE"] = str(args.stage_tile_experts)
     if args.stage_ring_bufs is not None:
@@ -141,6 +160,8 @@ def main(cli_args: list[str] | None = None) -> int:
     os.environ["XFLARE_DS41_TP_MAX_MOE_CHUNK"] = str(args.max_moe_chunk)
     os.environ["XFLARE_DS41_TP_DYN_SWAP"] = "0" if args.no_dyn_swap else "1"
     os.environ["XFLARE_DS41_TP_CONTEXT_RECALL"] = "1" if args.context_recall else "0"
+    os.environ["XFLARE_DS41_TP_LAYER_MAJOR_PREFILL"] = "1" if args.layer_major_prefill else "0"
+    os.environ["XFLARE_DS41_TP_LM_SUB_CHUNK"] = str(args.lm_sub_chunk)
     if args.hot_profile:
         os.environ["XFLARE_DS41_TP_HOT_PROFILE"] = str(args.hot_profile)
     if args.headroom_mib is not None:
@@ -194,18 +215,24 @@ def main(cli_args: list[str] | None = None) -> int:
         cli_argv.extend(["--compile-workers", str(args.compile_workers)])
 
     per_exp = b12x_mxfp4_expert_bytes(ws)
-    hot_gib = (hot_slots * 40 * per_exp) / (1024**3)
+    eff_enc_s = hot_slots if enc_hot is None else enc_hot
+    eff_dec_s = hot_slots if dec_hot is None else dec_hot
+    hot_gib = ((eff_enc_s * 20 + eff_dec_s * 20) * per_exp) / (1024**3)
     stage_ring_bufs = max(2, min(8, int(os.environ.get("XFLARE_STAGE_RING_BUFS", "2"))))
     stage_gib = (stage_ring_bufs * args.stage_tile_experts * per_exp) / (1024**3)
     tot_dev_bytes = estimate_ds41_hybrid_device_bytes(
         hot_slots=hot_slots,
         world_size=ws,
         stage_tile_experts=0 if args.no_stage_prefill else args.stage_tile_experts,
+        stage_ring_bufs=stage_ring_bufs,
+        enc_hot_slots=enc_hot,
+        dec_hot_slots=dec_hot,
     )
+    lm_desc = f"lm={args.lm_sub_chunk}" if args.layer_major_prefill else "lm=off"
     print(
         f"[export_ds41_tp] DS4.1-1214 TP{ws} (phys_gpus={phys_devices}, CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')}) "
-        f"| S={hot_slots}/384 ({hot_gib:.2f} GiB/GPU hot + {stage_gib:.2f} GiB/GPU stage, est_total={tot_dev_bytes/1024**3:.1f} GiB) "
-        f"| c={max_conc}, chunk={args.prefill_chunk}, vision={args.image_concurrency}, dspark={args.draft_tokens}, recall={args.context_recall}"
+        f"| S={eff_enc_s}/{eff_dec_s} (avg {(eff_enc_s+eff_dec_s)/2:.0f}/384, {hot_gib:.2f} GiB/GPU hot + {stage_gib:.2f} GiB/GPU stage[ring{stage_ring_bufs}], est_total={tot_dev_bytes/1024**3:.1f} GiB) "
+        f"| c={max_conc}, chunk={args.prefill_chunk}, {lm_desc}, vision={args.image_concurrency}, dspark={args.draft_tokens}, recall={args.context_recall}"
     )
     print("[export_ds41_tp] ignition argv:", " ".join(cli_argv), flush=True)
 
@@ -223,6 +250,8 @@ def main(cli_args: list[str] | None = None) -> int:
     info = enable_ds41_tp_hybrid_hook_global(
         world_size=ws,
         hot_slots=hot_slots,
+        enc_hot_slots=enc_hot,
+        dec_hot_slots=dec_hot,
         hot_profile_path=args.hot_profile,
         stage_prefill=not args.no_stage_prefill,
         stage_tile_experts=args.stage_tile_experts,
@@ -231,6 +260,9 @@ def main(cli_args: list[str] | None = None) -> int:
         max_moe_chunk_tokens=args.max_moe_chunk,
         dynamic_hot_swap=not args.no_dyn_swap,
         context_recall=bool(args.context_recall),
+        layer_major_prefill=bool(args.layer_major_prefill),
+        lm_sub_chunk=int(args.lm_sub_chunk),
+        stage_ring_bufs=stage_ring_bufs,
     )
 
     # Track newly created core directory under `cache_root`
@@ -287,6 +319,8 @@ def main(cli_args: list[str] | None = None) -> int:
         stage_tile_experts=0 if args.no_stage_prefill else args.stage_tile_experts,
         devices=phys_devices,
         context_recall=bool(args.context_recall),
+        layer_major_prefill=bool(args.layer_major_prefill),
+        lm_sub_chunk=int(args.lm_sub_chunk),
     )
     if out_path.is_symlink() or out_path.exists():
         if out_path.is_symlink():

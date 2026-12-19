@@ -54,6 +54,7 @@ DS41_TOP_K = 6
 DS41_HIDDEN_SIZE = 5120
 DS41_MOE_INTERMEDIATE_SIZE = 2304
 DS41_SWIGLU_LIMIT = 7.0
+DEFAULT_LM_SUB_CHUNK = 2048
 
 _HYBRID_GLOBAL_STATE: dict[str, Any] = {}
 _ACTIVE_RANK_RUNTIME: dict[str, Any] = {}
@@ -81,13 +82,18 @@ def estimate_ds41_hybrid_device_bytes(
     world_size: int,
     stage_tile_experts: int = 32,
     stage_ring_bufs: int = 2,
+    enc_hot_slots: int | None = None,
+    dec_hot_slots: int | None = None,
 ) -> int:
     """Total multi-GPU `device_bytes` estimate for Ignition's pre-flight VRAM planner."""
     per_exp = b12x_mxfp4_expert_bytes(world_size)
     # Upstream DS4.1 `device_bytes` (306.56 GB) = `offloaded_expert_bytes` (288.78 GB) + ~17.78 GB non-routed.
     non_routed_total = 18_500_000_000
     n_bufs = max(2, int(stage_ring_bufs))
-    routed_total = int(world_size) * (int(hot_slots) * DS41_NUM_MOE_LAYERS + n_bufs * max(0, int(stage_tile_experts))) * per_exp
+    e_s = int(hot_slots if enc_hot_slots is None else enc_hot_slots)
+    d_s = int(hot_slots if dec_hot_slots is None else dec_hot_slots)
+    total_hot_slots = e_s * DS41_DECODER_START + d_s * (DS41_NUM_MOE_LAYERS - DS41_DECODER_START)
+    routed_total = int(world_size) * (total_hot_slots + n_bufs * max(0, int(stage_tile_experts))) * per_exp
     return non_routed_total + routed_total
 
 
@@ -95,13 +101,24 @@ def resolve_ds41_hot_expert_ids(
     *,
     hot_slots: int,
     profile_path: str | Path | None = None,
+    enc_hot_slots: int | None = None,
+    dec_hot_slots: int | None = None,
 ) -> list[list[int]]:
-    return load_hot_expert_profile(
+    e_s = int(hot_slots if enc_hot_slots is None else enc_hot_slots)
+    d_s = int(hot_slots if dec_hot_slots is None else dec_hot_slots)
+    max_s = max(e_s, d_s)
+    full = load_hot_expert_profile(
         profile_path,
         num_layers=DS41_NUM_MOE_LAYERS,
         num_experts=DS41_NUM_EXPERTS,
-        hot_slots=hot_slots,
+        hot_slots=max_s,
     )
+    if e_s == d_s:
+        return full
+    return [
+        row[:e_s] if idx < DS41_DECODER_START else row[:d_s]
+        for idx, row in enumerate(full)
+    ]
 
 
 def build_ds41_hybrid_loader_class(
@@ -198,6 +215,37 @@ def build_ds41_hybrid_loader_class(
     return XFlareDS41HybridWeightLoader
 
 
+
+def _install_b12x_sm110_split_lagged_fix() -> None:
+    """Zero-intrusion runtime shim for upstream b12x `readonly_fn_{m8,wide}_grid_ctas` on 96..127-SM GPUs
+    (e.g. 110-SM RTX PRO 5000) where `budget = ((sm_count - 8) // 8) * 8 = 96` exceeded
+    `split_lagged_partials_shape` (`folded = 80`)."""
+    import b12x.norm.mhc._split_lagged as _sl
+
+    if getattr(_sl, "_xflare_sm110_patched", False):
+        return
+    orig_m8 = _sl.readonly_fn_m8_grid_ctas
+    orig_wide = _sl.readonly_fn_wide_grid_ctas
+
+    def _patched_m8(hidden: int, sm_count: int, *, k_steps: int | None = None) -> int:
+        res = int(orig_m8(hidden, sm_count, k_steps=k_steps))
+        if k_steps is None:
+            folded = (int(hidden) // 32) // int(_sl.mhc_ro_m8_k_steps(hidden, k_steps=None))
+            return min(res, folded)
+        return res
+
+    def _patched_wide(hidden: int, sm_count: int, *, k_steps: int | None = None) -> int:
+        res = int(orig_wide(hidden, sm_count, k_steps=k_steps))
+        if k_steps is None:
+            folded = (int(hidden) // 32) // int(_sl.mhc_ro_k_steps(hidden, k_steps=None))
+            return min(res, folded)
+        return res
+
+    _sl.readonly_fn_m8_grid_ctas = _patched_m8
+    _sl.readonly_fn_wide_grid_ctas = _patched_wide
+    _sl._xflare_sm110_patched = True
+
+
 def xflare_ds41_tp_prepare_rank(
     snapshot: Any,
     config: Any,
@@ -209,7 +257,13 @@ def xflare_ds41_tp_prepare_rank(
 ) -> Any:
     """Top-level pickle-safe `prepare_rank` wrapper invoked inside every spawned TP rank."""
     import torch
+    from .deepseek41 import _install_upstream_attention_output_compat
     from .hybrid_moe import HybridMoeConfig, HybridMoeRuntime
+    from .ops import install_fast_ngram_copy_hook
+
+    _install_upstream_attention_output_compat()
+    _install_b12x_sm110_split_lagged_fix()
+    install_fast_ngram_copy_hook()
 
     info = enable_ds41_tp_hybrid_hook_global()
     orig_prepare_rank = _HYBRID_GLOBAL_STATE["orig_prepare_rank"]
@@ -221,6 +275,8 @@ def xflare_ds41_tp_prepare_rank(
     eff_max_chunk = int(info["max_moe_chunk_tokens"])
     eff_dyn = bool(info["dynamic_hot_swap"])
     eff_recall = bool(info.get("context_recall", True))
+    eff_layer_major = bool(info.get("layer_major_prefill", False))
+    eff_lm_sub_chunk = int(info.get("lm_sub_chunk", DEFAULT_LM_SUB_CHUNK))
 
     world = len(config.devices)
     dev = torch.device("cuda", int(config.devices[rank]))
@@ -245,7 +301,7 @@ def xflare_ds41_tp_prepare_rank(
         max_moe_chunk_tokens=eff_max_chunk,
         dynamic_hot_swap=eff_dyn,
         tp_world_size=world,
-        stage_ring_bufs=max(2, min(8, int(os.environ.get("XFLARE_STAGE_RING_BUFS", "2")))),
+        stage_ring_bufs=max(2, min(8, int(info.get("stage_ring_bufs", os.environ.get("XFLARE_STAGE_RING_BUFS", "2"))))),
         stage_double_bank=(os.environ.get("XFLARE_STAGE_DOUBLE_BANK", "0") == "1"),
     )
     rt = HybridMoeRuntime(hcfg, device=dev, core_storage=core_storage)
@@ -267,33 +323,211 @@ def xflare_ds41_tp_prepare_rank(
     import hyperflare_recipes.recipes.deepseek41.bootstrap as ds_boot
 
     orig_capture_forwards = ds_boot.capture_forwards
-    if recall_state is not None:
-        def _recall_capture_forwards(forwards: Any, signatures: Any, *c_args: Any, **c_kwargs: Any) -> Any:
-            wrapped_prefill = 0
-            wrapped_spec = 0
-            for gname in list(forwards.keys()):
-                sig = signatures.get(gname)
-                gkind = getattr(sig, "kind", None)
-                if gkind in ("prefill", "terminal_prefill"):
-                    new_fwd = wrap_recall_prefill(forwards[gname], recall_state, gkind)
-                    if new_fwd is not forwards[gname]:
-                        forwards[gname] = new_fwd
-                        wrapped_prefill += 1
-                elif gkind == "speculative":
-                    new_fwd = wrap_recall_speculative(forwards[gname], recall_state, gkind)
-                    if new_fwd is not forwards[gname]:
-                        forwards[gname] = new_fwd
-                        wrapped_spec += 1
-            if progress is not None and rank == 0:
-                progress(
-                    f"Attached VP Context Recall v3.5 ({recall_state.nbytes / (1 << 20):.2f} MiB/rank) "
-                    f"to {wrapped_prefill} prefill + {wrapped_spec} speculative graphs"
+    orig_forward_factories = ds_boot._forward_factories
+    orig_prefill_dma_tokens = ds_boot._prefill_dma_tokens
+    orig_scratch_allocate = ds_boot.Scratch.allocate
+    lm_disposable_refs: list[Any] = []
+    lm_graph_count = 0
+
+    if eff_layer_major and config.prefill_chunk_size > eff_lm_sub_chunk and not config.prompt_logprobs:
+        from .layer_major import LayerMajorPreparedDecoder
+
+        max_prefill_cap = max(config.prefill_capacities)
+        packed_max_tokens = int(getattr(config, "packed_prefill_max_tokens", 0) or 0)
+        clamped_prefill_tokens = max(eff_lm_sub_chunk, packed_max_tokens)
+
+        def _lm_prefill_dma_tokens(cfg: Any) -> int:
+            # Layer-Major executes Attention/Engram/MLP AllReduce in `eff_lm_sub_chunk` slices,
+            # so sizing `DmaAllReduce` for `max(lm_sub_chunk, packed_prefill_max_tokens)` (1.2x for
+            # Engram AllGather) saves ~1.6-3.2 GiB/GPU of peer IPC buffer vs sizing for 64K!
+            if getattr(cfg, "prompt_logprobs", False):
+                return orig_prefill_dma_tokens(cfg)
+            cap = max(eff_lm_sub_chunk, int(getattr(cfg, "packed_prefill_max_tokens", 0) or 0))
+            return ((cap * 6 + 4) // 5 + 63) // 64 * 64
+
+        @classmethod
+        def _lm_scratch_allocate(
+            cls: Any,
+            tokens: int,
+            samples: int,
+            world_arg: int,
+            dev_arg: Any,
+            *,
+            experts: int = 384,
+            top_k: int = 6,
+            candidate_tokens: int | None = None,
+        ) -> Any:
+            # Shrink `prefill_storage` from `prefill_chunk_size` (e.g. 64K) to `lm_sub_chunk` (2K),
+            # saving ~5-8 GiB/GPU of unused Scratch VRAM while preserving `scored_storage` & `packed_prefill`.
+            if (
+                int(tokens) == int(config.prefill_chunk_size)
+                and int(tokens) > clamped_prefill_tokens
+                and (candidate_tokens is None or int(candidate_tokens) != int(config.prefill_chunk_size))
+            ):
+                tokens = clamped_prefill_tokens
+                if candidate_tokens is not None:
+                    candidate_tokens = min(int(candidate_tokens), clamped_prefill_tokens)
+            return orig_scratch_allocate.__func__(
+                cls,
+                tokens,
+                samples,
+                world_arg,
+                dev_arg,
+                experts=experts,
+                top_k=top_k,
+                candidate_tokens=candidate_tokens,
+            )
+
+        def _lm_forward_factories(
+            mla_compute_mode: str,
+            *,
+            vision: Any,
+            draft_vocabulary_runtime: Any,
+            kv_runtime: Any,
+            examples: Any,
+            row_shard_prefill: bool = False,
+            row_shard_attention: bool = False,
+            dfly2: bool = False,
+        ) -> Any:
+            base_decoder_factory, draft_factory = orig_forward_factories(
+                mla_compute_mode,
+                vision=vision,
+                draft_vocabulary_runtime=draft_vocabulary_runtime,
+                kv_runtime=kv_runtime,
+                examples=examples,
+                row_shard_prefill=row_shard_prefill,
+                row_shard_attention=row_shard_attention,
+                dfly2=dfly2,
+            )
+            if isinstance(examples, dict):
+                lm_disposable_refs.append(examples)
+
+            def _lm_decoder_factory(
+                weights: Any,
+                tables: Any,
+                scratch_arg: Any,
+                metadata_arg: Any,
+                pool_arg: Any,
+                *,
+                mode: str,
+                runtime: Any = None,
+                suffix_runtime: Any = None,
+                vocabulary_runtime: Any = None,
+                coordinator: Any = None,
+                session: Any = None,
+                name: str = "",
+                workspace: Any = None,
+                scoring: Any = None,
+                vocabulary_parallel: bool = False,
+                encoder_only: bool = False,
+                lookahead_inputs: Any = None,
+                compact_logits: bool = False,
+                **extra_kw: Any,
+            ) -> Any:
+                nonlocal lm_graph_count
+                total_t = int(metadata_arg.positions.numel())
+                if (
+                    mode == "prefill"
+                    and scoring is None
+                    and int(metadata_arg.starts.numel()) == 1
+                    and total_t > eff_lm_sub_chunk
+                    and total_t % eff_lm_sub_chunk == 0
+                ):
+                    lm_graph_count += 1
+                    sub_scratch = scratch_arg.rows(eff_lm_sub_chunk, 1)
+                    return LayerMajorPreparedDecoder(
+                        weights,
+                        tables,
+                        sub_scratch,
+                        metadata_arg,
+                        pool_arg,
+                        session=session,
+                        name=name,
+                        workspace=workspace,
+                        mla_compute_mode=mla_compute_mode,
+                        examples=examples,
+                        encoder_only=encoder_only,
+                        lookahead_inputs=lookahead_inputs,
+                        vision=vision,
+                        sub_chunk=eff_lm_sub_chunk,
+                        max_capacity=max_prefill_cap,
+                        runtime=runtime,
+                        suffix_runtime=suffix_runtime,
+                        vocabulary_runtime=vocabulary_runtime,
+                        coordinator=coordinator,
+                        vocabulary_parallel=vocabulary_parallel,
+                    )
+                return base_decoder_factory(
+                    weights,
+                    tables,
+                    scratch_arg,
+                    metadata_arg,
+                    pool_arg,
+                    mode=mode,
+                    runtime=runtime,
+                    suffix_runtime=suffix_runtime,
+                    vocabulary_runtime=vocabulary_runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name,
+                    workspace=workspace,
+                    scoring=scoring,
+                    vocabulary_parallel=vocabulary_parallel,
+                    encoder_only=encoder_only,
+                    lookahead_inputs=lookahead_inputs,
+                    compact_logits=compact_logits,
+                    **extra_kw,
                 )
+
+            return _lm_decoder_factory, draft_factory
+
+        ds_boot._prefill_dma_tokens = _lm_prefill_dma_tokens
+        ds_boot.Scratch.allocate = _lm_scratch_allocate
+        ds_boot._forward_factories = _lm_forward_factories
+
+    if recall_state is not None or eff_layer_major:
+        def _xflare_capture_forwards(forwards: Any, signatures: Any, *c_args: Any, **c_kwargs: Any) -> Any:
+            rt.release_examples()
+            freed_lm_disp = 0
+            for ex_dict in lm_disposable_refs:
+                for _t in ex_dict.pop("_lm_disposable_storages", ()):
+                    if _t.is_cuda and _t.untyped_storage().nbytes() > 0:
+                        freed_lm_disp += _t.untyped_storage().nbytes()
+                        _t.untyped_storage().resize_(0)
+            if freed_lm_disp > 0:
+                torch.cuda.empty_cache()
+                if progress is not None and rank == 0:
+                    progress(
+                        f"Layer-Major TP{world} (sub_chunk={eff_lm_sub_chunk}, {lm_graph_count} graphs): "
+                        f"released {freed_lm_disp / (1 << 20):.1f} MiB tuning scratch before capture"
+                    )
+            if recall_state is not None:
+                wrapped_prefill = 0
+                wrapped_spec = 0
+                for gname in list(forwards.keys()):
+                    sig = signatures.get(gname)
+                    gkind = getattr(sig, "kind", None)
+                    if gkind in ("prefill", "terminal_prefill"):
+                        new_fwd = wrap_recall_prefill(forwards[gname], recall_state, gkind)
+                        if new_fwd is not forwards[gname]:
+                            forwards[gname] = new_fwd
+                            wrapped_prefill += 1
+                    elif gkind == "speculative":
+                        new_fwd = wrap_recall_speculative(forwards[gname], recall_state, gkind)
+                        if new_fwd is not forwards[gname]:
+                            forwards[gname] = new_fwd
+                            wrapped_spec += 1
+                if progress is not None and rank == 0:
+                    progress(
+                        f"Attached VP Context Recall v3.5 ({recall_state.nbytes / (1 << 20):.2f} MiB/rank) "
+                        f"to {wrapped_prefill} prefill + {wrapped_spec} speculative graphs"
+                    )
             res = orig_capture_forwards(forwards, signatures, *c_args, **c_kwargs)
-            recall_state.reset_for_export()
+            if recall_state is not None:
+                recall_state.reset_for_export()
             return res
 
-        ds_boot.capture_forwards = _recall_capture_forwards
+        ds_boot.capture_forwards = _xflare_capture_forwards
 
     try:
         # Optional headroom override for maximizing pure-VRAM KV pages (e.g., 10M+ KV on TP4 c=16)
@@ -323,9 +557,14 @@ def xflare_ds41_tp_prepare_rank(
             model.memory_report.setdefault("mapped_host_bytes", hcfg.mailbox_bytes)
             model.memory_report["context_recall"] = recall_state is not None
             model.memory_report["recall_bytes"] = 0 if recall_state is None else recall_state.nbytes
+            model.memory_report["layer_major_prefill"] = eff_layer_major
+            model.memory_report["lm_sub_chunk"] = eff_lm_sub_chunk
         return model
     finally:
         ds_boot.capture_forwards = orig_capture_forwards
+        ds_boot._forward_factories = orig_forward_factories
+        ds_boot._prefill_dma_tokens = orig_prefill_dma_tokens
+        ds_boot.Scratch.allocate = orig_scratch_allocate
         _ACTIVE_RANK_RUNTIME.clear()
 
 
@@ -461,11 +700,40 @@ def _patch_preparation_config_allow_tp2() -> None:
     cfg_cls.__post_init__ = _xflare_post_init
     cfg_cls._xflare_tp2_patched = True
 
+    if not getattr(cfg_cls, "_xflare_lm_caps_patched", False):
+        orig_prefill_caps = cfg_cls.prefill_capacities
+
+        @property
+        def _xflare_prefill_capacities(self: Any) -> tuple[int, ...]:
+            info = _HYBRID_GLOBAL_STATE.get("info") or {}
+            if info.get("layer_major_prefill"):
+                sub_c = int(info.get("lm_sub_chunk", DEFAULT_LM_SUB_CHUNK))
+                chunk = int(self.prefill_chunk_size)
+                if chunk >= 32768 and sub_c in (2048, 4096):
+                    if sub_c == 4096:
+                        # Compact power-of-2 ladder for lm_sub_chunk=4096: only 4 LM sizes (8K/16K/32K/64K),
+                        # cutting cuGraphExec VRAM by ~2 GiB/GPU and halving AllReduce launches!
+                        ladder = (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 98304, 131072)
+                    else:
+                        ladder = (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 24576, 32768, 65536, 98304, 131072)
+                    caps = [c for c in ladder if c <= chunk]
+                    if chunk not in caps:
+                        caps.append(chunk)
+                    return tuple(caps)
+                base_caps = orig_prefill_caps.fget(self)
+                return tuple(c for c in base_caps if c <= sub_c or c % sub_c == 0)
+            return orig_prefill_caps.fget(self)
+
+        cfg_cls.prefill_capacities = _xflare_prefill_capacities
+        cfg_cls._xflare_lm_caps_patched = True
+
 
 def enable_ds41_tp_hybrid_hook_global(
     *,
     world_size: int | None = None,
     hot_slots: int | None = None,
+    enc_hot_slots: int | None = None,
+    dec_hot_slots: int | None = None,
     hot_profile_path: str | Path | None = None,
     stage_prefill: bool | None = None,
     stage_tile_experts: int | None = None,
@@ -474,6 +742,9 @@ def enable_ds41_tp_hybrid_hook_global(
     max_moe_chunk_tokens: int | None = None,
     dynamic_hot_swap: bool | None = None,
     context_recall: bool | None = None,
+    layer_major_prefill: bool | None = None,
+    lm_sub_chunk: int | None = None,
+    stage_ring_bufs: int | None = None,
 ) -> dict[str, Any]:
     """Install the zero-intrusion DS4.1 TP2/TP4 Hybrid hook process-wide (spawn-safe)."""
     if _HYBRID_GLOBAL_STATE.get("active"):
@@ -482,6 +753,10 @@ def enable_ds41_tp_hybrid_hook_global(
     eff_world = int(world_size if world_size is not None else os.environ.get("XFLARE_DS41_TP_WORLD_SIZE", "2"))
     default_hot = 120 if eff_world == 2 else (240 if eff_world == 4 else 61)
     eff_hot = int(hot_slots if hot_slots is not None else os.environ.get("XFLARE_DS41_TP_HOT_SLOTS", str(default_hot)))
+    _raw_enc = enc_hot_slots if enc_hot_slots is not None else os.environ.get("XFLARE_DS41_TP_ENC_HOT_SLOTS")
+    _raw_dec = dec_hot_slots if dec_hot_slots is not None else os.environ.get("XFLARE_DS41_TP_DEC_HOT_SLOTS")
+    eff_enc_hot = None if _raw_enc in (None, "") else int(_raw_enc)
+    eff_dec_hot = None if _raw_dec in (None, "") else int(_raw_dec)
     eff_profile = hot_profile_path if hot_profile_path is not None else os.environ.get("XFLARE_DS41_TP_HOT_PROFILE")
     eff_stage = stage_prefill if stage_prefill is not None else (os.environ.get("XFLARE_DS41_TP_STAGE_PREFILL", "1") != "0")
     eff_tile = int(stage_tile_experts if stage_tile_experts is not None else os.environ.get("XFLARE_DS41_TP_STAGE_TILE", "32"))
@@ -496,6 +771,27 @@ def enable_ds41_tp_hybrid_hook_global(
     )
     eff_dyn = dynamic_hot_swap if dynamic_hot_swap is not None else (os.environ.get("XFLARE_DS41_TP_DYN_SWAP", "1") != "0")
     eff_recall = context_recall if context_recall is not None else (os.environ.get("XFLARE_DS41_TP_CONTEXT_RECALL", "1") != "0")
+    eff_lm = (
+        layer_major_prefill
+        if layer_major_prefill is not None
+        else (os.environ.get("XFLARE_DS41_TP_LAYER_MAJOR_PREFILL", "0") == "1")
+    )
+    eff_lm_sub = int(
+        lm_sub_chunk
+        if lm_sub_chunk is not None
+        else os.environ.get("XFLARE_DS41_TP_LM_SUB_CHUNK", str(DEFAULT_LM_SUB_CHUNK))
+    )
+    eff_ring_bufs = max(
+        2,
+        min(
+            8,
+            int(
+                stage_ring_bufs
+                if stage_ring_bufs is not None
+                else os.environ.get("XFLARE_STAGE_RING_BUFS", "2")
+            ),
+        ),
+    )
 
     import hyperflare_recipes.recipes.deepseek41.bootstrap as ds_boot
     import hyperflare_recipes.recipes.deepseek41.recipe as ds_recipe
@@ -508,7 +804,12 @@ def enable_ds41_tp_hybrid_hook_global(
     install_prepared_routed_experts_hook()
     _patch_preparation_config_allow_tp2()
 
-    hot_ids_per_layer = resolve_ds41_hot_expert_ids(hot_slots=eff_hot, profile_path=eff_profile)
+    hot_ids_per_layer = resolve_ds41_hot_expert_ids(
+        hot_slots=eff_hot,
+        profile_path=eff_profile,
+        enc_hot_slots=eff_enc_hot,
+        dec_hot_slots=eff_dec_hot,
+    )
 
     # Patch RECIPE checkpoint `device_bytes` and hybrid `RankCosts` overhead (4 GiB) so Ignition
     # pre-flight planning succeeds cleanly on 2x72GB (TP2) and 4x72GB (TP4) without `--enable-offload`!
@@ -517,6 +818,9 @@ def enable_ds41_tp_hybrid_hook_global(
         hot_slots=eff_hot,
         world_size=eff_world,
         stage_tile_experts=(eff_tile if eff_stage else 0),
+        stage_ring_bufs=eff_ring_bufs,
+        enc_hot_slots=eff_enc_hot,
+        dec_hot_slots=eff_dec_hot,
     )
 
     def _low_overhead_ranks(table: MappingProxyType[int, Any]) -> MappingProxyType[int, Any]:
@@ -580,6 +884,9 @@ def enable_ds41_tp_hybrid_hook_global(
         "max_moe_chunk_tokens": eff_max_chunk,
         "dynamic_hot_swap": eff_dyn,
         "context_recall": eff_recall,
+        "layer_major_prefill": eff_lm,
+        "lm_sub_chunk": eff_lm_sub,
+        "stage_ring_bufs": eff_ring_bufs,
         "hot_ids_per_layer": hot_ids_per_layer,
         "mailbox_abi_version": MAILBOX_ABI_VERSION,
         "mailbox_struct_bytes": MAILBOX_STRUCT_BYTES,
@@ -602,6 +909,8 @@ def write_ds41_tp_hot_init_manifest(
     stage_tile_experts: int = 32,
     devices: Sequence[int] | None = None,
     context_recall: bool = True,
+    layer_major_prefill: bool = False,
+    lm_sub_chunk: int = DEFAULT_LM_SUB_CHUNK,
 ) -> Path:
     """Write `xflare_hot_init.json` into exported Core directory with TP2/TP4 & ABI v10.2 metadata."""
     out_dir = Path(core_dir)
@@ -614,10 +923,14 @@ def write_ds41_tp_hot_init_manifest(
         "devices": [int(d) for d in devices] if devices is not None else list(range(world_size)),
         "num_layers": len(hot_ids_per_layer),
         "num_experts": DS41_NUM_EXPERTS,
-        "hot_slots": len(hot_ids_per_layer[0]) if hot_ids_per_layer else 0,
+        "hot_slots": int(round(sum(len(r) for r in hot_ids_per_layer) / len(hot_ids_per_layer))) if hot_ids_per_layer else 0,
+        "enc_hot_slots": len(hot_ids_per_layer[0]) if hot_ids_per_layer else 0,
+        "dec_hot_slots": len(hot_ids_per_layer[-1]) if hot_ids_per_layer else 0,
         "elastic_hot_slots": 0,
         "stage_tile_experts": int(stage_tile_experts),
         "context_recall": bool(context_recall),
+        "layer_major_prefill": bool(layer_major_prefill),
+        "lm_sub_chunk": int(lm_sub_chunk),
         "mailbox_abi_version": MAILBOX_ABI_VERSION,
         "mailbox_struct_bytes": MAILBOX_STRUCT_BYTES,
         "mailbox_alloc_bytes": MAILBOX_ALLOC_BYTES,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Phase 3.6 Option C: Layer-Major Superblock Prefill Decoder for XFlare SM120 TP1.
+"""Phase 3.6 Option C: Layer-Major Superblock Prefill Decoder for XFlare SM120 TP1 / TP2 / TP4.
 
 Solves the fundamental cold-expert PCIe amortization wall on single-GPU hybrid MoE:
 - Instead of streaming 20 layers x 20 cold expert tiles (120.3 GB) every 16K tokens,
@@ -15,6 +15,8 @@ Solves the fundamental cold-expert PCIe amortization wall on single-GPU hybrid M
 """
 
 from __future__ import annotations
+
+import os
 
 from dataclasses import replace
 from types import SimpleNamespace
@@ -115,6 +117,10 @@ def _lm_accum_global_mix2_kernel(
     d1 = tl.load(Dst1 + offs, m, 0.0)
     tl.store(Dst0 + offs, d0 + s * a0, m)
     tl.store(Dst1 + offs, d1 + s * a1, m)
+
+
+from .ops import ensure_custom_ops_registered as _ensure_xflare_ops
+_ensure_xflare_ops()
 
 
 class PreparedFusedLayerMajorOps:
@@ -258,6 +264,705 @@ def _run_mhc_into(
     )
 
 
+
+def _lm_slice_routed(routed_chunks: list[torch.Tensor], moe_chunk_t: int, B: int, m_idx: int) -> torch.Tensor:
+    _s0 = m_idx * B
+    _c_idx = _s0 // moe_chunk_t
+    _c_off = _s0 - _c_idx * moe_chunk_t
+    if _c_off + B <= moe_chunk_t:
+        return routed_chunks[_c_idx][_c_off : _c_off + B]
+    _rem = moe_chunk_t - _c_off
+    return torch.cat((routed_chunks[_c_idx][_c_off:], routed_chunks[_c_idx + 1][: B - _rem]), dim=0)
+
+
+def _lm_run_post_attn_slice(
+    sl: Any,
+    attn_out_p: torch.Tensor,
+    res_p: torch.Tensor,
+    post_p: torch.Tensor,
+    comb_p: torch.Tensor,
+    mix_p: torch.Tensor,
+    pm: int,
+    *,
+    B: int,
+    moe_chunk_t: int,
+    sub_metas: list[Any],
+    sub_image_masks: list[Any],
+    next_mix_all: torch.Tensor,
+    res_all: torch.Tensor,
+    ffn_post_all: torch.Tensor,
+    ffn_comb_all: torch.Tensor,
+    ffn_norm_tmp: torch.Tensor,
+    ids_all: torch.Tensor,
+    weights_all: torch.Tensor,
+    a_fp8_all: torch.Tensor,
+    a_sc_all: torch.Tensor,
+    routed_chunks: list[torch.Tensor],
+) -> torch.Tensor:
+    p0, p1 = pm * B, (pm + 1) * B
+    sm_p = sub_metas[pm]
+    _run_mhc_into(
+        sl.ffn_hc,
+        (attn_out_p, res_p, post_p, comb_p),
+        pre_mix=mix_p,
+        pre_out=next_mix_all[p0:p1],
+        out_res=res_all[p0:p1],
+        out_post=ffn_post_all[p0:p1],
+        out_comb=ffn_comb_all[p0:p1],
+        out_norm=ffn_norm_tmp,
+    )
+    router_logits_p = sl.router_projection(ffn_norm_tmp)
+    router_kwargs_p = (
+        {"num_valid_tokens": sm_p.live_counts[:1]}
+        if getattr(sl, "has_valid_tokens", False)
+        else {}
+    )
+    route_p = sl.router(router_logits_p, image_mask=sub_image_masks[pm], **router_kwargs_p)
+    torch.ops.xflare.inplace_copy(ids_all[p0:p1], route_p.ids)
+    torch.ops.xflare.inplace_copy(weights_all[p0:p1], route_p.weights)
+    torch.ops.xflare.hybrid_quantize_bf16_to_mxfp8(
+        ffn_norm_tmp, a_fp8_all[p0:p1], a_sc_all[p0:p1]
+    )
+    shared_p = sl.shared(ffn_norm_tmp)
+    c_idx_p = p0 // moe_chunk_t
+    c_off_p = p0 - c_idx_p * moe_chunk_t
+    if c_off_p + B <= moe_chunk_t:
+        torch.ops.xflare.inplace_copy(routed_chunks[c_idx_p][c_off_p : c_off_p + B], shared_p)
+    else:
+        rem_p = moe_chunk_t - c_off_p
+        torch.ops.xflare.inplace_copy(routed_chunks[c_idx_p][c_off_p:], shared_p[:rem_p])
+        torch.ops.xflare.inplace_copy(routed_chunks[c_idx_p + 1][: B - rem_p], shared_p[rem_p:])
+    del router_logits_p, route_p
+    return shared_p
+
+
+def _lm_flush_deferred_mlp(
+    prev_sub: Any,
+    prev_cr_mlp: Any,
+    *,
+    M: int,
+    B: int,
+    moe_chunk_t: int,
+    routed_chunks: list[torch.Tensor],
+    res_all: torch.Tensor,
+    ffn_post_all: torch.Tensor,
+    ffn_comb_all: torch.Tensor,
+) -> None:
+    p_mlp = prev_cr_mlp.start(_lm_slice_routed(routed_chunks, moe_chunk_t, B, 0))
+    prev_dep = res_all[:B]
+    for m_f in range(M):
+        f0, f1 = m_f * B, (m_f + 1) * B
+        mlp_out_f = prev_cr_mlp.finish(p_mlp, prev_dep)
+        if m_f + 1 < M:
+            p_mlp = prev_cr_mlp.start(
+                _lm_slice_routed(routed_chunks, moe_chunk_t, B, m_f + 1),
+                dependencies=(mlp_out_f,),
+                anchors=(mlp_out_f,),
+            )
+        prev_sub.post(
+            mlp_out_f, res_all[f0:f1], ffn_post_all[f0:f1], ffn_comb_all[f0:f1], out=res_all[f0:f1]
+        )
+        prev_dep = res_all[f0:f1]
+        del mlp_out_f
+
+
+
+class _RowShardedEngram:
+    """Row-sharded Engram exchange (PreparedAllToAll) + st-row projection_full + st-row EngramMix."""
+
+    __slots__ = ("a2a", "proj", "norm_weight", "eps", "mix_plan", "world", "st", "local_cols", "compact_lookup", "columns")
+
+    def __init__(
+        self,
+        *,
+        a2a: Any,
+        proj: Any,
+        norm_weight: torch.Tensor,
+        eps: float,
+        mix_plan: Any,
+        world: int,
+        st: int,
+        local_cols: int,
+        compact_lookup: bool,
+        columns: torch.Tensor | None,
+    ) -> None:
+        self.a2a = a2a
+        self.proj = proj
+        self.norm_weight = norm_weight
+        self.eps = eps
+        self.mix_plan = mix_plan
+        self.world = world
+        self.st = st
+        self.local_cols = local_cols
+        self.compact_lookup = compact_lookup
+        self.columns = columns
+
+
+class _RowShardedSubLayer:
+    """Per-layer row-sharded (st = B // W) MHC / Router / Post / Engram + Concurrent RS/Gather ops."""
+
+    __slots__ = (
+        "attn_hc",
+        "attn_gather",
+        "cr_attn_gather",
+        "attn_rs",
+        "cr_attn_rs",
+        "ffn_hc",
+        "router_proj",
+        "router",
+        "ffn_gather",
+        "cr_ffn_gather",
+        "mlp_rs",
+        "cr_mlp_rs",
+        "post",
+        "engram",
+        "has_valid_tokens",
+        "top_k",
+    )
+
+    def __init__(self, **kwargs: Any) -> None:
+        for k in self.__slots__:
+            setattr(self, k, kwargs.get(k))
+
+
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _lm_rs_pack_ffn_i32_kernel(
+    NORM_I32,
+    IDS_I32,
+    WEIGHTS_I32,
+    OUT_I32,
+    N_I32: tl.constexpr,
+    K: tl.constexpr,
+    TOTAL_I32: tl.constexpr,
+    K_POW2: tl.constexpr,
+):
+    """Bit-exact int32 pack of [rows, hidden] BF16 + [rows, K] i32/f32 routes (zero BF16->FP32->BF16 NaN canonicalization!)."""
+    row = tl.program_id(0).to(tl.int64)
+    out_row = OUT_I32 + row * TOTAL_I32
+    norm_row = NORM_I32 + row * N_I32
+    for off in tl.static_range(0, N_I32, 256):
+        idx = off + tl.arange(0, 256)
+        mask = idx < N_I32
+        tl.store(out_row + idx, tl.load(norm_row + idx, mask=mask), mask=mask)
+    k_idx = tl.arange(0, K_POW2)
+    k_mask = k_idx < K
+    tl.store(out_row + N_I32 + k_idx, tl.load(IDS_I32 + row * K + k_idx, mask=k_mask), mask=k_mask)
+    tl.store(out_row + N_I32 + K + k_idx, tl.load(WEIGHTS_I32 + row * K + k_idx, mask=k_mask), mask=k_mask)
+
+
+@triton.jit
+def _lm_rs_unpack_ffn_i32_kernel(
+    PACKED_I32,
+    NORM_I32,
+    IDS_I32,
+    WEIGHTS_I32,
+    N_I32: tl.constexpr,
+    K: tl.constexpr,
+    TOTAL_I32: tl.constexpr,
+    K_POW2: tl.constexpr,
+):
+    """Bit-exact int32 unpack of gathered [rows, hidden + 4*K] BF16 into BF16 norm + i32 ids + f32 weights."""
+    row = tl.program_id(0).to(tl.int64)
+    in_row = PACKED_I32 + row * TOTAL_I32
+    norm_row = NORM_I32 + row * N_I32
+    for off in tl.static_range(0, N_I32, 256):
+        idx = off + tl.arange(0, 256)
+        mask = idx < N_I32
+        tl.store(norm_row + idx, tl.load(in_row + idx, mask=mask), mask=mask)
+    k_idx = tl.arange(0, K_POW2)
+    k_mask = k_idx < K
+    tl.store(IDS_I32 + row * K + k_idx, tl.load(in_row + N_I32 + k_idx, mask=k_mask), mask=k_mask)
+    tl.store(WEIGHTS_I32 + row * K + k_idx, tl.load(in_row + N_I32 + K + k_idx, mask=k_mask), mask=k_mask)
+
+
+def _lm_rs_pack_ffn_shard(
+    ffn_norm_sh: torch.Tensor,
+    ids_sh: torch.Tensor,
+    weights_sh: torch.Tensor,
+) -> torch.Tensor:
+    """Bit-exact pack of row-sharded BF16 norm + int32 route IDs + float32 route weights into contiguous BF16 rows."""
+    rows, hidden = ffn_norm_sh.shape
+    top_k = ids_sh.shape[1]
+    n_i32 = hidden // 2
+    total_i32 = n_i32 + 2 * top_k
+    if not ffn_norm_sh.is_cuda:
+        return torch.cat(
+            (
+                ffn_norm_sh.contiguous().view(torch.int16),
+                ids_sh.contiguous().view(torch.int16),
+                weights_sh.contiguous().view(torch.int16),
+            ),
+            dim=1,
+        ).contiguous().view(torch.bfloat16)
+    out = torch.empty((rows, total_i32 * 2), dtype=torch.bfloat16, device=ffn_norm_sh.device)
+    torch.library.wrap_triton(_lm_rs_pack_ffn_i32_kernel)[(rows,)](
+        ffn_norm_sh.contiguous().view(torch.int32),
+        ids_sh.contiguous(),
+        weights_sh.contiguous().view(torch.int32),
+        out.view(torch.int32),
+        n_i32,
+        top_k,
+        total_i32,
+        triton.next_power_of_2(top_k),
+        num_warps=4,
+    )
+    return out
+
+
+def _lm_rs_unpack_ffn_full(
+    packed_full: torch.Tensor,
+    *,
+    hidden: int = 5120,
+    top_k: int = 6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bit-exact unpack of gathered [B, hidden + 4*top_k] BF16 rows into (norm_bf16, ids_i32, weights_f32)."""
+    rows = packed_full.shape[0]
+    n_i32 = hidden // 2
+    total_i32 = n_i32 + 2 * top_k
+    if not packed_full.is_cuda:
+        p_i16 = packed_full.contiguous().view(torch.int16)
+        k2 = 2 * top_k
+        norm_full = p_i16[:, :hidden].contiguous().view(torch.bfloat16)
+        ids_full = p_i16[:, hidden : hidden + k2].contiguous().view(torch.int32)
+        weights_full = p_i16[:, hidden + k2 :].contiguous().view(torch.float32)
+        return norm_full, ids_full, weights_full
+    dev = packed_full.device
+    norm_full = torch.empty((rows, hidden), dtype=torch.bfloat16, device=dev)
+    ids_full = torch.empty((rows, top_k), dtype=torch.int32, device=dev)
+    weights_full = torch.empty((rows, top_k), dtype=torch.float32, device=dev)
+    torch.library.wrap_triton(_lm_rs_unpack_ffn_i32_kernel)[(rows,)](
+        packed_full.contiguous().view(torch.int32),
+        norm_full.view(torch.int32),
+        ids_full,
+        weights_full.view(torch.int32),
+        n_i32,
+        top_k,
+        total_i32,
+        triton.next_power_of_2(top_k),
+        num_warps=4,
+    )
+    return norm_full, ids_full, weights_full
+
+
+def _lm_rs_unpack_and_run_shared(
+    sub_layer: Any,
+    packed_full: torch.Tensor,
+    pm: int,
+    *,
+    B: int,
+    top_k: int,
+    moe_chunk_t: int,
+    ids_all: torch.Tensor,
+    weights_all: torch.Tensor,
+    a_fp8_all: torch.Tensor,
+    a_sc_all: torch.Tensor,
+    routed_chunks: list[torch.Tensor],
+) -> torch.Tensor:
+    p0, p1 = pm * B, (pm + 1) * B
+    ffn_norm_full, ids_full, weights_full = _lm_rs_unpack_ffn_full(packed_full, hidden=5120, top_k=top_k)
+    torch.ops.xflare.inplace_copy(ids_all[p0:p1], ids_full)
+    torch.ops.xflare.inplace_copy(weights_all[p0:p1], weights_full)
+    torch.ops.xflare.hybrid_quantize_bf16_to_mxfp8(
+        ffn_norm_full, a_fp8_all[p0:p1], a_sc_all[p0:p1]
+    )
+    shared_p = sub_layer.shared(ffn_norm_full)
+    c_idx_p = p0 // moe_chunk_t
+    c_off_p = p0 - c_idx_p * moe_chunk_t
+    if c_off_p + B <= moe_chunk_t:
+        torch.ops.xflare.inplace_copy(routed_chunks[c_idx_p][c_off_p : c_off_p + B], shared_p)
+    else:
+        rem_p = moe_chunk_t - c_off_p
+        torch.ops.xflare.inplace_copy(routed_chunks[c_idx_p][c_off_p:], shared_p[:rem_p])
+        torch.ops.xflare.inplace_copy(routed_chunks[c_idx_p + 1][: B - rem_p], shared_p[rem_p:])
+    del ffn_norm_full, ids_full, weights_full
+    return shared_p
+
+
+def _lm_rs_run_engram_layer(
+    sh_eg: _RowShardedEngram,
+    engram_full: torch.Tensor,
+    res_sh: torch.Tensor,
+    sub_metas: list[Any],
+    *,
+    M: int,
+    B: int,
+    rs_slice_idx: torch.Tensor,
+    st: int,
+) -> None:
+    from b12x.norm import hyperconnection
+
+    W = sh_eg.world
+    local_cols = sh_eg.local_cols
+    for m in range(M):
+        s0, s1 = m * B, (m + 1) * B
+        ls0, ls1 = m * st, (m + 1) * st
+        local_m = engram_full[s0:s1]
+        if not sh_eg.compact_lookup and sh_eg.columns is not None:
+            local_m = torch.index_select(local_m, 1, sh_eg.columns)
+        a2a_in = local_m.view(W, st, local_cols).contiguous()
+        a2a_out = sh_eg.a2a(a2a_in)
+        gathered_st = a2a_out.permute(1, 0, 2).reshape(st, 6144).contiguous()
+        proj_st = sh_eg.proj(gathered_st)
+        sm = sub_metas[m]
+        mask_sh = (sm.positions.index_select(0, rs_slice_idx) >= 0) & (sm.token_ids.index_select(0, rs_slice_idx) < 129280)
+        mixed_st = torch.empty((st, 4, 5120), dtype=torch.bfloat16, device=res_sh.device)
+        hyperconnection.run_engram_mix(
+            res_sh[ls0:ls1].view(st, -1),
+            proj_st,
+            sh_eg.norm_weight,
+            eps=sh_eg.eps,
+            plan=sh_eg.mix_plan,
+            out=mixed_st.view(st, -1),
+            token_mask=mask_sh,
+        )
+        torch.ops.xflare.inplace_copy(res_sh[ls0:ls1], mixed_st)
+        del a2a_in, a2a_out, gathered_st, proj_st, mixed_st
+
+
+def _lm_rs_run_post_attn_shard(
+    sh: _RowShardedSubLayer,
+    attn_out_sh: torch.Tensor,
+    res_m: torch.Tensor,
+    post_m: torch.Tensor,
+    comb_m: torch.Tensor,
+    attn_mix_m: torch.Tensor,
+    m: int,
+    *,
+    rs_slice_idx: torch.Tensor,
+    rs_offset_i32: torch.Tensor,
+    st: int,
+    sub_metas: list[Any],
+    sub_image_masks: list[Any],
+    next_mix_sh: torch.Tensor,
+    res_sh: torch.Tensor,
+    ffn_post_sh: torch.Tensor,
+    ffn_comb_sh: torch.Tensor,
+    ffn_norm_sh_tmp: torch.Tensor,
+) -> torch.Tensor:
+    ls0, ls1 = m * st, (m + 1) * st
+    sm = sub_metas[m]
+    _run_mhc_into(
+        sh.ffn_hc,
+        (attn_out_sh, res_m, post_m, comb_m),
+        pre_mix=attn_mix_m,
+        pre_out=next_mix_sh[ls0:ls1],
+        out_res=res_sh[ls0:ls1],
+        out_post=ffn_post_sh[ls0:ls1],
+        out_comb=ffn_comb_sh[ls0:ls1],
+        out_norm=ffn_norm_sh_tmp,
+    )
+    router_logits_sh = sh.router_proj(ffn_norm_sh_tmp)
+    router_kwargs: dict[str, Any] = {}
+    if sh.has_valid_tokens:
+        router_kwargs["num_valid_tokens"] = (sm.live_counts[:1] - rs_offset_i32).clamp(0, st).to(sm.live_counts.dtype)
+    img_m = sub_image_masks[m]
+    img_sh = None if img_m is None else img_m.index_select(0, rs_slice_idx)
+    route_sh = sh.router(router_logits_sh, image_mask=img_sh, **router_kwargs)
+    packed_sh = _lm_rs_pack_ffn_shard(ffn_norm_sh_tmp, route_sh.ids, route_sh.weights)
+    del router_logits_sh, route_sh
+    return packed_sh
+
+
+def _lm_rs_step_b(
+    sub_layer: Any,
+    sh: _RowShardedSubLayer,
+    *,
+    M: int,
+    B: int,
+    rs_slice_idx: torch.Tensor,
+    rs_offset_i32: torch.Tensor,
+    st: int,
+    moe_chunk_t: int,
+    device: torch.device,
+    sub_metas: list[Any],
+    sub_indices: list[Any],
+    sub_image_masks: list[Any],
+    selections: list[Any],
+    res_sh: torch.Tensor,
+    pre_mix_sh: torch.Tensor,
+    next_mix_sh: torch.Tensor,
+    ffn_post_sh: torch.Tensor,
+    ffn_comb_sh: torch.Tensor,
+    ffn_norm_sh_tmp: torch.Tensor,
+    ids_all: torch.Tensor,
+    weights_all: torch.Tensor,
+    a_fp8_all: torch.Tensor,
+    a_sc_all: torch.Tensor,
+    routed_chunks: list[torch.Tensor],
+) -> None:
+    """3-slot single-aux-stream Row-Sharded Step B:
+      Slot 1: cr_ffn_gather(m-1)  || attention(m)
+      Slot 2: cr_attn_rs(m)       || unpack+quant+shared(m-1) + sh_attn_hc(m+1)
+      Slot 3: cr_attn_gather(m+1) || sh_ffn_hc(m) + sh_router(m) + pack(m)
+    Strictly 1 auxiliary-stream collective in flight at any point!
+    """
+    use_cr = (
+        M >= 2
+        and sh.cr_attn_gather is not None
+        and sh.cr_attn_rs is not None
+        and sh.cr_ffn_gather is not None
+    )
+    if not use_cr:
+        for m in range(M):
+            ls0, ls1 = m * st, (m + 1) * st
+            attn_mix_m = torch.empty((st, 4), dtype=torch.float32, device=device)
+            res_m, post_m, comb_m, norm_attn_sh = sh.attn_hc(
+                res_sh[ls0:ls1], pre_mix=pre_mix_sh[ls0:ls1], pre_out=attn_mix_m
+            )
+            norm_attn_full = sh.attn_gather(norm_attn_sh)
+            del norm_attn_sh
+            attended_m, _, selections[m] = sub_layer.attention(
+                norm_attn_full, sub_metas[m], selections[m], indices=sub_indices[m]
+            )
+            del norm_attn_full
+            attn_out_sh = sh.attn_rs(attended_m)
+            del attended_m
+            packed_sh = _lm_rs_run_post_attn_shard(
+                sh, attn_out_sh, res_m, post_m, comb_m, attn_mix_m, m,
+                rs_slice_idx=rs_slice_idx, rs_offset_i32=rs_offset_i32, st=st, sub_metas=sub_metas, sub_image_masks=sub_image_masks,
+                next_mix_sh=next_mix_sh, res_sh=res_sh, ffn_post_sh=ffn_post_sh,
+                ffn_comb_sh=ffn_comb_sh, ffn_norm_sh_tmp=ffn_norm_sh_tmp,
+            )
+            del attn_out_sh, res_m, post_m, comb_m, attn_mix_m
+            packed_full = sh.ffn_gather(packed_sh)
+            del packed_sh
+            _lm_rs_unpack_and_run_shared(
+                sub_layer, packed_full, m,
+                B=B, top_k=sh.top_k, moe_chunk_t=moe_chunk_t,
+                ids_all=ids_all, weights_all=weights_all,
+                a_fp8_all=a_fp8_all, a_sc_all=a_sc_all, routed_chunks=routed_chunks,
+            )
+            del packed_full
+        return
+
+    # Pre-loop slice 0: sh_attn_hc(0) + attn_gather(0)
+    attn_mix_cur = torch.empty((st, 4), dtype=torch.float32, device=device)
+    res_cur, post_cur, comb_cur, norm_sh_0 = sh.attn_hc(
+        res_sh[:st], pre_mix=pre_mix_sh[:st], pre_out=attn_mix_cur
+    )
+    norm_attn_cur = sh.attn_gather(norm_sh_0)
+    del norm_sh_0
+    prev_packed_sh: torch.Tensor | None = None
+
+    for m in range(M):
+        # Slot 1: cr_ffn_gather(m-1) overlapped behind attention(m)
+        if prev_packed_sh is not None:
+            p_fg = sh.cr_ffn_gather.start(prev_packed_sh, dependencies=(norm_attn_cur,), clone=False, anchors=(norm_attn_cur,))
+            del prev_packed_sh
+            prev_packed_sh = None
+            attended_m, _, selections[m] = sub_layer.attention(
+                norm_attn_cur, sub_metas[m], selections[m], indices=sub_indices[m]
+            )
+            del norm_attn_cur
+            packed_full_prev = sh.cr_ffn_gather.finish(p_fg, attended_m)
+        else:
+            attended_m, _, selections[m] = sub_layer.attention(
+                norm_attn_cur, sub_metas[m], selections[m], indices=sub_indices[m]
+            )
+            del norm_attn_cur
+            packed_full_prev = None
+
+        # Slot 2: cr_attn_rs(m) overlapped behind shared(m-1)+quant(m-1) + sh_attn_hc(m+1)
+        rs_deps = (packed_full_prev,) if packed_full_prev is not None else ()
+        rs_anchors = (packed_full_prev,) if packed_full_prev is not None else (res_cur,)
+        p_ars = sh.cr_attn_rs.start(attended_m, dependencies=rs_deps, clone=False, anchors=rs_anchors)
+        del attended_m
+
+        dep_slot2: torch.Tensor = res_cur
+        if packed_full_prev is not None:
+            dep_slot2 = _lm_rs_unpack_and_run_shared(
+                sub_layer, packed_full_prev, m - 1,
+                B=B, top_k=sh.top_k, moe_chunk_t=moe_chunk_t,
+                ids_all=ids_all, weights_all=weights_all,
+                a_fp8_all=a_fp8_all, a_sc_all=a_sc_all, routed_chunks=routed_chunks,
+            )
+            del packed_full_prev
+
+        if m + 1 < M:
+            nls0, nls1 = (m + 1) * st, (m + 2) * st
+            attn_mix_next = torch.empty((st, 4), dtype=torch.float32, device=device)
+            res_next, post_next, comb_next, norm_sh_next = sh.attn_hc(
+                res_sh[nls0:nls1], pre_mix=pre_mix_sh[nls0:nls1], pre_out=attn_mix_next
+            )
+            dep_slot2 = norm_sh_next
+        else:
+            attn_mix_next = res_next = post_next = comb_next = norm_sh_next = None
+
+        attn_out_sh = sh.cr_attn_rs.finish(p_ars, dep_slot2)
+
+        # Slot 3: cr_attn_gather(m+1) overlapped behind sh_ffn_hc(m) + sh_router(m) + pack(m)
+        if norm_sh_next is not None:
+            p_ag = sh.cr_attn_gather.start(
+                norm_sh_next, dependencies=(attn_out_sh,), clone=False, anchors=(attn_out_sh,)
+            )
+            del norm_sh_next
+            prev_packed_sh = _lm_rs_run_post_attn_shard(
+                sh, attn_out_sh, res_cur, post_cur, comb_cur, attn_mix_cur, m,
+                rs_slice_idx=rs_slice_idx, rs_offset_i32=rs_offset_i32, st=st, sub_metas=sub_metas, sub_image_masks=sub_image_masks,
+                next_mix_sh=next_mix_sh, res_sh=res_sh, ffn_post_sh=ffn_post_sh,
+                ffn_comb_sh=ffn_comb_sh, ffn_norm_sh_tmp=ffn_norm_sh_tmp,
+            )
+            del attn_out_sh, res_cur, post_cur, comb_cur, attn_mix_cur
+            norm_attn_cur = sh.cr_attn_gather.finish(p_ag, prev_packed_sh)
+            res_cur, post_cur, comb_cur, attn_mix_cur = res_next, post_next, comb_next, attn_mix_next
+        else:
+            prev_packed_sh = _lm_rs_run_post_attn_shard(
+                sh, attn_out_sh, res_cur, post_cur, comb_cur, attn_mix_cur, m,
+                rs_slice_idx=rs_slice_idx, rs_offset_i32=rs_offset_i32, st=st, sub_metas=sub_metas, sub_image_masks=sub_image_masks,
+                next_mix_sh=next_mix_sh, res_sh=res_sh, ffn_post_sh=ffn_post_sh,
+                ffn_comb_sh=ffn_comb_sh, ffn_norm_sh_tmp=ffn_norm_sh_tmp,
+            )
+            del attn_out_sh, res_cur, post_cur, comb_cur, attn_mix_cur
+
+    # Tail m = M - 1: gather packed_sh and run quantize + shared
+    if prev_packed_sh is not None:
+        packed_full_last = sh.ffn_gather(prev_packed_sh)
+        del prev_packed_sh
+        _lm_rs_unpack_and_run_shared(
+            sub_layer, packed_full_last, M - 1,
+            B=B, top_k=sh.top_k, moe_chunk_t=moe_chunk_t,
+            ids_all=ids_all, weights_all=weights_all,
+            a_fp8_all=a_fp8_all, a_sc_all=a_sc_all, routed_chunks=routed_chunks,
+        )
+        del packed_full_last
+
+
+def _lm_rs_step_d(
+    sh: _RowShardedSubLayer,
+    *,
+    M: int,
+    B: int,
+    st: int,
+    moe_chunk_t: int,
+    routed_chunks: list[torch.Tensor],
+    res_sh: torch.Tensor,
+    ffn_post_sh: torch.Tensor,
+    ffn_comb_sh: torch.Tensor,
+) -> None:
+    if sh.cr_mlp_rs is not None and M >= 2:
+        p_mrs = sh.cr_mlp_rs.start(_lm_slice_routed(routed_chunks, moe_chunk_t, B, 0), clone=False)
+        prev_dep = res_sh[:st]
+        for m in range(M):
+            ls0, ls1 = m * st, (m + 1) * st
+            mlp_out_sh = sh.cr_mlp_rs.finish(p_mrs, prev_dep)
+            if m + 1 < M:
+                p_mrs = sh.cr_mlp_rs.start(
+                    _lm_slice_routed(routed_chunks, moe_chunk_t, B, m + 1),
+                    dependencies=(mlp_out_sh,),
+                    clone=False,
+                    anchors=(mlp_out_sh,),
+                )
+            sh.post(
+                mlp_out_sh,
+                res_sh[ls0:ls1],
+                ffn_post_sh[ls0:ls1],
+                ffn_comb_sh[ls0:ls1],
+                out=res_sh[ls0:ls1],
+            )
+            prev_dep = res_sh[ls0:ls1]
+            del mlp_out_sh
+    else:
+        for m in range(M):
+            ls0, ls1 = m * st, (m + 1) * st
+            mlp_out_sh = sh.mlp_rs(_lm_slice_routed(routed_chunks, moe_chunk_t, B, m))
+            sh.post(
+                mlp_out_sh,
+                res_sh[ls0:ls1],
+                ffn_post_sh[ls0:ls1],
+                ffn_comb_sh[ls0:ls1],
+                out=res_sh[ls0:ls1],
+            )
+            del mlp_out_sh
+
+
+def _lm_rs_run_boundary(
+    sub_boundary: Any,
+    sh_boundary_mhc: Any,
+    boundary_norm_gather: Any,
+    *,
+    M: int,
+    st: int,
+    device: torch.device,
+    res_sh: torch.Tensor,
+    pre_mix_sh: torch.Tensor,
+    sub_metas: list[Any],
+    sub_indices: list[Any],
+) -> None:
+    for m in range(M):
+        ls0, ls1 = m * st, (m + 1) * st
+        attn_mix_sh = torch.empty((st, 4), dtype=torch.float32, device=device)
+        _, _, _, norm_sh = sh_boundary_mhc(
+            res_sh[ls0:ls1], pre_mix=pre_mix_sh[ls0:ls1], pre_out=attn_mix_sh
+        )
+        del attn_mix_sh
+        norm_full = boundary_norm_gather(norm_sh)
+        del norm_sh
+        idx_m = sub_indices[m]
+        angles_map = getattr(idx_m, "angles", None)
+        kv_angles = None if angles_map is None else angles_map[(True, sub_boundary.global_kv.ratio)]
+        kv_kwargs = {} if kv_angles is None else {"angles": kv_angles}
+        sub_boundary.global_kv(
+            norm_full,
+            sub_boundary.indexer,
+            sub_metas[m],
+            idx_m.compressed(sub_boundary.global_kv.ratio),
+            **kv_kwargs,
+        )
+        del norm_full
+
+
+def _lm_rs_gather_suffix_128(
+    suffix: Any,
+    suffix_gather: Any,
+    res_sh: torch.Tensor,
+    pre_mix_sh: torch.Tensor,
+    *,
+    B: int,
+    W: int,
+    rs_rank_i64: torch.Tensor,
+    st: int,
+    T_sh: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Bit-exact 128-token suffix gather from sharded `res_sh` & `pre_mix_sh` via pure-copy GatherShards."""
+    device = res_sh.device
+    idx = suffix.indices.long()
+    live = suffix.live
+    m_idx = idx // B
+    rem = idx - m_idx * B
+    owner = (rem // st).clamp(0, W - 1)
+    loc = (m_idx * st + (rem - owner * st)).clamp(0, T_sh - 1)
+    is_mine = live & (owner == rs_rank_i64)
+
+    res_i16 = res_sh.view(T_sh, 20480).view(torch.int16)
+    mix_i16 = pre_mix_sh.contiguous().view(torch.int16).view(T_sh, 8)
+    local_res_i16 = torch.where(
+        is_mine[:, None],
+        res_i16.index_select(0, loc),
+        torch.zeros((128, 20480), dtype=torch.int16, device=device),
+    )
+    local_mix_i16 = torch.where(
+        is_mine[:, None],
+        mix_i16.index_select(0, loc),
+        torch.zeros((128, 8), dtype=torch.int16, device=device),
+    )
+    packed_local = torch.cat((local_res_i16, local_mix_i16), dim=1).contiguous().view(torch.bfloat16)
+    del local_res_i16, local_mix_i16
+    gathered_i16 = suffix_gather(packed_local).view(W, 128, 20488).view(torch.int16)
+    del packed_local
+    rows_arange = torch.arange(128, dtype=torch.int64, device=device)
+    selected_i16 = gathered_i16[owner, rows_arange, :]
+    del gathered_i16
+    selected_i16 = torch.where(live[:, None], selected_i16, torch.zeros_like(selected_i16))
+    res_128 = selected_i16[:, :20480].contiguous().view(torch.bfloat16).view(128, 4, 5120)
+    mix_128 = selected_i16[:, 20480:].contiguous().view(torch.float32)
+    del selected_i16
+    return res_128, mix_128
+
+
 class LayerMajorPreparedDecoder:
     """Layer-Major superblock prefill decoder for capacities T > 16384 (T % 8192 == 0)."""
 
@@ -271,6 +976,8 @@ class LayerMajorPreparedDecoder:
         moe_chunk_tokens: int = 16384,
         max_moe_ws_bytes: int = 832 * 1024 * 1024,
         engram_enabled: bool = True,
+        engram_cols: int = 6144,
+        row_shard_world: int = 1,
     ) -> int:
         def _add(cur: int, nbytes: int) -> int:
             return ((cur + 255) & ~255) + int(nbytes)
@@ -279,20 +986,23 @@ class LayerMajorPreparedDecoder:
         H = int(hidden)
         K = int(top_k)
         B = int(sub_chunk)
+        rsw = max(1, int(row_shard_world))
+        T_sh = T // rsw if (rsw > 1 and T % rsw == 0) else T
+        B_sh = B // rsw if (rsw > 1 and B % rsw == 0) else B
         mc = min(T, int(moe_chunk_tokens))
         cur = 0
         cur = _add(cur, T * H * 2)  # routed_flat bf16
-        cur = _add(cur, T * 4 * H * 2)  # res_all bf16
+        cur = _add(cur, T_sh * 4 * H * 2)  # res_all / res_sh bf16 (4x smaller in TP4 row-shard!)
         cur = _add(cur, T * K * 4)  # ids_all i32
         cur = _add(cur, T * K * 4)  # weights_all f32
-        cur = _add(cur, T * 4 * 4)  # ffn_post_all f32
-        cur = _add(cur, T * 4 * 4 * 4)  # ffn_comb_all f32
-        cur = _add(cur, T * 4 * 4)  # pre_mix_all f32
-        cur = _add(cur, T * 4 * 4)  # next_mix_all f32
+        cur = _add(cur, T_sh * 4 * 4)  # ffn_post_all / ffn_post_sh f32
+        cur = _add(cur, T_sh * 4 * 4 * 4)  # ffn_comb_all / ffn_comb_sh f32
+        cur = _add(cur, T_sh * 4 * 4)  # pre_mix_all / pre_mix_sh f32
+        cur = _add(cur, T_sh * 4 * 4)  # next_mix_all / next_mix_sh f32
         cur = _add(cur, T * H)  # a_fp8_all fp8
         cur = _add(cur, T * (H // 32))  # a_sc_all u8
-        cur = _add(cur, B * H * 2)  # ffn_norm_tmp bf16
-        engram_b = (T * 6144 * 2) if engram_enabled else 0
+        cur = _add(cur, B_sh * H * 2)  # ffn_norm_tmp bf16
+        engram_b = (T * int(engram_cols) * 2) if engram_enabled else 0
         work_b = max(engram_b, int(max_moe_ws_bytes))
         if work_b > 0:
             cur = _add(cur, work_b)  # shared_work_buf u8
@@ -318,6 +1028,11 @@ class LayerMajorPreparedDecoder:
         vision: Any = None,
         sub_chunk: int = SUB_CHUNK_TOKENS,
         max_capacity: int | None = None,
+        runtime: Any = None,
+        suffix_runtime: Any = None,
+        vocabulary_runtime: Any = None,
+        coordinator: Any = None,
+        vocabulary_parallel: bool = False,
     ) -> None:
         total_tokens = int(metadata.positions.numel())
         if total_tokens <= sub_chunk or total_tokens % sub_chunk != 0:
@@ -327,9 +1042,16 @@ class LayerMajorPreparedDecoder:
         decoder_start = weights.config.decoder_start
         if decoder_start is None:
             raise ValueError("LayerMajorPreparedDecoder requires a model with decoder_start")
-        if weights.shard.world_size != 1:
-            raise ValueError("LayerMajorPreparedDecoder targets single-GPU TP1")
+        world = int(weights.shard.world_size)
+        if world > 1 and runtime is None:
+            raise ValueError(
+                f"LayerMajorPreparedDecoder with world_size={world} requires a collective runtime"
+            )
 
+        from .ops import ensure_custom_ops_registered
+        ensure_custom_ops_registered()
+        self.world_size = world
+        self.vocabulary_parallel = bool(vocabulary_parallel)
         self.weights = weights
         self.pool = pool
         self.metadata = metadata
@@ -361,11 +1083,11 @@ class LayerMajorPreparedDecoder:
         if self.packing is None:
             self.output_scratch = sub_scratch
         else:
-            out_key = ("lm.output_scratch", 1, 1, device)
+            out_key = ("lm.output_scratch", 1, world, device)
             if examples is not None and out_key in examples:
                 self.output_scratch = examples[out_key]
             else:
-                self.output_scratch = Scratch.allocate(128, 1, 1, device)
+                self.output_scratch = Scratch.allocate(128, 1, world, device)
                 if examples is not None:
                     examples[out_key] = self.output_scratch
         # `PreparedGeneration` reads `decoder.scratch.logits` (shape [1, 129280] fp32)
@@ -403,11 +1125,21 @@ class LayerMajorPreparedDecoder:
         # Round 4: `PreparedHybridRoutedExperts` only benchmarks `ex_src = source[:<=16384]` (elements [0..83.9M)),
         # so alias `moe_out_full` onto the 100% disjoint slice [83.9M..167.8M) inside `shared_in` -> saves 160 MiB
         # during `session.tune()` (unlocks S=61 with ~1.98M VRAM KV cleanly!).
-        moe_chunk_elems = 16384 * 5120
+        _max_moe_chunk = 16384
+        for _w_idx in range(self.decoder_start):
+            _hyb = getattr(getattr(weights.layers[_w_idx], "experts", None), "experts", None)
+            _rcfg = getattr(getattr(_hyb, "runtime", None), "config", None)
+            if _rcfg is not None and getattr(_rcfg, "max_moe_chunk_tokens", None):
+                _max_moe_chunk = max(16384, min(max_cap, int(_rcfg.max_moe_chunk_tokens)))
+                break
+        self._max_moe_chunk = _max_moe_chunk
+        moe_chunk_elems = _max_moe_chunk * 5120
         if shared_in.numel() >= 2 * moe_chunk_elems:
-            moe_out_full = shared_in[moe_chunk_elems : 2 * moe_chunk_elems].view(16384, 5120)
+            moe_out_full = shared_in[moe_chunk_elems : 2 * moe_chunk_elems].view(_max_moe_chunk, 5120)
         else:
-            moe_out_full = declaration_tensor(examples, "lm.moe_out.16k", (16384, 5120), torch.bfloat16, device)
+            moe_out_full = declaration_tensor(
+                examples, f"lm.moe_out.{_max_moe_chunk}", (_max_moe_chunk, 5120), torch.bfloat16, device
+            )
         if examples is not None:
             disp = examples.setdefault("_lm_disposable_storages", [])
             for _buf in (shared_in, moe_out_full):
@@ -470,15 +1202,103 @@ class LayerMajorPreparedDecoder:
                 if examples is not None:
                     examples[suf_win_key] = self.suffix_window_metadata
 
+        # Match upstream `PreparedEngram` compact rank-local lookup width (`6144 // world`) on TP2/TP4.
+        engram_lookup_cols = 6144
+        if world > 1:
+            for _idx in range(self.decoder_start):
+                if weights.layers[_idx].engram is not None:
+                    _hashes = getattr(tables.inputs[_idx], "hashes", None)
+                    _staged_heads = 24 if _hashes is None else int(_hashes.shape[1])
+                    if _staged_heads == 24 // world:
+                        engram_lookup_cols = 6144 // world
+                    break
+        self._engram_lookup_cols = engram_lookup_cols
+
         moe_norm_buf = moe_norm_full[:total_tokens]
-        moe_out_buf = moe_out_full[: min(total_tokens, 16384)]
-        engram_buf = engram_full[:total_tokens]
+        moe_out_buf = moe_out_full[: min(total_tokens, self._max_moe_chunk)]
+        engram_buf = (
+            engram_full[:total_tokens]
+            if engram_lookup_cols == 6144
+            else shared_in[: total_tokens * engram_lookup_cols].view(total_tokens, engram_lookup_cols)
+        )
+
+        # Optional PCIe `ConcurrentAllReduce` pipelining on `workspace.auxiliary_stream` (TP2/TP4).
+        # Overlaps Step B `attention_reduce(m)` and Layer-Boundary `mlp_reduce(L-1, m+1)` behind
+        # >=1.2 ms of GPU compute (Attention / FFN-mHC+Router+Shared / L20 Boundary), hiding ~91% of
+        # all 640 PCIe DmaAllReduce calls with zero upstream/ABI changes and zero TP1 impact.
+        from b12x.norm import hyperconnection
+        from b12x.preparation import PreparedCall
+        from hyperflare_recipes.components.collectives import (
+            ConcurrentAllReduce,
+            ConcurrentGatherShards,
+            ConcurrentReduceScatter,
+            PreparedAllReduce,
+            PreparedAllToAll,
+            PreparedGatherShards,
+            PreparedReduceScatter,
+            _roce,
+            row_shard_surfaces,
+        )
+        from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+        from hyperflare_recipes.components.mhc import MHCWeights, PreparedMHC, PreparedMHCPost
+        from hyperflare_recipes.components.moe import PreparedRouter
+        from ignition.preparation.scratch import ScratchArena
+        from ignition.preparation.tuning import declare
+
+        want_concurrent_ar = (
+            world > 1
+            and runtime is not None
+            and not _roce(runtime)
+            and isinstance(workspace, ScratchArena)
+            and bool(getattr(workspace, "overlap", False))
+            and os.environ.get("XFLARE_LM_CONCURRENT_AR", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+        want_row_shard = (
+            world > 1
+            and self.sub_chunk % world == 0
+            and runtime is not None
+            and not _roce(runtime)
+            and bool(row_shard_surfaces(runtime))
+            and os.environ.get("XFLARE_LM_ROW_SHARD", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+        from ignition.preparation.persistent import persistent_copy
+
+        self._row_shard_world = world if want_row_shard else 1
+        self._row_shard_st = self.sub_chunk // world if want_row_shard else self.sub_chunk
+        if want_row_shard:
+            _rk = int(weights.shard.rank)
+            _st = self._row_shard_st
+            self._rs_slice_idx = persistent_copy(
+                torch.arange(_rk * _st, (_rk + 1) * _st, dtype=torch.int64, device=device)
+            )
+            self._rs_offset_i32 = persistent_copy(torch.tensor([_rk * _st], dtype=torch.int32, device=device))
+            self._rs_rank_i64 = persistent_copy(torch.tensor([_rk], dtype=torch.int64, device=device))
+        else:
+            self._rs_slice_idx = None
+            self._rs_offset_i32 = None
+            self._rs_rank_i64 = None
 
         # Share stateless `sub_layers[0..19]` & `sub_encoder_boundary` across ALL Layer-Major capacities
         # (`8K..64K` prefill & terminal_prefill -> 20 PreparedLayers instead of 320, saving ~3+ GiB VRAM!)
-        sub_bundle_key = ("lm.sub_bundle", id(weights), self.sub_chunk, mla_compute_mode, device)
+        sub_bundle_key = (
+            "lm.sub_bundle",
+            id(weights),
+            self.sub_chunk,
+            mla_compute_mode,
+            id(runtime),
+            device,
+            want_concurrent_ar,
+            want_row_shard,
+        )
         if examples is not None and sub_bundle_key in examples:
-            self.sub_layers, self.sub_encoder_boundary = examples[sub_bundle_key]
+            (
+                self.sub_layers,
+                self.sub_encoder_boundary,
+                self.cr_attn_layers,
+                self.cr_mlp_layers,
+                self.sh_layers,
+                self.sh_boundary,
+            ) = examples[sub_bundle_key]
         else:
             sub_layers: list[PreparedLayer] = []
             for index in range(self.decoder_start):
@@ -497,8 +1317,8 @@ class LayerMajorPreparedDecoder:
                         self.rotary,
                         shard=weights.shard,
                         mode="prefill",
-                        runtime=None,
-                        coordinator=None,
+                        runtime=runtime,
+                        coordinator=coordinator,
                         session=session,
                         name=f"lm.shared.sub.layer{index}",
                         workspace=workspace,
@@ -530,14 +1350,378 @@ class LayerMajorPreparedDecoder:
                 window_metadata=None,
                 source_indices=self.sub_window_metadata,
                 shard=weights.shard,
-                runtime=None,
-                coordinator=None,
+                runtime=runtime,
+                coordinator=coordinator,
                 examples=examples,
             )
+            cr_attn_layers: list[Any] = [None] * self.decoder_start
+            cr_mlp_layers: list[Any] = [None] * self.decoder_start
+            if want_concurrent_ar and not want_row_shard:
+                for index in range(self.decoder_start):
+                    sl = sub_layers[index]
+                    ar_att = getattr(sl, "attention_reduce", None)
+                    if isinstance(ar_att, PreparedAllReduce) and not ar_att.single and not _roce(ar_att.runtime):
+                        attn_parallel = list(sl.attention.plans())
+                        for _p in (
+                            getattr(getattr(sl, "attention_hc", None), "plan", None),
+                            getattr(getattr(sl, "ffn_hc", None), "plan", None),
+                            getattr(getattr(sl, "router_projection", None), "plan", None),
+                            getattr(getattr(sl, "router", None), "plan", None),
+                            getattr(getattr(getattr(sl, "shared", None), "up_projection", None), "plan", None),
+                            getattr(getattr(getattr(sl, "shared", None), "up_projection", None), "quantizer_plan", None),
+                            getattr(getattr(sl, "shared", None), "activation_plan", None),
+                            getattr(getattr(getattr(sl, "shared", None), "down_projection", None), "plan", None),
+                            getattr(getattr(getattr(sl, "shared", None), "down_projection", None), "quantizer_plan", None),
+                        ):
+                            if _p is not None:
+                                attn_parallel.append(_p)
+                        if attn_parallel:
+                            cr_attn_layers[index] = ConcurrentAllReduce(
+                                ar_att,
+                                workspace=workspace,
+                                session=session,
+                                parallel_plans=attn_parallel,
+                            ).functional(session=session)
+                    ar_mlp = getattr(sl, "mlp_reduce", None)
+                    if isinstance(ar_mlp, PreparedAllReduce) and not ar_mlp.single and not _roce(ar_mlp.runtime):
+                        mlp_parallel = []
+                        if getattr(getattr(sl, "post", None), "plan", None) is not None:
+                            mlp_parallel.append(sl.post.plan)
+                        if index + 1 < self.decoder_start:
+                            nl = sub_layers[index + 1]
+                            if getattr(getattr(nl, "attention_hc", None), "plan", None) is not None:
+                                mlp_parallel.append(nl.attention_hc.plan)
+                            mlp_parallel.extend(nl.attention.plans())
+                        else:
+                            if getattr(getattr(sub_boundary, "mhc", None), "plan", None) is not None:
+                                mlp_parallel.append(sub_boundary.mhc.plan)
+                        if mlp_parallel:
+                            cr_mlp_layers[index] = ConcurrentAllReduce(
+                                ar_mlp,
+                                workspace=workspace,
+                                session=session,
+                                parallel_plans=mlp_parallel,
+                            ).functional(session=session)
             self.sub_layers = sub_layers
             self.sub_encoder_boundary = sub_boundary
+            self.cr_attn_layers = cr_attn_layers
+            self.cr_mlp_layers = cr_mlp_layers
+            if want_concurrent_ar and getattr(weights.shard, "rank", 0) == 0:
+                n_att = sum(x is not None for x in cr_attn_layers)
+                n_mlp = sum(x is not None for x in cr_mlp_layers)
+                print(
+                    f"[xflare-lm] ConcurrentAllReduce pipelining active: attn={n_att}/{self.decoder_start}, "
+                    f"mlp={n_mlp}/{self.decoder_start}, sub_chunk={self.sub_chunk}, max_moe_chunk={self._max_moe_chunk}",
+                    flush=True,
+                )
+            sh_layers: list[_RowShardedSubLayer] | None = None
+            sh_boundary: tuple[Any, Any] | None = None
+            if want_row_shard:
+                st = self.sub_chunk // world
+                top_k = int(sub_scratch.router.ids.shape[1])
+                packed_cols = 5120 + 4 * top_k
+                ffn_packed_in = declaration_tensor(examples, "lm.sh.ffn_packed_in", (st, packed_cols), torch.bfloat16, device)
+                ffn_packed_out = declaration_tensor(examples, "lm.sh.ffn_packed_out", (self.sub_chunk, packed_cols), torch.bfloat16, device)
+                fits_all = (
+                    PreparedGatherShards.fits(runtime, sub_scratch.attention_hc.normalized[:st], sub_scratch.attention_hc.normalized[: self.sub_chunk])
+                    and PreparedReduceScatter.fits(runtime, sub_scratch.attention.output[: self.sub_chunk], sub_scratch.attention_output[:st])
+                    and PreparedGatherShards.fits(runtime, ffn_packed_in, ffn_packed_out)
+                    and PreparedReduceScatter.fits(runtime, sub_scratch.mlp_partial[: self.sub_chunk], sub_scratch.mlp_output[:st])
+                )
+                if fits_all:
+                    text = weights.config.text
+                    mhc_opts = dict(
+                        rms_eps=text["rms_norm_eps"],
+                        norm_eps=text["rms_norm_eps"],
+                        hc_eps=text["hc_eps"],
+                        sinkhorn_iters=text["hc_sinkhorn_iters"],
+                    )
+
+                    def _mhc_w(lyr: Any, kind: str, norm_key: str) -> MHCWeights:
+                        r = lyr.residual
+                        return MHCWeights(r[f"hc_{kind}_fn"], r[f"hc_{kind}_scale"], r[f"hc_{kind}_base"], r[norm_key + ".weight"])
+
+                    built_sh: list[_RowShardedSubLayer] = []
+                    n_eg_sh = 0
+                    for index in range(self.decoder_start):
+                        layer = weights.layers[index]
+                        sl = sub_layers[index]
+                        sh_attn_hc = PreparedMHC(
+                            (sub_scratch.residual[:st],),
+                            _mhc_w(layer, "attn", "attn_norm"),
+                            sub_scratch.attention_hc.rows(st),
+                            session=session,
+                            name=f"lm.sh.layer{index}.attn_hc",
+                            workspace=workspace,
+                            pre_mix=sub_scratch.pre_mix[:st],
+                            pre_out=sub_scratch.attn_mix[:st],
+                            **mhc_opts,
+                        )
+                        sh_attn_hc.functional()
+
+                        attn_gather = PreparedGatherShards(
+                            sub_scratch.attention_hc.normalized[:st],
+                            sub_scratch.attention_hc.normalized[: self.sub_chunk],
+                            runtime=runtime,
+                            coordinator=coordinator,
+                            session=session,
+                            name=f"lm.sh.layer{index}.attn_gather",
+                        )
+                        attn_rs = PreparedReduceScatter(
+                            sub_scratch.attention.output[: self.sub_chunk],
+                            sub_scratch.attention_output[:st],
+                            runtime=runtime,
+                            coordinator=coordinator,
+                            session=session,
+                            name=f"lm.sh.layer{index}.attn_rs",
+                        )
+                        sh_ffn_hc = PreparedMHC(
+                            (
+                                sub_scratch.attention_output[:st],
+                                sub_scratch.attention_hc.residual[:st],
+                                sub_scratch.attention_hc.post[:st],
+                                sub_scratch.attention_hc.comb[:st],
+                            ),
+                            _mhc_w(layer, "ffn", "ffn_norm"),
+                            sub_scratch.ffn_hc.rows(st),
+                            session=session,
+                            name=f"lm.sh.layer{index}.ffn_hc",
+                            workspace=workspace,
+                            pre_mix=sub_scratch.attn_mix[:st],
+                            pre_out=sub_scratch.pre_mix[:st],
+                            **mhc_opts,
+                        )
+                        sh_ffn_hc.functional()
+
+                        sh_router_proj = UnquantizedProjection(
+                            sub_scratch.ffn_hc.normalized[:st],
+                            layer.experts.router,
+                            sub_scratch.router_logits[:st],
+                            session=session,
+                            name=f"lm.sh.layer{index}.router",
+                        )
+                        sh_router_proj.functional(session=session)
+
+                        has_img = bool(getattr(sl, "has_image_mask", False))
+                        has_vt = bool(getattr(sl, "has_valid_tokens", False))
+                        sh_router = PreparedRouter(
+                            sub_scratch.router_logits[:st],
+                            sub_scratch.router.rows(st),
+                            session=session,
+                            name=f"lm.sh.layer{index}.topk",
+                            score_func=text["scoring_func"],
+                            renormalize=text["norm_topk_prob"],
+                            routed_scaling_factor=text["routed_scaling_factor"],
+                            correction_bias=layer.experts.correction,
+                            image_correction_bias=layer.experts.vision_correction if has_img else None,
+                            image_mask=(sub_meta_tpl.token_ids[:st] >= 129280) if has_img else None,
+                            num_valid_tokens=sub_meta_tpl.live_counts[:1] if has_vt else None,
+                        )
+                        sh_router.functional(session=session)
+
+                        ffn_gather = PreparedGatherShards(
+                            ffn_packed_in,
+                            ffn_packed_out,
+                            runtime=runtime,
+                            coordinator=coordinator,
+                            session=session,
+                            name=f"lm.sh.layer{index}.ffn_gather",
+                        )
+                        mlp_rs = PreparedReduceScatter(
+                            sub_scratch.mlp_partial[: self.sub_chunk],
+                            sub_scratch.mlp_output[:st],
+                            runtime=runtime,
+                            coordinator=coordinator,
+                            session=session,
+                            name=f"lm.sh.layer{index}.mlp_rs",
+                        )
+                        sh_post = PreparedMHCPost(
+                            sub_scratch.mlp_output[:st],
+                            sub_scratch.ffn_hc.residual[:st],
+                            sub_scratch.ffn_hc.post[:st],
+                            sub_scratch.ffn_hc.comb[:st],
+                            sub_scratch.residual[:st],
+                            session=session,
+                            name=f"lm.sh.layer{index}.post",
+                        )
+                        sh_post.functional()
+
+                        cr_ag = cr_ars = cr_fg = cr_mrs = None
+                        if want_concurrent_ar:
+                            ag_plans = [p for p in (getattr(sh_ffn_hc, "plan", None), sh_router_proj.plan, sh_router.plan) if p is not None]
+                            if ag_plans:
+                                cr_ag = ConcurrentGatherShards(
+                                    attn_gather, workspace=workspace, session=session, parallel_plans=ag_plans
+                                ).functional(session=session)
+                            ars_plans = [
+                                p
+                                for p in (
+                                    getattr(sh_attn_hc, "plan", None),
+                                    getattr(getattr(sl, "shared", None), "up_projection", None) and sl.shared.up_projection.plan,
+                                    getattr(getattr(getattr(sl, "shared", None), "up_projection", None), "quantizer_plan", None),
+                                    getattr(getattr(sl, "shared", None), "activation_plan", None),
+                                    getattr(getattr(sl, "shared", None), "down_projection", None) and sl.shared.down_projection.plan,
+                                    getattr(getattr(getattr(sl, "shared", None), "down_projection", None), "quantizer_plan", None),
+                                )
+                                if p is not None
+                            ]
+                            if ars_plans:
+                                cr_ars = ConcurrentReduceScatter(
+                                    attn_rs, workspace=workspace, session=session, parallel_plans=ars_plans
+                                ).functional(session=session)
+                            fg_plans = list(sl.attention.plans())
+                            if fg_plans:
+                                cr_fg = ConcurrentGatherShards(
+                                    ffn_gather, workspace=workspace, session=session, parallel_plans=fg_plans
+                                ).functional(session=session)
+                            mrs_plans = [p for p in (getattr(sh_post, "plan", None),) if p is not None]
+                            if mrs_plans:
+                                cr_mrs = ConcurrentReduceScatter(
+                                    mlp_rs, workspace=workspace, session=session, parallel_plans=mrs_plans
+                                ).functional(session=session)
+
+                        attn_gather.functional(session=session)
+                        attn_rs.functional(session=session)
+                        ffn_gather.functional(session=session)
+                        mlp_rs.functional(session=session)
+
+                        sh_engram: _RowShardedEngram | None = None
+                        if layer.engram is not None and "projection_full" in layer.engram:
+                            eg_local_cols = 6144 // world
+                            a2a_in = declaration_tensor(examples, "lm.sh.engram_a2a_in", (world, st, eg_local_cols), torch.bfloat16, device)
+                            a2a_out = declaration_tensor(examples, "lm.sh.engram_a2a_out", (world, st, eg_local_cols), torch.bfloat16, device)
+                            if PreparedAllToAll.fits(runtime, a2a_in, a2a_out):
+                                eg_a2a = PreparedAllToAll(
+                                    a2a_in,
+                                    a2a_out,
+                                    runtime=runtime,
+                                    session=session,
+                                    coordinator=coordinator,
+                                    name=f"lm.sh.layer{index}.engram.a2a",
+                                ).functional(session=session)
+                                proj_in = declaration_tensor(examples, "lm.sh.engram_proj_in", (st, 6144), torch.bfloat16, device)
+                                proj_out = declaration_tensor(examples, "lm.sh.engram_proj_out", (st, 25600), torch.bfloat16, device)
+                                eg_proj = QuantizedProjection(
+                                    proj_in,
+                                    layer.engram["projection_full"],
+                                    proj_out,
+                                    session=session,
+                                    name=f"lm.sh.layer{index}.engram.proj",
+                                    workspace=workspace,
+                                    activation_mode="auto",
+                                    examples=examples,
+                                    example_role="engram.projection",
+                                ).functional(session=session)
+                                eg_norm_w = layer.engram["weight"].view(-1)
+                                eg_eps = text["rms_norm_eps"]
+                                eg_mask = torch.zeros(st, dtype=torch.bool, device=device)
+                                eg_mix_plan = hyperconnection.plan(
+                                    hyperconnection.Caps(device=device, max_tokens=st, hidden_size=5120),
+                                    invocation={"operation": "engram_mix", "eps": eg_eps, "token_mask": True},
+                                )
+                                eg_src = sub_scratch.residual[:st]
+                                eg_dst = sub_scratch.engram_residual[:st]
+                                declare(
+                                    session,
+                                    (
+                                        eg_mix_plan.request(
+                                            name=f"lm.sh.layer{index}.engram.mix",
+                                            prepare_call=lambda state, _s=eg_src, _p=proj_out, _w=eg_norm_w, _m=eg_mask, _d=eg_dst, _e=eg_eps: PreparedCall(
+                                                run=lambda: state.launch(_s.view(st, -1), _p, _w, _m, _d.view(st, -1), eps=_e)
+                                            ),
+                                        ),
+                                    ),
+                                )
+                                sh_engram = _RowShardedEngram(
+                                    a2a=eg_a2a,
+                                    proj=eg_proj,
+                                    norm_weight=eg_norm_w,
+                                    eps=eg_eps,
+                                    mix_plan=eg_mix_plan,
+                                    world=world,
+                                    st=st,
+                                    local_cols=eg_local_cols,
+                                    compact_lookup=bool(getattr(sl.engram, "compact_lookup", False)),
+                                    columns=getattr(sl.engram, "columns", None),
+                                )
+                                n_eg_sh += 1
+
+                        built_sh.append(
+                            _RowShardedSubLayer(
+                                attn_hc=sh_attn_hc,
+                                attn_gather=attn_gather,
+                                cr_attn_gather=cr_ag,
+                                attn_rs=attn_rs,
+                                cr_attn_rs=cr_ars,
+                                ffn_hc=sh_ffn_hc,
+                                router_proj=sh_router_proj,
+                                router=sh_router,
+                                ffn_gather=ffn_gather,
+                                cr_ffn_gather=cr_fg,
+                                mlp_rs=mlp_rs,
+                                cr_mlp_rs=cr_mrs,
+                                post=sh_post,
+                                engram=sh_engram,
+                                has_valid_tokens=has_vt,
+                                top_k=top_k,
+                            )
+                        )
+
+                    sh_bnd_mhc = PreparedMHC(
+                        (sub_scratch.residual[:st],),
+                        _mhc_w(weights.layers[self.decoder_start], "attn", "attn_norm"),
+                        sub_scratch.attention_hc.rows(st),
+                        session=session,
+                        name=f"lm.sh.layer{self.decoder_start}.mhc",
+                        workspace=workspace,
+                        pre_mix=sub_scratch.pre_mix[:st],
+                        pre_out=sub_scratch.attn_mix[:st],
+                        **mhc_opts,
+                    )
+                    sh_bnd_mhc.functional()
+                    sh_bnd_gather = PreparedGatherShards(
+                        sub_scratch.attention_hc.normalized[:st],
+                        sub_scratch.attention_hc.normalized[: self.sub_chunk],
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"lm.sh.layer{self.decoder_start}.norm_gather",
+                    ).functional(session=session)
+                    engram_layers_ok = all(
+                        built_sh[i].engram is not None
+                        for i in range(self.decoder_start)
+                        if weights.layers[i].engram is not None
+                    )
+                    if engram_layers_ok:
+                        sh_layers = built_sh
+                        sh_boundary = (sh_bnd_mhc, sh_bnd_gather)
+                        print(
+                            f"[xflare-lm] Row-Shard active: world={world}, st={st}/{self.sub_chunk}, "
+                            f"cr_ag={sum(x.cr_attn_gather is not None for x in sh_layers)}/{self.decoder_start}, "
+                            f"cr_ars={sum(x.cr_attn_rs is not None for x in sh_layers)}/{self.decoder_start}, "
+                            f"cr_fg={sum(x.cr_ffn_gather is not None for x in sh_layers)}/{self.decoder_start}, "
+                            f"cr_mrs={sum(x.cr_mlp_rs is not None for x in sh_layers)}/{self.decoder_start}, "
+                            f"sh_engram={n_eg_sh}",
+                            flush=True,
+                        )
+                    else:
+                        self._row_shard_world = 1
+                        self._row_shard_st = self.sub_chunk
+                else:
+                    self._row_shard_world = 1
+                    self._row_shard_st = self.sub_chunk
+
+            self.sh_layers = sh_layers
+            self.sh_boundary = sh_boundary
             if examples is not None:
-                examples[sub_bundle_key] = (sub_layers, sub_boundary)
+                examples[sub_bundle_key] = (
+                    sub_layers,
+                    sub_boundary,
+                    cr_attn_layers,
+                    cr_mlp_layers,
+                    sh_layers,
+                    sh_boundary,
+                )
 
         # Share `full_experts[0..19]` & `full_engram_lookups` between `prefill{T}` and `terminal_prefill{T}`!
         cap_bundle_key = ("lm.cap_bundle", id(weights), total_tokens, device)
@@ -577,10 +1761,10 @@ class LayerMajorPreparedDecoder:
                             device,
                             runtime=tables.readiness_runtime,
                             session=session,
-                            coordinator=None,
+                            coordinator=coordinator,
                             name=f"lm.t{total_tokens}.layer{index}.full_engram.readiness",
                         ),
-                        world_size=1,
+                        world_size=world,
                     ).functional(session=session)
             self.full_experts = full_experts
             self.full_engram_lookups = full_engram_lookups
@@ -592,8 +1776,38 @@ class LayerMajorPreparedDecoder:
         self.head = None
         self.head_hidden = None
         self.local_logits = None
+        self.sh_suffix_gather = None
+        if not self.encoder_only and self.sh_layers is not None:
+            suf_gather_key = ("lm.sh.suffix_gather", id(runtime), world, device)
+            if examples is not None and suf_gather_key in examples:
+                self.sh_suffix_gather = examples[suf_gather_key]
+            else:
+                from hyperflare_recipes.components.collectives import PreparedGatherShards
+                suf_in = declaration_tensor(examples, "lm.sh.suffix_in", (128, 20488), torch.bfloat16, device)
+                suf_out = declaration_tensor(examples, "lm.sh.suffix_out", (world * 128, 20488), torch.bfloat16, device)
+                if PreparedGatherShards.fits(runtime, suf_in, suf_out):
+                    sg = PreparedGatherShards(
+                        suf_in,
+                        suf_out,
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name="lm.sh.suffix_gather",
+                    ).functional(session=session)
+                    self.sh_suffix_gather = sg
+                    if examples is not None:
+                        examples[suf_gather_key] = sg
         if not self.encoder_only:
-            suf_bundle_key = ("lm.suffix_bundle", id(weights), mla_compute_mode, device)
+            eff_suffix_runtime = suffix_runtime if suffix_runtime is not None else runtime
+            suf_bundle_key = (
+                "lm.suffix_bundle",
+                id(weights),
+                mla_compute_mode,
+                id(eff_suffix_runtime),
+                id(vocabulary_runtime),
+                bool(vocabulary_parallel),
+                device,
+            )
             if examples is not None and suf_bundle_key in examples:
                 self.suffix_layers, self.head, self.head_hidden, self.local_logits = examples[suf_bundle_key]
             else:
@@ -626,8 +1840,8 @@ class LayerMajorPreparedDecoder:
                         self.rotary,
                         shard=weights.shard,
                         mode="prefill",
-                        runtime=None,
-                        coordinator=None,
+                        runtime=eff_suffix_runtime,
+                        coordinator=coordinator,
                         session=session,
                         name=f"lm.shared.suffix.layer{index}",
                         workspace=workspace,
@@ -650,15 +1864,15 @@ class LayerMajorPreparedDecoder:
                     weights.head,
                     self.output_scratch.local_logits[:head_rows],
                     self.output_scratch.logits,
-                    runtime=None,
-                    coordinator=None,
+                    runtime=vocabulary_runtime,
+                    coordinator=coordinator,
                     session=session,
                     name="lm.shared.suffix.head",
                     row_indices=None,
-                    gather=True,
+                    gather=not vocabulary_parallel,
                     workspace=workspace,
                 )
-                local_logits = self.output_scratch.local_logits
+                local_logits = head.output if vocabulary_parallel else self.output_scratch.local_logits
                 head.functional(session=session, dynamic_indices=True)
                 self.suffix_layers = suffix_layers
                 self.head = head
@@ -721,7 +1935,7 @@ class LayerMajorPreparedDecoder:
             for fe in self.full_experts
         )
         max_moe_ws = 0
-        moe_chunk_t = min(T, 16384)
+        moe_chunk_t = min(T, int(getattr(self, '_max_moe_chunk', 16384)))
         for fe in self.full_experts:
             moe_chunk_t = getattr(fe, "moe_chunk_tokens", moe_chunk_t)
             max_moe_ws = max(max_moe_ws, int(getattr(getattr(fe, "hot", None), "workspace_nbytes", 0)))
@@ -732,8 +1946,13 @@ class LayerMajorPreparedDecoder:
                     int(getattr(smp[0], "workspace_nbytes", 0)),
                     int(getattr(smp[1], "workspace_nbytes", 0)),
                 )
+            srm = getattr(fe, "stage_ring_moes", None)
+            if srm is not None:
+                for rm in srm:
+                    max_moe_ws = max(max_moe_ws, int(getattr(rm, "workspace_nbytes", 0)))
         n_moe_chunks = T // moe_chunk_t
-        engram_bytes = (T * 6144 * 2) if self.full_engram_lookups else 0
+        engram_cols = int(getattr(self, "_engram_lookup_cols", 6144))
+        engram_bytes = (T * engram_cols * 2) if self.full_engram_lookups else 0
         work_bytes = max(engram_bytes, max_moe_ws)
 
         rt = getattr(self.full_experts[0], "runtime", None) if self.full_experts else None
@@ -754,6 +1973,16 @@ class LayerMajorPreparedDecoder:
                     moe_chunk_tokens=moe_chunk_t,
                     max_moe_ws_bytes=max_moe_ws,
                     engram_enabled=bool(self.full_engram_lookups),
+                    engram_cols=engram_cols,
+                    row_shard_world=(
+                        self._row_shard_world
+                        if (
+                            prequant_stage_ok
+                            and getattr(self, "sh_layers", None) is not None
+                            and (self.encoder_only or getattr(self, "sh_suffix_gather", None) is not None)
+                        )
+                        else 1
+                    ),
                 )
                 enc_end = int(getattr(rt, "elastic_layer_end_bytes", {}).get(self.decoder_start - 1, 0))
                 used_arena_b = max(int(getattr(rt, "stage_ring_bytes", 0)) + ws_need, enc_end)
@@ -818,11 +2047,32 @@ class LayerMajorPreparedDecoder:
                     v.arena[slot, idx_m],
                     v.sentinels[(tok_m - v.token_base).clamp(0, v.sentinels.shape[0] - 1)],
                 )
-                emb_m.copy_(torch.where((tok_m >= v.token_base)[:, None], val_m, emb_m))
+                torch.ops.xflare.inplace_copy(emb_m, torch.where((tok_m >= v.token_base)[:, None], val_m, emb_m))
                 del val_m
 
-        res_all = _carve((T, 4, 5120), torch.bfloat16)
-        res_all.copy_(embedding[:, None, :].expand(-1, 4, -1))
+        use_row_shard = (
+            prequant_stage_ok
+            and getattr(self, "sh_layers", None) is not None
+            and getattr(self, "sh_boundary", None) is not None
+            and (self.encoder_only or getattr(self, "sh_suffix_gather", None) is not None)
+        )
+        if use_row_shard:
+            rs_W = int(self._row_shard_world)
+            rs_st = int(self._row_shard_st)
+            T_sh = M * rs_st
+            res_all = _carve((T_sh, 4, 5120), torch.bfloat16)
+            res_all.copy_(
+                embedding.view(M, B, 5120)
+                .index_select(1, self._rs_slice_idx)
+                .reshape(T_sh, 1, 5120)
+                .expand(-1, 4, -1)
+            )
+        else:
+            rs_W = 1
+            rs_st = B
+            T_sh = T
+            res_all = _carve((T, 4, 5120), torch.bfloat16)
+            res_all.copy_(embedding[:, None, :].expand(-1, 4, -1))
         if prequant_stage_ok:
             norm_all = None
             routed_chunks = [
@@ -839,15 +2089,15 @@ class LayerMajorPreparedDecoder:
 
         ids_all = _carve((T, 6), torch.int32)
         weights_all = _carve((T, 6), torch.float32)
-        ffn_post_all = _carve((T, 4), torch.float32)
-        ffn_comb_all = _carve((T, 4, 4), torch.float32)
-        pre_mix_all = _carve((T, 4), torch.float32, zero=True)
+        ffn_post_all = _carve((T_sh, 4), torch.float32)
+        ffn_comb_all = _carve((T_sh, 4, 4), torch.float32)
+        pre_mix_all = _carve((T_sh, 4), torch.float32, zero=True)
         pre_mix_all[:, 0].fill_(1.0)
-        next_mix_all = _carve((T, 4), torch.float32)
+        next_mix_all = _carve((T_sh, 4), torch.float32)
         if prequant_stage_ok:
             a_fp8_all = _carve((T, 5120), torch.float8_e4m3fn)
             a_sc_all = _carve((T, 160), torch.uint8)
-            ffn_norm_tmp = _carve((B, 5120), torch.bfloat16)
+            ffn_norm_tmp = _carve((rs_st, 5120), torch.bfloat16)
         else:
             a_fp8_all = a_sc_all = ffn_norm_tmp = None
 
@@ -862,45 +2112,343 @@ class LayerMajorPreparedDecoder:
             [sm.token_ids >= 129280 for sm in sub_metas] if has_image_mask else [None] * M
         )
 
-        # Pre-allocate `shared_work_buf` (max(768 MiB engram, 792 MiB moe_ws)) and `moe_stage_tmp`
-        # (160 MiB) ONCE before the 20-layer loop (carved from `lm_workspace_u8` when shared arena is active!).
-        shared_work_buf = _carve((work_bytes,), torch.uint8) if work_bytes > 0 else None
-        engram_step_view = (
-            shared_work_buf[:engram_bytes].view(torch.bfloat16).view(T, 6144)
-            if engram_bytes > 0 and shared_work_buf is not None
-            else None
+        # When shared `lm_workspace_u8` is active (TP1 elastic arena), carve `shared_work_buf` and
+        # `moe_stage_tmp` once from the arena. When `ws_u8 is None` (TP2/TP4 Inductor `pool0`),
+        # scope Engram and MoE scratch allocations tightly inside Step A / Step C so Inductor
+        # overlaps them with Step B Attention (~460-544 MiB lower Graph capture pool -> +0.6M KV!).
+        if ws_u8 is not None:
+            shared_work_buf = _carve((work_bytes,), torch.uint8) if work_bytes > 0 else None
+            engram_step_view = (
+                shared_work_buf[:engram_bytes].view(torch.bfloat16).view(T, engram_cols)
+                if engram_bytes > 0 and shared_work_buf is not None
+                else None
+            )
+            moe_shared_scratch = (
+                shared_work_buf[:max_moe_ws]
+                if max_moe_ws > 0 and shared_work_buf is not None
+                else None
+            )
+            moe_stage_tmp = (
+                _carve((moe_chunk_t, 5120), torch.bfloat16)
+                if max_moe_ws > 0
+                else None
+            )
+        else:
+            shared_work_buf = None
+            engram_step_view = None
+            moe_shared_scratch = None
+            moe_stage_tmp = None
+
+        layer0_ring_prestarted = False
+        cr_attn_layers = getattr(self, "cr_attn_layers", None)
+        cr_mlp_layers = getattr(self, "cr_mlp_layers", None)
+        use_concurrent_ar = (
+            prequant_stage_ok
+            and M >= 2
+            and cr_attn_layers is not None
+            and cr_mlp_layers is not None
+            and all(x is not None for x in cr_attn_layers)
+            and all(x is not None for x in cr_mlp_layers)
         )
-        moe_shared_scratch = (
-            shared_work_buf[:max_moe_ws]
-            if max_moe_ws > 0 and shared_work_buf is not None
-            else None
-        )
-        moe_stage_tmp = (
-            _carve((moe_chunk_t, 5120), torch.bfloat16)
-            if max_moe_ws > 0
-            else None
-        )
+
+
+
+        deferred_mlp_layer: int | None = None
 
         # ---- Encoder Layers 0..19: Layer-Major Superblock Execution ----
         for index in range(self.decoder_start):
             sub_layer = self.sub_layers[index]
 
-            # Step A: Engram lookup reusing `engram_step_view` inside `shared_work_buf` (zero extra VRAM!)
+            # Overlap Layer 0's initial K-tile Stage-DMA ring prefetch behind Layer 0 Step B Attention!
+            if index == 0 and self.full_experts:
+                start_fn = getattr(self.full_experts[0], "start_stage_ring_prefetch", None)
+                if callable(start_fn):
+                    layer0_ring_prestarted = bool(start_fn())
+
+            # Engram layers (L1, L2) mix into `res_all` before Step B -> flush deferred Step D first.
+            if deferred_mlp_layer is not None and index in self.full_engram_lookups:
+                _lm_flush_deferred_mlp(self.sub_layers[deferred_mlp_layer], cr_mlp_layers[deferred_mlp_layer], M=M, B=B, moe_chunk_t=moe_chunk_t, routed_chunks=routed_chunks, res_all=res_all, ffn_post_all=ffn_post_all, ffn_comb_all=ffn_comb_all)
+                deferred_mlp_layer = None
+
+            if use_row_shard:
+                sh = self.sh_layers[index]
+                # Step A (Row-Sharded Engram): lookup [T, 6144//W] -> AllToAll + st-row proj + st-row mix (4x faster!)
+                if index in self.full_engram_lookups:
+                    lookup = self.full_engram_lookups[index]
+                    step_engram_buf = (
+                        engram_step_view
+                        if engram_step_view is not None
+                        else torch.empty((T, engram_cols), dtype=torch.bfloat16, device=device)
+                    )
+                    lookup.output = step_engram_buf
+                    try:
+                        engram_full = lookup(res_all, metadata.live_counts[:1])
+                    finally:
+                        lookup.output = None
+                    _lm_rs_run_engram_layer(
+                        sh.engram,
+                        engram_full,
+                        res_all,
+                        sub_metas,
+                        M=M,
+                        B=B,
+                        rs_slice_idx=self._rs_slice_idx,
+                        st=rs_st,
+                    )
+                    del engram_full, step_engram_buf
+
+                # Step B (Row-Sharded 3-slot pipelined MHC + Gather + Attention + RS + Router + Shared)
+                _lm_rs_step_b(
+                    sub_layer,
+                    sh,
+                    M=M,
+                    B=B,
+                    rs_slice_idx=self._rs_slice_idx,
+                    rs_offset_i32=self._rs_offset_i32,
+                    st=rs_st,
+                    moe_chunk_t=moe_chunk_t,
+                    device=device,
+                    sub_metas=sub_metas,
+                    sub_indices=sub_indices,
+                    sub_image_masks=sub_image_masks,
+                    selections=selections,
+                    res_sh=res_all,
+                    pre_mix_sh=pre_mix_all,
+                    next_mix_sh=next_mix_all,
+                    ffn_post_sh=ffn_post_all,
+                    ffn_comb_sh=ffn_comb_all,
+                    ffn_norm_sh_tmp=ffn_norm_tmp,
+                    ids_all=ids_all,
+                    weights_all=weights_all,
+                    a_fp8_all=a_fp8_all,
+                    a_sc_all=a_sc_all,
+                    routed_chunks=routed_chunks,
+                )
+
+                # Step C: Layer-Major Routed MoE on pre-quantized `a_fp8_all`, accumulating onto `shared`!
+                step_moe_scratch = (
+                    moe_shared_scratch
+                    if moe_shared_scratch is not None
+                    else (torch.empty((max_moe_ws,), dtype=torch.uint8, device=device) if max_moe_ws > 0 else None)
+                )
+                step_stage_tmp = (
+                    moe_stage_tmp
+                    if moe_stage_tmp is not None
+                    else (torch.empty((moe_chunk_t, 5120), dtype=torch.bfloat16, device=device) if max_moe_ws > 0 else None)
+                )
+                self.full_experts[index](
+                    a_fp8_all,
+                    ids_all,
+                    weights_all,
+                    prequant_a_values=a_fp8_all,
+                    prequant_a_scales=a_sc_all,
+                    out_chunks=routed_chunks,
+                    accumulate_into_chunks=True,
+                    shared_scratch_buf=step_moe_scratch,
+                    stage_tmp_buf=step_stage_tmp,
+                    elastic_invalidated=elastic_invalidated,
+                    ring_prestarted=(index == 0 and layer0_ring_prestarted),
+                )
+                del step_moe_scratch, step_stage_tmp
+
+                # Step D: ConcurrentReduceScatter(routed) + st-row sh_post into `res_all` (res_sh)
+                _lm_rs_step_d(
+                    sh,
+                    M=M,
+                    B=B,
+                    st=rs_st,
+                    moe_chunk_t=moe_chunk_t,
+                    routed_chunks=routed_chunks,
+                    res_sh=res_all,
+                    ffn_post_sh=ffn_post_all,
+                    ffn_comb_sh=ffn_comb_all,
+                )
+                pre_mix_all, next_mix_all = next_mix_all, pre_mix_all
+                continue
+
+            # Step A: Engram lookup reusing `engram_step_view` (arena) or scoped `pool0` buffer!
+            # Supports both TP1 (`engram_full` [T, 6144]) and TP2/TP4 (`[T, 6144//W]` with AllGather or AllReduce).
             if index in self.full_engram_lookups:
                 lookup = self.full_engram_lookups[index]
-                lookup.output = engram_step_view
+                step_engram_buf = (
+                    engram_step_view
+                    if engram_step_view is not None
+                    else torch.empty((T, engram_cols), dtype=torch.bfloat16, device=device)
+                )
+                lookup.output = step_engram_buf
                 try:
                     engram_full = lookup(res_all, metadata.live_counts[:1])
                 finally:
                     lookup.output = None
+                eg = sub_layer.engram
+                eg_sharded = bool(getattr(eg, "sharded", False))
+                eg_compact = bool(getattr(eg, "compact_lookup", False))
+                eg_all_gather = bool(getattr(eg, "use_all_gather", False))
                 for m in range(M):
                     s0, s1 = m * B, (m + 1) * B
-                    proj_m = sub_layer.engram.projection(engram_full[s0:s1])
-                    res_all[s0:s1].copy_(sub_layer.engram.mix(res_all[s0:s1], proj_m, sub_metas[m]))
+                    local_m = engram_full[s0:s1]
+                    if eg_sharded and not eg_compact:
+                        local_m = torch.index_select(local_m, 1, eg.columns)
+                    if eg_all_gather:
+                        chunks_m = [
+                            part(eg.slice_exchange_chunk(local_m, begin, end))
+                            for (begin, end), part in zip(eg.gather_bounds, eg.gather_parts, strict=True)
+                        ]
+                        proj_m = eg.project_gathered(chunks_m)
+                        del chunks_m
+                    else:
+                        proj_m = eg.projection(local_m)
+                        if eg_sharded:
+                            proj_m = eg.reduce(proj_m.view(-1, 5120)).view(B, 25600)
+                    torch.ops.xflare.inplace_copy(res_all[s0:s1], eg.mix(res_all[s0:s1], proj_m, sub_metas[m]))
                     del proj_m
-                del engram_full
+                del engram_full, step_engram_buf
 
-            if prequant_stage_ok:
+            if prequant_stage_ok and use_concurrent_ar:
+                cur_cr_attn = cr_attn_layers[index]
+                if deferred_mlp_layer is not None:
+                    # Fused Step D(L-1) + Step B(L):
+                    #   GPU Block 1: attn_hc(L, m) + attention(L, m)     || Aux Stream: mlp_reduce(L-1, m+1)
+                    #   GPU Block 2: post(L-1, m+1) + post_attn(L, m-1)  || Aux Stream: attn_reduce(L, m)
+                    # Strictly 1 in-flight DmaAllReduce on auxiliary_stream; all slices (m-1, m, m+1) disjoint!
+                    prev_sub = self.sub_layers[deferred_mlp_layer]
+                    prev_cr_mlp = cr_mlp_layers[deferred_mlp_layer]
+                    p_mlp = prev_cr_mlp.start(_lm_slice_routed(routed_chunks, moe_chunk_t, B, 0))
+                    mlp_out_0 = prev_cr_mlp.finish(p_mlp, res_all[:B])
+                    p_mlp = prev_cr_mlp.start(
+                        _lm_slice_routed(routed_chunks, moe_chunk_t, B, 1),
+                        dependencies=(mlp_out_0,),
+                        anchors=(mlp_out_0,),
+                    )
+                    prev_sub.post(
+                        mlp_out_0, res_all[:B], ffn_post_all[:B], ffn_comb_all[:B], out=res_all[:B]
+                    )
+                    del mlp_out_0
+
+                    prev_attn_state = None
+                    for m in range(M):
+                        s0, s1 = m * B, (m + 1) * B
+                        sm = sub_metas[m]
+                        attn_mix_m = torch.empty((B, 4), dtype=torch.float32, device=device)
+                        res_m, post_m, comb_m, norm_attn_m = sub_layer.attention_hc(
+                            res_all[s0:s1], pre_mix=pre_mix_all[s0:s1], pre_out=attn_mix_m
+                        )
+                        attended_m, _, selections[m] = sub_layer.attention(
+                            norm_attn_m, sm, selections[m], indices=sub_indices[m]
+                        )
+                        del norm_attn_m
+
+                        if m + 1 < M:
+                            mlp_out_next = prev_cr_mlp.finish(p_mlp, attended_m)
+                            p_attn = cur_cr_attn.start(
+                                attended_m,
+                                dependencies=(mlp_out_next,),
+                                anchors=(mlp_out_next,),
+                            )
+                        else:
+                            mlp_out_next = None
+                            p_attn = cur_cr_attn.start(
+                                attended_m,
+                                anchors=(prev_attn_state[0],),
+                            )
+                        del attended_m
+
+                        dep_b = None
+                        if m + 1 < M:
+                            n0, n1 = (m + 1) * B, (m + 2) * B
+                            prev_sub.post(
+                                mlp_out_next,
+                                res_all[n0:n1],
+                                ffn_post_all[n0:n1],
+                                ffn_comb_all[n0:n1],
+                                out=res_all[n0:n1],
+                            )
+                            dep_b = res_all[n0:n1]
+                            del mlp_out_next
+                        if prev_attn_state is not None:
+                            dep_b = _lm_run_post_attn_slice(sub_layer, *prev_attn_state, B=B, moe_chunk_t=moe_chunk_t, sub_metas=sub_metas, sub_image_masks=sub_image_masks, next_mix_all=next_mix_all, res_all=res_all, ffn_post_all=ffn_post_all, ffn_comb_all=ffn_comb_all, ffn_norm_tmp=ffn_norm_tmp, ids_all=ids_all, weights_all=weights_all, a_fp8_all=a_fp8_all, a_sc_all=a_sc_all, routed_chunks=routed_chunks)
+                            prev_attn_state = None
+
+                        attn_out_m = cur_cr_attn.finish(p_attn, dep_b)
+                        if m + 2 < M:
+                            p_mlp = prev_cr_mlp.start(
+                                _lm_slice_routed(routed_chunks, moe_chunk_t, B, m + 2),
+                                dependencies=(attn_out_m,),
+                                anchors=(res_all[(m + 1) * B : (m + 2) * B],),
+                            )
+                        prev_attn_state = (attn_out_m, res_m, post_m, comb_m, attn_mix_m, m)
+
+                    if prev_attn_state is not None:
+                        _lm_run_post_attn_slice(sub_layer, *prev_attn_state, B=B, moe_chunk_t=moe_chunk_t, sub_metas=sub_metas, sub_image_masks=sub_image_masks, next_mix_all=next_mix_all, res_all=res_all, ffn_post_all=ffn_post_all, ffn_comb_all=ffn_comb_all, ffn_norm_tmp=ffn_norm_tmp, ids_all=ids_all, weights_all=weights_all, a_fp8_all=a_fp8_all, a_sc_all=a_sc_all, routed_chunks=routed_chunks)
+                        prev_attn_state = None
+                    deferred_mlp_layer = None
+                else:
+                    # Step B standalone (Layers 0, 1, 2): overlap attn_reduce(m) behind post_attn(m-1) + attn(m+1)!
+                    pending_attn = None
+                    for m in range(M):
+                        s0, s1 = m * B, (m + 1) * B
+                        sm = sub_metas[m]
+                        attn_mix_m = torch.empty((B, 4), dtype=torch.float32, device=device)
+                        res_m, post_m, comb_m, norm_attn_m = sub_layer.attention_hc(
+                            res_all[s0:s1], pre_mix=pre_mix_all[s0:s1], pre_out=attn_mix_m
+                        )
+                        attended_m, _, selections[m] = sub_layer.attention(
+                            norm_attn_m, sm, selections[m], indices=sub_indices[m]
+                        )
+                        del norm_attn_m
+
+                        if pending_attn is not None:
+                            p_ar_prev, pr_prev, pp_prev, pc_prev, pmix_prev, pm_prev = pending_attn
+                            attn_out_prev = cur_cr_attn.finish(p_ar_prev, attended_m)
+                            p_ar_cur = cur_cr_attn.start(
+                                attended_m,
+                                dependencies=(attn_out_prev,),
+                                anchors=(attn_out_prev,),
+                            )
+                            del attended_m
+                            _lm_run_post_attn_slice(sub_layer, attn_out_prev, pr_prev, pp_prev, pc_prev, pmix_prev, pm_prev, B=B, moe_chunk_t=moe_chunk_t, sub_metas=sub_metas, sub_image_masks=sub_image_masks, next_mix_all=next_mix_all, res_all=res_all, ffn_post_all=ffn_post_all, ffn_comb_all=ffn_comb_all, ffn_norm_tmp=ffn_norm_tmp, ids_all=ids_all, weights_all=weights_all, a_fp8_all=a_fp8_all, a_sc_all=a_sc_all, routed_chunks=routed_chunks)
+                            del attn_out_prev, pr_prev, pp_prev, pc_prev, pmix_prev
+                        else:
+                            next_anchor = (res_all[B : 2 * B],) if M > 1 else ()
+                            p_ar_cur = cur_cr_attn.start(attended_m, anchors=next_anchor)
+                            del attended_m
+                        pending_attn = (p_ar_cur, res_m, post_m, comb_m, attn_mix_m, m)
+
+                    if pending_attn is not None:
+                        p_ar_last, pr_last, pp_last, pc_last, pmix_last, pm_last = pending_attn
+                        attn_out_last = cur_cr_attn.finish(p_ar_last, pr_last)
+                        _lm_run_post_attn_slice(sub_layer, attn_out_last, pr_last, pp_last, pc_last, pmix_last, pm_last, B=B, moe_chunk_t=moe_chunk_t, sub_metas=sub_metas, sub_image_masks=sub_image_masks, next_mix_all=next_mix_all, res_all=res_all, ffn_post_all=ffn_post_all, ffn_comb_all=ffn_comb_all, ffn_norm_tmp=ffn_norm_tmp, ids_all=ids_all, weights_all=weights_all, a_fp8_all=a_fp8_all, a_sc_all=a_sc_all, routed_chunks=routed_chunks)
+                        del attn_out_last, pr_last, pp_last, pc_last, pmix_last
+                        pending_attn = None
+
+                # Step C: LAYER-MAJOR Routed MoE directly on pre-quantized `a_fp8_all`, accumulating onto `shared`!
+                step_moe_scratch = (
+                    moe_shared_scratch
+                    if moe_shared_scratch is not None
+                    else (torch.empty((max_moe_ws,), dtype=torch.uint8, device=device) if max_moe_ws > 0 else None)
+                )
+                step_stage_tmp = (
+                    moe_stage_tmp
+                    if moe_stage_tmp is not None
+                    else (torch.empty((moe_chunk_t, 5120), dtype=torch.bfloat16, device=device) if max_moe_ws > 0 else None)
+                )
+                self.full_experts[index](
+                    a_fp8_all,
+                    ids_all,
+                    weights_all,
+                    prequant_a_values=a_fp8_all,
+                    prequant_a_scales=a_sc_all,
+                    out_chunks=routed_chunks,
+                    accumulate_into_chunks=True,
+                    shared_scratch_buf=step_moe_scratch,
+                    stage_tmp_buf=step_stage_tmp,
+                    elastic_invalidated=elastic_invalidated,
+                    ring_prestarted=(index == 0 and layer0_ring_prestarted),
+                )
+                del step_moe_scratch, step_stage_tmp
+                # Defer Step D into Layer `index+1` Step B (or L20 Boundary for Layer 19)!
+                deferred_mlp_layer = index
+            elif prequant_stage_ok:
                 # Step B (Zero-Copy + Eliminated `norm_all`): Attention + direct-write `ffn_hc` +
                 # L2-hot MXFP8 quant -> `a_fp8_all` + L2-hot `shared` -> `routed_chunks`!
                 for m in range(M):
@@ -931,8 +2479,8 @@ class LayerMajorPreparedDecoder:
                         else {}
                     )
                     route_m = sub_layer.router(router_logits_m, image_mask=sub_image_masks[m], **router_kwargs)
-                    ids_all[s0:s1].copy_(route_m.ids)
-                    weights_all[s0:s1].copy_(route_m.weights)
+                    torch.ops.xflare.inplace_copy(ids_all[s0:s1], route_m.ids)
+                    torch.ops.xflare.inplace_copy(weights_all[s0:s1], route_m.weights)
                     # Quantize while `ffn_norm_tmp` is hot in L2 cache!
                     torch.ops.xflare.hybrid_quantize_bf16_to_mxfp8(
                         ffn_norm_tmp, a_fp8_all[s0:s1], a_sc_all[s0:s1]
@@ -942,15 +2490,25 @@ class LayerMajorPreparedDecoder:
                     c_idx = s0 // moe_chunk_t
                     c_off = s0 - c_idx * moe_chunk_t
                     if c_off + B <= moe_chunk_t:
-                        routed_chunks[c_idx][c_off : c_off + B].copy_(shared_m)
+                        torch.ops.xflare.inplace_copy(routed_chunks[c_idx][c_off : c_off + B], shared_m)
                     else:
                         rem = moe_chunk_t - c_off
-                        routed_chunks[c_idx][c_off:].copy_(shared_m[:rem])
-                        routed_chunks[c_idx + 1][: B - rem].copy_(shared_m[rem:])
+                        torch.ops.xflare.inplace_copy(routed_chunks[c_idx][c_off:], shared_m[:rem])
+                        torch.ops.xflare.inplace_copy(routed_chunks[c_idx + 1][: B - rem], shared_m[rem:])
                     del attn_mix_m, res_m, post_m, comb_m, norm_attn_m, attended_m, attn_out_m
                     del router_logits_m, route_m, shared_m
 
                 # Step C: LAYER-MAJOR Routed MoE directly on pre-quantized `a_fp8_all`, accumulating onto `shared`!
+                step_moe_scratch = (
+                    moe_shared_scratch
+                    if moe_shared_scratch is not None
+                    else (torch.empty((max_moe_ws,), dtype=torch.uint8, device=device) if max_moe_ws > 0 else None)
+                )
+                step_stage_tmp = (
+                    moe_stage_tmp
+                    if moe_stage_tmp is not None
+                    else (torch.empty((moe_chunk_t, 5120), dtype=torch.bfloat16, device=device) if max_moe_ws > 0 else None)
+                )
                 self.full_experts[index](
                     a_fp8_all,
                     ids_all,
@@ -959,23 +2517,17 @@ class LayerMajorPreparedDecoder:
                     prequant_a_scales=a_sc_all,
                     out_chunks=routed_chunks,
                     accumulate_into_chunks=True,
-                    shared_scratch_buf=moe_shared_scratch,
-                    stage_tmp_buf=moe_stage_tmp,
+                    shared_scratch_buf=step_moe_scratch,
+                    stage_tmp_buf=step_stage_tmp,
                     elastic_invalidated=elastic_invalidated,
+                    ring_prestarted=(index == 0 and layer0_ring_prestarted),
                 )
+                del step_moe_scratch, step_stage_tmp
 
                 # Step D: Pure zero-copy IN-PLACE mHC Post (`bit_diffs=0` verified -> 0 D2D memcpy!)
                 for m in range(M):
                     s0, s1 = m * B, (m + 1) * B
-                    c_idx = s0 // moe_chunk_t
-                    c_off = s0 - c_idx * moe_chunk_t
-                    if c_off + B <= moe_chunk_t:
-                        mlp_in_m = routed_chunks[c_idx][c_off : c_off + B]
-                    else:
-                        rem = moe_chunk_t - c_off
-                        mlp_in_m = torch.cat(
-                            (routed_chunks[c_idx][c_off:], routed_chunks[c_idx + 1][: B - rem]), dim=0
-                        )
+                    mlp_in_m = _lm_slice_routed(routed_chunks, moe_chunk_t, B, m)
                     mlp_out_m = sub_layer.mlp_reduce(mlp_in_m)
                     sub_layer.post(
                         mlp_out_m, res_all[s0:s1], ffn_post_all[s0:s1], ffn_comb_all[s0:s1], out=res_all[s0:s1]
@@ -1011,20 +2563,32 @@ class LayerMajorPreparedDecoder:
                         else {}
                     )
                     route_m = sub_layer.router(router_logits_m, image_mask=sub_image_masks[m], **router_kwargs)
-                    ids_all[s0:s1].copy_(route_m.ids)
-                    weights_all[s0:s1].copy_(route_m.weights)
+                    torch.ops.xflare.inplace_copy(ids_all[s0:s1], route_m.ids)
+                    torch.ops.xflare.inplace_copy(weights_all[s0:s1], route_m.weights)
                     del attn_mix_m, res_m, post_m, comb_m, norm_attn_m, attended_m, attn_out_m
                     del router_logits_m, route_m
 
+                step_moe_scratch = (
+                    moe_shared_scratch
+                    if moe_shared_scratch is not None
+                    else (torch.empty((max_moe_ws,), dtype=torch.uint8, device=device) if max_moe_ws > 0 else None)
+                )
+                step_stage_tmp = (
+                    moe_stage_tmp
+                    if moe_stage_tmp is not None
+                    else (torch.empty((moe_chunk_t, 5120), dtype=torch.bfloat16, device=device) if max_moe_ws > 0 else None)
+                )
                 self.full_experts[index](
                     norm_all,
                     ids_all,
                     weights_all,
                     out_chunks=routed_chunks,
-                    shared_scratch_buf=moe_shared_scratch,
-                    stage_tmp_buf=moe_stage_tmp,
+                    shared_scratch_buf=step_moe_scratch,
+                    stage_tmp_buf=step_stage_tmp,
                     elastic_invalidated=elastic_invalidated,
+                    ring_prestarted=(index == 0 and layer0_ring_prestarted),
                 )
+                del step_moe_scratch, step_stage_tmp
 
                 for m in range(M):
                     s0, s1 = m * B, (m + 1) * B
@@ -1051,17 +2615,56 @@ class LayerMajorPreparedDecoder:
             pre_mix_all, next_mix_all = next_mix_all, pre_mix_all
 
         del shared_work_buf, engram_step_view, moe_shared_scratch, moe_stage_tmp
-        del routed_chunks, routed_flat
         del a_fp8_all, a_sc_all, ffn_norm_tmp
-        del norm_all, ids_all, weights_all, ffn_post_all, ffn_comb_all, next_mix_all
+        del norm_all, ids_all, weights_all, next_mix_all
         del selections
 
         # ---- Boundary Layer (L20): Global KV + Index Keys for ALL T tokens ----
-        for m in range(M):
-            s0, s1 = m * B, (m + 1) * B
-            self.sub_encoder_boundary(
-                (res_all[s0:s1],), pre_mix_all[s0:s1], sub_metas[m], sub_indices[m]
+        # When Layer 19's Step D is deferred, overlap `mlp_reduce(19, m+1)` behind L20 boundary compute!
+        if use_row_shard:
+            sh_bnd_mhc, sh_bnd_gather = self.sh_boundary
+            _lm_rs_run_boundary(
+                self.sub_encoder_boundary,
+                sh_bnd_mhc,
+                sh_bnd_gather,
+                M=M,
+                st=rs_st,
+                device=device,
+                res_sh=res_all,
+                pre_mix_sh=pre_mix_all,
+                sub_metas=sub_metas,
+                sub_indices=sub_indices,
             )
+        elif deferred_mlp_layer is not None:
+            prev_sub = self.sub_layers[deferred_mlp_layer]
+            prev_cr_mlp = cr_mlp_layers[deferred_mlp_layer]
+            p_mlp = prev_cr_mlp.start(_lm_slice_routed(routed_chunks, moe_chunk_t, B, 0))
+            prev_dep = res_all[:B]
+            for m in range(M):
+                s0, s1 = m * B, (m + 1) * B
+                mlp_out_m = prev_cr_mlp.finish(p_mlp, prev_dep)
+                if m + 1 < M:
+                    p_mlp = prev_cr_mlp.start(
+                        _lm_slice_routed(routed_chunks, moe_chunk_t, B, m + 1),
+                        dependencies=(mlp_out_m,),
+                        anchors=(mlp_out_m,),
+                    )
+                prev_sub.post(
+                    mlp_out_m, res_all[s0:s1], ffn_post_all[s0:s1], ffn_comb_all[s0:s1], out=res_all[s0:s1]
+                )
+                del mlp_out_m
+                b_out = self.sub_encoder_boundary(
+                    (res_all[s0:s1],), pre_mix_all[s0:s1], sub_metas[m], sub_indices[m]
+                )
+                prev_dep = b_out[0] if isinstance(b_out, tuple) and len(b_out) > 0 and isinstance(b_out[0], torch.Tensor) else res_all[s0:s1]
+            deferred_mlp_layer = None
+        else:
+            for m in range(M):
+                s0, s1 = m * B, (m + 1) * B
+                self.sub_encoder_boundary(
+                    (res_all[s0:s1],), pre_mix_all[s0:s1], sub_metas[m], sub_indices[m]
+                )
+        del routed_chunks, routed_flat, ffn_post_all, ffn_comb_all
         del sub_metas, sub_indices
 
         if self.encoder_only:
@@ -1070,8 +2673,21 @@ class LayerMajorPreparedDecoder:
 
         # ---- Terminal Prefill: Gather 128-token Suffix & Run Decoder Layers 20..39 + Head ----
         suffix = self.packing.begin(metadata)
-        res_128 = suffix.gather(res_all)
-        mix_128 = suffix.gather(pre_mix_all)
+        if use_row_shard:
+            res_128, mix_128 = _lm_rs_gather_suffix_128(
+                suffix,
+                self.sh_suffix_gather,
+                res_all,
+                pre_mix_all,
+                B=B,
+                W=rs_W,
+                rs_rank_i64=self._rs_rank_i64,
+                st=rs_st,
+                T_sh=T_sh,
+            )
+        else:
+            res_128 = suffix.gather(res_all)
+            mix_128 = suffix.gather(pre_mix_all)
         del res_all, pre_mix_all
 
         suf_meta = suffix.metadata
