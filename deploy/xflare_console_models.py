@@ -57,10 +57,15 @@ UNCENSORED_CORES = {
 }
 
 UNCENSORED_1214_CORES = {
+    "v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115": (
+        ENV_ROOT / "cores" / "v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115",
+        "61",
+        "1214 单会话 1M 旗舰（v2.8 · 上游 e6ec8eb+62f7115+b0e67f2）· S=61 · 常驻 68.43 GiB (-400 MiB) · 2.14M 纯显存 KV (+30.1%) + 8G DDR5 KV (~9.2M 总池) · 零拷贝共享双傲腾 1214 Engram · c=1 103.3 (峰 125.9) / c=2 150.5 / c=4 197.1 (wall 180.5) / 84K 预填 9,815–10,052 / 512K 10,918 tok/s · 53K NLL=1.2108 · 9/9 智力+工具 · 6/6 多模态 Recall · Tier 0–3 PASS",
+    ),
     "v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl": (
         ENV_ROOT / "cores" / "v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl",
         "61",
-        "1214 单会话 1M 旗舰（v2.7）· S=61 · 支持外部权重叠加（ΔNLL=+0.00017 · 智力/工具 9/9 · Vision & 32K NIAH PASS）· 1.646M 显存 + 8G DDR5 KV · 零拷贝共享双傲腾 1214 Engram · 启动 29–32s · c=1 均 110.7 / c=4 185–201 / 84K 预填 9,569 tok/s",
+        "1214 单会话 1M 旧档（v2.7）· S=61 · 1.646M 显存 + 8G DDR5 KV · 零拷贝共享双傲腾 1214 Engram · c=1 101.7–110.7 / c=4 185–201 / 84K 预填 9,569 tok/s",
     ),
 }
 
@@ -173,14 +178,15 @@ def _tags_xflare(o: dict, variant: str = "1017u") -> list[str]:
     core_key = o.get("core", "")
     is_v27 = variant == "1214u" or core_key.startswith("v27-") or (variant == "1017u" and not core_key)
     if variant == "1214u":
+        is_v28 = core_key.startswith("v28-") or not core_key
         tags = [
-            "纯 Rust Helios v2.7 · 单会话 1M",
+            "纯 Rust Helios v2.8 · 单会话 1M" if is_v28 else "纯 Rust Helios v2.7 · 单会话 1M",
             "1214 外部权重叠加",
             "S=61 单核热槽",
             "Recall v3.5",
             "W-TinyLFU 抗噪换槽",
             "原生多模态视觉 Vision",
-            "1.646M 显存 KV",
+            "2.14M 显存 KV (+30%)" if is_v28 else "1.646M 显存 KV",
             "零拷贝共享双傲腾 1214 Engram",
         ]
     elif variant == "1017":
@@ -207,7 +213,7 @@ def _tags_xflare(o: dict, variant: str = "1017u") -> list[str]:
         ]
     hkv = o.get("hostkv", "8")
     if hkv != "0":
-        tags.append(f"+{hkv}G DDR5 KV (~8.7M)")
+        tags.append(f"+{hkv}G DDR5 KV (~9.2M)" if variant == "1214u" else f"+{hkv}G DDR5 KV (~8.7M)")
     ds = o.get("dynswaps", "4")
     tags.append(f"动态热槽 v2 {ds}↔12/步(域切换突发)" if ds != "0" else "静态热槽")
     pk = o.get("prestash", "6")
@@ -240,8 +246,8 @@ def _common_options(core_map: dict, core_hint: str):
             "label": "DDR5 二级 KV 池",
             "default": "8",
             "choices": [
-                ["8", "8 GiB · ~7.1M 宿主 KV + 1.53M–1.65M 显存 = ~8.7M 总池（Node-0 安全 · 推荐）"],
-                ["0", "关 · 仅使用显存 1.53M–1.65M KV 池"],
+                ["8", "8 GiB · ~7.1M 宿主 KV + 2.14M 显存 = ~9.2M 总池（Node-0 安全 · 推荐）"],
+                ["0", "关 · 仅使用显存 2.14M KV 池"],
             ],
             "hint": "Helios 原生 PrefixCacheOffload 二级 KV 池；8 GiB 为本机 Node-0 48 GiB 精确标定值（零 kswapd0 抖动，MPOL_INTERLEAVE 0xFE 7 节点交织）。",
         },
@@ -315,22 +321,24 @@ def _make_card(
     engram_shards: tuple[str, str] | None = None,
 ) -> dict:
     if variant == "1214u":
-        arch = "40 层 · 384 专家 · 1214 原生无限制版 · 纯 Rust Helios v2.7 (单会话 1M · S=61 · 原生 112 线程 + 物理核 8KiB L3 预取 + L3-Hot-First + Engram 隔离核 70/71) + Recall v3.5 + 原生 Vision + 零拷贝共享双傲腾 1214 Engram + 8.7M 分级 KV"
+        arch = "40 层 · 384 专家 · 1214 单会话 1M · 纯 Rust Helios v2.8 (e6ec8eb+62f7115+b0e67f2 · S=61 · 原生 112 线程 + 物理核 8KiB L3 预取 + L3-Hot-First + Engram 隔离核 70/71) + Recall v3.5 + 原生 Vision + 零拷贝共享双傲腾 1214 Engram + 9.2M 分级 KV"
         core_hint = (
-            "DeepSeek-V4.1-Flash-1214 单会话 1M 旗舰（v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl）："
-            "支持外部权重叠加层（UE8M0 按位零裁剪），9 题智力与 3 路并发工具调用 9/9 (100%) PASS、53,235-tok 精确 NLL 1.20903→1.20920（ΔNLL=+0.00017）、"
-            "双图 Vision 与 32K NIAH 全 PASS；路由专家条带存放 4×9100 PRO，双傲腾 1214 Engram 通过 Helios 零拷贝 HF 伴随直读只读共享（傲腾额外占用 0 B）。"
+            "DeepSeek-V4.1-Flash-1214 单会话 1M 旗舰（v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115）："
+            "基于 2026-12-19 上游主线（e6ec8eb + 62f7115 + b0e67f2），WO-scale 显存瘦身使纯显存 KV 由 1.65M 增至 2.14M (+30.1%)；"
+            "Tier 0–3 全量验收 PASS：53,235-tok 精确 NLL=1.2108 (agent 1.0917)、9/9 智力+3 路工具调用、c=1/2/4 & T=0.01 照抄 0 错、"
+            "64K/256K/512K NIAH 3/3 命中、10×240K Host-KV 卸载 PASS、6/6 多模态 Recall PASS、0 超时。"
         )
         bench = {
             "kind": "agent",
-            "dec": "109–112 (Code 168) / 146.0 / 200.8",
-            "pre": "9378 / 9569 (84K)",
+            "dec": "103.3 (峰 125.9) / 150.5 / 197.1",
+            "pre": "9815–10052 (84K) / 10918 (512K)",
             "title": (
-                "2026-12-16 XFlare v0.5.0+ (v2.7) · DeepSeek-V4.1-Flash-1214 单会话 1M 同机全量实测（零运行期 Python，零拷贝只读共享双傲腾 dsv41-1214-engram 0 B 额外占用）："
-                "Core `v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl`（S=61 · 单会话 1,048,576 · 1.646M 显存 KV + 8 GiB DDR5 二级 KV ≈ 8.7M 总池 · 原生 112 线程 [14/NUMA] + 8 物理核 8KiB 预取 + L3-Hot-First + 单原子 pack_job 门铃 + 1214 原生 40L 路由种子 + 4↔12 域切换突发换槽 [≤12 tok] + Engram 核隔离 CPU 70/71 + Recall v3.5 + 原生 Vision c=2）："
-                "冷启 29.0–31.5s（Engram 准备仅 1.1s），首请求 TTFT 0.232s；3 轮配对 5 域 c=1 均值由 107.0 提至 110.7 tok/s（+3.5%，峰 112.1；纯 c=1 单冷专家 CPU 耗时 -4.7%、gpu_wait_cpu -6.1%、cpu_early +3.4 pp；code_json 165–171，code_py 132–139，zh_essay 95.6）/ tech c=2 134.0 (峰 146.0, +5.9%) / c=4 185.1–200.8（峰 190.5），"
-                "84K 冷预填 9,378–9,569 tok/s，18.6K Recall TTFT 3.22s / 133.2 tok/s，7 轮 32K 图文前缀命中 98.4%–98.8%；"
-                "9 题智力+3 路工具调用 9/9 PASS，53,235-tok ΔNLL=+0.00017，Vision + 32K NIAH 全 PASS，0 超时、HugePages=0。"
+                "2026-12-20 XFlare v0.5.0 (v2.8) · DeepSeek-V4.1-Flash-1214 单会话 1M 上游同步全量 Tier 0–3 实测（零运行期 Python，零拷贝共享双傲腾 1214 Engram）："
+                "Core `v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115`（上游 e6ec8eb + 62f7115 + b0e67f2 · S=61 · 常驻 68.43 GiB [-400 MiB] · 2.14M 纯显存 KV [+30.1%] + 8 GiB DDR5 二级 KV ≈ 9.2M 总池 · 原生 112 线程 [14/NUMA] + 8 物理核 8KiB 预取 + L3-Hot-First + Recall v3.5 + 原生 Vision c=2）："
+                "冷启 29.5–31.6s，同运行时 A/B c=1 103.25 (峰 125.94, +1.5%) / c=2 150.48 (+0.6%) / c=4 197.11 (agg_wall 180.45, +4.8%)，"
+                "84K 冷预填 9,815–10,052 tok/s (+2.2% 首次破万)，256K/512K 冷预填 10,884 / 10,918 tok/s（NIAH 3/3 命中），"
+                "18K Code-Edit Recall accept=7.338 三位小数一致（179.6 net / 81.1 wall）；"
+                "53,235-tok P60 NLL=1.2108（agent 1.0917）、9/9 智力+3 路工具调用、照抄 c=1/2/4 & T=0.01 0/28 错、10×240K Host-KV host_hits=10、6/6 多模态 Recall PASS、Abuse 战后照抄 0/4 错、0 超时、HugePages=0。"
             ),
         }
     elif variant == "1017":
@@ -745,7 +753,7 @@ def configure(models: dict) -> dict:
     if any(p.is_dir() for p, _, _ in UNCENSORED_1214_CORES.values()):
         models["xflare_ds41_1214_uncensored"] = _make_card(
             "xflare_ds41_1214_uncensored",
-            "XFlare v2.7 · DeepSeek V4.1 Flash 1214（原生无限制 1M · S=61）",
+            "XFlare v2.8 · DeepSeek V4.1 Flash 1214（单会话 1M · 2.14M KV · S=61）",
             "XFLARE-DS41-1214-U",
             29,
             UNCENSORED_1214_CORES,

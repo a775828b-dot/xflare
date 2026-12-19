@@ -2112,11 +2112,14 @@ class LayerMajorPreparedDecoder:
             [sm.token_ids >= 129280 for sm in sub_metas] if has_image_mask else [None] * M
         )
 
-        # When shared `lm_workspace_u8` is active (TP1 elastic arena), carve `shared_work_buf` and
-        # `moe_stage_tmp` once from the arena. When `ws_u8 is None` (TP2/TP4 Inductor `pool0`),
-        # scope Engram and MoE scratch allocations tightly inside Step A / Step C so Inductor
-        # overlaps them with Step B Attention (~460-544 MiB lower Graph capture pool -> +0.6M KV!).
-        if ws_u8 is not None:
+        # When shared `lm_workspace_u8` is active (TP1 elastic arena) or eager single-GPU TP1
+        # (`world_size == 1`, not compiled with Inductor), pre-allocate `shared_work_buf`
+        # (max(768 MiB engram, 792 MiB moe_ws)) and `moe_stage_tmp` (160 MiB) ONCE before the
+        # 20-layer loop so eager `CUDACachingAllocator` aliases Step A Engram & Step C MoE
+        # into one block instead of holding separate 768 MiB + 792 MiB blocks simultaneously.
+        # When `ws_u8 is None` on TP2/TP4 (`world_size > 1`, Inductor `pool0`), scope Engram
+        # and MoE scratch tightly inside Step A / Step C so Inductor overlaps them with Step B.
+        if ws_u8 is not None or (not torch.compiler.is_compiling() and self.weights.shard.world_size == 1):
             shared_work_buf = _carve((work_bytes,), torch.uint8) if work_bytes > 0 else None
             engram_step_view = (
                 shared_work_buf[:engram_bytes].view(torch.bfloat16).view(T, engram_cols)

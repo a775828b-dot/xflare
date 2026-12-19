@@ -29,7 +29,7 @@ set -euo pipefail
 ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
 PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1214}"
-CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl}"
+CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115}"
 POOL="${XFLARE_POOL:-/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1214/manifest.json}"
 SEED="${XFLARE_SEED_PROFILE:-${ENV_ROOT}/xflare-seed-1214-40l.json}"
 if [[ ! -f "${SEED}" && -f "${ENV_ROOT}/xflare-seed-40l.json" ]]; then

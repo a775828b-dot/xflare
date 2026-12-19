@@ -180,9 +180,13 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
         wo_b_name = prefix + ".wo_b.weight"
         if self._overlay_file is None or wo_b_name not in self._overlay_keys:
             return super().load_attention_output(prefix, groups, pad=pad, **kwargs)
+        import inspect
+        from dataclasses import replace as _dc_replace
         from b12x.gemm import wo_projection
         from ignition.preparation.persistent import persistent_empty
 
+        tiled = bool(kwargs.get("tiled", True))
+        retain_scale_rows = bool(kwargs.get("retain_scale_rows", True))
         res_a = self._dense_blocks(prefix + ".wo_a", rows=groups, pad=pad, temporary=False)
         res_b = self._dense_blocks(prefix + ".wo_b", columns=groups, pad=pad, temporary=False)
         if len(res_a) == 4:
@@ -217,18 +221,56 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
             sb = sb.repeat_interleave(rb, dim=0).repeat_interleave(cb // 32, dim=1)
             ra, ca = 1, 32
         c = self.config.text
-        return wo_projection.pack_weights(
+        try:
+            from hyperflare_recipes.components.block_fp8_weights import _wo_allocate
+            alloc_fn = _wo_allocate(tiled=tiled, retain_scale_rows=retain_scale_rows)
+        except Exception:
+            alloc_fn = persistent_empty
+        pack_kwargs = {
+            "groups": (groups[1] - groups[0]) // c["o_lora_rank"],
+            "group_width": c["num_attention_heads"] * c["head_dim"] // c["o_groups"],
+            "rank": c["o_lora_rank"],
+            "hidden": c["hidden_size"],
+            "block_size": (ra, ca),
+            "allocate": alloc_fn,
+        }
+        if not tiled and "include_tiled" in inspect.signature(wo_projection.pack_weights).parameters:
+            pack_kwargs["include_tiled"] = False
+        packed = wo_projection.pack_weights(
             a,
             sa.view(torch.float8_e8m0fnu),
             b,
             sb.view(torch.float8_e8m0fnu),
-            groups=(groups[1] - groups[0]) // c["o_lora_rank"],
-            group_width=c["num_attention_heads"] * c["head_dim"] // c["o_groups"],
-            rank=c["o_lora_rank"],
-            hidden=c["hidden_size"],
-            block_size=(ra, ca),
-            allocate=persistent_empty,
+            **pack_kwargs,
         )
+        if tiled and retain_scale_rows:
+            return packed
+        wo_a, wo_b = packed.wo_a, packed.wo_b
+        if not tiled:
+            wo_a = _dc_replace(wo_a, values_tiled=None)
+            wo_b = _dc_replace(wo_b, values_tiled=None)
+        if not retain_scale_rows:
+            wo_a = _dc_replace(wo_a, scale_rows=None)
+            wo_b = _dc_replace(wo_b, scale_rows=None)
+        return _dc_replace(packed, wo_a=wo_a, wo_b=wo_b)
+
+    def _load_hybrid_mxfp4_experts(self, prefixes, interval):
+        """Load MXFP4 hot/stage experts in `standard` W4A8 layout matching Rust `swap.rs`/`stage.rs`."""
+        import inspect
+        text = self.config.text
+        kw = {
+            "hidden_size": text["hidden_size"],
+            "intermediate_size": text["moe_intermediate_size"],
+            "intermediate_range": interval,
+            "swiglu_limit": text["swiglu_limit"],
+            "scale_name": "scale",
+            "projection_names": ("w3", "w1", "w2"),
+            "scale_compression": None,
+            "scale_scratch": self._expert_scale_scratch,
+        }
+        if "weight_pack" in inspect.signature(self.load_mxfp4_experts).parameters:
+            kw["weight_pack"] = "standard"
+        return self.load_mxfp4_experts(prefixes, **kw)
 
     def _selected_names(self):
         return self.filter_selected_tensor_names(super()._selected_names())
@@ -242,10 +284,16 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
         first, last = shard.padded_partition(8)
         heads = first * 8 * 512, last * 8 * 512
         groups = first * 1024, last * 1024
+        wo_kw = {"pad": True}
+        try:
+            from hyperflare_recipes.recipes.deepseek41.weights import _retain_wo_scale_rows
+            wo_kw["retain_scale_rows"] = _retain_wo_scale_rows()
+        except ImportError:
+            pass
         result = {
             "qkv_a": self.load_linear_group((attn + ".wq_a", attn + ".wkv")),
             "q_b": self.load_linear_group((attn + ".wq_b",), row_ranges=(heads,), pad=True),
-            "output": self.load_attention_output(attn, groups, pad=True),
+            "output": self.load_attention_output(attn, groups, **wo_kw),
             "q_norm": self.load_tensor(attn + ".q_norm.weight"),
             "kv_norm": self.load_tensor(attn + ".kv_norm.weight"),
             "sink": self.load_padded_tensor(attn + ".attn_sink", rows=(first * 8, last * 8)),
@@ -267,10 +315,9 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
         ffn = prefix + ".ffn"
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
         hot_eids = self.hot_ids_per_layer[layer]
-        hot_weights = self.load_experts(
+        hot_weights = self._load_hybrid_mxfp4_experts(
             [f"{ffn}.experts.{eid}" for eid in hot_eids],
             interval,
-            scale_compression=None,
         )
         self.hybrid_runtime.register_layer_weights(layer, hot_weights)
         stage_weights = None
@@ -282,16 +329,14 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
             and self.hybrid_runtime.config.host_mode == "mailbox"
         ):
             tile_n = self.hybrid_runtime.config.stage_tile_experts
-            stage_weights = self.load_experts(
+            stage_weights = self._load_hybrid_mxfp4_experts(
                 [f"{ffn}.experts.{eid}" for eid in hot_eids[:tile_n]],
                 interval,
-                scale_compression=None,
             )
             if self.hybrid_runtime.config.stage_dma:
-                stage_weights_1 = self.load_experts(
+                stage_weights_1 = self._load_hybrid_mxfp4_experts(
                     [f"{ffn}.experts.{eid}" for eid in hot_eids[:tile_n]],
                     interval,
-                    scale_compression=None,
                 )
             self.hybrid_runtime.register_stage_experts(stage_weights, stage_weights_1)
         cold_order = (
@@ -1254,6 +1299,14 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                 else ("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision")
             ),
         )
+        if core_storage is not None and config.retain_graphs:
+            try:
+                from ignition.preparation.execution import set_graph_instantiation_flags
+                for g_name, graph in graphs.items():
+                    if hasattr(graph, "raw_cuda_graph") and graph.raw_cuda_graph():
+                        set_graph_instantiation_flags(graph, 9)
+            except ImportError:
+                pass
     except Exception:
         hybrid_rt.close()
         raise

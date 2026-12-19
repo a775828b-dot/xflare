@@ -174,13 +174,25 @@ def build_ds41_hybrid_loader_class(
                     raise ValueError(f"DS4.1 layer_idx={layer_idx} out of range")
                 hot_ids = self._xflare_hot_ids[layer_idx]
                 hot_prefixes = [prefixes[e] for e in hot_ids]
-                hot_weights = super().load_experts(
-                    hot_prefixes,
-                    interval,
-                    scale_compression=None,
-                    layer=layer_idx,
-                    draft=False,
-                )
+                # Keep GPU hot slots in `standard` W4A8 layout matching Rust `swap.rs`/`stage.rs`.
+                import inspect
+                text = self.config.text
+                mxfp4_kw: dict[str, Any] = {
+                    "hidden_size": text["hidden_size"],
+                    "intermediate_size": text["moe_intermediate_size"],
+                    "intermediate_range": interval,
+                    "swiglu_limit": text["swiglu_limit"],
+                    "scale_name": "scale",
+                    "projection_names": ("w3", "w1", "w2"),
+                    "scale_compression": None,
+                    "scale_scratch": self._expert_scale_scratch,
+                }
+                sig_params = inspect.signature(self.load_mxfp4_experts).parameters
+                if "shared_columns" in sig_params and hasattr(self, "_shared_reads"):
+                    mxfp4_kw["shared_columns"] = self._shared_reads()
+                if "weight_pack" in sig_params:
+                    mxfp4_kw["weight_pack"] = "standard"
+                hot_weights = self.load_mxfp4_experts(hot_prefixes, **mxfp4_kw)
                 hot_slot_map = rt.register_layer_map(layer_idx, hot_ids)
                 rt.register_layer_weights(layer_idx, hot_weights)
                 from .hybrid_moe import HybridLayerExperts
@@ -388,6 +400,7 @@ def xflare_ds41_tp_prepare_rank(
             row_shard_prefill: bool = False,
             row_shard_attention: bool = False,
             dfly2: bool = False,
+            **extra_kwargs: Any,
         ) -> Any:
             base_decoder_factory, draft_factory = orig_forward_factories(
                 mla_compute_mode,
@@ -398,6 +411,7 @@ def xflare_ds41_tp_prepare_rank(
                 row_shard_prefill=row_shard_prefill,
                 row_shard_attention=row_shard_attention,
                 dfly2=dfly2,
+                **extra_kwargs,
             )
             if isinstance(examples, dict):
                 lm_disposable_refs.append(examples)

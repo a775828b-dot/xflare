@@ -474,7 +474,15 @@ class HybridMoeRuntime:
             w13_global_scales=ones_1,
             w2_global_scales=ones_2,
         )
-        prep = moe.prepare_weights(plan=plan, weights=packed, allocate=persistent_empty)
+        import inspect as _inspect
+        prep_kw: dict[str, Any] = {"plan": plan, "weights": packed, "allocate": persistent_empty}
+        try:
+            from b12x.moe.fused_moe import planning as _fused_planning
+            if "w4a8_weight_pack" in _inspect.signature(_fused_planning.prepare_weights).parameters:
+                prep_kw["w4a8_weight_pack"] = "standard"
+        except Exception:
+            pass
+        prep = moe.prepare_weights(**prep_kw)
         if (
             prep.w1_fp4.data_ptr() != w13.data_ptr()
             or prep.w1_blockscale.data_ptr() != s13.data_ptr()
@@ -915,6 +923,8 @@ class PreparedHybridRoutedExperts:
         activation_mode: Any = None,
         a_scales: Any = None,
         reserve_sms: int = 0,
+        prequant_mxfp8: bool = False,
+        **_extra_kwargs: Any,
     ) -> PreparedHybridRoutedExperts:
         return cls(
             source,
@@ -933,6 +943,7 @@ class PreparedHybridRoutedExperts:
             activation_mode=activation_mode,
             a_scales=a_scales,
             reserve_sms=reserve_sms,
+            prequant_mxfp8=prequant_mxfp8,
         )
 
     def __init__(
@@ -954,6 +965,8 @@ class PreparedHybridRoutedExperts:
         activation_mode: Any = None,
         a_scales: Any = None,
         reserve_sms: int = 0,
+        prequant_mxfp8: bool = False,
+        **_extra_kwargs: Any,
     ) -> None:
         self.layer = layer_experts.layer
         self.hot_slot_map = layer_experts.hot_slot_map
@@ -1035,6 +1048,13 @@ class PreparedHybridRoutedExperts:
         else:
             ex_moe_src, ex_moe_scales = ex_src, a_scales
 
+        import inspect as _inspect
+        _supports_prequant_kw = "prequant_mxfp8" in _inspect.signature(PreparedRoutedExperts.__init__).parameters
+        hot_prequant = bool(prequant_mxfp8 and ex_moe_scales is None)
+        hot_prequant_kw = {"prequant_mxfp8": hot_prequant} if _supports_prequant_kw else {}
+        raw_prequant = bool(prequant_mxfp8 and a_scales is None)
+        raw_prequant_kw = {"prequant_mxfp8": raw_prequant} if _supports_prequant_kw else {}
+
         # Wrap ONE unmodified b12x PreparedRoutedExperts bound directly to this layer's S hot slots!
         self.hot = PreparedRoutedExperts(
             ex_moe_src,
@@ -1050,6 +1070,7 @@ class PreparedHybridRoutedExperts:
             activation_mode=activation_mode,
             a_scales=ex_moe_scales,
             reserve_sms=reserve_sms,
+            **hot_prequant_kw,
         )
         self.plan = self.hot.plan
         self.elastic_hot: PreparedRoutedExperts | None = None
@@ -1073,6 +1094,7 @@ class PreparedHybridRoutedExperts:
                 activation_mode=activation_mode,
                 a_scales=ex_moe_scales,
                 reserve_sms=reserve_sms,
+                **hot_prequant_kw,
             )
 
         # Phase 3 / 3.6: For large prefill (T >= stage_min_tokens), bind shared S_stage=16 b12x runner(s)!
@@ -1092,7 +1114,7 @@ class PreparedHybridRoutedExperts:
             and self.runtime.stage_tensors_pair_v9 is not None
             and os.environ.get("XFLARE_EXPORT_DECODE_MISS_GPU", "1") != "0"
         ):
-            mkey = (id(session), self.tokens, bool(a4_prefill), activation_mode, int(reserve_sms))
+            mkey = (id(session), self.tokens, bool(a4_prefill), activation_mode, int(reserve_sms), raw_prequant)
             cached_mg = self.runtime._shared_miss_gpu_moe.get(mkey)
             if cached_mg is None:
                 ex_m_ids, ex_m_w = self.runtime.get_example_routes(self.tokens, 2)
@@ -1110,6 +1132,7 @@ class PreparedHybridRoutedExperts:
                     activation_mode=activation_mode,
                     a_scales=a_scales,
                     reserve_sms=reserve_sms,
+                    **raw_prequant_kw,
                 )
                 self.runtime._shared_miss_gpu_moe[mkey] = cached_mg
                 print(
@@ -1159,6 +1182,7 @@ class PreparedHybridRoutedExperts:
                 bool(a4_prefill),
                 activation_mode,
                 int(reserve_sms),
+                hot_prequant,
             )
             cached_pair = self.runtime._shared_stage_moe_pairs.get(stage_key)
             if cached_pair is None:
@@ -1166,11 +1190,13 @@ class PreparedHybridRoutedExperts:
                     ex_moe_src, self.runtime.stage_experts_pair[0], ex_ids, ex_weights, ex_out,
                     session=session, name=f"xflare.stage0.t{self.moe_chunk_tokens}", workspace=workspace, router_plan=None,
                     a4_prefill=a4_prefill, activation_mode=activation_mode, a_scales=ex_moe_scales, reserve_sms=reserve_sms,
+                    **hot_prequant_kw,
                 )
                 m1 = PreparedRoutedExperts(
                     ex_moe_src, self.runtime.stage_experts_pair[1], ex_ids, ex_weights, ex_out,
                     session=session, name=f"xflare.stage1.t{self.moe_chunk_tokens}", workspace=workspace, router_plan=None,
                     a4_prefill=a4_prefill, activation_mode=activation_mode, a_scales=ex_moe_scales, reserve_sms=reserve_sms,
+                    **hot_prequant_kw,
                 )
                 cached_pair = (m0, m1)
                 self.runtime._shared_stage_moe_pairs[stage_key] = cached_pair
@@ -1219,6 +1245,7 @@ class PreparedHybridRoutedExperts:
                                 workspace=workspace, router_plan=None,
                                 a4_prefill=a4_prefill, activation_mode=activation_mode,
                                 a_scales=ex_moe_scales, reserve_sms=reserve_sms,
+                                **hot_prequant_kw,
                             )
                         )
                     cached_ring = tuple(ring_list)
@@ -1256,6 +1283,7 @@ class PreparedHybridRoutedExperts:
                 activation_mode=activation_mode,
                 a_scales=a_scales,
                 reserve_sms=reserve_sms,
+                **raw_prequant_kw,
             )
             self.stage_slab_view = self.runtime.stage_slab.device_view
             self.stage_tensors = self.runtime.stage_tensors
