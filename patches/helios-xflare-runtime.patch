@@ -106,7 +106,7 @@ index 481f39f..91b10e0 100644
 +    }
  }
 diff --git a/helios/src/core/reader.rs b/helios/src/core/reader.rs
-index 8985ca3..5e5efb4 100644
+index db6dd86..674fe62 100644
 --- a/helios/src/core/reader.rs
 +++ b/helios/src/core/reader.rs
 @@ -184,7 +184,22 @@ impl Metadata {
@@ -134,38 +134,35 @@ index 8985ca3..5e5efb4 100644
                  let companion = &containers[&location.file];
                  if companion.format() != container::PAYLOAD_FORMAT {
 diff --git a/helios/src/runtime_core/model.rs b/helios/src/runtime_core/model.rs
-index c8604ba..5a8d789 100644
+index 4d1f4a2..4f5d51a 100644
 --- a/helios/src/runtime_core/model.rs
 +++ b/helios/src/runtime_core/model.rs
-@@ -1589,7 +1589,12 @@ impl NativeModel {
-                     // Reserve CPU 0 for OS IRQs and CPUs 1..=devices.len() as headroom for rank
-                     // execution threads; each Engram worker receives a disjoint CPU slot when
-                     // sufficient allowed CPUs are available.
--                    let mut next_engram_cpu = 1 + devices.len();
-+                    let engram_pin_override = std::env::var("XFLARE_ENGRAM_PIN_BASE").ok();
-+                    let mut next_engram_cpu: Option<usize> = match engram_pin_override.as_deref() {
-+                        Some("none") | Some("off") | Some("-1") => None,
-+                        Some(v) => v.parse::<usize>().ok().or(Some(1 + devices.len())),
-+                        None => Some(1 + devices.len()),
-+                    };
-                     for (ranks, tokens, prepared) in loaded_groups {
-                         let first = ranks[0];
-                         let pin_cpu_base = next_engram_cpu;
-@@ -1599,7 +1604,7 @@ impl NativeModel {
-                             tokens,
-                             model.ranks[first].context as usize,
-                             devices[first],
--                            Some(pin_cpu_base),
-+                            pin_cpu_base,
-                             embedding_table_prefetch,
-                         )?;
-                         let group_workers: usize = shared
-@@ -1617,7 +1622,7 @@ impl NativeModel {
-                                 }
-                             })
-                             .sum();
--                        next_engram_cpu += group_workers;
-+                        if let Some(ref mut base) = next_engram_cpu { *base += group_workers; }
-                         for (delivery_rank, local) in ranks.into_iter().enumerate() {
-                             bindings.push((local, shared.clone(), delivery_rank));
-                         }
+@@ -2072,7 +2072,12 @@ impl NativeModel {
+                 // Reserve CPU 0 for OS IRQs and CPUs 1..=devices.len() as headroom for rank
+                 // execution threads; each Engram worker receives a disjoint CPU slot when
+                 // sufficient allowed CPUs are available.
+-                let mut next_engram_cpu = 1 + devices.len();
++                let engram_pin_override = std::env::var("XFLARE_ENGRAM_PIN_BASE").ok();
++                let mut next_engram_cpu: Option<usize> = match engram_pin_override.as_deref() {
++                    Some("none") | Some("off") | Some("-1") => None,
++                    Some(v) => v.parse::<usize>().ok().or(Some(1 + devices.len())),
++                    None => Some(1 + devices.len()),
++                };
+                 for (ranks, tokens, prepared) in loaded_groups {
+                     let first = ranks[0];
+                     let pin_cpu_base = next_engram_cpu;
+@@ -2082,10 +2087,12 @@ impl NativeModel {
+                         tokens,
+                         model.ranks[first].context as usize,
+                         devices[first],
+-                        Some(pin_cpu_base),
++                        pin_cpu_base,
+                         embedding_table_prefetch,
+                     )?;
+-                    next_engram_cpu += shared.worker_count();
++                    if let Some(ref mut base) = next_engram_cpu {
++                        *base += shared.worker_count();
++                    }
+                     for (delivery_rank, local) in ranks.into_iter().enumerate() {
+                         bindings.push((local, shared.clone(), delivery_rank));
+                     }

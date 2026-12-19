@@ -1,6 +1,6 @@
 {
-  "hyperflare_inference_commit": "15547d84c9c1b04e965df2614c223a0ed7325a37",
-  "hyperflare_recipes_commit": "58c86ad8f931b2b603a00323cc8a009b7f67c981",
+  "hyperflare_inference_commit": "e6ec8ebc0601c218cd01148a430903c5cbec4835",
+  "hyperflare_recipes_commit": "62f71150dd919afb8bdc3291df4fd0da568c26d7",
   "symbols": {
     "hyperflare_recipes.recipes.deepseek41.bootstrap:_CONTEXT": {
       "resolved_symbol": "_CONTEXT",
@@ -53,6 +53,11 @@
           "has_default": true
         },
         {
+          "name": "side_stream",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
           "name": "runtime",
           "kind": "KEYWORD_ONLY",
           "has_default": true
@@ -99,6 +104,11 @@
           "has_default": true
         },
         {
+          "name": "engram_gather_runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
           "name": "examples",
           "kind": "KEYWORD_ONLY",
           "has_default": true
@@ -117,9 +127,19 @@
           "name": "dfly2",
           "kind": "KEYWORD_ONLY",
           "has_default": true
+        },
+        {
+          "name": "policy",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "push_v2_peer_ptrs",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
         }
       ],
-      "ast_sha256_16": "a056c59dc221b7e5",
+      "ast_sha256_16": "bc40758c5ad64597",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -165,7 +185,7 @@
           "has_default": false
         }
       ],
-      "ast_sha256_16": "a120e62c52432503",
+      "ast_sha256_16": "3ab87a523c3b86bd",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -277,9 +297,29 @@
           "name": "trellismx_source",
           "kind": "KEYWORD_ONLY",
           "has_default": true
+        },
+        {
+          "name": "host_allocator",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "policy",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "row_shard_attention",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "peers",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
         }
       ],
-      "ast_sha256_16": "c39b845969596c3a",
+      "ast_sha256_16": "b4032f7fbf7d4af9",
       "required_attrs": [
         "_selected_names",
         "load_layer",
@@ -375,9 +415,9 @@
       },
       "attr_asts": {
         "_selected_names": "2aeb804a6dbfc574",
-        "load_layer": "2eb89fd625e3ab2b",
-        "load_experts": "ab1efc6d99607e6e",
-        "load_tensor": "ce42a9cdb7ab40f0",
+        "load_layer": "20ebd1b1be0059a1",
+        "load_experts": "63a6e39ea87d544e",
+        "load_tensor": "67deeca41d4e32eb",
         "load_linear": "d354322f777924ab"
       }
     },
@@ -432,7 +472,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "d2d0358d2ef69a5e",
+      "ast_sha256_16": "b205e92b178467e4",
       "required_attrs": [
         "load"
       ],
@@ -457,11 +497,16 @@
             "name": "markov_head_quantization",
             "kind": "KEYWORD_ONLY",
             "has_default": true
+          },
+          {
+            "name": "park_markov_embedding",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
           }
         ]
       },
       "attr_asts": {
-        "load": "e34bce6befccb2a7"
+        "load": "11f80c49980d79ca"
       }
     },
     "hyperflare_recipes.recipes.deepseek41.decoder:PreparedLayer": {
@@ -630,6 +675,26 @@
           "has_default": true
         },
         {
+          "name": "rank_row_splits",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "rank_row_offsets",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "runtime_weights",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "reserve_sms",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
           "name": "kv_runtime",
           "kind": "KEYWORD_ONLY",
           "has_default": true
@@ -663,9 +728,49 @@
           "name": "steering",
           "kind": "KEYWORD_ONLY",
           "has_default": true
+        },
+        {
+          "name": "policy",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "engram_gather_runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "pace_mlp_b",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "encoder_only",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "push_v2_peer_ptrs",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "prev_full_layer_mega",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "next_is_engram",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "ffn_overlaps_roce",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
         }
       ],
-      "ast_sha256_16": "577da6f5d56f97db",
+      "ast_sha256_16": "2da3c301ab0eb930",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -771,7 +876,7 @@
           "has_default": false
         }
       ],
-      "ast_sha256_16": "a64a677b58fddc48",
+      "ast_sha256_16": "302afca43069bfd4",
       "required_attrs": [
         "allocate"
       ],
@@ -811,11 +916,36 @@
             "name": "candidate_tokens",
             "kind": "KEYWORD_ONLY",
             "has_default": true
+          },
+          {
+            "name": "engram_chunk_rows",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
+          },
+          {
+            "name": "share_engram_residual",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
+          },
+          {
+            "name": "engram_full_projection",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
+          },
+          {
+            "name": "split_pools",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
+          },
+          {
+            "name": "deferred_pools",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true
           }
         ]
       },
       "attr_asts": {
-        "allocate": "25603a6a6fef964e"
+        "allocate": "80fe505c431e29f7"
       }
     },
     "hyperflare_recipes.recipes.deepseek41.decoder:_mean_four_streams_bf16": {
@@ -938,7 +1068,7 @@
           "has_default": true
         },
         {
-          "name": "online_mxfp8",
+          "name": "attention_codec",
           "kind": "KEYWORD_ONLY",
           "has_default": true
         },
@@ -1212,7 +1342,17 @@
           "has_default": true
         },
         {
+          "name": "exact_reserve_sms",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
           "name": "skip_zero_scatter",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "async_csf_decode",
           "kind": "KEYWORD_ONLY",
           "has_default": true
         },
@@ -1220,9 +1360,19 @@
           "name": "moe_asym_csf",
           "kind": "KEYWORD_ONLY",
           "has_default": true
+        },
+        {
+          "name": "prequant_mxfp8",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "weight_pack",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
         }
       ],
-      "ast_sha256_16": "38c5f67e11407e9c",
+      "ast_sha256_16": "f26e86db75478afc",
       "required_attrs": [
         "__call__"
       ],
@@ -1316,7 +1466,7 @@
         ]
       },
       "attr_asts": {
-        "__call__": "fb7cbef0ca0aa71b"
+        "__call__": "1849eaa0c073323e"
       }
     },
     "hyperflare_recipes.components.situ_experts:PreparedSiTUExperts": {
@@ -1398,7 +1548,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "adb5f1a5d21c915b",
+      "ast_sha256_16": "46d762949d57be81",
       "required_attrs": [
         "_selected_names",
         "load_tensor",
@@ -1544,6 +1694,11 @@
           "has_default": true
         },
         {
+          "name": "side_stream",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
           "name": "runtime",
           "kind": "KEYWORD_ONLY",
           "has_default": true
@@ -1559,7 +1714,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "62780eb01469640c",
+      "ast_sha256_16": "eb917f95883419e0",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -1681,7 +1836,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "20de3fbf3aa6fe12",
+      "ast_sha256_16": "5790111cfff6c946",
       "required_attrs": [
         "allocate"
       ],
@@ -1804,7 +1959,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "0b5df588dc057d95",
+      "ast_sha256_16": "eff4552bc0268557",
       "required_attrs": [
         "__call__",
         "observe"
@@ -1927,7 +2082,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "3aa9c620ae2e0207",
+      "ast_sha256_16": "66008794b7b1a815",
       "required_attrs": [
         "transient",
         "host_allocate",
@@ -1962,7 +2117,7 @@
       },
       "attr_asts": {
         "transient": "0f16fc93043738a2",
-        "host_allocate": "b66ef05e13321c04",
+        "host_allocate": "9cad6fffcff03280",
         "retain_transient_backing": "47edfbd0498c088d"
       }
     },
@@ -2128,7 +2283,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "25d1b1eee9c662e2",
+      "ast_sha256_16": "36ddc370caa70019",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2149,7 +2304,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "b9ced6fc1d629521",
+      "ast_sha256_16": "eb81b51a7b0382ce",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2213,9 +2368,14 @@
           "name": "output_bindings",
           "kind": "POSITIONAL_OR_KEYWORD",
           "has_default": true
+        },
+        {
+          "name": "grammar_delivery",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true
         }
       ],
-      "ast_sha256_16": "c8c030aba1c28401",
+      "ast_sha256_16": "926209277e58bbc4",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2282,7 +2442,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "f6a90fde9d5bebfc",
+      "ast_sha256_16": "c72011521ec9da73",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2373,7 +2533,7 @@
           "has_default": false
         }
       ],
-      "ast_sha256_16": "62d2af344031348c",
+      "ast_sha256_16": "ea6a6a7346776030",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2563,7 +2723,7 @@
           "has_default": true
         }
       ],
-      "ast_sha256_16": "05201c4bb32de717",
+      "ast_sha256_16": "374fe9cdeeccf2a0",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2678,6 +2838,5 @@
     "embedding_table_workers": true,
     "prefix_cache": true,
     "mtp_draft_tokens": true
-  },
-  "cargo_check_rc": 0
+  }
 }

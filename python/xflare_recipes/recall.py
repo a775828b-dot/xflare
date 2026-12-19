@@ -200,6 +200,19 @@ class RecallPrefillGeneration:
         validation, present = inner.batch.validate()
         metadata = inner.batch.begin(inner.validation(validation), present=present)
         rows = int(getattr(inner.batch, "rows", 1))
+        if inner.sample and hasattr(inner, "sequence"):
+            try:
+                from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
+                b = inner.batch.inputs
+                publish_single_token_grammar_proposals(
+                    inner.batch.requests,
+                    b.row_slot_ids[:rows],
+                    b.row_generations[:rows],
+                    b.live_rows,
+                    inner.sequence,
+                )
+            except ImportError:
+                pass
         if rows > 1:
             torch.ops.xflare.hybrid_recall_ingest_prefill_packed(
                 r.ring_tokens,
