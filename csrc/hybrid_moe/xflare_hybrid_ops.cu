@@ -2089,33 +2089,114 @@ __global__ void hybrid_recall_prefill_index_kernel(
                 const int32_t p1 = ring_tokens[recall_prefill_idx(pos - 4u)];
                 const int32_t p2 = ring_tokens[recall_prefill_idx(pos - 5u)];
                 uint32_t* bkt4 = ht_3gram + (b4 << 3);
-                bool placed4 = false;
-                for (uint32_t w = 0u; w < 7u; ++w) {
-                    if (bkt4[w] == 0u && atomicCAS(&bkt4[w], 0u, pos) == 0u) {
-                        placed4 = true;
-                        break;
-                    }
-                }
-                if (!placed4) bkt4[recall_way7(p1, p2)] = pos;
+                // Deterministic direct-mapped context-diversified way placement:
+                // independent of GPU warp scheduling so TP ranks never diverge.
+                atomicMax(&bkt4[recall_way7(p1, p2)], pos);
                 atomicMax(&bkt4[7], pos);
                 if (p1 >= 0) {
                     const uint32_t h5 = recall_hash5(p1, t0, t1, t2, t3);
                     const uint32_t b5 = h5 & RECALL_HT5_MASK;
                     const int32_t p3 = ring_tokens[recall_prefill_idx(pos - 6u)];
                     uint32_t* bkt5 = ht_5gram + (b5 << 3);
-                    bool placed5 = false;
-                    for (uint32_t w = 0u; w < 7u; ++w) {
-                        if (bkt5[w] == 0u && atomicCAS(&bkt5[w], 0u, pos) == 0u) {
-                            placed5 = true;
-                            break;
-                        }
-                    }
-                    if (!placed5) bkt5[recall_way7(p2, p3)] = pos;
+                    atomicMax(&bkt5[recall_way7(p2, p3)], pos);
                     atomicMax(&bkt5[7], pos);
                 }
             }
         }
     }
+}
+
+
+// Step C2 (1 warp): deterministic strictly-ordered spillover for birthday-colliding ways 0..6.
+// Any token whose primary direct-mapped way already holds a larger `pos` claims the first empty
+// way `(w0 + d) % 7` in strict ascending `pos` order -> 100% bit-exact across TP ranks AND
+// preserves full 7-way associativity (0 collisions for <=7 distinct contexts per n-gram).
+__device__ __forceinline__ void recall_spill_span_warp(
+    const int32_t* __restrict__ ring_tokens,
+    uint32_t* __restrict__ ht_5gram,
+    uint32_t* __restrict__ ht_3gram,
+    uint32_t base,
+    uint32_t span
+) {
+    const uint32_t lane = threadIdx.x & 31u;
+    for (uint32_t off = 0u; off < span; off += 32u) {
+        const uint32_t i = off + lane;
+        uint32_t pos = 0u;
+        uint32_t* bkt4 = nullptr;
+        uint32_t w4 = 0u;
+        bool need4 = false;
+        uint32_t* bkt5 = nullptr;
+        uint32_t w5 = 0u;
+        bool need5 = false;
+        if (i < span) {
+            pos = base + i;
+            if (pos >= 21u && pos < RECALL_TAG_DEC) {
+                const int32_t t0 = ring_tokens[recall_prefill_idx(pos - 3u)];
+                const int32_t t1 = ring_tokens[recall_prefill_idx(pos - 2u)];
+                const int32_t t2 = ring_tokens[recall_prefill_idx(pos - 1u)];
+                const int32_t t3 = ring_tokens[recall_prefill_idx(pos)];
+                if (t0 >= 0 && t1 >= 0 && t2 >= 0 && t3 >= 0) {
+                    const uint32_t b4 = recall_hash4(t0, t1, t2, t3) & RECALL_HT3_MASK;
+                    const int32_t p1 = ring_tokens[recall_prefill_idx(pos - 4u)];
+                    const int32_t p2 = ring_tokens[recall_prefill_idx(pos - 5u)];
+                    bkt4 = ht_3gram + (b4 << 3);
+                    w4 = recall_way7(p1, p2);
+                    need4 = (bkt4[w4] != pos);
+                    if (p1 >= 0) {
+                        const uint32_t b5 = recall_hash5(p1, t0, t1, t2, t3) & RECALL_HT5_MASK;
+                        const int32_t p3 = ring_tokens[recall_prefill_idx(pos - 6u)];
+                        bkt5 = ht_5gram + (b5 << 3);
+                        w5 = recall_way7(p2, p3);
+                        need5 = (bkt5[w5] != pos);
+                    }
+                }
+            }
+        }
+        uint32_t m4 = __ballot_sync(0xFFFFFFFFu, need4);
+        while (m4 != 0u) {
+            const uint32_t l = static_cast<uint32_t>(__ffs(static_cast<int>(m4)) - 1);
+            m4 &= (m4 - 1u);
+            if (lane == l) {
+                for (uint32_t d = 1u; d < 7u; ++d) {
+                    uint32_t ww = w4 + d;
+                    if (ww >= 7u) ww -= 7u;
+                    if (bkt4[ww] == 0u) {
+                        bkt4[ww] = pos;
+                        break;
+                    }
+                }
+            }
+            __syncwarp();
+        }
+        uint32_t m5 = __ballot_sync(0xFFFFFFFFu, need5);
+        while (m5 != 0u) {
+            const uint32_t l = static_cast<uint32_t>(__ffs(static_cast<int>(m5)) - 1);
+            m5 &= (m5 - 1u);
+            if (lane == l) {
+                for (uint32_t d = 1u; d < 7u; ++d) {
+                    uint32_t ww = w5 + d;
+                    if (ww >= 7u) ww -= 7u;
+                    if (bkt5[ww] == 0u) {
+                        bkt5[ww] = pos;
+                        break;
+                    }
+                }
+            }
+            __syncwarp();
+        }
+    }
+}
+
+__global__ void hybrid_recall_prefill_spill_kernel(
+    const int32_t* __restrict__ ring_tokens,
+    const uint32_t* __restrict__ ring_meta,
+    uint32_t* __restrict__ ht_5gram,
+    uint32_t* __restrict__ ht_3gram
+) {
+    const uint32_t base = ring_meta[1];
+    const uint32_t n_live = ring_meta[2];
+    if (n_live == 0u) return;
+    recall_spill_span_warp(ring_tokens, ht_5gram, ht_3gram, base, n_live);
 }
 
 void hybrid_recall_ingest_prefill(
@@ -2151,6 +2232,11 @@ void hybrid_recall_ingest_prefill(
         ring_ptr, meta_ptr, token_ids.data_ptr<int64_t>()
     );
     hybrid_recall_prefill_index_kernel<<<grid, 256, 0, stream>>>(
+        ring_ptr, meta_ptr,
+        reinterpret_cast<uint32_t*>(ht_5gram.data_ptr<int32_t>()),
+        reinterpret_cast<uint32_t*>(ht_3gram.data_ptr<int32_t>())
+    );
+    hybrid_recall_prefill_spill_kernel<<<1, 32, 0, stream>>>(
         ring_ptr, meta_ptr,
         reinterpret_cast<uint32_t*>(ht_5gram.data_ptr<int32_t>()),
         reinterpret_cast<uint32_t*>(ht_3gram.data_ptr<int32_t>())
@@ -2305,32 +2391,42 @@ __global__ void hybrid_recall_prefill_packed_index_kernel(
                 const int32_t p1 = ring_tokens[recall_prefill_idx(pos - 4u)];
                 const int32_t p2 = ring_tokens[recall_prefill_idx(pos - 5u)];
                 uint32_t* bkt4 = ht_3gram + (b4 << 3);
-                bool placed4 = false;
-                for (uint32_t w = 0u; w < 7u; ++w) {
-                    if (bkt4[w] == 0u && atomicCAS(&bkt4[w], 0u, pos) == 0u) {
-                        placed4 = true;
-                        break;
-                    }
-                }
-                if (!placed4) bkt4[recall_way7(p1, p2)] = pos;
+                // Deterministic direct-mapped context-diversified way placement:
+                // independent of GPU warp scheduling so TP ranks never diverge on packed prefill.
+                atomicMax(&bkt4[recall_way7(p1, p2)], pos);
                 atomicMax(&bkt4[7], pos);
                 if (p1 >= 0) {
                     const uint32_t h5 = recall_hash5(p1, t0, t1, t2, t3);
                     const uint32_t b5 = h5 & RECALL_HT5_MASK;
                     const int32_t p3 = ring_tokens[recall_prefill_idx(pos - 6u)];
                     uint32_t* bkt5 = ht_5gram + (b5 << 3);
-                    bool placed5 = false;
-                    for (uint32_t w = 0u; w < 7u; ++w) {
-                        if (bkt5[w] == 0u && atomicCAS(&bkt5[w], 0u, pos) == 0u) {
-                            placed5 = true;
-                            break;
-                        }
-                    }
-                    if (!placed5) bkt5[recall_way7(p2, p3)] = pos;
+                    atomicMax(&bkt5[recall_way7(p2, p3)], pos);
                     atomicMax(&bkt5[7], pos);
                 }
             }
         }
+    }
+}
+
+__global__ void hybrid_recall_prefill_packed_spill_kernel(
+    const int32_t* __restrict__ ring_tokens,
+    const uint32_t* __restrict__ ring_meta,
+    uint32_t* __restrict__ ht_5gram,
+    uint32_t* __restrict__ ht_3gram,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ lengths,
+    int32_t num_rows,
+    int32_t max_tokens
+) {
+    if (ring_meta[2] == 0u) return;
+    const uint32_t base0 = ring_meta[1];
+    for (int32_t r = 0; r < num_rows; ++r) {
+        const int32_t q0 = query_start_loc[r];
+        if (q0 < 0 || q0 >= max_tokens) continue;
+        const int32_t len = min(lengths[r], max_tokens - q0);
+        if (len <= 0) continue;
+        const uint32_t r_base = base0 + static_cast<uint32_t>(q0) + static_cast<uint32_t>(r);
+        recall_spill_span_warp(ring_tokens, ht_5gram, ht_3gram, r_base, static_cast<uint32_t>(len));
     }
 }
 
@@ -2377,6 +2473,15 @@ void hybrid_recall_ingest_prefill_packed(
         max_tokens
     );
     hybrid_recall_prefill_packed_index_kernel<<<grid, 256, 0, stream>>>(
+        ring_ptr, meta_ptr,
+        reinterpret_cast<uint32_t*>(ht_5gram.data_ptr<int32_t>()),
+        reinterpret_cast<uint32_t*>(ht_3gram.data_ptr<int32_t>()),
+        query_start_loc.data_ptr<int32_t>(),
+        lengths.data_ptr<int32_t>(),
+        num_rows,
+        max_tokens
+    );
+    hybrid_recall_prefill_packed_spill_kernel<<<1, 32, 0, stream>>>(
         ring_ptr, meta_ptr,
         reinterpret_cast<uint32_t*>(ht_5gram.data_ptr<int32_t>()),
         reinterpret_cast<uint32_t*>(ht_3gram.data_ptr<int32_t>()),

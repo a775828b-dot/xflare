@@ -232,6 +232,9 @@ fn gpu_numa_node_hint(dev_id: usize, topo: &xflare_cpu::NumaTopology) -> Option<
     if topo.num_nodes <= 1 {
         return Some(topo.phys_node_ids.first().copied().unwrap_or(0));
     }
+    if let Some(phys) = xflare_cpu::gpu_numa::detect_gpu_numa_node(dev_id, &topo.phys_node_ids) {
+        return Some(phys);
+    }
     if topo.num_nodes == 2 {
         // Dual-socket 8-GPU topology: GPUs 0..3 -> Socket 0 (Node 0), GPUs 4..7 -> Socket 1 (Node 1)
         return Some(if dev_id >= 4 { topo.phys_node_ids[1] } else { topo.phys_node_ids[0] });
@@ -240,6 +243,16 @@ fn gpu_numa_node_hint(dev_id: usize, topo: &xflare_cpu::NumaTopology) -> Option<
         return Some(if dev_id >= 4 { topo.phys_node_ids[4] } else { topo.phys_node_ids[0] });
     }
     Some(topo.phys_node_ids[dev_id % topo.num_nodes])
+}
+
+fn validate_cli_compatibility(vram_exclusive: bool, devices: &[usize]) -> Result<(), String> {
+    if vram_exclusive && devices.len() > 1 {
+        return Err(
+            "--vram-exclusive is not supported with multi-GPU --devices (TP>1 uses online-sliced full-width RAM pools)"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -342,6 +355,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         i += 1;
     }
 
+    validate_cli_compatibility(vram_exclusive, &devices)?;
     let core_path = core_path.ok_or("Missing required --core <PATH>")?;
     let t_boot = Instant::now();
     let publishers = load_publishers(&publisher_keys)?;
@@ -443,6 +457,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cpu_thread = Some(thread::spawn(move || {
                 let t_pool = Instant::now();
                 let mut explicit_hot: Option<Vec<Vec<u16>>> = None;
+                let mut parsed_hot_eids: Option<Vec<Vec<u16>>> = None;
+                let mut stage_tile_experts_meta: usize = 32;
                 let mut elastic_slots_meta: usize = 0;
                 let hot_init_path = core_for_tier.join("xflare_hot_init.json");
                 if hot_init_path.is_file() {
@@ -452,23 +468,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .get("elastic_hot_slots")
                                 .and_then(|v| v.as_u64())
                                 .unwrap_or(0) as usize;
-                            if vram_exclusive {
-                                if let Some(rows) = val.get("hot_eids").and_then(|v| v.as_array()) {
-                                    let parsed: Vec<Vec<u16>> = rows
-                                        .iter()
-                                        .map(|r| {
-                                            r.as_array()
-                                                .map(|a| {
-                                                    a.iter()
-                                                        .filter_map(|x| x.as_u64().map(|u| u as u16))
-                                                        .collect()
-                                                })
-                                                .unwrap_or_default()
-                                        })
-                                        .collect();
-                                    if !parsed.is_empty() {
-                                        explicit_hot = Some(parsed);
+                            stage_tile_experts_meta = val
+                                .get("stage_tile_experts")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(32) as usize;
+                            if let Some(rows) = val.get("hot_eids").and_then(|v| v.as_array()) {
+                                let parsed: Vec<Vec<u16>> = rows
+                                    .iter()
+                                    .map(|r| {
+                                        r.as_array()
+                                            .map(|a| {
+                                                a.iter()
+                                                    .filter_map(|x| x.as_u64().map(|u| u as u16))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default()
+                                    })
+                                    .collect();
+                                if !parsed.is_empty() {
+                                    if vram_exclusive {
+                                        explicit_hot = Some(parsed.clone());
                                     }
+                                    parsed_hot_eids = Some(parsed);
                                 }
                             }
                         }
@@ -597,6 +618,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     tp_world: world_size,
                                     tp_peers,
                                     rank0_numa_node: r0_numa,
+                                    initial_hot_eids: parsed_hot_eids.clone(),
+                                    stage_tile_experts: stage_tile_experts_meta,
                                 };
                                 let mb = unsafe { &*(addr as *const XFlareMailbox) };
                                 engine.serve_mailbox_loop_with_config(mb, &stop_flag, cfg);
@@ -1225,5 +1248,12 @@ mod tests {
         );
         assert!(validate_core_mailbox_abi(&p_sz).unwrap_err().contains("XFlareMailbox struct size"));
         let _ = fs::remove_file(p_sz);
+    }
+
+    #[test]
+    fn test_validate_cli_compatibility_rejects_tp_vram_exclusive() {
+        assert!(validate_cli_compatibility(true, &[0, 1]).is_err());
+        assert!(validate_cli_compatibility(true, &[0]).is_ok());
+        assert!(validate_cli_compatibility(false, &[0, 1]).is_ok());
     }
 }

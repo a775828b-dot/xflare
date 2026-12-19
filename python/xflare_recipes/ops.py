@@ -1829,6 +1829,14 @@ def ensure_custom_ops_registered() -> None:
     ) -> None:
         return None
 
+    @torch.library.custom_op("xflare::inplace_copy", mutates_args=("dst",))
+    def _xflare_inplace_copy(dst: torch.Tensor, src: torch.Tensor) -> None:
+        dst.copy_(src)
+
+    @_xflare_inplace_copy.register_fake
+    def _xflare_inplace_copy_fake(dst: torch.Tensor, src: torch.Tensor) -> None:
+        return None
+
     _OPS_REGISTERED = True
 
 

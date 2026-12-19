@@ -514,6 +514,8 @@ class _RecallTargetProxy:
             committed.emitted_ids,
             committed.emitted_count,
         )
+        self._box[0] = None
+        self._box[1] = None
         return metadata, acceptance, committed
 
 
@@ -546,10 +548,17 @@ class RecallPackedSpeculativeRound:
         return getattr(inner, name)
 
     def __call__(self, *args: Any, **kwargs: Any):
-        return self._proxy(*args, **kwargs)
+        out = self._proxy(*args, **kwargs)
+        self._box[0] = None
+        self._box[1] = None
+        return out
 
     def observe(self):
-        return self._proxy.observe()
+        try:
+            return self._proxy.observe()
+        finally:
+            self._box[0] = None
+            self._box[1] = None
 
 
 def wrap_recall_prefill(forward: Any, recall_state: RecallState | None, graph_kind: str) -> Any:
