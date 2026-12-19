@@ -15,6 +15,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod cold_tier;
+pub mod gpu_numa;
 pub mod mailbox;
 pub mod stage;
 pub mod swap;
@@ -1118,7 +1119,7 @@ impl NodeWeightShard {
         let buf = NumaBuffer::alloc_on_node(node, total, use_hugetlb)?;
 
         unsafe {
-            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ ((node as u64 + 1) * 0xBF58_476D_1CE4_E5B9);
+            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ (node as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             let words = std::slice::from_raw_parts_mut(buf.ptr as *mut u64, total / 8);
             for w in words.iter_mut() {
                 rng ^= rng << 13;
@@ -3656,6 +3657,10 @@ pub struct MailboxServeConfig {
     pub tp_peers: Vec<swap::TpPeerRankDesc>,
     /// Optional preferred local NUMA node for Rank 0 Stage-DMA host slabs (`None` = default).
     pub rank0_numa_node: Option<usize>,
+    /// Optional per-layer initial hot expert IDs from `xflare_hot_init.json` to pre-seed Host-RAM cold tile mirror.
+    pub initial_hot_eids: Option<Vec<Vec<u16>>>,
+    /// Stage-DMA tile width from `xflare_hot_init.json` (default: 32).
+    pub stage_tile_experts: usize,
 }
 
 impl Default for MailboxServeConfig {
@@ -3674,6 +3679,8 @@ impl Default for MailboxServeConfig {
             tp_world: 1,
             tp_peers: Vec::new(),
             rank0_numa_node: None,
+            initial_hot_eids: None,
+            stage_tile_experts: stage::STAGE_TILE_EXPERTS,
         }
     }
 }
@@ -5748,6 +5755,10 @@ impl HostExpertEngine {
             swapper.set_vram_exclusive(true);
         }
         swapper.set_seed_priors(&seed_ema_priors);
+        if let Some(ref init_hot) = cfg.initial_hot_eids {
+            swapper.seed_initial_tiles_from_hot_eids(init_hot, cfg.stage_tile_experts, cfg.dyn_swaps_per_step > 0);
+        }
+        let shared_layer_tiles = swapper.shared_layer_tiles();
         let mut stage_dma: Option<swap::StageDmaEngine> = None;
         let mut stage_dma_failed = false;
         let mut cpushare: Option<swap::CpuShareEngine> = None;
@@ -5765,7 +5776,10 @@ impl HostExpertEngine {
                 0,
                 cfg.rank0_numa_node,
             ) {
-                Ok(eng) => stage_dma = Some(eng),
+                Ok(mut eng) => {
+                    eng.set_host_layer_tiles(Arc::clone(&shared_layer_tiles));
+                    stage_dma = Some(eng);
+                }
                 Err(e) => {
                     eprintln!("[xflare-stage-dma] WARNING: eager init failed ({e})");
                     stage_dma_failed = true;
@@ -5826,6 +5840,7 @@ impl HostExpertEngine {
                     let p_stop = Arc::clone(&peer_stop);
                     let p_ready = Arc::new(AtomicBool::new(false));
                     let p_ready_w = Arc::clone(&p_ready);
+                    let p_host_tiles = Arc::clone(&shared_layer_tiles);
                     let hdl = std::thread::Builder::new()
                         .name(format!("xflare-tp-stage-r{p_rank}"))
                         .spawn(move || {
@@ -5841,7 +5856,10 @@ impl HostExpertEngine {
                                 0,
                                 p_numa,
                             ) {
-                                Ok(e) => Some(e),
+                                Ok(mut e) => {
+                                    e.set_host_layer_tiles(Arc::clone(&p_host_tiles));
+                                    Some(e)
+                                }
                                 Err(err) => {
                                     eprintln!("[xflare-stage-dma-r{p_rank}] WARNING: eager init failed ({err})");
                                     None
@@ -6235,7 +6253,10 @@ impl HostExpertEngine {
                             hint_ptr,
                             cfg.rank0_numa_node,
                         ) {
-                            Ok(eng) => stage_dma = Some(eng),
+                            Ok(mut eng) => {
+                                eng.set_host_layer_tiles(Arc::clone(&shared_layer_tiles));
+                                stage_dma = Some(eng);
+                            }
                             Err(e) => {
                                 eprintln!("[xflare-stage-dma] FATAL: {e}");
                                 stage_dma_failed = true;
