@@ -21,7 +21,7 @@ from .glm_moe_dsa import bootstrap as glm_bootstrap
 from .glm_moe_dsa import weights as glm_weights
 from .glm_moe_dsa.config import ModelConfig
 
-from .common import EXPERT_FMT_B12X_MXFP4, EXPERT_FMT_B12X_NVFP4
+from .common import EXPERT_FMT_B12X_MXFP4, EXPERT_FMT_B12X_NVFP4, write_hot_init_manifest
 from .hybrid_moe import (
     HybridMoeConfig,
     HybridMoeRuntime,
@@ -202,6 +202,26 @@ def load_glm_cold_rank_order(profile_path, *, num_layers: int, num_experts: int,
     ]
 
 
+def write_glm_hot_init_manifest(
+    export_dir: Path | str,
+    hot_ids_per_layer: list[list[int]],
+    *,
+    model_name: str = "",
+    layer_formats: list[str] | None = None,
+    hot_slots: int | None = None,
+    cold_rank_order: list[list[int]] | None = None,
+) -> Path:
+    """Write `xflare_hot_init.json` for GLM-5.3 with per-layer `hot_eids` and optional `cold_rank_order`."""
+    return write_hot_init_manifest(
+        export_dir,
+        hot_ids_per_layer,
+        model_name=model_name,
+        layer_formats=layer_formats,
+        hot_slots=hot_slots,
+        cold_rank_order=cold_rank_order,
+    )
+
+
 def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
     """Prepare a single-GPU GLM-5.3 Core with the routed experts behind the mailbox."""
     install_prepared_routed_experts_hook()
@@ -278,8 +298,16 @@ def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
         extra_roots.append(("xflare_csrc", xflare_csrc_root))
     try:
         with source_roots(extra_roots):
-            return glm_bootstrap.prepare_rank(snapshot, config, rank=0, group=None,
-                                             progress=progress, core_storage=core_storage)
+            prepared = glm_bootstrap.prepare_rank(snapshot, config, rank=0, group=None,
+                                                  progress=progress, core_storage=core_storage)
+        dense_prefix = [[] for _ in range(model.dense_layers)]
+        prepared.xflare_hot_ids = dense_prefix + [list(row) for row in hot]
+        prepared.xflare_cold_rank_order = (
+            ([[] for _ in range(model.dense_layers)] + [list(row) for row in cold_rank_order])
+            if cold_rank_order is not None
+            else None
+        )
+        return prepared
     finally:
         glm_weights.install_hybrid_experts(None, hot_ids=[], cold_rank_order=None)
         if started:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Local API proxy keys and metadata-only usage accounting for XFlare (:8000 / :8100).
+"""Local API proxy keys and metadata-only usage accounting for XFlare Ops Console (:8000 / :8100).
 
 Zero external dependencies (Python 3.10+ stdlib only).
 Request and response bodies are NEVER stored or logged — only metadata
@@ -12,15 +12,17 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import tempfile
 import threading
 import time
 
-DEFAULT_KEY_DIR = Path(os.environ.get("XFLARE_KEY_DIR", "/data/xflare-console/keys"))
+DEFAULT_KEY_DIR = Path(os.environ.get("XFLARE_KEY_DIR", "/data1/xflare-console/run/keys"))
 VALID_DAYS = (0, 1, 7, 30, 90)
 MAX_REQUESTS = 100_000_000
 KEY_PREFIX = "xfk_"
+_SAFE_KEY_NAME_RE = re.compile(r"^[\w ._:()/-]{1,40}$")
 
 
 def _chmod_600(path: Path) -> None:
@@ -29,6 +31,18 @@ def _chmod_600(path: Path) -> None:
             os.chmod(path, 0o600)
         except OSError:
             pass
+
+
+def _atomic_write_secret(path: Path, secret_text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(
+        str(path),
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+        0o600,
+    )
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(secret_text)
+    _chmod_600(path)
 
 
 class ProxyKeyStore:
@@ -59,9 +73,10 @@ class ProxyKeyStore:
         }
 
     def ensure_master_key(self) -> str:
-        """Create the master API key file (0600) if missing and return the key."""
+        """Create the master API key file (0600) atomically if missing/empty and return the key."""
         with self._key_lock:
             self.root.mkdir(parents=True, exist_ok=True)
+            self.master_file.parent.mkdir(parents=True, exist_ok=True)
             if not self.master_file.is_file():
                 try:
                     fd = os.open(
@@ -78,7 +93,8 @@ class ProxyKeyStore:
             key = self.master_file.read_text(encoding="utf-8").strip()
             if not key:
                 key = KEY_PREFIX + secrets.token_urlsafe(48)
-                self.master_file.write_text(key + "\n", encoding="utf-8")
+                _atomic_write_secret(self.master_file, key + "\n")
+            else:
                 _chmod_600(self.master_file)
             return key
 
@@ -130,6 +146,8 @@ class ProxyKeyStore:
         clean_name = " ".join(str(name or "").split())
         if not clean_name or len(clean_name) > 40:
             raise ValueError("名称长度应为 1–40 字")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean_name) or not _SAFE_KEY_NAME_RE.fullmatch(clean_name):
+            raise ValueError("名称仅允许中英文、数字、空格及 -_.:()/ 字符")
         try:
             days_i = int(days)
             max_req_i = int(max_requests)

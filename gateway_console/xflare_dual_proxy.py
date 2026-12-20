@@ -1,11 +1,11 @@
-"""Dual-mode backend probe, prefix-sticky 2xTP4 router, and model aliasing for XFlare `:8000` proxy.
+# SPDX-License-Identifier: Apache-2.0
+"""Dual-mode backend probe, prefix-sticky 2xTP4 router, and model aliasing for XFlare `:8000` gateway.
 
 Supports seamless switching between:
-  1. `tp8-dp8`: Existing XTier SGLang backend on `127.0.0.1:30000` (with Bearer key & DP8 header)
-  2. `hyperflare-4x2`: Dual NUMA HyperFlare TP4 instances on `127.0.0.1:30001` & `127.0.0.1:30002`
-     (no backend Bearer key, prefix-sticky routing across 2 instances, automatic failover if one
-     instance is degraded, and transparent model-name aliasing between `DeepSeek-V4.1-Flash-1017`
-     and `DeepSeek-V4.1-Flash`).
+  1. `tp8-dp8`: Single-endpoint 8-GPU TP8 backend on `127.0.0.1:30000`
+  2. `hyperflare-4x2`: Dual-NUMA XFlare TP4 instances on `127.0.0.1:30001` & `127.0.0.1:30002`
+     (prefix-sticky routing across instances, load-skew spill protection, automatic failover if one
+     instance is degraded, and transparent model-name aliasing across `DeepSeek-V4.1-Flash-*`).
 
 Can also run standalone on an alternate port for offline mock testing without touching live `:8000`.
 """
@@ -15,15 +15,19 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field
 import hashlib
+import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import posixpath
 import threading
 import time
-import urllib.error
-import urllib.request
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
+
+MAX_BODY_BYTES = 64 * 1024 * 1024
+MAX_PREFIX_ITEMS = 512
+MAX_REWRITER_BUF_BYTES = 64 * 1024
 
 ROUTABLE_PATHS = {
     "/v1/chat/completions",
@@ -52,6 +56,58 @@ HOP_HEADERS = {
     "upgrade",
     "content-length",
 }
+RESP_SKIP_HEADERS = HOP_HEADERS | {"date", "server"}
+
+
+def normalize_v1_path(raw_path: str) -> str | None:
+    """URL-decode, reject traversal/backslash/control chars, and posixpath-normalize a `/v1/...` path."""
+    if not raw_path:
+        return None
+    cur = raw_path
+    for _ in range(3):
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    else:
+        if unquote(cur) != cur:
+            return None
+    if "\\" in cur or any(ord(c) < 0x20 or ord(c) == 0x7F for c in cur):
+        return None
+    segments = cur.split("/")
+    if any(seg in (".", "..") for seg in segments):
+        return None
+    norm = posixpath.normpath(cur)
+    if not norm.startswith("/v1/"):
+        return None
+    return norm
+
+
+def parse_content_length_and_te(headers) -> tuple[int | None, bool, bool]:
+    """Validate RFC 9112 Content-Length / Transfer-Encoding framing.
+
+    Returns `(content_length, is_chunked, ok)`:
+      - Rejects requests carrying BOTH `Content-Length` and `Transfer-Encoding` (`ok=False`).
+      - Rejects multiple conflicting or non-digit `Content-Length` values (`ok=False`).
+      - Rejects unsupported `Transfer-Encoding` values other than `chunked` (`ok=False`).
+    """
+    cl_headers = headers.get_all("Content-Length") or []
+    te_headers = headers.get_all("Transfer-Encoding") or []
+    if cl_headers and te_headers:
+        return None, False, False
+    if te_headers:
+        te_tokens = [t.strip().lower() for h in te_headers for t in h.split(",") if t.strip()]
+        if te_tokens != ["chunked"]:
+            return None, False, False
+        return None, True, True
+    if cl_headers:
+        cl_tokens = [t.strip() for h in cl_headers for t in h.split(",")]
+        if not cl_tokens or any(not t or not t.isascii() or not t.isdigit() for t in cl_tokens):
+            return None, False, False
+        if len(set(cl_tokens)) > 1:
+            return None, False, False
+        return int(cl_tokens[0]), False, True
+    return 0, False, True
 
 
 def _canonical_bytes(value) -> bytes:
@@ -146,7 +202,7 @@ def _progressive_boundaries(total: int, initial: tuple[int, ...], step: int) -> 
         cur = step
     else:
         cur = last + step
-    while cur < total:
+    while cur < total and len(bounds) < MAX_PREFIX_ITEMS - 1:
         bounds.append(cur)
         cur += step
     bounds.append(total)
@@ -170,7 +226,7 @@ def _hash_messages(
         digest = _step_hash(digest, _canonical_bytes(_normalize_content(system)))
     eligible: list[bytes] = []
     seen_non_system = False
-    for msg in messages:
+    for msg in messages[:MAX_PREFIX_ITEMS]:
         if not isinstance(msg, dict):
             continue
         role, norm = _normalize_chat_msg(msg)
@@ -199,7 +255,7 @@ def _hash_response_items(
         digest = _step_hash(digest, _canonical_bytes(_normalize_content(instructions)))
     eligible: list[bytes] = []
     seen_non_system = False
-    for raw_item in items[:512]:
+    for raw_item in items[:MAX_PREFIX_ITEMS]:
         parsed = _normalize_response_item(raw_item)
         if parsed is None:
             continue
@@ -281,7 +337,7 @@ def _hash_messages_nosystem(
         so parallel brand-new Turn-1 sessions sharing an opening prompt never hotspot one backend.
     """
     non_sys: list[bytes] = []
-    for msg in messages:
+    for msg in messages[:MAX_PREFIX_ITEMS]:
         if not isinstance(msg, dict):
             continue
         role, norm = _normalize_chat_msg(msg)
@@ -312,7 +368,7 @@ def _hash_response_items_nosystem(
     min_turn1_bytes: int = 96,
 ) -> tuple[list[bytes], bool]:
     non_sys: list[bytes] = []
-    for raw_item in items[:512]:
+    for raw_item in items[:MAX_PREFIX_ITEMS]:
         parsed = _normalize_response_item(raw_item)
         if parsed is None:
             continue
@@ -355,16 +411,7 @@ def extract_nosys_fallback_hashes(payload: dict | None, path: str) -> tuple[list
 
 
 def extract_prefix_hashes(payload: dict | None, path: str) -> list[bytes]:
-    """Extract cumulative BLAKE2b prefix hashes across Chat, Anthropic Messages, Responses, and Completions.
-
-    Skips pure system/developer prefixes so concurrent agents sharing the same system
-    prompt + tools schema do not hotspot one backend, folds top-level Anthropic ``system``
-    and Responses ``instructions`` into the initial seed (preventing cross-project collisions
-    on identical opening user turns), strips rolling ``cache_control`` annotations so
-    Anthropic/Claude Code multi-turn prefixes stay invariant, aligns ``/v1/responses`` string
-    Turn-1 inputs with list Turn-2 inputs, and uses progressive chunk boundaries for
-    ``/v1/completions`` string/token prompts.
-    """
+    """Extract cumulative BLAKE2b prefix hashes across Chat, Anthropic Messages, Responses, and Completions."""
     if not isinstance(payload, dict):
         return []
 
@@ -478,15 +525,7 @@ def extract_routing_keys(
     path: str,
     headers=None,
 ) -> tuple[list[bytes], list[bytes], list[bytes], list[bytes]]:
-    """Extract tiered affinity keys: ``(pinned_keys, primary_hashes, session_keys, fallback_hashes)``.
-
-    1. ``pinned_keys``: stateful ``previous_response_id`` (must hit the backend holding that state).
-    2. ``primary_hashes``: exact prefix hashes (with ``tools`` canonicalized & ``cache_control`` stripped).
-    3. ``session_keys``: explicit per-session keys (``prompt_cache_key``, ``conversation``,
-       ``session_id``/``x-session-id`` header, or Claude Code ``metadata.user_id`` containing ``_session_``).
-    4. ``fallback_hashes``: tool-agnostic prefix hashes (rescues sessions where dynamic tool discovery
-       or ``tool_addition`` grows ``tools`` mid-conversation, still skipping shared system prefixes).
-    """
+    """Extract tiered affinity keys: ``(pinned_keys, primary_hashes, session_keys, fallback_hashes)``."""
     pinned_keys: list[bytes] = []
     session_keys: list[bytes] = []
     fallback_hashes: list[bytes] = []
@@ -510,8 +549,6 @@ def extract_routing_keys(
         meta = payload.get("metadata")
         if isinstance(meta, dict):
             uid = meta.get("user_id")
-            # Only use metadata.user_id when it explicitly carries a per-session segment
-            # (e.g. Claude Code's `user_<hash>_account_<uuid>_session_<uuid>`), never a static user ID.
             if isinstance(uid, str) and "_session_" in uid:
                 session_keys.append(_step_hash(b"cc_sess:v1", uid.strip().encode("utf-8")))
 
@@ -601,11 +638,11 @@ def _env_miss_policy(name: str, default: str = "least_loaded") -> str:
 
 
 class HyperFlareDualRouter:
-    """Prefix-sticky router for 2xTP4 HyperFlare backends with overload fallback and failover."""
+    """Prefix-sticky router for 2xTP4 XFlare backends with overload fallback and failover."""
 
     def __init__(
         self,
-        ports: tuple[int, int] = (30001, 30002),
+        ports: tuple[int, ...] = (30001, 30002),
         *,
         max_entries: int | None = None,
         ttl_s: float = 7200.0,
@@ -645,8 +682,6 @@ class HyperFlareDualRouter:
             if fallback_migrate is not None
             else _env_bool("XFLARE_PROXY_STICKY_FALLBACK_MIGRATE", False)
         )
-        # Warm prefix hits at least this large (est. tokens) ignore `max_skew` and only spill at the
-        # hard `max_inflight` cap: balancing is not worth a full cold re-prefill of a big context.
         raw_exempt = (
             skew_exempt_tokens
             if skew_exempt_tokens is not None
@@ -655,7 +690,6 @@ class HyperFlareDualRouter:
         self.skew_exempt_tokens = max(0, int(raw_exempt))
         self._clock = clock
         self._lock = threading.Lock()
-        # hash -> (backend index, last-seen time, first recorded successor hash in its chain)
         self._lru: OrderedDict[bytes, tuple[int, float, bytes | None]] = OrderedDict()
         self._inflight_reqs = [0] * self.dp_size
         self._inflight_tokens = [0] * self.dp_size
@@ -748,7 +782,6 @@ class HyperFlareDualRouter:
             b_pend = m["pending"]
             b_total = m["active"] + b_pend
             eff = max(self._inflight_reqs[idx], b_total)
-            # Reclaimable KV headroom excludes snapshot_backing_pages (some snapshots are pinned by active reqs).
             reclaimable = m["free_kv_tokens"] + m["cached_kv_tokens"]
             return eff, b_pend, reclaimable, m["total_kv_tokens"]
         return self._inflight_reqs[idx], 0, -1, 0
@@ -761,7 +794,6 @@ class HyperFlareDualRouter:
 
         def _rank_key(idx: int, offset: int) -> tuple[int, int, int, int, int]:
             eff, b_pend, reclaimable, tot_kv = self._effective_load_locked(idx, cur)
-            # 5%-bucketed reclaimable KV headroom breaks load ties toward the node with meaningfully more KV room.
             kv_bucket = int((reclaimable / tot_kv) * 20) if (reclaimable >= 0 and tot_kv > 0) else 0
             return (eff, b_pend, -kv_bucket, self._inflight_tokens[idx], offset)
 
@@ -794,11 +826,9 @@ class HyperFlareDualRouter:
         if delta <= 0:
             return False, False
 
-        # Case 1: Target backend is saturated or queueing while a peer has free slots below max_inflight.
         if (load_i >= self.max_inflight or pend_i > 0) and min_load < self.max_inflight:
             if not big_warm:
                 return True, False
-            # Cost-Aware Spill: compare estimated queue wait (~0.6s/queued) vs cold re-prefill (~25K tok/s per TP4).
             q_depth = max(1, pend_i, load_i - self.max_inflight + 1)
             est_wait_s = q_depth * 0.6
             est_recompute_s = est_tokens / 25000.0
@@ -806,7 +836,6 @@ class HyperFlareDualRouter:
                 return True, True
             return False, False
 
-        # Case 2: All backends are at/above max_inflight — still prevent runaway unilateral queue pile-up.
         if load_i >= self.max_inflight and min_load >= self.max_inflight:
             if not big_warm:
                 return delta >= self.max_skew, False
@@ -816,7 +845,6 @@ class HyperFlareDualRouter:
                 return True, True
             return False, False
 
-        # Case 3: Both backends below max_inflight and not queueing.
         if big_warm:
             return False, False
         return delta >= self.max_skew, False
@@ -849,9 +877,6 @@ class HyperFlareDualRouter:
         return self._lookup_chain_locked(hashes, now)[0]
 
     def _record_hashes_locked(self, hashes: list[bytes], idx: int, now: float, *, chain: bool = False) -> None:
-        """Map `hashes` to backend `idx`. With `chain=True` they are one cumulative prefix chain and
-        each entry also remembers its first-seen successor (used to tell a linear continuation
-        from a different conversation branching off the same prefix)."""
         if not hashes or not (0 <= idx < self.dp_size):
             return
         last = len(hashes) - 1
@@ -876,9 +901,6 @@ class HyperFlareDualRouter:
         self._record_hashes_locked(hashes[known + 1:], idx, now, chain=True)
 
     def _is_branch_locked(self, hashes: list[bytes], pos: int) -> bool:
-        """True when `hashes` leaves its matched prefix along a different path than the one first
-        seen after that prefix, i.e. another conversation that merely shares the opening turns.
-        A first-comer claims the path so concurrent siblings are recognised immediately."""
         if pos < 0 or pos >= len(hashes) - 1:
             return False
         h, nxt = hashes[pos], hashes[pos + 1]
@@ -894,34 +916,56 @@ class HyperFlareDualRouter:
         payload: dict | None,
         *,
         healthy_ports: list[int] | tuple[int, ...] | None = None,
+        exclude_ports: set[int] | list[int] | tuple[int, ...] | None = None,
         raw_len: int = 0,
         headers=None,
     ) -> DualLease:
+        excluded_set = {int(p) for p in exclude_ports} if exclude_ports else set()
         if healthy_ports is None:
-            raw_healthy_indices = list(range(self.dp_size))
+            raw_healthy_indices = [i for i, p in enumerate(self.ports) if p not in excluded_set]
         else:
-            healthy_set = set(healthy_ports)
+            healthy_set = {int(p) for p in healthy_ports} - excluded_set
             raw_healthy_indices = [i for i, p in enumerate(self.ports) if p in healthy_set]
 
-        with self._lock:
-            drained_snapshot = set(self._drained_ports)
-        healthy_indices = [i for i in raw_healthy_indices if self.ports[i] not in drained_snapshot]
-
-        if not healthy_indices:
+        if not raw_healthy_indices:
             return DualLease(index=None, port=None, reason="no_healthy_backend")
 
         norm_path = path.rstrip("/") if isinstance(path, str) else ""
         if norm_path not in ROUTABLE_PATHS:
-            # `/v1/responses/<id>[/cancel|/input_items]` must reach the backend that owns `<id>`.
-            rid = response_id_from_path(norm_path)
-            if rid is not None:
-                resp_key = _step_hash(b"resp_id:v1", rid.encode("utf-8"))
-                with self._lock:
-                    owner = self._lookup_longest_locked([resp_key], self._clock())
-                if owner is not None and owner in raw_healthy_indices:
-                    return DualLease(index=owner, port=self.ports[owner], reason="pinned_path")
-            idx = healthy_indices[0]
-            return DualLease(index=idx, port=self.ports[idx], reason="passthrough")
+            est_tokens = max(1, int(raw_len) // 4) if raw_len > 0 else 1
+            now = self._clock()
+            with self._lock:
+                healthy_indices = [i for i in raw_healthy_indices if self.ports[i] not in self._drained_ports]
+                if not healthy_indices:
+                    return DualLease(index=None, port=None, reason="no_healthy_backend")
+                rid = response_id_from_path(norm_path)
+                idx: int | None = None
+                reason = "passthrough"
+                if rid is not None:
+                    resp_key = _step_hash(b"resp_id:v1", rid.encode("utf-8"))
+                    owner = self._lookup_longest_locked([resp_key], now)
+                    if owner is not None:
+                        if owner in healthy_indices:
+                            idx = owner
+                            reason = "pinned_path"
+                        else:
+                            idx = self._pick_least_loaded_locked(healthy_indices, now)
+                            is_drained = self.ports[owner] in self._drained_ports
+                            reason = "drain_failover" if is_drained else "failover"
+                            self._failovers += 1
+                            if is_drained:
+                                self._drain_failovers += 1
+                if idx is None:
+                    idx = self._pick_least_loaded_locked(healthy_indices, now)
+                self._inflight_reqs[idx] += 1
+                self._inflight_tokens[idx] += est_tokens
+            return DualLease(
+                index=idx,
+                port=self.ports[idx],
+                reason=reason,
+                est_tokens=est_tokens,
+                tracked=True,
+            )
 
         est_tokens = estimate_text_tokens(payload, raw_len)
         pinned_keys, primary_hashes, session_keys, fallback_hashes = extract_routing_keys(
@@ -931,8 +975,6 @@ class HyperFlareDualRouter:
         now = self._clock()
         has_any_key = bool(pinned_keys or primary_hashes or session_keys or fallback_hashes or nosys_hashes)
         has_prefix = bool(primary_hashes or fallback_hashes or nosys_hashes)
-        # Deterministic miss anchor: the tool-agnostic first-turn hash is stable for a whole session
-        # and differs per sub-agent, so a swarm sharing one session key does not hash onto one backend.
         anchor_key = (
             fallback_hashes[0]
             if fallback_hashes
@@ -962,20 +1004,16 @@ class HyperFlareDualRouter:
                 and prefix_idx is not None
                 and self._is_branch_locked(matched_chain, pos)
             )
-            # Only the opening turn is shared (e.g. a swarm launched with one identical brief):
-            # there is almost no KV to reuse, so such a branch is placed by load like a new session.
             root_branch = branch and pos == 0
             branch_tail = False
 
             min_load = min(self._effective_load_locked(i, now)[0] for i in healthy_indices)
-            idx: int | None = None
+            idx = None
             reason = ""
             had_home = False
             new_prefix = False
 
             if pinned_idx is not None:
-                # Stateful `previous_response_id`: the state exists on exactly one backend, so
-                # never spill for load. Only an unhealthy or drained owner forces a move.
                 had_home = True
                 if pinned_idx in healthy_indices:
                     idx, reason = pinned_idx, "sticky_hit"
@@ -1021,7 +1059,6 @@ class HyperFlareDualRouter:
                         if via_nosys:
                             self._nosys_fallback_hits += 1
             elif session_idx is not None and not has_prefix:
-                # The session key is the only signal we have: keep the classic hard affinity.
                 had_home = True
                 if session_idx not in healthy_indices:
                     idx = self._pick_least_loaded_locked(healthy_indices, now)
@@ -1045,8 +1082,6 @@ class HyperFlareDualRouter:
                 and session_idx in healthy_indices
                 and self._effective_load_locked(session_idx, now)[0] <= min_load
             ):
-                # Brand-new prefix inside a known session (sub-agent spawn, compaction): no backend
-                # holds its KV yet, so the session key is only a tie-break among least-loaded backends.
                 new_prefix = True
                 idx, reason = session_idx, "sticky_hit"
                 self._hits += 1
@@ -1082,15 +1117,11 @@ class HyperFlareDualRouter:
                         self._miss_reasons["brand_new"] += 1
 
             if new_prefix:
-                # Register the placement now (not at stream end) so concurrent requests that share
-                # this new prefix follow it instead of being split across backends.
                 self._record_hashes_locked(session_keys, idx, now)
                 self._record_hashes_locked(fallback_hashes, idx, now, chain=True)
                 self._record_hashes_locked(primary_hashes, idx, now, chain=True)
                 self._record_tail_locked(nosys_hashes, idx, now)
             elif branch_tail:
-                # A branch owns only its own continuation: pin that to wherever it runs now (home,
-                # spread or overload spill) and leave the shared prefix with its current backend.
                 self._record_tail_locked(fallback_hashes, idx, now)
                 self._record_tail_locked(primary_hashes, idx, now)
                 self._record_tail_locked(nosys_hashes, idx, now)
@@ -1123,15 +1154,13 @@ class HyperFlareDualRouter:
                 self._inflight_reqs[idx] = max(0, self._inflight_reqs[idx] - 1)
                 self._inflight_tokens[idx] = max(0, self._inflight_tokens[idx] - lease.est_tokens)
                 if ok:
-                    # A spill away from an existing warm home is not recorded (next turn returns
-                    # home); a spilled request with no prior home keeps the placement it got.
                     migrate = (
                         lease.reason != "overload_fallback"
                         or self.fallback_migrate
                         or not lease.had_home
                     )
                     if lease.tail_only:
-                        migrate = False  # its own continuation was already pinned at acquire time
+                        migrate = False
                     if migrate:
                         n = lease.n_session_keys
                         self._record_hashes_locked(lease.extra_keys[:n], idx, now)
@@ -1185,23 +1214,58 @@ class HyperFlareDualRouter:
             }
 
 
-class LineBufferedModelRewriter:
-    """Chunk-boundary-safe SSE / line-based response model rewriter."""
+def _is_safe_model_name(name: str) -> bool:
+    return bool(name) and len(name) <= 256 and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in name)
 
-    def __init__(self, upstream_model: str, client_model: str):
+
+class LineBufferedModelRewriter:
+    """Chunk-boundary-safe SSE / line-based response model rewriter with JSON escaping and bounded buffer."""
+
+    def __init__(
+        self,
+        upstream_model: str,
+        client_model: str,
+        *,
+        max_buf_bytes: int = MAX_REWRITER_BUF_BYTES,
+    ):
         self.upstream_model = upstream_model
         self.client_model = client_model
-        self.active = bool(upstream_model and client_model and upstream_model != client_model)
+        self.active = bool(
+            _is_safe_model_name(upstream_model)
+            and _is_safe_model_name(client_model)
+            and upstream_model != client_model
+        )
+        self.max_buf_bytes = max(256, int(max_buf_bytes))
+        self._guard_bytes = (
+            len(f'"model": {json.dumps(upstream_model, ensure_ascii=False)}'.encode("utf-8")) + 16
+            if self.active
+            else 64
+        )
         self._buf = b""
 
     def feed(self, chunk: bytes) -> bytes:
         if not self.active or not chunk:
             return chunk
         self._buf += chunk
-        if b"\n" not in self._buf:
-            return b""
-        head, self._buf = self._buf.rsplit(b"\n", 1)
-        return rewrite_response_model(head + b"\n", self.upstream_model, self.client_model)
+        out_parts: list[bytes] = []
+        if b"\n" in self._buf:
+            head, self._buf = self._buf.rsplit(b"\n", 1)
+            out_parts.append(rewrite_response_model(head + b"\n", self.upstream_model, self.client_model))
+        if len(self._buf) > self.max_buf_bytes:
+            tail_start = max(0, len(self._buf) - self._guard_bytes)
+            pos = self._buf.rfind(b'"model"', tail_start)
+            if pos >= 0:
+                cut = pos
+            else:
+                cut = len(self._buf)
+                for plen in range(6, 0, -1):
+                    if self._buf.endswith(b'"model"'[:plen]):
+                        cut = len(self._buf) - plen
+                        break
+            if cut > 0:
+                head, self._buf = self._buf[:cut], self._buf[cut:]
+                out_parts.append(rewrite_response_model(head, self.upstream_model, self.client_model))
+        return b"".join(out_parts)
 
     def flush(self) -> bytes:
         if not self.active or not self._buf:
@@ -1225,7 +1289,7 @@ def rewrite_model_alias(
         updated = dict(payload)
         updated["model"] = upstream_model
         return json.dumps(updated, ensure_ascii=False).encode("utf-8"), req_model
-    return body, req_model
+    return body, ""
 
 
 def rewrite_response_model(
@@ -1233,18 +1297,20 @@ def rewrite_response_model(
     upstream_model: str,
     client_model: str,
 ) -> bytes:
-    """Restore the client's requested model alias in responses (JSON or SSE)."""
+    """Restore the client's requested model alias in responses (JSON or SSE) with strict JSON escaping."""
     if (
         not raw_body
-        or not upstream_model
-        or not client_model
+        or not _is_safe_model_name(upstream_model)
+        or not _is_safe_model_name(client_model)
         or upstream_model == client_model
     ):
         return raw_body
-    src = f'"model":"{upstream_model}"'.encode("utf-8")
-    src_sp = f'"model": "{upstream_model}"'.encode("utf-8")
-    dst = f'"model":"{client_model}"'.encode("utf-8")
-    dst_sp = f'"model": "{client_model}"'.encode("utf-8")
+    up_lit = json.dumps(upstream_model, ensure_ascii=False)
+    cl_lit = json.dumps(client_model, ensure_ascii=False)
+    src = f'"model":{up_lit}'.encode("utf-8")
+    src_sp = f'"model": {up_lit}'.encode("utf-8")
+    dst = f'"model":{cl_lit}'.encode("utf-8")
+    dst_sp = f'"model": {cl_lit}'.encode("utf-8")
     return raw_body.replace(src, dst).replace(src_sp, dst_sp)
 
 
@@ -1269,8 +1335,6 @@ def augment_models_payload(raw_body: bytes, aliases: tuple[str, ...] = DEFAULT_A
             data["data"].append(clone)
             existing_ids.add(alias)
             changed = True
-    # Preserve a concrete versioned upstream model (e.g. 1214 or 1017) as data[0];
-    # only promote aliases[0] when upstream advertises the bare unversioned name.
     primary = live_primary if (live_primary and live_primary != "DeepSeek-V4.1-Flash" and live_primary in aliases) else aliases[0]
     if data["data"] and isinstance(data["data"][0], dict) and data["data"][0].get("id") != primary:
         data["data"].sort(key=lambda item: 0 if isinstance(item, dict) and item.get("id") == primary else 1)
@@ -1279,14 +1343,14 @@ def augment_models_payload(raw_body: bytes, aliases: tuple[str, ...] = DEFAULT_A
 
 
 class BackendModeProbe:
-    """Detects whether xflare is currently running TP8+DP8 (:30000) or HyperFlare 4+4 (:30001/:30002)."""
+    """Detects whether the host is currently running TP8 (:30000) or XFlare 4+4 (:30001/:30002)."""
 
     def __init__(
         self,
         *,
         host: str = "127.0.0.1",
         tp8_port: int = 30000,
-        hf_ports: tuple[int, int] = (30001, 30002),
+        hf_ports: tuple[int, ...] = (30001, 30002),
         tp8_key_fn=None,
         cache_ttl_s: float = 3.0,
         timeout_s: float = 2.0,
@@ -1303,11 +1367,10 @@ class BackendModeProbe:
         self._lock = threading.Lock()
         self._probe_lock = threading.Lock()
         self._refreshing = False
+        self._stale = False
         self._cached_at = 0.0
         self._cached: dict | None = None
         self._last_live_key: tuple[str, tuple[int, ...]] | None = None
-        # A live HyperFlare port that merely times out (busy under load) is only dropped after
-        # `fail_threshold` consecutive probe timeouts; refused connections / non-200 drop at once.
         self.fail_threshold = max(1, int(fail_threshold))
         self._timeout_fails: dict[int, int] = {}
         self._timed_out_ports: set[int] = set()
@@ -1326,16 +1389,11 @@ class BackendModeProbe:
             headers["Authorization"] = f"Bearer {auth_key}"
         conn = http.client.HTTPConnection(self.host, port, timeout=self.timeout_s)
         try:
-            # Connect first: a busy server accepts TCP and times out on HTTP read,
-            # whereas a connect failure/timeout means the port is unreachable/closed (no grace).
             conn.connect()
         except (OSError, http.client.HTTPException):
             conn.close()
             return False, ""
         try:
-            # HyperFlare serves `/v1/models` from a static catalog that says nothing about runtime
-            # health; `/health` is the real liveness signal (503 once the model runtime is unhealthy).
-            # Backends without `/health` (404/405) fall through to the `/v1/models` check alone.
             conn.request("GET", "/health", headers=headers)
             health = conn.getresponse()
             health.read()
@@ -1364,9 +1422,10 @@ class BackendModeProbe:
             conn.close()
 
     def invalidate(self) -> None:
+        """Mark cached probe result stale without wiping `_cached`, preserving stale-while-revalidate."""
         with self._lock:
-            self._cached = None
             self._cached_at = 0.0
+            self._stale = True
 
     def _run_probe(self) -> dict:
         tp8_key = None
@@ -1393,7 +1452,7 @@ class BackendModeProbe:
                 "online": True,
                 "auth_required": True,
                 "upstream_model": tp8_model or "DeepSeek-V4.1-Flash-1017",
-                "label": "TP8 · Full-VRAM",
+                "label": "XFlare · TP8",
             }
         else:
             live_hf: list[int] = []
@@ -1410,7 +1469,7 @@ class BackendModeProbe:
                 fails = self._timeout_fails.get(p, 0) + 1
                 self._timeout_fails[p] = fails
                 if p in self._timed_out_ports and p in self._last_hf_live and fails < self.fail_threshold:
-                    live_hf.append(p)  # busy, not dead: keep routing to it for now
+                    live_hf.append(p)
             if not hf_model and live_hf:
                 hf_model = self._last_hf_model
             self._last_hf_live = tuple(live_hf)
@@ -1425,7 +1484,11 @@ class BackendModeProbe:
                     "online": True,
                     "auth_required": False,
                     "upstream_model": hf_model or "DeepSeek-V4.1-Flash",
-                    "label": "XFlare · TP4" if len(self.hf_ports) == 1 else f"XFlare · 4+4 ({len(live_hf)}/{len(self.hf_ports)})",
+                    "label": (
+                        "XFlare · TP4"
+                        if len(self.hf_ports) == 1
+                        else f"XFlare 4+4 Cluster ({len(live_hf)}/{len(self.hf_ports)})"
+                    ),
                 }
             else:
                 result = {
@@ -1436,16 +1499,15 @@ class BackendModeProbe:
                     "online": False,
                     "auth_required": True,
                     "upstream_model": "",
-                    "label": "TP8 · Full-VRAM",
+                    "label": "XFlare · TP8",
                 }
 
         callbacks = []
         with self._lock:
             self._cached = result
             self._cached_at = self._clock()
+            self._stale = False
             new_key = (result["mode"], tuple(result["ports"])) if result["online"] else None
-            # Same mode with a different live-port subset is NOT a switch: mappings to the surviving
-            # backend stay valid, and mappings to the dropped one fail over per request.
             if new_key is not None and self._last_live_key is not None and new_key[0] != self._last_live_key[0]:
                 callbacks = list(self._on_switch_callbacks)
             elif new_key is None and self._last_live_key is not None:
@@ -1461,17 +1523,15 @@ class BackendModeProbe:
     def detect(self) -> dict:
         now = self._clock()
         with self._lock:
-            if self._cached is not None and (now - self._cached_at) < self.cache_ttl_s:
+            if self._cached is not None and not self._stale and (now - self._cached_at) < self.cache_ttl_s:
                 return dict(self._cached)
-            # Stale-while-revalidate: if another thread is already refreshing a live cached
-            # target, return the cached value immediately instead of stalling concurrent requests.
             if self._refreshing and self._cached is not None and self._cached.get("online"):
                 return dict(self._cached)
 
         with self._probe_lock:
             now = self._clock()
             with self._lock:
-                if self._cached is not None and (now - self._cached_at) < self.cache_ttl_s:
+                if self._cached is not None and not self._stale and (now - self._cached_at) < self.cache_ttl_s:
                     return dict(self._cached)
                 self._refreshing = True
             try:
@@ -1492,11 +1552,13 @@ def make_standalone_dual_proxy_handler(
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"
+        timeout = 30.0
 
         def log_message(self, *_args):
             pass
 
         def _send_json(self, code: int, obj: dict):
+            self.close_connection = True
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1511,11 +1573,15 @@ def make_standalone_dual_proxy_handler(
             self._dispatch()
 
         def _dispatch(self):
+            length, is_chunked, framing_ok = parse_content_length_and_te(self.headers)
+            if not framing_ok or is_chunked or length is None:
+                return self._send_json(400, {"error": "invalid Content-Length or Transfer-Encoding"})
+
             parsed = urlsplit(self.path)
-            decoded = unquote(unquote(parsed.path))
+            raw_decoded = unquote(unquote(parsed.path))
             target = probe.detect()
 
-            if self.command == "GET" and decoded == "/health":
+            if self.command == "GET" and raw_decoded in ("/health", "/healthz"):
                 return self._send_json(
                     200,
                     {
@@ -1531,17 +1597,26 @@ def make_standalone_dual_proxy_handler(
                     },
                 )
 
-            if not decoded.startswith("/v1/"):
+            norm_v1_path = normalize_v1_path(parsed.path)
+            if norm_v1_path is None:
                 return self._send_json(404, {"error": "only /v1/ paths allowed"})
 
             if api_key is not None:
                 auth = self.headers.get("Authorization", "")
-                supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
-                if supplied != api_key:
+                supplied = (
+                    auth[7:].strip()
+                    if auth.lower().startswith("bearer ")
+                    else self.headers.get("x-api-key", "").strip()
+                )
+                if not supplied or not hmac.compare_digest(supplied, api_key):
                     return self._send_json(401, {"error": "invalid API key"})
 
-            length = int(self.headers.get("Content-Length") or 0)
+            if length < 0 or length > MAX_BODY_BYTES:
+                return self._send_json(413, {"error": "request body too large"})
             body = self.rfile.read(length) if length > 0 else None
+            if length > 0 and (body is None or len(body) != length):
+                return self._send_json(400, {"error": "incomplete request body"})
+
             payload = None
             if body:
                 try:
@@ -1557,90 +1632,104 @@ def make_standalone_dual_proxy_handler(
             if not target["online"]:
                 return self._send_json(502, {"error": "inference backend unavailable"})
 
+            tried_ports: set[int] = set()
             for attempt in range(2):
                 lease: DualLease | None = None
-                dest_port = target["port"]
-                out_body = body
-                client_model = ""
-                if target["mode"] == "hyperflare-4x2":
-                    lease = hf_router.acquire(
-                        decoded,
-                        payload,
-                        healthy_ports=target["ports"],
-                        raw_len=len(body) if body else 0,
-                        headers=self.headers,
-                    )
-                    if lease.port is None:
-                        return self._send_json(502, {"error": "no healthy hyperflare backend"})
-                    dest_port = lease.port
-                out_body, client_model = rewrite_model_alias(body, payload, target["upstream_model"])
-
-                fwd_headers = {
-                    k: v
-                    for k, v in self.headers.items()
-                    if k.lower() not in (HOP_HEADERS | {"host", "authorization", "x-api-key", "accept-encoding"})
-                }
-                fwd_headers["Host"] = f"{target['host']}:{dest_port}"
-                fwd_headers["Accept-Encoding"] = "identity"
-                if target["auth_required"] and tp8_backend_key:
-                    fwd_headers["Authorization"] = f"Bearer {tp8_backend_key}"
-
-                conn = http.client.HTTPConnection(target["host"], dest_port, timeout=15)
+                conn: http.client.HTTPConnection | None = None
                 status_code = 502
                 captured_resp_id: str | None = None
+                retry_next_backend = False
                 try:
-                    conn.connect()
-                except OSError:
-                    conn.close()
-                    if lease is not None:
-                        hf_router.release(lease, ok=False)
-                    if attempt == 0:
-                        probe.invalidate()
-                        target = probe.detect()
-                        if target["online"]:
-                            continue
-                    return self._send_json(502, {"error": "upstream connect failed"})
+                    dest_port = target["port"]
+                    if target["mode"] == "hyperflare-4x2":
+                        lease = hf_router.acquire(
+                            norm_v1_path,
+                            payload,
+                            healthy_ports=target["ports"],
+                            exclude_ports=tried_ports if tried_ports else None,
+                            raw_len=len(body) if body else 0,
+                            headers=self.headers,
+                        )
+                        if lease.port is None:
+                            return self._send_json(502, {"error": "no healthy xflare backend"})
+                        dest_port = lease.port
+                    tried_ports.add(dest_port)
+                    out_body, client_model = rewrite_model_alias(body, payload, target["upstream_model"])
 
-                try:
-                    conn.request(
-                        self.command,
-                        parsed.path + ("?" + parsed.query if parsed.query else ""),
-                        body=out_body,
-                        headers=fwd_headers,
-                    )
-                    resp = conn.getresponse()
-                    status_code = resp.status
-                    raw_resp = resp.read()
-                    if decoded.rstrip("/") == "/v1/responses" and 200 <= status_code < 300:
-                        captured_resp_id = extract_response_id(raw_resp)
-                    if self.command == "GET" and decoded == "/v1/models" and status_code == 200:
-                        raw_resp = augment_models_payload(raw_resp)
-                    elif client_model and status_code == 200:
-                        raw_resp = rewrite_response_model(raw_resp, target["upstream_model"], client_model)
-                    self.send_response(resp.status, resp.reason)
-                    for k, v in resp.getheaders():
-                        if k.lower() not in HOP_HEADERS:
-                            self.send_header(k, v)
-                    self.send_header("Content-Length", str(len(raw_resp)))
-                    if lease is not None and lease.index is not None:
-                        self.send_header("X-XFlare-Backend-Mode", target["mode"])
-                        self.send_header("X-XFlare-Backend-Port", str(dest_port))
-                        self.send_header("X-XFlare-DP-Rank", str(lease.index))
-                        self.send_header("X-XFlare-DP-Route", lease.reason)
-                    self.end_headers()
-                    self.wfile.write(raw_resp)
-                    return
+                    fwd_headers = {
+                        k: v
+                        for k, v in self.headers.items()
+                        if k.lower() not in (HOP_HEADERS | {"host", "authorization", "x-api-key", "accept-encoding"})
+                    }
+                    fwd_headers["Host"] = f"{target['host']}:{dest_port}"
+                    fwd_headers["Accept-Encoding"] = "identity"
+                    if out_body is not None:
+                        fwd_headers["Content-Length"] = str(len(out_body))
+                    if target["auth_required"] and tp8_backend_key:
+                        fwd_headers["Authorization"] = f"Bearer {tp8_backend_key}"
+
+                    fwd_path = quote(norm_v1_path, safe="/:@!$&'()*+,;=-._~")
+                    req_path = fwd_path + ("?" + parsed.query if parsed.query else "")
+
+                    conn = http.client.HTTPConnection(target["host"], dest_port, timeout=15)
+                    try:
+                        conn.connect()
+                        conn.request(self.command, req_path, body=out_body, headers=fwd_headers)
+                        resp = conn.getresponse()
+                    except ValueError:
+                        if lease is not None:
+                            hf_router.release(lease, ok=False)
+                        return self._send_json(400, {"error": "invalid request URL or headers"})
+                    except (OSError, http.client.HTTPException):
+                        if lease is not None:
+                            hf_router.release(lease, ok=False)
+                        if attempt == 0:
+                            probe.invalidate()
+                            target = probe.detect()
+                            if target["online"]:
+                                retry_next_backend = True
+                        if not retry_next_backend:
+                            return self._send_json(502, {"error": "upstream connect failed"})
+
+                    if not retry_next_backend:
+                        status_code = resp.status
+                        raw_resp = resp.read()
+                        if norm_v1_path.rstrip("/") == "/v1/responses" and 200 <= status_code < 300:
+                            captured_resp_id = extract_response_id(raw_resp)
+                        if self.command == "GET" and norm_v1_path == "/v1/models" and status_code == 200:
+                            raw_resp = augment_models_payload(raw_resp)
+                        elif client_model and status_code == 200:
+                            raw_resp = rewrite_response_model(raw_resp, target["upstream_model"], client_model)
+                        self.send_response(resp.status, resp.reason)
+                        for k, v in resp.getheaders():
+                            if k.lower() not in RESP_SKIP_HEADERS:
+                                self.send_header(k, v)
+                        self.send_header("Content-Length", str(len(raw_resp)))
+                        if lease is not None and lease.index is not None:
+                            self.send_header("X-XFlare-Backend-Mode", target["mode"])
+                            self.send_header("X-XFlare-Backend-Port", str(dest_port))
+                            self.send_header("X-XFlare-DP-Rank", str(lease.index))
+                            self.send_header("X-XFlare-DP-Route", lease.reason)
+                        self.end_headers()
+                        self.wfile.write(raw_resp)
+                        return
                 except (OSError, http.client.HTTPException):
                     self._send_json(502, {"error": "upstream request failed"})
                     return
                 finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
                     if lease is not None:
                         hf_router.release(
                             lease,
                             ok=(200 <= status_code < 300),
                             response_id=captured_resp_id,
                         )
-                    conn.close()
+                if retry_next_backend:
+                    continue
 
     return Handler
 

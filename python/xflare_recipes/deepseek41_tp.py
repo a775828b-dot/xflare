@@ -38,10 +38,15 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 from types import MappingProxyType
 from typing import Any, Sequence
 
 from .common import load_hot_expert_profile, write_hot_init_manifest
+from .ops import (
+    _install_b12x_sm110_split_lagged_fix,
+    _install_side_stream_compile_guard,
+)
 
 MAILBOX_ABI_VERSION = 10
 MAILBOX_STRUCT_BYTES = 6_521_472  # ABI v10.2 (legacy v10.1 = 6,519,360 B + 2,112 B TpCoopDesc)
@@ -121,11 +126,27 @@ def resolve_ds41_hot_expert_ids(
     ]
 
 
+def resolve_ds41_cold_rank_order(
+    profile_path: str | Path | None = None,
+) -> list[list[int]] | None:
+    """Load full per-layer descending-frequency expert order `[40][384]` when a hot profile exists."""
+    if profile_path is None or not Path(profile_path).is_file():
+        return None
+    return load_hot_expert_profile(
+        profile_path,
+        num_layers=DS41_NUM_MOE_LAYERS,
+        num_experts=DS41_NUM_EXPERTS,
+        hot_slots=DS41_NUM_EXPERTS,
+        weighted_knapsack=False,
+    )
+
+
 def build_ds41_hybrid_loader_class(
     base_loader_cls: type,
     *,
     hot_ids_per_layer: list[list[int]],
     runtime_getter: Any,
+    cold_rank_order: list[list[int]] | None = None,
 ) -> type:
     """Dynamically subclass `DeepSeekWeightLoader` to load only `S` GPU-hot TP-sharded experts/layer."""
     hot_sets = [frozenset(ids) for ids in hot_ids_per_layer]
@@ -138,6 +159,7 @@ def build_ds41_hybrid_loader_class(
             super().__init__(*args, **kwargs)
             self._xflare_hot_ids = hot_ids_per_layer
             self._xflare_hot_sets = hot_sets
+            self._xflare_cold_order = cold_rank_order
 
         def _selected_names(self) -> set[str]:
             names = super()._selected_names()
@@ -193,7 +215,12 @@ def build_ds41_hybrid_loader_class(
                 if "weight_pack" in sig_params:
                     mxfp4_kw["weight_pack"] = "standard"
                 hot_weights = self.load_mxfp4_experts(hot_prefixes, **mxfp4_kw)
-                hot_slot_map = rt.register_layer_map(layer_idx, hot_ids)
+                cold_order = (
+                    self._xflare_cold_order[layer_idx]
+                    if (self._xflare_cold_order is not None and layer_idx < len(self._xflare_cold_order))
+                    else None
+                )
+                hot_slot_map = rt.register_layer_map(layer_idx, hot_ids, cold_rank_order=cold_order)
                 rt.register_layer_weights(layer_idx, hot_weights)
                 from .hybrid_moe import HybridLayerExperts
 
@@ -227,37 +254,6 @@ def build_ds41_hybrid_loader_class(
     return XFlareDS41HybridWeightLoader
 
 
-
-def _install_b12x_sm110_split_lagged_fix() -> None:
-    """Zero-intrusion runtime shim for upstream b12x `readonly_fn_{m8,wide}_grid_ctas` on 96..127-SM GPUs
-    (e.g. 110-SM RTX PRO 5000) where `budget = ((sm_count - 8) // 8) * 8 = 96` exceeded
-    `split_lagged_partials_shape` (`folded = 80`)."""
-    import b12x.norm.mhc._split_lagged as _sl
-
-    if getattr(_sl, "_xflare_sm110_patched", False):
-        return
-    orig_m8 = _sl.readonly_fn_m8_grid_ctas
-    orig_wide = _sl.readonly_fn_wide_grid_ctas
-
-    def _patched_m8(hidden: int, sm_count: int, *, k_steps: int | None = None) -> int:
-        res = int(orig_m8(hidden, sm_count, k_steps=k_steps))
-        if k_steps is None:
-            folded = (int(hidden) // 32) // int(_sl.mhc_ro_m8_k_steps(hidden, k_steps=None))
-            return min(res, folded)
-        return res
-
-    def _patched_wide(hidden: int, sm_count: int, *, k_steps: int | None = None) -> int:
-        res = int(orig_wide(hidden, sm_count, k_steps=k_steps))
-        if k_steps is None:
-            folded = (int(hidden) // 32) // int(_sl.mhc_ro_k_steps(hidden, k_steps=None))
-            return min(res, folded)
-        return res
-
-    _sl.readonly_fn_m8_grid_ctas = _patched_m8
-    _sl.readonly_fn_wide_grid_ctas = _patched_wide
-    _sl._xflare_sm110_patched = True
-
-
 def xflare_ds41_tp_prepare_rank(
     snapshot: Any,
     config: Any,
@@ -275,6 +271,7 @@ def xflare_ds41_tp_prepare_rank(
 
     _install_upstream_attention_output_compat()
     _install_b12x_sm110_split_lagged_fix()
+    _install_side_stream_compile_guard()
     install_fast_ngram_copy_hook()
 
     info = enable_ds41_tp_hybrid_hook_global()
@@ -344,17 +341,42 @@ def xflare_ds41_tp_prepare_rank(
     if eff_layer_major and config.prefill_chunk_size > eff_lm_sub_chunk and not config.prompt_logprobs:
         from .layer_major import LayerMajorPreparedDecoder
 
-        max_prefill_cap = max(config.prefill_capacities)
+        if config.prefill_chunk_size % eff_lm_sub_chunk != 0:
+            raise ValueError(
+                f"layer_major_prefill requires prefill_chunk_size ({config.prefill_chunk_size}) "
+                f"to be divisible by lm_sub_chunk ({eff_lm_sub_chunk})"
+            )
+        if eff_lm_sub_chunk > eff_max_chunk:
+            raise ValueError(
+                f"layer_major_prefill requires lm_sub_chunk ({eff_lm_sub_chunk}) <= "
+                f"max_moe_chunk_tokens ({eff_max_chunk})"
+            )
+
+        prefill_caps = tuple(config.prefill_capacities)
+        max_prefill_cap = max(prefill_caps)
+        fallback_max_cap = max(
+            (c for c in prefill_caps if c <= eff_lm_sub_chunk or c % eff_lm_sub_chunk != 0),
+            default=eff_lm_sub_chunk,
+        )
         packed_max_tokens = int(getattr(config, "packed_prefill_max_tokens", 0) or 0)
-        clamped_prefill_tokens = max(eff_lm_sub_chunk, packed_max_tokens)
+        clamped_prefill_tokens = max(eff_lm_sub_chunk, packed_max_tokens, fallback_max_cap)
 
         def _lm_prefill_dma_tokens(cfg: Any) -> int:
             # Layer-Major executes Attention/Engram/MLP AllReduce in `eff_lm_sub_chunk` slices,
-            # so sizing `DmaAllReduce` for `max(lm_sub_chunk, packed_prefill_max_tokens)` (1.2x for
-            # Engram AllGather) saves ~1.6-3.2 GiB/GPU of peer IPC buffer vs sizing for 64K!
+            # so sizing `DmaAllReduce` for `max(lm_sub_chunk, packed_prefill_max_tokens, fallback_max_cap)`
+            # (1.2x for Engram AllGather) saves ~1.6-3.2 GiB/GPU of peer IPC buffer vs sizing for 64K!
             if getattr(cfg, "prompt_logprobs", False):
                 return orig_prefill_dma_tokens(cfg)
-            cap = max(eff_lm_sub_chunk, int(getattr(cfg, "packed_prefill_max_tokens", 0) or 0))
+            cfg_caps = tuple(getattr(cfg, "prefill_capacities", prefill_caps))
+            cfg_fallback_max = max(
+                (c for c in cfg_caps if c <= eff_lm_sub_chunk or c % eff_lm_sub_chunk != 0),
+                default=eff_lm_sub_chunk,
+            )
+            cap = max(
+                eff_lm_sub_chunk,
+                int(getattr(cfg, "packed_prefill_max_tokens", 0) or 0),
+                cfg_fallback_max,
+            )
             return ((cap * 6 + 4) // 5 + 63) // 64 * 64
 
         @classmethod
@@ -643,21 +665,55 @@ def enable_b12x_race_reclaim_guard() -> bool:
 
 
 _WO_BENCH_GUARD_ACTIVE = False
+_WO_BENCH_RANDN_LOCK = threading.RLock()
+_WO_BENCH_RANDN_DEPTH = 0
+_WO_BENCH_SAVED_RANDN: Any = None
+
+
+def _run_with_bf16_randn(fn: Any, state: Any) -> Any:
+    """Thread-safe & re-entrant temporary `torch.randn` BF16 default override for `WoProjection` tuning."""
+    import torch
+
+    global _WO_BENCH_RANDN_DEPTH, _WO_BENCH_SAVED_RANDN
+    with _WO_BENCH_RANDN_LOCK:
+        if _WO_BENCH_RANDN_DEPTH == 0:
+            base_randn = torch.randn
+            while getattr(base_randn, "_is_xflare_bf16_randn", False):
+                base_randn = base_randn._orig_randn
+            _WO_BENCH_SAVED_RANDN = base_randn
+
+            def _bf16_randn(*args: Any, **kwargs: Any) -> Any:
+                if "dtype" not in kwargs or kwargs["dtype"] is None:
+                    kwargs = dict(kwargs)
+                    kwargs["dtype"] = torch.bfloat16
+                return base_randn(*args, **kwargs)
+
+            _bf16_randn._is_xflare_bf16_randn = True  # type: ignore[attr-defined]
+            _bf16_randn._orig_randn = base_randn  # type: ignore[attr-defined]
+            torch.randn = _bf16_randn  # type: ignore[assignment]
+        _WO_BENCH_RANDN_DEPTH += 1
+        try:
+            if torch.cuda.is_available() and torch.cuda.mem_get_info()[0] < (3 << 30):
+                torch.cuda.empty_cache()
+            return fn(state)
+        finally:
+            _WO_BENCH_RANDN_DEPTH -= 1
+            if _WO_BENCH_RANDN_DEPTH == 0 and _WO_BENCH_SAVED_RANDN is not None:
+                torch.randn = _WO_BENCH_SAVED_RANDN  # type: ignore[assignment]
+                _WO_BENCH_SAVED_RANDN = None
 
 
 def enable_low_vram_wo_benchmark_guard() -> bool:
     """Avoid 1.0 GiB FP32 temporary peak inside `attention_output.py:benchmark` during `WoProjection` tuning.
 
     Upstream computes `(torch.randn(val_shape) * 16).to(torch.float8_e4m3fn)` in FP32 (`512 + 512 MiB` at
-    `prefill16384`). Wrapping `attention_output.declare` to replace `benchmark_call` with an equivalent
-    in-place `bfloat16` `.normal_(0, 16)` + immediate release saves `768 MiB` peak VRAM on 72 GB SM120 GPUs.
+    `prefill16384`). Wrapping `attention_output.declare` to replace `benchmark_call` with a thread-safe
+    `bfloat16` default `torch.randn` guard saves `768 MiB` peak VRAM on 72 GB SM120 GPUs.
     """
     global _WO_BENCH_GUARD_ACTIVE
     if _WO_BENCH_GUARD_ACTIVE:
         return True
     try:
-        import gc
-        import torch
         import hyperflare_recipes.components.attention_output as ao
     except Exception:
         return False
@@ -670,22 +726,7 @@ def enable_low_vram_wo_benchmark_guard() -> bool:
             orig_bench = getattr(req, "benchmark_call", None)
             if orig_bench is not None:
                 def _wrapped_bench(state: Any, _fn: Any = orig_bench) -> Any:
-                    # Temporarily generate FP8 seed_vals via BF16 instead of 2xFP32 inside this benchmark call
-                    orig_randn = torch.randn
-
-                    def _bf16_randn(*args: Any, **kwargs: Any) -> Any:
-                        if "dtype" not in kwargs or kwargs["dtype"] is None:
-                            kwargs = dict(kwargs)
-                            kwargs["dtype"] = torch.bfloat16
-                        return orig_randn(*args, **kwargs)
-
-                    if torch.cuda.mem_get_info()[0] < (3 << 30):
-                        torch.cuda.empty_cache()
-                    torch.randn = _bf16_randn  # type: ignore[assignment]
-                    try:
-                        return _fn(state)
-                    finally:
-                        torch.randn = orig_randn  # type: ignore[assignment]
+                    return _run_with_bf16_randn(_fn, state)
 
                 req = replace(req, benchmark_call=_wrapped_bench)
             patched.append(req)
@@ -749,9 +790,16 @@ def _patch_preparation_config_allow_tp2() -> None:
         @property
         def _xflare_prefill_capacities(self: Any) -> tuple[int, ...]:
             info = _HYBRID_GLOBAL_STATE.get("info") or {}
-            if info.get("layer_major_prefill"):
+            if info.get("layer_major_prefill") and not getattr(self, "prompt_logprobs", False):
                 sub_c = int(info.get("lm_sub_chunk", DEFAULT_LM_SUB_CHUNK))
+                if sub_c <= 0:
+                    raise ValueError(f"lm_sub_chunk must be positive, got {sub_c}")
                 chunk = int(self.prefill_chunk_size)
+                if chunk > sub_c and chunk % sub_c != 0:
+                    raise ValueError(
+                        f"layer_major_prefill requires prefill_chunk_size ({chunk}) "
+                        f"to be divisible by lm_sub_chunk ({sub_c})"
+                    )
                 if chunk >= 32768 and sub_c in (2048, 4096):
                     if sub_c == 4096:
                         # Compact power-of-2 ladder for lm_sub_chunk=4096: only 4 LM sizes (8K/16K/32K/64K),
@@ -759,7 +807,7 @@ def _patch_preparation_config_allow_tp2() -> None:
                         ladder = (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 98304, 131072)
                     else:
                         ladder = (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 24576, 32768, 65536, 98304, 131072)
-                    caps = [c for c in ladder if c <= chunk]
+                    caps = [c for c in ladder if c <= chunk and (c <= sub_c or c % sub_c == 0)]
                     if chunk not in caps:
                         caps.append(chunk)
                     return tuple(caps)
@@ -853,6 +901,7 @@ def enable_ds41_tp_hybrid_hook_global(
         enc_hot_slots=eff_enc_hot,
         dec_hot_slots=eff_dec_hot,
     )
+    cold_rank_order = resolve_ds41_cold_rank_order(eff_profile)
 
     # Patch RECIPE checkpoint `device_bytes` and hybrid `RankCosts` overhead (4 GiB) so Ignition
     # pre-flight planning succeeds cleanly on 2x72GB (TP2) and 4x72GB (TP4) without `--enable-offload`!
@@ -911,6 +960,7 @@ def enable_ds41_tp_hybrid_hook_global(
         orig_loader,
         hot_ids_per_layer=hot_ids_per_layer,
         runtime_getter=lambda: _ACTIVE_RANK_RUNTIME.get("runtime"),
+        cold_rank_order=cold_rank_order,
     )
     ds_weights.DeepSeekWeightLoader = hybrid_loader
     if hasattr(ds_boot, "DeepSeekWeightLoader"):
@@ -931,6 +981,7 @@ def enable_ds41_tp_hybrid_hook_global(
         "lm_sub_chunk": eff_lm_sub,
         "stage_ring_bufs": eff_ring_bufs,
         "hot_ids_per_layer": hot_ids_per_layer,
+        "cold_rank_order": cold_rank_order,
         "mailbox_abi_version": MAILBOX_ABI_VERSION,
         "mailbox_struct_bytes": MAILBOX_STRUCT_BYTES,
     }
@@ -954,6 +1005,7 @@ def write_ds41_tp_hot_init_manifest(
     context_recall: bool = True,
     layer_major_prefill: bool = False,
     lm_sub_chunk: int = DEFAULT_LM_SUB_CHUNK,
+    cold_rank_order: Sequence[Sequence[int]] | None = None,
 ) -> Path:
     """Write `xflare_hot_init.json` into exported Core directory with TP2/TP4 & ABI v10.2 metadata."""
     out_dir = Path(core_dir)
@@ -979,5 +1031,7 @@ def write_ds41_tp_hot_init_manifest(
         "mailbox_alloc_bytes": MAILBOX_ALLOC_BYTES,
         "hot_eids": [[int(e) for e in row] for row in hot_ids_per_layer],
     }
+    if cold_rank_order is not None:
+        payload["cold_rank_order"] = [[int(e) for e in row] for row in cold_rank_order]
     meta_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return meta_path

@@ -6,7 +6,7 @@
 
 - **三级混合专家存储（VRAM → 多路 NUMA DDR5 → 可选 NVMe）**：热专家驻留显存并步间无锁动态换槽；温专家按 NUMA 分片驻留 DDR5；超大嵌入表（DeepSeek Engram）支持驻留内存或只读直挂 Optane/NVMe；超内存冷尾可选纯 Rust `O_DIRECT + io_uring` 直读。
 - **100% 模型无关运行期**：纯 Rust/CUDA 底座零模型特化分支，原生支持 `MXFP4` / `NVFP4` / `MXFP8` 与 `SwiGLU` / `SiTU`，在 ABI v10 范围内新模型只需在 `python/xflare_recipes/` 增加编译期配方。
-- **运行期零 Python & 零侵入上游**：单一二进制 `xflare-serve` 服务，不修改上游源码，内置 `tools/check_upstream.py --strict` 契约守卫。
+- **运行期零 Python & 最小上游边界**：单一二进制 `xflare-serve` 服务；上游 `hyperflare-recipes` 与 `flashinfer` 零修改，`Helios` 运行时仅含可选轻量补丁 `patches/helios-xflare-runtime.patch`（用于 `XFLARE_ENGRAM_PIN_BASE` 核隔离与 HF safetensors 零拷贝 Engram 伴随直读），内置 `tools/check_upstream.py --strict` 契约守卫。
 
 ## 结构
 
@@ -27,26 +27,26 @@ bench/ tests/ docs/   验收与矩阵测速脚本、原始 JSON 结果、单测�
 ```bash
 # 需准备 CUDA 13.2+ 与 Rust 1.94+（x86_64 AVX-512F+BW+VL+VBMI+BF16）
 cargo test --release -p xflare-cpu
-cargo build --release --manifest-path crates/xflare-runtime/Cargo.toml
-# 产物：target/release/xflare-serve
+CARGO_TARGET_DIR=target cargo build --release --manifest-path crates/xflare-runtime/Cargo.toml
+# 产物：target/release/xflare-serve（未设 CARGO_TARGET_DIR 时位于 crates/xflare-runtime/target/release/xflare-serve）
 ```
 
 ### 2. DeepSeek-V4.1-Flash（`TP1` / `TP2` / `TP4`，复用单份 `XFW1` 专家池）
 导出前请先 `unset PYTORCH_CUDA_ALLOC_CONF`：
 ```bash
-# TP1（单卡 72 GB，S=61 + 2.14M 显存 KV + 1M 单会话 + Vision + Recall v3.5）
+# TP1（单卡 72 GB，DeepSeek-V4.1-Flash-1214 v28：S=61 + 2.14M 显存 KV + 1M 单会话 + Vision + Recall v3.5）
 python tools/t06a_sm120_tp1_spike.py \
-  --mode full --model /path/to/DeepSeek-V4.1-Flash-1017 \
+  --mode full --model /path/to/DeepSeek-V4.1-Flash-1214 \
   --weight-overlay /path/to/wo_b_overlay.safetensors \
-  --hot-slots 61 --hot-profile /path/to/seed.json --host-mode mailbox \
-  --context 524288 --prefill-chunk 65536 --lm-sub-chunk 2048 --stage-tile-experts 32 \
+  --hot-slots 61 --hot-profile /path/to/xflare-seed-1214-40l.json --host-mode mailbox \
+  --context 1048576 --graph-budget 32 --prefill-chunk 65536 --lm-sub-chunk 2048 --stage-tile-experts 32 \
   --max-moe-chunk 16384 --kv-pages 128 --max-active 4 \
   --dspark --draft-tokens 7 --mtp-only --autotune-effort default --mla-compute-mode bf16 \
   --headroom-mib 64 --draft-head-quant nvfp4 --markov-head-quant nvfp4 \
   --native-dense --stage-prefill --layer-major-prefill \
   --dynamic-hot-swap --context-recall --vision --image-concurrency 2 \
   --snapshot-budget-mib 32 --reserve-mib 256 \
-  --export-dir /path/to/cores/v26-ds41-s61-lm2k-t32-d7-nvfp4-vl
+  --export-dir /path/to/cores/v28-ds41-1214-s61-1m-gb32-lm2k-d7-nvfp4-vl
 
 # TP2（2 卡 72 GB，S=114 + 64K Layer-Major ring2 + 10.84M 显存 KV + c=12 + Vision）
 python tools/export_ds41_tp.py \

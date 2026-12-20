@@ -72,8 +72,6 @@ def test_hot_init_manifest_roundtrip(tmp_path: Path):
 
 
 def test_tp2_ring8_and_tp4_double_bank_geometry():
-    from xflare_recipes.hybrid_moe import HybridMoeConfig
-
     # TP2 Ultra S=129: 384 - 129 = 255 cold + 1 swap spare = exact 8 x 32 tiles (fits ring8 0-DMA norm_b!)
     tp2_cold = DS41_NUM_EXPERTS - 129
     tp2_tiles = (tp2_cold + 1 + 31) // 32
@@ -95,6 +93,9 @@ def test_tp2_ring8_and_tp4_double_bank_geometry():
     assert 185 * (1024**3) < tp4_ring8 < 215 * (1024**3)
     tp4_saved_per_gpu_gib = (tp4_ring8 - tp4_ring2) / 4 / (1024**3)
     assert 0.83 < tp4_saved_per_gpu_gib < 0.85
+
+    pytest.importorskip("torch")
+    from xflare_recipes.hybrid_moe import HybridMoeConfig
 
     cfg = HybridMoeConfig(
         num_layers=DS41_NUM_MOE_LAYERS,
@@ -328,6 +329,7 @@ def test_layer_major_tp_plumbing_and_sharded_engram(monkeypatch: pytest.MonkeyPa
 
 
 def test_start_stage_ring_prefetch_is_method_not_property() -> None:
+    pytest.importorskip("torch")
     from xflare_recipes.hybrid_moe import PreparedHybridRoutedExperts
 
     assert not isinstance(PreparedHybridRoutedExperts.start_stage_ring_prefetch, property)
@@ -339,7 +341,8 @@ def test_layer_major_concurrent_allreduce_bit_exact_and_stream_discipline(monkey
     """Verify fused Step D(L-1)+Step B(L) & L19->Boundary ConcurrentAllReduce is bit-exact with serial
     execution and strictly maintains <=1 in-flight collective on auxiliary_stream with disjoint slices."""
     import types
-    import torch
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("hyperflare_recipes")
     import xflare_recipes.ops  # noqa: F401
     import xflare_recipes.layer_major as lm_mod
     from xflare_recipes.layer_major import LayerMajorPreparedDecoder
@@ -563,6 +566,8 @@ def test_layer_major_concurrent_allreduce_bit_exact_and_stream_discipline(monkey
 
 def test_layer_major_call_has_zero_delete_deref_for_dynamo():
     import dis
+    pytest.importorskip("torch")
+    pytest.importorskip("hyperflare_recipes")
     from xflare_recipes.layer_major import LayerMajorPreparedDecoder
 
     bad = [
@@ -574,7 +579,8 @@ def test_layer_major_call_has_zero_delete_deref_for_dynamo():
 
 
 def test_layer_major_row_shard_4rank_bit_exact():
-    import torch
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("hyperflare_recipes")
     from xflare_recipes.layer_major import (
         _lm_rs_pack_ffn_shard,
         _lm_rs_gather_suffix_128,
@@ -669,7 +675,8 @@ def test_layer_major_row_shard_4rank_bit_exact():
 def test_row_shard_bit_exact_under_torch_compile():
     """Verify Row-Shard pack/unpack & suffix gather preserve raw int32/float32 bits under torch.compile (no BF16 NaN canonicalization!)."""
     import types
-    import torch
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("hyperflare_recipes")
     from xflare_recipes.layer_major import (
         _lm_rs_pack_ffn_shard,
         _lm_rs_unpack_ffn_full,
@@ -761,25 +768,28 @@ def test_tp_policy_sanitization_and_unique_stage_request_names():
     and hybrid_moe disambiguates repeated stage/miss_gpu request names across distinct cache keys."""
     import inspect
     import xflare_recipes.deepseek41_tp as tp_mod
-    import xflare_recipes.hybrid_moe as hm_mod
 
     tp_src = inspect.getsource(tp_mod)
     assert "staged_compile=False" in tp_src
     assert '"use_cute_megakernel"' in tp_src
     assert '"prune_wide_p64"' in tp_src
 
-    hm_src = inspect.getsource(hm_mod)
+    hm_src = (ROOT / "python" / "xflare_recipes" / "hybrid_moe.py").read_text(encoding="utf-8")
     assert "st_uid = len(self.runtime._shared_stage_moe_pairs)" in hm_src
     assert "mg_uid = len(self.runtime._shared_miss_gpu_moe)" in hm_src
 
 
 def test_side_stream_compile_guard_installed():
-    """Verify hybrid_moe installs the Ignition AOT SymInt guard on side_streams.Task._require_open
+    """Verify hybrid_moe/ops installs the Ignition AOT SymInt guard on side_streams.Task._require_open
     while preserving eager closed-task rejection."""
+    pytest.importorskip("torch")
+    pytest.importorskip("hyperflare_recipes")
     import xflare_recipes.hybrid_moe as hm_mod
+    import xflare_recipes.ops as ops_mod
     from hyperflare_recipes.components import side_streams
 
-    assert side_streams.Task._require_open is hm_mod._xflare_side_stream_require_open
+    assert side_streams.Task._require_open is ops_mod._xflare_side_stream_require_open
+    assert hm_mod._xflare_side_stream_require_open is ops_mod._xflare_side_stream_require_open
     t = side_streams.Task.__new__(side_streams.Task)
     t.handle = 999_999_991
     t.purpose = "unit-test"
@@ -790,3 +800,488 @@ def test_side_stream_compile_guard_installed():
         raise AssertionError("unregistered task must fail eagerly")
     except RuntimeError:
         pass
+
+
+def test_weighted_knapsack_guarded_while_loop_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """P0-8 (Finding 2): Verify `load_hot_expert_profile(..., weighted_knapsack=True)` uses a guarded
+    `while diff != 0:` loop respecting `8 <= alloc[idx] <= num_experts` and breaking if no layer can move."""
+    from types import ModuleType
+    import xflare_recipes.common as common_mod
+
+    class _FakeVec:
+        def __init__(self, data):
+            self._data = data
+        def to(self, _dtype):
+            return self
+        def float(self):
+            return self
+        def tolist(self):
+            return self._data
+
+    if common_mod.torch is None:
+        monkeypatch.setattr(common_mod, "torch", SimpleNamespace(int64="int64"))
+
+    num_layers = 6
+    num_experts = 32
+    po = [list(range(num_experts)) for _ in range(num_layers)]
+    st_file = tmp_path / "knapsack.safetensors"
+    st_file.write_bytes(b"stub")
+
+    fake_st = ModuleType("safetensors")
+    fake_st_torch = ModuleType("safetensors.torch")
+
+    # 1. Extreme concentration: layer 0 gets almost all weight, forcing 5 layers up to min=8 (`diff = -28`, |diff| > num_layers!)
+    raw_state = {
+        "knapsack.priority_order": _FakeVec(po),
+        "knapsack.layer_weights": _FakeVec([1000.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    }
+    fake_st_torch.load_file = lambda _p: raw_state
+    fake_st.torch = fake_st_torch
+    monkeypatch.setitem(sys.modules, "safetensors", fake_st)
+    monkeypatch.setitem(sys.modules, "safetensors.torch", fake_st_torch)
+
+    res = common_mod.load_hot_expert_profile(
+        st_file,
+        num_layers=num_layers,
+        num_experts=num_experts,
+        hot_slots=12,
+        weighted_knapsack=True,
+    )
+    lengths = [len(r) for r in res]
+    assert all(8 <= ln <= num_experts for ln in lengths), f"violated [8, {num_experts}] bounds: {lengths}"
+    assert sum(lengths) == 12 * num_layers
+    assert lengths[0] == 12 * num_layers - 5 * 8  # 72 - 40 = 32
+
+    # 2. Positive diff (`diff > num_layers`) where top layer hits `num_experts` ceiling and spillover distributes cleanly
+    raw_state["knapsack.layer_weights"] = _FakeVec([500.0, 100.0, 80.0, 1.0, 1.0, 1.0])
+    res_pos = common_mod.load_hot_expert_profile(
+        st_file,
+        num_layers=num_layers,
+        num_experts=num_experts,
+        hot_slots=24,
+        weighted_knapsack=True,
+    )
+    pos_lengths = [len(r) for r in res_pos]
+    assert all(8 <= ln <= num_experts for ln in pos_lengths)
+    assert sum(pos_lengths) == 24 * num_layers
+
+    # 3. Infeasible low budget (`hot_slots=4 < 8`) breaks cleanly without infinite loop while keeping `>= 8`
+    res_low = common_mod.load_hot_expert_profile(
+        st_file,
+        num_layers=num_layers,
+        num_experts=num_experts,
+        hot_slots=4,
+        weighted_knapsack=True,
+    )
+    assert [len(r) for r in res_low] == [8] * num_layers
+
+
+def test_cold_rank_order_forwarded_in_ds41_tp_loader_and_manifests(tmp_path: Path):
+    """P0-8 (Finding 2): Verify `resolve_ds41_cold_rank_order`, `build_ds41_hybrid_loader_class`,
+    `write_ds41_tp_hot_init_manifest`, and `write_hot_init_manifest` preserve and serialize `cold_rank_order`."""
+    from types import ModuleType
+    from xflare_recipes.common import write_hot_init_manifest
+    from xflare_recipes.deepseek41_tp import (
+        build_ds41_hybrid_loader_class,
+        resolve_ds41_cold_rank_order,
+        resolve_ds41_hot_expert_ids,
+        write_ds41_tp_hot_init_manifest,
+    )
+
+    seed_path = tmp_path / "xtier-seed.json"
+    counts = [
+        [float((e * 17 + l * 31) % 384) for e in range(DS41_NUM_EXPERTS)]
+        for l in range(DS41_NUM_MOE_LAYERS)
+    ]
+    seed_path.write_text(
+        json.dumps({"layer_ids": list(range(DS41_NUM_MOE_LAYERS)), "counts": counts}),
+        encoding="utf-8",
+    )
+
+    assert resolve_ds41_cold_rank_order(None) is None
+    assert resolve_ds41_cold_rank_order(tmp_path / "missing.json") is None
+    cold_order = resolve_ds41_cold_rank_order(seed_path)
+    assert cold_order is not None
+    assert len(cold_order) == DS41_NUM_MOE_LAYERS
+    assert all(len(row) == DS41_NUM_EXPERTS and set(row) == set(range(DS41_NUM_EXPERTS)) for row in cold_order)
+
+    hot_ids = resolve_ds41_hot_expert_ids(hot_slots=16, profile_path=seed_path)
+    assert all(hot_ids[l] == cold_order[l][:16] for l in range(DS41_NUM_MOE_LAYERS))
+
+    # Verify `build_ds41_hybrid_loader_class` forwards `cold_rank_order=cold_order[layer_idx]` to `rt.register_layer_map`
+    recorded_maps: list[tuple[int, list[int], list[int] | None]] = []
+    recorded_mxfp4_kw: list[dict] = []
+
+    class _FakeBaseLoader:
+        def __init__(self, **kwargs):
+            self.config = SimpleNamespace(
+                text={"hidden_size": 5120, "moe_intermediate_size": 2304, "swiglu_limit": 7.0}
+            )
+            self._expert_scale_scratch = None
+
+        def load_mxfp4_experts(self, prefixes, *, weight_pack="canonical_presplit", **kwargs):
+            recorded_mxfp4_kw.append({"count": len(prefixes), "weight_pack": weight_pack})
+            return "hot_w"
+
+    class _FakeRuntime:
+        stage_experts_pair = None
+
+        def register_layer_map(self, layer_idx, hot_eids, *, cold_rank_order=None):
+            recorded_maps.append((layer_idx, list(hot_eids), cold_rank_order))
+            return "slot_map"
+
+        def register_layer_weights(self, layer_idx, hot_weights):
+            return None
+
+    fake_hm = ModuleType("xflare_recipes.hybrid_moe")
+    fake_hm.HybridLayerExperts = lambda **kw: SimpleNamespace(**kw)
+    had_hm = "xflare_recipes.hybrid_moe" in sys.modules
+    orig_hm = sys.modules.get("xflare_recipes.hybrid_moe")
+    if not had_hm:
+        sys.modules["xflare_recipes.hybrid_moe"] = fake_hm
+    try:
+        rt = _FakeRuntime()
+        loader_cls = build_ds41_hybrid_loader_class(
+            _FakeBaseLoader,
+            hot_ids_per_layer=hot_ids,
+            runtime_getter=lambda: rt,
+            cold_rank_order=cold_order,
+        )
+        loader = loader_cls()
+        prefixes = [f"layers.3.ffn.experts.{e}" for e in range(DS41_NUM_EXPERTS)]
+        res_exp = loader.load_experts(prefixes, (0, 1152), layer=3, draft=False)
+        assert recorded_mxfp4_kw == [{"count": 16, "weight_pack": "standard"}]
+        assert recorded_maps == [(3, hot_ids[3], cold_order[3])]
+        assert res_exp.hot_slots == 16
+    finally:
+        if not had_hm:
+            sys.modules.pop("xflare_recipes.hybrid_moe", None)
+        elif orig_hm is not None:
+            sys.modules["xflare_recipes.hybrid_moe"] = orig_hm
+
+    tp_manifest = write_ds41_tp_hot_init_manifest(
+        tmp_path / "tp_core",
+        world_size=2,
+        hot_ids_per_layer=hot_ids,
+        cold_rank_order=cold_order,
+    )
+    tp_json = json.loads(tp_manifest.read_text(encoding="utf-8"))
+    assert tp_json["cold_rank_order"] == cold_order
+
+    common_manifest = write_hot_init_manifest(
+        tmp_path / "tp1_core",
+        hot_ids,
+        model_name="DeepSeek-V4.1-Flash-1214",
+        cold_rank_order=cold_order,
+    )
+    common_json = json.loads(common_manifest.read_text(encoding="utf-8"))
+    assert common_json["hot_slots"] == 16
+    assert common_json["cold_rank_order"] == cold_order
+
+
+def test_ops_import_installs_both_aot_compile_guards_and_thread_safe_randn(monkeypatch: pytest.MonkeyPatch):
+    """Finding 4: Verify `ops.py` exposes and runs `_install_b12x_sm110_split_lagged_fix()` and
+    `_install_side_stream_compile_guard()` idempotently on import, and `_run_with_bf16_randn` uses an
+    `RLock` without ever capturing `_bf16_randn` across concurrent threads."""
+    import threading
+    from types import ModuleType
+    import xflare_recipes.deepseek41_tp as tp_mod
+    import xflare_recipes.ops as ops_mod
+
+    # 1. Mock `b12x.norm.mhc._split_lagged` on 110-SM RTX PRO 5000 (`budget = 96 > folded = 80`)
+    fake_sl = ModuleType("b12x.norm.mhc._split_lagged")
+    fake_sl.mhc_ro_m8_k_steps = lambda hidden, *, k_steps=None: 2  # folded = (5120 // 32) // 2 = 80
+    fake_sl.mhc_ro_k_steps = lambda hidden, *, k_steps=None: 2
+    fake_sl.readonly_fn_m8_grid_ctas = lambda hidden, sm_count, *, k_steps=None: ((sm_count - 8) // 8) * 8
+    fake_sl.readonly_fn_wide_grid_ctas = lambda hidden, sm_count, *, k_steps=None: ((sm_count - 8) // 8) * 8
+    for name, mod in (
+        ("b12x", ModuleType("b12x")),
+        ("b12x.norm", ModuleType("b12x.norm")),
+        ("b12x.norm.mhc", ModuleType("b12x.norm.mhc")),
+        ("b12x.norm.mhc._split_lagged", fake_sl),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    ops_mod._install_b12x_sm110_split_lagged_fix()
+    ops_mod._install_b12x_sm110_split_lagged_fix()  # idempotent
+    assert fake_sl._xflare_sm110_patched is True
+    assert fake_sl.readonly_fn_m8_grid_ctas(5120, 110) == 80
+    assert fake_sl.readonly_fn_wide_grid_ctas(5120, 110) == 80
+    assert fake_sl.readonly_fn_m8_grid_ctas(5120, 110, k_steps=1) == 96
+
+    # 2. Mock `hyperflare_recipes.components.side_streams.Task` + `torch.compiler.is_compiling()`
+    compiling_flag = {"active": False}
+    fake_torch = ops_mod.torch
+    if fake_torch is None:
+        fake_torch = ModuleType("torch")
+        fake_torch.bfloat16 = "bfloat16"
+        fake_torch.float32 = "float32"
+        fake_torch.compiler = SimpleNamespace(is_compiling=lambda: compiling_flag["active"])
+        fake_torch.cuda = SimpleNamespace(is_available=lambda: False)
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+        monkeypatch.setattr(ops_mod, "torch", fake_torch)
+    else:
+        monkeypatch.setattr(fake_torch.compiler, "is_compiling", lambda: compiling_flag["active"])
+
+    class _FakeTask:
+        def __init__(self, handle, purpose="test"):
+            self.handle = handle
+            self.purpose = purpose
+            self.run = lambda: None
+            self._closed = False
+
+        def _require_open(self):
+            raise AssertionError("unpatched _require_open called")
+
+    fake_ss = ModuleType("hyperflare_recipes.components.side_streams")
+    fake_ss.Task = _FakeTask
+    fake_ss._TASKS = {1: True}
+    fake_hr = ModuleType("hyperflare_recipes")
+    fake_hr_comp = ModuleType("hyperflare_recipes.components")
+    fake_hr_comp.side_streams = fake_ss
+    monkeypatch.setitem(sys.modules, "hyperflare_recipes", fake_hr)
+    monkeypatch.setitem(sys.modules, "hyperflare_recipes.components", fake_hr_comp)
+    monkeypatch.setitem(sys.modules, "hyperflare_recipes.components.side_streams", fake_ss)
+
+    ops_mod._install_side_stream_compile_guard()
+    assert _FakeTask._require_open is ops_mod._xflare_side_stream_require_open
+
+    # Eager unregistered handle must fail; during AOT compile (`is_compiling=True`) SymInt handle succeeds
+    unregistered = _FakeTask(handle=999)
+    with pytest.raises(RuntimeError, match="is closed"):
+        unregistered._require_open()
+    compiling_flag["active"] = True
+    unregistered._require_open()  # must not raise when compiling!
+    unregistered._closed = True
+    with pytest.raises(RuntimeError, match="is closed"):
+        unregistered._require_open()  # closed task still fails even during compile!
+
+    # Verify `deepseek41.py` calls `_install_b12x_sm110_split_lagged_fix()` in `prepare_rank_tp1`
+    ds41_src = (ROOT / "python" / "xflare_recipes" / "deepseek41.py").read_text(encoding="utf-8")
+    assert "_install_b12x_sm110_split_lagged_fix()" in ds41_src
+
+    # 3. Stress-test `_run_with_bf16_randn` across 16 concurrent threads + nested re-entrancy
+    def _sentinel_orig_randn(*args, **kwargs):
+        return ("orig_randn", args, kwargs.get("dtype", "default_fp32"))
+
+    monkeypatch.setattr(fake_torch, "randn", _sentinel_orig_randn, raising=False)
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(16)
+
+    def _worker(tid: int):
+        try:
+            barrier.wait(timeout=5.0)
+            for i in range(25):
+                def _bench(_st):
+                    r_default = fake_torch.randn(4, 4)
+                    r_explicit = fake_torch.randn(4, 4, dtype=fake_torch.float32)
+                    assert r_default[2] == fake_torch.bfloat16
+                    assert r_explicit[2] == fake_torch.float32
+                    if i % 5 == 0:
+                        # Nested re-entrant call on the same thread must never poison `_WO_BENCH_SAVED_RANDN`
+                        inner = tp_mod._run_with_bf16_randn(lambda _: fake_torch.randn(2, 2), None)
+                        assert inner[2] == fake_torch.bfloat16
+                        # Outer scope still has bf16 override active!
+                        assert fake_torch.randn(2, 2)[2] == fake_torch.bfloat16
+                    return tid
+
+                assert tp_mod._run_with_bf16_randn(_bench, None) == tid
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(t,)) for t in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    assert errors == []
+    assert fake_torch.randn is _sentinel_orig_randn
+    assert not getattr(fake_torch.randn, "_is_xflare_bf16_randn", False)
+
+
+def test_layer_major_alignment_and_row_shard_precheck_contracts():
+    """Finding 6: Verify `layer_major.py` pre-checks Row-Shard eligibility before skipping `ConcurrentAllReduce`
+    and before calling `.functional(session=session)`, validates `lm_sub_chunk <= max_moe_chunk`, and
+    `deepseek41_tp.py` / `deepseek41.py` guard `prefill_chunk_size % lm_sub_chunk == 0`."""
+    lm_src = (ROOT / "python" / "xflare_recipes" / "layer_major.py").read_text(encoding="utf-8")
+    ds41_src = (ROOT / "python" / "xflare_recipes" / "deepseek41.py").read_text(encoding="utf-8")
+    tp_src = (ROOT / "python" / "xflare_recipes" / "deepseek41_tp.py").read_text(encoding="utf-8")
+
+    # Pre-check of projection_full + AllToAll.fits + suffix_in/suffix_out GatherShards.fits MUST precede `if want_concurrent_ar and not want_row_shard:`
+    idx_precheck_proj = lm_src.index('_engram_proj_ok = all(')
+    idx_precheck_a2a = lm_src.index('_fits_engram = bool(PreparedAllToAll.fits(')
+    idx_precheck_suf = lm_src.index('_fits_suffix = bool(PreparedGatherShards.fits(runtime, _pre_suf_in, _pre_suf_out))')
+    idx_cr_ar = lm_src.index('if want_concurrent_ar and not want_row_shard:')
+    idx_sh_func = lm_src.index('sh_attn_hc.functional()')
+    assert idx_precheck_proj < idx_precheck_a2a < idx_precheck_suf < idx_cr_ar < idx_sh_func
+
+    # Early ValueError when lm_sub_chunk > max_moe_chunk / moe_chunk_tokens
+    assert "LayerMajorPreparedDecoder requires lm_sub_chunk" in lm_src
+    assert "if B > moe_chunk_t:" in lm_src
+
+    # Alignment validation in both TP1 and TP2/TP4 + fallback_max_cap safety in _lm_scratch_allocate / _lm_prefill_dma_tokens
+    assert "to be divisible by lm_sub_chunk" in ds41_src
+    assert "to be divisible by lm_sub_chunk" in tp_src
+    assert "fallback_max_cap" in tp_src
+
+
+def test_check_upstream_guards_critical_defaults_and_kwargs_required_params():
+    """Finding 8: Verify `tools/check_upstream.py` stays 100% compatible with `tools/upstream_contracts.json`
+    while catching critical default drift (`w4a8_weight_pack`, `weight_pack`) and `required_params` on `**kwargs`."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import check_upstream as cu
+
+    # 1. Existing `tools/upstream_contracts.json` is valid JSON and passes strict self-comparison cleanly
+    contract_path = ROOT / "tools" / "upstream_contracts.json"
+    baseline = json.loads(contract_path.read_text(encoding="utf-8"))
+    report_self = cu.compare_against_contract(baseline, baseline, fail_on_ast_drift=True)
+    assert report_self["status"] == "PASS"
+    assert report_self["breaking_errors"] == []
+
+    # 2. `signature_record` captures pointer-free `default_repr`, and critical default drift is caught!
+    def _fn_before(plan, weights, *, w4a8_weight_pack="standard", sentinel=object()):
+        return None
+
+    def _fn_after_drift(plan, weights, *, w4a8_weight_pack="canonical_presplit", sentinel=object()):
+        return None
+
+    sig_before = cu.signature_record(_fn_before)
+    sig_after = cu.signature_record(_fn_after_drift)
+    assert sig_before is not None and sig_after is not None
+    # Pointer-free object sentinel representation must be identical across distinct `object()` instances
+    assert sig_before[-1]["default_repr"] == "<builtins.object>"
+    assert sig_after[-1]["default_repr"] == "<builtins.object>"
+
+    ok_drift, reason_drift = cu.signature_compatible(sig_before, sig_after)
+    assert not ok_drift
+    assert "w4a8_weight_pack" in reason_drift
+    assert "'standard' -> 'canonical_presplit'" in reason_drift
+
+    # 3. Critical parameter or explicit `required_params` must NOT silently vanish behind `**kwargs`
+    def _fn_kwargs_dropped_crit(plan, weights, **kwargs):
+        return None
+
+    ok_vanish, reason_vanish = cu.signature_compatible(sig_before, cu.signature_record(_fn_kwargs_dropped_crit))
+    assert not ok_vanish
+    assert "w4a8_weight_pack" in reason_vanish
+
+    def _fn_only_kwargs(**kwargs):
+        return None
+
+    ok_req, reason_req = cu.signature_compatible(
+        cu.signature_record(_fn_only_kwargs),
+        cu.signature_record(_fn_only_kwargs),
+        required_params=["plan", "weights"],
+    )
+    assert not ok_req
+    assert "missing explicit required parameter 'plan'" in reason_req
+
+    # 4. Legacy baseline record without `default_repr` remains backward-compatible with new `signature_record`
+    legacy_sig = [{k: v for k, v in p.items() if k != "default_repr"} for p in sig_before]
+    ok_legacy, _ = cu.signature_compatible(legacy_sig, sig_after)
+    assert ok_legacy
+
+
+def test_safe_remove_core_dir_redline4_and_scripts_and_webui_verify(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Item 6: Verify `safe_remove_core_dir` unmounts Optane bind mounts before `shutil.rmtree` and fails fast
+    when `umount` fails (Redline #4), plus script/deploy/WebUI verification contracts."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import t06a_sm120_tp1_spike as t06a
+
+    # 1. Simulate active bind mounts on `weights/engram-{0,1}-weights.safetensors`
+    core_dir = tmp_path / "exported_core"
+    (core_dir / "weights").mkdir(parents=True)
+    e0 = core_dir / "weights" / "engram-0-weights.safetensors"
+    e1 = core_dir / "weights" / "engram-1-weights.safetensors"
+    e0.write_bytes(b"optane0")
+    e1.write_bytes(b"optane1")
+
+    active_mounts = {str(e0.resolve()), str(e1.resolve())}
+    call_order: list[str] = []
+
+    monkeypatch.setattr(t06a, "_read_proc_mount_targets", lambda *_a, **_k: set(active_mounts))
+    monkeypatch.setattr(t06a.os.path, "ismount", lambda p: str(Path(p).resolve()) in active_mounts)
+
+    def _fake_umount_ok(cmd, **kwargs):
+        if cmd and cmd[0] == "findmnt":
+            t_idx = cmd.index("-T") + 1
+            queried = str(Path(cmd[t_idx]).resolve())
+            out = f"{queried}\n" if queried in active_mounts else "/tmp\n"
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+        assert cmd[:3] == ["sudo", "-n", "umount"]
+        mp = str(Path(cmd[3]).resolve())
+        assert e0.exists() and e1.exists(), "umount must happen BEFORE rmtree!"
+        call_order.append(f"umount:{Path(mp).name}")
+        active_mounts.discard(mp)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    orig_rmtree = t06a.shutil.rmtree
+
+    def _tracked_rmtree(p, *a, **kw):
+        assert len(active_mounts) == 0, "rmtree called while bind mounts were still active!"
+        call_order.append("rmtree")
+        return orig_rmtree(p, *a, **kw)
+
+    monkeypatch.setattr(t06a.subprocess, "run", _fake_umount_ok)
+    monkeypatch.setattr(t06a.shutil, "rmtree", _tracked_rmtree)
+
+    t06a.safe_remove_core_dir(core_dir)
+    assert not core_dir.exists()
+    assert call_order[-1] == "rmtree"
+    assert set(call_order[:-1]) == {"umount:engram-0-weights.safetensors", "umount:engram-1-weights.safetensors"}
+
+    # 2. Simulate `sudo -n umount` failing (`EBUSY`): must fail fast and NEVER delete `core_dir2`!
+    core_dir2 = tmp_path / "busy_core"
+    (core_dir2 / "weights").mkdir(parents=True)
+    busy_e0 = core_dir2 / "weights" / "engram-0-weights.safetensors"
+    busy_e0.write_bytes(b"precious_optane_shard")
+    active_mounts.add(str(busy_e0.resolve()))
+
+    monkeypatch.setattr(
+        t06a.subprocess,
+        "run",
+        lambda cmd, **kw: SimpleNamespace(returncode=1, stdout="", stderr="umount: target is busy"),
+    )
+    with pytest.raises(RuntimeError, match="Redline #4"):
+        t06a.safe_remove_core_dir(core_dir2)
+    assert busy_e0.read_bytes() == b"precious_optane_shard"
+
+    # 3. Verify `bind-engram-optane.sh`, `upstream-rollback.sh`, `run-xflare-ds41-4x2-ultra.sh`, headers, and `p5_webui_verify.py`
+    bind_sh = (ROOT / "scripts" / "bind-engram-optane.sh").read_text(encoding="utf-8")
+    assert "dsv41-1214-engram/model-00047-of-00048.safetensors" in bind_sh
+    assert "dsv41-1214-engram/model-00048-of-00048.safetensors" in bind_sh
+    assert 'bind_core_hf "${core_dir}" "${HF_OPTANE0}" "${HF_OPTANE1}"' in bind_sh
+    assert 'ensure_core_hf "${core_dir}" "${HF_OPTANE0}" "${HF_OPTANE1}"' in bind_sh
+    assert "Zero-copy HF Optane Engram mode active" in bind_sh
+
+    rollback_sh = (ROOT / "scripts" / "upstream-rollback.sh").read_text(encoding="utf-8")
+    assert 'ENV_ROOT="${XFLARE_ENV_ROOT:-${XFLARE_ENV:-/data/fast/nvme1/xflare-env}}"' in rollback_sh
+    assert 'git -C "${ENV_ROOT}/src/hyperflare-inference" checkout -- .' in rollback_sh
+    assert "helios-xflare-runtime.patch" in rollback_sh
+    assert "site.getsitepackages()[0]" in rollback_sh
+    assert "python3.12" not in rollback_sh
+
+    ultra_sh = (ROOT / "scripts" / "run-xflare-ds41-4x2-ultra.sh").read_text(encoding="utf-8")
+    assert "xf_4x2_router" in ultra_sh and "xf_router_8000" in ultra_sh
+
+    # Verify zero hardcoded private LAN IPv4 addresses in scripts/, tools/, or deploy/
+    import re
+    lan_ip_re = re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")
+    for sub in ("scripts", "tools", "deploy"):
+        for fp in (ROOT / sub).rglob("*"):
+            if fp.is_file() and "__pycache__" not in fp.parts:
+                txt = fp.read_text(encoding="utf-8", errors="ignore")
+                assert not lan_ip_re.search(txt), f"Found hardcoded LAN IP in {fp}"
+
+    # Verify updated v2.8 / 1214 (v28) headers and p5_webui_verify.py single-card 1214 contract
+    console_hdr = "\n".join((ROOT / "deploy" / "xflare_console_models.py").read_text(encoding="utf-8").splitlines()[:10])
+    ds41_sh_hdr = "\n".join((ROOT / "scripts" / "run-xflare-ds41.sh").read_text(encoding="utf-8").splitlines()[:10])
+    assert "v2.8" in console_hdr and "v28-ds41-1214u" in console_hdr
+    assert "v2.8" in ds41_sh_hdr and "1214" in ds41_sh_hdr
+
+    import p5_webui_verify as p5
+    assert p5.SERVED == "DeepSeek-V4.1-Flash-1214"
+    assert p5.MODEL_CARD_ID == "xflare_ds41_1214_uncensored"
+    assert p5.MODEL_CARD_CODE == "XFLARE-DS41-1214-U"
+    import inspect
+    assert inspect.signature(p5.probe_proxy_8000).parameters["max_tokens"].default == 256

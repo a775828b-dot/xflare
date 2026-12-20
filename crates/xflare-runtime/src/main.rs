@@ -255,105 +255,420 @@ fn validate_cli_compatibility(vram_exclusive: bool, devices: &[usize]) -> Result
     Ok(())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
-    let mut core_path: Option<PathBuf> = None;
-    let mut pool_manifest: Option<PathBuf> = None;
-    let mut bind = String::from("127.0.0.1:39504");
-    let mut served_name: Option<String> = None;
-    let mut api_key: Option<String> = None;
-    let mut lanes_per_node: usize = 8;
-    let mut hot_slots: usize = 60;
-    let mut prestash_k: usize = 6;
-    let mut dyn_swaps: usize = 8;
-    let mut seed_profile: Option<PathBuf> = None;
-    let mut dump_profile: Option<PathBuf> = None;
-    let mut use_nta = true;
-    let mut verify_weights = false;
-    let mut inspect_only = false;
-    let mut console_telemetry = false;
-    let mut boot_warmup = true;
-    let mut engram_cache_gib: f64 = 0.0;
-    let mut engram_storage: Option<String> = None;
-    let mut engram_workers: Option<usize> = None;
-    let mut host_kv_gib: f64 = 0.0;
-    let mut kv_compression: Option<String> = None;
-    let mut prefix_cache_bg_batch_mib: Option<usize> = None;
-    let mut mtp_draft_tokens: Option<usize> = None;
-    let mut mtp_token_budget: Option<usize> = None;
-    let mut gpu_reserve_gib: Option<f64> = None;
-    let mut scheduler_policy: Option<String> = None;
-    let mut spec_fixed_width: Option<usize> = None;
-    let mut adaptive_alpha: Option<f64> = None;
-    let mut vram_exclusive = false;
-    let mut cold_tail_pct: f64 = 0.0;
-    let mut publisher_keys: Vec<PathBuf> = Vec::new();
-    let mut devices: Vec<usize> = vec![0];
-    let mut max_concurrency_arg: Option<usize> = None;
+#[derive(Clone, Debug)]
+struct CliArgs {
+    core_path: Option<PathBuf>,
+    pool_manifest: Option<PathBuf>,
+    bind: String,
+    served_name: Option<String>,
+    api_key: Option<String>,
+    lanes_per_node: usize,
+    hot_slots: usize,
+    hot_slots_explicit: bool,
+    prestash_k: usize,
+    dyn_swaps: usize,
+    seed_profile: Option<PathBuf>,
+    dump_profile: Option<PathBuf>,
+    use_nta: bool,
+    verify_weights: bool,
+    inspect_only: bool,
+    console_telemetry: bool,
+    boot_warmup: bool,
+    engram_cache_gib: f64,
+    engram_storage: Option<String>,
+    engram_workers: Option<usize>,
+    host_kv_gib: f64,
+    kv_compression: Option<String>,
+    prefix_cache_bg_batch_mib: Option<usize>,
+    mtp_draft_tokens: Option<usize>,
+    mtp_token_budget: Option<usize>,
+    gpu_reserve_gib: Option<f64>,
+    scheduler_policy: Option<String>,
+    spec_fixed_width: Option<usize>,
+    adaptive_alpha: Option<f64>,
+    vram_exclusive: bool,
+    cold_tail_pct: f64,
+    publisher_keys: Vec<PathBuf>,
+    devices: Vec<usize>,
+    max_concurrency_arg: Option<usize>,
+}
 
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--core" => { i += 1; core_path = Some(PathBuf::from(&args[i])); }
-            "--pool" => { i += 1; pool_manifest = Some(PathBuf::from(&args[i])); }
-            "--bind" => { i += 1; bind = args[i].clone(); }
-            "--served-model-name" => { i += 1; served_name = Some(args[i].clone()); }
-            "--api-key" => { i += 1; api_key = Some(args[i].clone()); }
-            "--api-key-file" => {
-                i += 1;
-                let raw = std::fs::read_to_string(&args[i])
-                    .map_err(|e| format!("failed to read --api-key-file '{}': {}", args[i], e))?;
-                let trimmed = raw.trim().to_string();
-                if trimmed.is_empty() {
-                    return Err(format!("--api-key-file '{}' is empty", args[i]).into());
-                }
-                api_key = Some(trimmed);
+impl Default for CliArgs {
+    fn default() -> Self {
+        Self {
+            core_path: None,
+            pool_manifest: None,
+            bind: String::from("127.0.0.1:39504"),
+            served_name: None,
+            api_key: None,
+            lanes_per_node: 8,
+            hot_slots: 60,
+            hot_slots_explicit: false,
+            prestash_k: 6,
+            dyn_swaps: 8,
+            seed_profile: None,
+            dump_profile: None,
+            use_nta: true,
+            verify_weights: false,
+            inspect_only: false,
+            console_telemetry: false,
+            boot_warmup: true,
+            engram_cache_gib: 0.0,
+            engram_storage: None,
+            engram_workers: None,
+            host_kv_gib: 0.0,
+            kv_compression: None,
+            prefix_cache_bg_batch_mib: None,
+            mtp_draft_tokens: None,
+            mtp_token_budget: None,
+            gpu_reserve_gib: None,
+            scheduler_policy: None,
+            spec_fixed_width: None,
+            adaptive_alpha: None,
+            vram_exclusive: false,
+            cold_tail_pct: 0.0,
+            publisher_keys: Vec::new(),
+            devices: vec![0],
+            max_concurrency_arg: None,
+        }
+    }
+}
+
+impl CliArgs {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut out = Self::default();
+        let next_arg = |i: &mut usize, flag: &str| -> Result<&str, String> {
+            if *i + 1 >= args.len() {
+                return Err(format!("Missing value for argument '{flag}'"));
             }
-            "--lanes-per-node" => { i += 1; lanes_per_node = args[i].parse()?; }
-            "--hot-slots" => { i += 1; hot_slots = args[i].parse()?; }
-            "--prestash-k" => { i += 1; prestash_k = args[i].parse()?; }
-            "--dyn-swaps" => { i += 1; dyn_swaps = args[i].parse()?; }
-            "--seed-profile" => { i += 1; seed_profile = Some(PathBuf::from(&args[i])); }
-            "--dump-profile" => { i += 1; dump_profile = Some(PathBuf::from(&args[i])); }
-            "--engram-cache-gib" => { i += 1; engram_cache_gib = args[i].parse()?; }
-            "--engram-storage" => { i += 1; engram_storage = Some(args[i].clone()); }
-            "--engram-workers" => { i += 1; engram_workers = Some(args[i].parse()?); }
-            "--host-kv-gib" => { i += 1; host_kv_gib = args[i].parse()?; }
-            "--kv-compression" => { i += 1; kv_compression = Some(args[i].clone()); }
-            "--prefix-cache-bg-batch-mib" => { i += 1; prefix_cache_bg_batch_mib = Some(args[i].parse()?); }
-            "--mtp-draft-tokens" => { i += 1; mtp_draft_tokens = Some(args[i].parse()?); }
-            "--mtp-token-budget" => { i += 1; mtp_token_budget = Some(args[i].parse()?); }
-            "--gpu-reserve-gib" => { i += 1; gpu_reserve_gib = Some(args[i].parse()?); }
-            "--scheduler-policy" => { i += 1; scheduler_policy = Some(args[i].clone()); }
-            "--spec-fixed-width" => { i += 1; spec_fixed_width = Some(args[i].parse()?); }
-            "--adaptive-alpha" => { i += 1; adaptive_alpha = Some(args[i].parse()?); }
-            "--vram-exclusive" => { vram_exclusive = true; }
-            "--cold-tail-pct" => { i += 1; cold_tail_pct = args[i].parse()?; }
-            "--publisher-keys" => { i += 1; publisher_keys.push(PathBuf::from(&args[i])); }
-            "--devices" => {
-                i += 1;
-                devices = args[i]
-                    .split(',')
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.trim().parse::<usize>())
-                    .collect::<Result<Vec<_>, _>>()?;
-                if devices.is_empty() {
-                    return Err("--devices must specify at least one GPU index".into());
+            *i += 1;
+            Ok(args[*i].as_str())
+        };
+        let mut i = 1usize;
+        while i < args.len() {
+            let flag = args[i].as_str();
+            match flag {
+                "--core" => {
+                    out.core_path = Some(PathBuf::from(next_arg(&mut i, flag)?));
+                }
+                "--pool" => {
+                    out.pool_manifest = Some(PathBuf::from(next_arg(&mut i, flag)?));
+                }
+                "--bind" => {
+                    out.bind = next_arg(&mut i, flag)?.to_string();
+                }
+                "--served-model-name" => {
+                    out.served_name = Some(next_arg(&mut i, flag)?.to_string());
+                }
+                "--api-key" => {
+                    out.api_key = Some(next_arg(&mut i, flag)?.to_string());
+                }
+                "--api-key-file" => {
+                    let p = next_arg(&mut i, flag)?;
+                    let raw = std::fs::read_to_string(p)
+                        .map_err(|e| format!("failed to read --api-key-file '{p}': {e}"))?;
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() {
+                        return Err(format!("--api-key-file '{p}' is empty"));
+                    }
+                    out.api_key = Some(trimmed);
+                }
+                "--lanes-per-node" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.lanes_per_node = v.parse().map_err(|e| format!("invalid --lanes-per-node '{v}': {e}"))?;
+                }
+                "--hot-slots" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.hot_slots = v.parse().map_err(|e| format!("invalid --hot-slots '{v}': {e}"))?;
+                    out.hot_slots_explicit = true;
+                }
+                "--prestash-k" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.prestash_k = v.parse().map_err(|e| format!("invalid --prestash-k '{v}': {e}"))?;
+                }
+                "--dyn-swaps" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.dyn_swaps = v.parse().map_err(|e| format!("invalid --dyn-swaps '{v}': {e}"))?;
+                }
+                "--seed-profile" => {
+                    out.seed_profile = Some(PathBuf::from(next_arg(&mut i, flag)?));
+                }
+                "--dump-profile" => {
+                    out.dump_profile = Some(PathBuf::from(next_arg(&mut i, flag)?));
+                }
+                "--engram-cache-gib" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.engram_cache_gib = v.parse().map_err(|e| format!("invalid --engram-cache-gib '{v}': {e}"))?;
+                }
+                "--engram-storage" => {
+                    out.engram_storage = Some(next_arg(&mut i, flag)?.to_string());
+                }
+                "--engram-workers" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.engram_workers = Some(v.parse().map_err(|e| format!("invalid --engram-workers '{v}': {e}"))?);
+                }
+                "--host-kv-gib" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.host_kv_gib = v.parse().map_err(|e| format!("invalid --host-kv-gib '{v}': {e}"))?;
+                }
+                "--kv-compression" => {
+                    out.kv_compression = Some(next_arg(&mut i, flag)?.to_string());
+                }
+                "--prefix-cache-bg-batch-mib" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.prefix_cache_bg_batch_mib =
+                        Some(v.parse().map_err(|e| format!("invalid --prefix-cache-bg-batch-mib '{v}': {e}"))?);
+                }
+                "--mtp-draft-tokens" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.mtp_draft_tokens = Some(v.parse().map_err(|e| format!("invalid --mtp-draft-tokens '{v}': {e}"))?);
+                }
+                "--mtp-token-budget" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.mtp_token_budget = Some(v.parse().map_err(|e| format!("invalid --mtp-token-budget '{v}': {e}"))?);
+                }
+                "--gpu-reserve-gib" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.gpu_reserve_gib = Some(v.parse().map_err(|e| format!("invalid --gpu-reserve-gib '{v}': {e}"))?);
+                }
+                "--scheduler-policy" => {
+                    out.scheduler_policy = Some(next_arg(&mut i, flag)?.to_string());
+                }
+                "--spec-fixed-width" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.spec_fixed_width = Some(v.parse().map_err(|e| format!("invalid --spec-fixed-width '{v}': {e}"))?);
+                }
+                "--adaptive-alpha" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.adaptive_alpha = Some(v.parse().map_err(|e| format!("invalid --adaptive-alpha '{v}': {e}"))?);
+                }
+                "--vram-exclusive" => {
+                    out.vram_exclusive = true;
+                }
+                "--cold-tail-pct" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.cold_tail_pct = v.parse().map_err(|e| format!("invalid --cold-tail-pct '{v}': {e}"))?;
+                }
+                "--publisher-keys" => {
+                    out.publisher_keys.push(PathBuf::from(next_arg(&mut i, flag)?));
+                }
+                "--devices" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.devices = v
+                        .split(',')
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.trim().parse::<usize>())
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| format!("invalid --devices '{v}': {e}"))?;
+                    if out.devices.is_empty() {
+                        return Err("--devices must specify at least one GPU index".into());
+                    }
+                }
+                "--max-concurrency" => {
+                    let v = next_arg(&mut i, flag)?;
+                    out.max_concurrency_arg = Some(v.parse().map_err(|e| format!("invalid --max-concurrency '{v}': {e}"))?);
+                }
+                "--no-nta" => {
+                    out.use_nta = false;
+                }
+                "--verify-weights" => {
+                    out.verify_weights = true;
+                }
+                "--inspect-only" => {
+                    out.inspect_only = true;
+                }
+                "--console-telemetry" => {
+                    out.console_telemetry = true;
+                }
+                "--no-warmup" => {
+                    out.boot_warmup = false;
+                }
+                other => {
+                    return Err(format!("Unknown argument: {other}"));
                 }
             }
-            "--max-concurrency" => { i += 1; max_concurrency_arg = Some(args[i].parse()?); }
-            "--no-nta" => { use_nta = false; }
-            "--verify-weights" => { verify_weights = true; }
-            "--inspect-only" => { inspect_only = true; }
-            "--console-telemetry" => { console_telemetry = true; }
-            "--no-warmup" => { boot_warmup = false; }
-            other => {
-                eprintln!("Unknown argument: {other}");
-                std::process::exit(2);
+            i += 1;
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HotInitManifestMeta {
+    elastic_hot_slots: usize,
+    stage_tile_experts: usize,
+    effective_hot_slots: usize,
+    hot_eids: Option<Vec<Vec<u16>>>,
+    cold_rank_order: Option<Vec<Vec<u16>>>,
+}
+
+fn parse_u16_matrix(val: &serde_json::Value, key: &str) -> Option<Vec<Vec<u16>>> {
+    let rows = val.get(key)?.as_array()?;
+    let parsed: Vec<Vec<u16>> = rows
+        .iter()
+        .map(|r| {
+            r.as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as u16)).collect())
+                .unwrap_or_default()
+        })
+        .collect();
+    if parsed.is_empty() { None } else { Some(parsed) }
+}
+
+fn parse_hot_init_manifest_str(
+    txt: &str,
+    cli_hot_slots: usize,
+    hot_slots_explicit: bool,
+) -> Option<HotInitManifestMeta> {
+    let val: serde_json::Value = serde_json::from_str(txt).ok()?;
+    let elastic_hot_slots = val
+        .get("elastic_hot_slots")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let stage_tile_experts = val
+        .get("stage_tile_experts")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(32) as usize;
+    let manifest_hot_slots = val
+        .get("hot_slots")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    let hot_eids = parse_u16_matrix(&val, "hot_eids");
+    let cold_rank_order = parse_u16_matrix(&val, "cold_rank_order");
+
+    let effective_hot_slots = if hot_slots_explicit {
+        cli_hot_slots
+    } else if let Some(hs) = manifest_hot_slots.filter(|&n| n > 0) {
+        hs
+    } else if let Some(ref rows) = hot_eids {
+        let non_empty: Vec<usize> = rows.iter().map(|r| r.len()).filter(|&n| n > 0).collect();
+        if !non_empty.is_empty() {
+            let sum: usize = non_empty.iter().sum();
+            (sum + non_empty.len() / 2) / non_empty.len()
+        } else if manifest_hot_slots == Some(0) {
+            0
+        } else {
+            cli_hot_slots
+        }
+    } else if let Some(hs) = manifest_hot_slots {
+        hs
+    } else {
+        cli_hot_slots
+    };
+
+    Some(HotInitManifestMeta {
+        elastic_hot_slots,
+        stage_tile_experts,
+        effective_hot_slots,
+        hot_eids,
+        cold_rank_order,
+    })
+}
+
+struct NumaInterleaveGuard {
+    active: bool,
+}
+
+impl NumaInterleaveGuard {
+    const MPOL_DEFAULT: libc::c_int = 0;
+    const MPOL_INTERLEAVE: libc::c_int = 3;
+    const SYS_SET_MEMPOLICY: libc::c_long = 238;
+
+    fn activate(phys_node_ids: &[usize]) -> Self {
+        if phys_node_ids.len() < 2 {
+            return Self { active: false };
+        }
+        let default_mask: u64 = xflare_cpu::build_phys_numa_mask(phys_node_ids, true);
+        let mask: u64 = std::env::var("XFLARE_HOST_NUMA_MASK")
+            .ok()
+            .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+            .filter(|&m| m != 0)
+            .unwrap_or(default_mask);
+        let rc = unsafe {
+            libc::syscall(
+                Self::SYS_SET_MEMPOLICY,
+                Self::MPOL_INTERLEAVE,
+                &mask as *const u64,
+                64usize,
+            )
+        };
+        if rc == 0 {
+            eprintln!(
+                "[xflare-serve] Set Helios host-alloc NUMA policy: MPOL_INTERLEAVE mask=0x{:x} ({} nodes)",
+                mask,
+                mask.count_ones()
+            );
+            Self { active: true }
+        } else {
+            Self { active: false }
+        }
+    }
+}
+
+impl Drop for NumaInterleaveGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            unsafe {
+                let _ = libc::syscall(
+                    Self::SYS_SET_MEMPOLICY,
+                    Self::MPOL_DEFAULT,
+                    std::ptr::null::<u64>(),
+                    0usize,
+                );
             }
         }
-        i += 1;
     }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let cli = match CliArgs::parse(&args) {
+        Ok(c) => c,
+        Err(err) => {
+            if err.starts_with("Unknown argument:") {
+                eprintln!("{err}");
+                std::process::exit(2);
+            }
+            return Err(err.into());
+        }
+    };
+    let CliArgs {
+        core_path,
+        pool_manifest,
+        bind,
+        served_name,
+        api_key,
+        lanes_per_node,
+        hot_slots,
+        hot_slots_explicit,
+        prestash_k,
+        dyn_swaps,
+        seed_profile,
+        dump_profile,
+        use_nta,
+        verify_weights,
+        inspect_only,
+        console_telemetry,
+        boot_warmup,
+        engram_cache_gib,
+        engram_storage,
+        engram_workers,
+        host_kv_gib,
+        kv_compression,
+        prefix_cache_bg_batch_mib,
+        mtp_draft_tokens,
+        mtp_token_budget,
+        gpu_reserve_gib,
+        scheduler_policy,
+        spec_fixed_width,
+        adaptive_alpha,
+        vram_exclusive,
+        cold_tail_pct,
+        publisher_keys,
+        devices,
+        max_concurrency_arg,
+    } = cli;
 
     validate_cli_compatibility(vram_exclusive, &devices)?;
     let core_path = core_path.ok_or("Missing required --core <PATH>")?;
@@ -389,35 +704,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "[xflare-serve] Active NUMA topology: {} node(s), phys_node_ids={:?}",
         numa_nodes, host_topo.phys_node_ids
     );
-    const MPOL_DEFAULT: libc::c_int = 0;
-    const MPOL_INTERLEAVE: libc::c_int = 3;
-    const SYS_SET_MEMPOLICY: libc::c_long = 238;
-    if numa_nodes >= 2 {
-        // Interleave Helios heap, Host-RAM KV, and Engram cache across all non-Node-0 NUMA nodes
-        // (`0xFE` on 8-NUMA) to maximize aggregate DDR5 channel bandwidth while keeping Node 0
-        // clean for CUDA driver + mapped-host mailbox (empirically beats 3-node `0x0E` on c=1/c=4).
-        let default_mask: u64 = if numa_nodes == 2 { 0x03 } else { ((1u64 << numa_nodes.min(64)) - 1) & !1u64 };
-        let mask: u64 = std::env::var("XFLARE_HOST_NUMA_MASK")
-            .ok()
-            .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
-            .filter(|&m| m != 0)
-            .unwrap_or(default_mask);
-        let rc = unsafe {
-            libc::syscall(
-                SYS_SET_MEMPOLICY,
-                MPOL_INTERLEAVE,
-                &mask as *const u64,
-                64usize,
-            )
-        };
-        if rc == 0 {
-            eprintln!(
-                "[xflare-serve] Set Helios host-alloc NUMA policy: MPOL_INTERLEAVE mask=0x{:x} ({} nodes)",
-                mask,
-                mask.count_ones()
-            );
-        }
-    }
+    let numa_interleave_guard = NumaInterleaveGuard::activate(&host_topo.phys_node_ids);
 
     // Launch 4x9100 PRO O_DIRECT XFW1 pool loader IN PARALLEL with GPU Core loading!
     let cpu_stop = Arc::new(AtomicBool::new(false));
@@ -458,39 +745,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let t_pool = Instant::now();
                 let mut explicit_hot: Option<Vec<Vec<u16>>> = None;
                 let mut parsed_hot_eids: Option<Vec<Vec<u16>>> = None;
+                let mut parsed_cold_rank_order: Option<Vec<Vec<u16>>> = None;
                 let mut stage_tile_experts_meta: usize = 32;
                 let mut elastic_slots_meta: usize = 0;
+                let mut eff_hot_slots: usize = hot_slots;
                 let hot_init_path = core_for_tier.join("xflare_hot_init.json");
                 if hot_init_path.is_file() {
                     if let Ok(txt) = std::fs::read_to_string(&hot_init_path) {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                            elastic_slots_meta = val
-                                .get("elastic_hot_slots")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0) as usize;
-                            stage_tile_experts_meta = val
-                                .get("stage_tile_experts")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(32) as usize;
-                            if let Some(rows) = val.get("hot_eids").and_then(|v| v.as_array()) {
-                                let parsed: Vec<Vec<u16>> = rows
-                                    .iter()
-                                    .map(|r| {
-                                        r.as_array()
-                                            .map(|a| {
-                                                a.iter()
-                                                    .filter_map(|x| x.as_u64().map(|u| u as u16))
-                                                    .collect()
-                                            })
-                                            .unwrap_or_default()
-                                    })
-                                    .collect();
-                                if !parsed.is_empty() {
-                                    if vram_exclusive {
-                                        explicit_hot = Some(parsed.clone());
-                                    }
-                                    parsed_hot_eids = Some(parsed);
+                        if let Some(meta) = parse_hot_init_manifest_str(&txt, hot_slots, hot_slots_explicit) {
+                            elastic_slots_meta = meta.elastic_hot_slots;
+                            stage_tile_experts_meta = meta.stage_tile_experts;
+                            eff_hot_slots = meta.effective_hot_slots;
+                            parsed_cold_rank_order = meta.cold_rank_order;
+                            if let Some(parsed) = meta.hot_eids {
+                                if vram_exclusive {
+                                    explicit_hot = Some(parsed.clone());
                                 }
+                                parsed_hot_eids = Some(parsed);
                             }
                         }
                     }
@@ -508,7 +779,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let tier_cfg = xflare_cpu::xfw::PoolTierConfig {
                     vram_exclusive,
-                    hot_slots,
+                    hot_slots: eff_hot_slots,
                     seed_profile_path: seed_p.clone(),
                     explicit_hot_eids: explicit_hot,
                     cold_tail_experts: cold_k,
@@ -536,7 +807,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .unwrap_or(xfw_manifest.num_experts as u16);
                         let nl = (xfw_manifest.num_layers.max(1)) as f64;
                         let ne = (xfw_manifest.num_experts.max(1)) as f64;
-                        let eff_hot = ((hot_slots + elastic_slots_meta) as f64).min(ne);
+                        let eff_hot = ((eff_hot_slots + elastic_slots_meta) as f64).min(ne);
                         let prior_v1 = std::env::var("XFLARE_PRIOR_MODEL")
                             .ok()
                             .map(|s| s.eq_ignore_ascii_case("v1"))
@@ -606,7 +877,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let tp_peers = peers_slot.lock().unwrap().clone();
                                 let cfg = MailboxServeConfig {
                                     num_layers: xfw_manifest.num_layers,
-                                    hot_slots,
+                                    hot_slots: eff_hot_slots,
                                     prestash_k,
                                     seed_profile_path: seed_p,
                                     dump_profile_path: dump_p,
@@ -619,6 +890,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     tp_peers,
                                     rank0_numa_node: r0_numa,
                                     initial_hot_eids: parsed_hot_eids.clone(),
+                                    cold_rank_order: parsed_cold_rank_order.clone(),
                                     stage_tile_experts: stage_tile_experts_meta,
                                 };
                                 let mb = unsafe { &*(addr as *const XFlareMailbox) };
@@ -688,7 +960,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if console_telemetry {
-        eprintln!("[{}] [xtier] xflare-0.4.0: hooks installed (world_size={}, devices={:?})", local_timestamp(), world_size, devices);
+        eprintln!(
+            "[{}] [xtier] xflare-{}: hooks installed (world_size={}, devices={:?})",
+            local_timestamp(),
+            env!("CARGO_PKG_VERSION"),
+            world_size,
+            devices
+        );
         eprintln!("[{}] Load weight begin (GPU Core + XFW pool)", local_timestamp());
     }
     let progress = StartupProgress::stderr();
@@ -1068,11 +1346,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => eprintln!("[xflare-serve] WARNING: boot self-warmup skipped/failed (continuing)"),
         }
     }
-    if numa_nodes >= 2 {
-        unsafe {
-            let _ = libc::syscall(SYS_SET_MEMPOLICY, MPOL_DEFAULT, std::ptr::null::<u64>(), 0usize);
-        }
-    }
+    drop(numa_interleave_guard);
 
     eprintln!(
         "[xflare-serve] READY on http://{} (max_ctx={} tok, total_boot={:.2}s)",
@@ -1255,5 +1529,71 @@ mod tests {
         assert!(validate_cli_compatibility(true, &[0, 1]).is_err());
         assert!(validate_cli_compatibility(true, &[0]).is_ok());
         assert!(validate_cli_compatibility(false, &[0, 1]).is_ok());
+    }
+
+    #[test]
+    fn test_cli_args_parse_bounds_checks_missing_values() {
+        for flag in [
+            "--core",
+            "--pool",
+            "--bind",
+            "--lanes-per-node",
+            "--hot-slots",
+            "--prestash-k",
+            "--dyn-swaps",
+            "--devices",
+            "--max-concurrency",
+        ] {
+            let args = vec!["xflare-serve".to_string(), flag.to_string()];
+            let err = CliArgs::parse(&args).unwrap_err();
+            assert!(err.contains("Missing value"), "flag {flag} produced unexpected err: {err}");
+        }
+
+        let ok_args = vec![
+            "xflare-serve".to_string(),
+            "--core".to_string(),
+            "/tmp/core".to_string(),
+            "--hot-slots".to_string(),
+            "115".to_string(),
+            "--no-warmup".to_string(),
+        ];
+        let parsed = CliArgs::parse(&ok_args).unwrap();
+        assert_eq!(parsed.hot_slots, 115);
+        assert!(parsed.hot_slots_explicit);
+        assert!(!parsed.boot_warmup);
+    }
+
+    #[test]
+    fn test_hot_init_manifest_derives_hot_slots_and_cold_rank_order() {
+        // 1. Explicit manifest `hot_slots` + `cold_rank_order` without CLI `--hot-slots`
+        let json1 = r#"{
+            "hot_slots": 115,
+            "stage_tile_experts": 32,
+            "hot_eids": [[0, 1, 2], [3, 4, 5]],
+            "cold_rank_order": [[7, 6, 5, 4, 3], [2, 1, 0, 7, 6]]
+        }"#;
+        let m1 = parse_hot_init_manifest_str(json1, 60, false).unwrap();
+        assert_eq!(m1.effective_hot_slots, 115);
+        assert_eq!(m1.cold_rank_order.as_ref().unwrap()[0], vec![7, 6, 5, 4, 3]);
+
+        // 2. CLI `--hot-slots 96` explicitly overrides manifest
+        let m_cli = parse_hot_init_manifest_str(json1, 96, true).unwrap();
+        assert_eq!(m_cli.effective_hot_slots, 96);
+
+        // 3. Dense prefix (`hot_slots: 0` because L0 is `[]`, while routed layers have non-empty `hot_eids`)
+        let json_dense_prefix = r#"{
+            "hot_slots": 0,
+            "hot_eids": [[], [], [10, 11, 12, 13], [20, 21, 22, 23]]
+        }"#;
+        let m_dense = parse_hot_init_manifest_str(json_dense_prefix, 60, false).unwrap();
+        assert_eq!(m_dense.effective_hot_slots, 4);
+
+        // 4. True S=0 Core (`hot_slots: 0` and all `hot_eids` empty)
+        let json_s0 = r#"{"hot_slots": 0, "hot_eids": [[], []]}"#;
+        let m_s0 = parse_hot_init_manifest_str(json_s0, 60, false).unwrap();
+        assert_eq!(m_s0.effective_hot_slots, 0);
+
+        // 5. Socket-1 physical NUMA mask mapping (`[4, 5, 6, 7]` -> `0xE0`)
+        assert_eq!(xflare_cpu::build_phys_numa_mask(&[4, 5, 6, 7], true), 0xE0);
     }
 }

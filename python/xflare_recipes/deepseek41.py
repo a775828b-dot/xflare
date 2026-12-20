@@ -99,7 +99,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
-from .common import SelectiveExpertLoaderMixin, load_hot_expert_profile
+from .common import SelectiveExpertLoaderMixin, load_hot_expert_profile, write_hot_init_manifest
 from .hybrid_moe import (
     HybridLayerExperts,
     HybridMoeConfig,
@@ -107,7 +107,11 @@ from .hybrid_moe import (
     install_prepared_routed_experts_hook,
 )
 from .layer_major import LayerMajorPreparedDecoder, SUB_CHUNK_TOKENS
-from .ops import install_fast_ngram_copy_hook
+from .ops import (
+    _install_b12x_sm110_split_lagged_fix,
+    _install_side_stream_compile_guard,
+    install_fast_ngram_copy_hook,
+)
 from .recall import (
     RecallState,
     wrap_recall_prefill,
@@ -574,14 +578,32 @@ class XFlareTP1Config(BasePreparationConfig):
 
     @property
     def prefill_capacities(self) -> tuple[int, ...]:
-        if self.layer_major_prefill and self.prefill_chunk_size >= 65536:
-            # Compact graph ladder with 24576 midpoint (cuts 18K..24K prefill padding by 25% vs 32768 while
-            # sharing the Layer-Major scratch pool cleanly).
-            ladder = (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 24576, 32768, 65536, 98304, 131072)
-            caps = [c for c in ladder if c <= self.prefill_chunk_size]
-            if self.prefill_chunk_size not in caps:
-                caps.append(self.prefill_chunk_size)
-            return tuple(caps)
+        if self.layer_major_prefill:
+            sub_c = int(self.lm_sub_chunk)
+            if sub_c <= 0:
+                raise ValueError(f"lm_sub_chunk must be positive, got {sub_c}")
+            if self.prefill_chunk_size > sub_c and self.prefill_chunk_size % sub_c != 0:
+                raise ValueError(
+                    f"layer_major_prefill requires prefill_chunk_size ({self.prefill_chunk_size}) "
+                    f"to be divisible by lm_sub_chunk ({sub_c})"
+                )
+            if self.prefill_chunk_size > sub_c and sub_c > int(self.max_moe_chunk_tokens):
+                raise ValueError(
+                    f"layer_major_prefill requires lm_sub_chunk ({sub_c}) <= "
+                    f"max_moe_chunk_tokens ({self.max_moe_chunk_tokens})"
+                )
+            if self.prefill_chunk_size >= 65536:
+                # Compact graph ladder with 24576 midpoint (cuts 18K..24K prefill padding by 25% vs 32768 while
+                # sharing the Layer-Major scratch pool cleanly).
+                ladder = (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 24576, 32768, 65536, 98304, 131072)
+                caps = [
+                    c
+                    for c in ladder
+                    if c <= self.prefill_chunk_size and (c <= sub_c or c % sub_c == 0)
+                ]
+                if self.prefill_chunk_size not in caps:
+                    caps.append(self.prefill_chunk_size)
+                return tuple(caps)
         caps = prefill_capacities(self.prefill_chunk_size)
         if self.layer_major_prefill:
             sub_c = int(self.lm_sub_chunk)
@@ -665,12 +687,15 @@ def _install_upstream_attention_output_compat() -> None:
 def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_storage=None) -> PreparedModel:
     """Prepare a single-GPU SM120 TP1 DeepSeek-V4.1-Flash Core using standard b12x + HybridMoE."""
     _install_upstream_attention_output_compat()
+    _install_b12x_sm110_split_lagged_fix()
+    _install_side_stream_compile_guard()
     install_prepared_routed_experts_hook()
     install_fast_ngram_copy_hook()
     if core_storage is None:
         raise ValueError("XFlare TP1 preparation requires core_storage")
     if len(config.devices) != 1:
         raise ValueError(f"XFlare TP1 expects exactly 1 GPU, got {config.devices}")
+    _ = config.prefill_capacities
 
     snapshot = Path(snapshot).resolve()
     shard = TensorParallelShard(0, 1)
@@ -723,6 +748,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         if (config.context_recall and config.dspark and config.host_mode == "mailbox")
         else None
     )
+    has_hot_profile = bool(config.hot_profile_path and Path(config.hot_profile_path).is_file())
     hot_ids = load_hot_expert_profile(
         config.hot_profile_path,
         num_layers=40,
@@ -730,12 +756,16 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         hot_slots=config.hot_slots,
         weighted_knapsack=config.weighted_knapsack,
     )
-    cold_order = load_hot_expert_profile(
-        config.hot_profile_path,
-        num_layers=40,
-        num_experts=384,
-        hot_slots=384,
-        weighted_knapsack=False,
+    cold_order = (
+        load_hot_expert_profile(
+            config.hot_profile_path,
+            num_layers=40,
+            num_experts=384,
+            hot_slots=384,
+            weighted_knapsack=False,
+        )
+        if has_hot_profile
+        else None
     )
 
     with core_storage.transient():
@@ -923,9 +953,15 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             and weights.config.text["candidate_source_layer_id"] >= weights.config.decoder_start
         ):
             candidate_tokens = min(candidate_tokens, 128)
-        standard_prefill_cap = (
-            min(config.prefill_chunk_size, lm_sub_chunk) if config.layer_major_prefill else config.prefill_chunk_size
-        )
+        if config.layer_major_prefill:
+            non_lm_caps = [
+                c
+                for c in config.prefill_capacities
+                if c <= lm_sub_chunk or c % lm_sub_chunk != 0
+            ]
+            standard_prefill_cap = max(non_lm_caps, default=min(config.prefill_chunk_size, lm_sub_chunk))
+        else:
+            standard_prefill_cap = config.prefill_chunk_size
         prefill_storage = Scratch.allocate(
             standard_prefill_cap, 1, 1, device, candidate_tokens=min(candidate_tokens, standard_prefill_cap)
         )
@@ -1100,6 +1136,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
                             mode == "prefill"
                             and config.layer_major_prefill
                             and capacity > lm_sub_chunk
+                            and capacity % lm_sub_chunk == 0
                             and graph_kind != "scored_prefill"
                         ):
                             sub_scratch = prefill_storage.rows(lm_sub_chunk, 1)
@@ -1452,4 +1489,27 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     model.xflare_hot_ids = hot_ids
+    model.xflare_cold_rank_order = cold_order
     return model
+
+
+def write_ds41_tp1_hot_init_manifest(
+    export_dir: Path | str,
+    hot_ids_per_layer: list[list[int]],
+    *,
+    model_name: str = "",
+    layer_formats: list[str] | None = None,
+    elastic_hot_slots: int = 0,
+    hot_slots: int | None = None,
+    cold_rank_order: list[list[int]] | None = None,
+) -> Path:
+    """Write `xflare_hot_init.json` for DS4.1 TP1 with optional per-layer `cold_rank_order`."""
+    return write_hot_init_manifest(
+        export_dir,
+        hot_ids_per_layer,
+        model_name=model_name,
+        layer_formats=layer_formats if layer_formats is not None else ["mxfp4"] * len(hot_ids_per_layer),
+        elastic_hot_slots=elastic_hot_slots,
+        hot_slots=hot_slots,
+        cold_rank_order=cold_rank_order,
+    )

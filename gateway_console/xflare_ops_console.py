@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""DS4.1-1214 Dual-Mode WebUI Launchpad & Server Management Console (8-GPU TP8 vs XFlare 4+4 Ultra).
+"""XFlare Ops Console & 4+4 Cluster Launchpad (:8100).
 
-Zero external dependencies (Python 3.10+ stdlib only). Console auth token gated.
-Safely adopts already-running `:8000` / `:30000` (8-GPU TP8) or `:30001,:30002` (XFlare 4+4 Ultra)
+Zero external dependencies (Python 3.10+ stdlib only). Console auth token gated by default.
+Safely adopts already-running `:8000` sticky gateway and `:30001,:30002` (XFlare 4+4 Cluster)
 tmux sessions on startup without interrupting live inference traffic.
 """
 
@@ -12,9 +12,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
 import hmac
-import http.client
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -24,6 +22,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -31,7 +30,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 _THIS_DIR = Path(__file__).resolve().parent
 _REPO_DIR = _THIS_DIR.parent
@@ -42,6 +41,12 @@ import xflare_ops_console_cards as cc
 from xflare_ops_console_ui import HTML_PAGE, LOGIN_PAGE
 import xflare_proxy_keys as pk
 
+MAX_CONSOLE_JSON_BYTES = 1024 * 1024
+MAX_MONITOR_EXPORT_BYTES = 64 * 1024 * 1024
+MAX_BENCH_TOKENS = 8192
+MAX_BENCH_PROMPT_CHARS = 262144
+ROUTER_TMUX_SESSIONS = ("xf_router_8000", "xf_4x2_router")
+INFERENCE_TMUX_SESSIONS = ("xf_4x2_a", "xf_4x2_b", "xf_tp4_fast_serve", "xf_tp4_20m_serve", "xf_tp2_serve")
 
 HARDWARE_ROOFLINE = {
     "gpu": "8 × NVIDIA RTX PRO 5000 72GB Blackwell (SM120, 576 GiB 总显存, PCIe 5.0 ×16)",
@@ -53,9 +58,25 @@ HARDWARE_ROOFLINE = {
         {"item": "TP2 旗舰版 (2×GPU, S=114, 10.84M KV + 200G ZKV1)", "measured": "P 17.8–17.9K · D C=1 186.8 / C=12 695–760 tok/s", "note": "本机 20 格 0 错全 100% 命中；2×PCIe 5.0 聚合 113.9 GB/s Stage-DMA"},
         {"item": "TP2 双盘 NVMe Engram (512G 主机方案)", "measured": "VmHWM 450.5 GiB · D C=12 无衰减", "note": "完整 269G 专家全留 RAM + 双盘 PM9A3 50/50 拆盘，512G 主机余 53 GiB"},
         {"item": "TP4 12M 极速版 (4×GPU, Enc256/Dec216 Row-Shard, 11.77M+400G ZKV1)", "measured": "P 30.5–32.0K · D C=1 312–353 / C=24 1,670–1,842 tok/s", "note": "本机 20 格 0 错实测（Recall 498.1 · 64K/128K/256K NIAH 100%）；另保留 S=186 20.53M 档供 1M×24 全显存驻留"},
-        {"item": "4+4 集群 (8×GPU 双 TP4, 23.54M KV + 1 TiB ZKV1)", "measured": "P 62.5K · D C=16 1,984 / C=32 2,686 (1M 3,309) / C=48 3,079 tok/s", "note": "本机 48+4 格 0 错全 100% 命中；748 vs 748 完美 50/50 负载均衡，1M 中高并发反超 8 卡 TP8"},
+        {"item": "XFlare 4+4 Cluster (8×GPU 双 TP4, 23.54M KV + 1 TiB ZKV1)", "measured": "P 62.5K · D C=16 1,984 / C=32 2,686 (1M 3,309) / C=48 3,079 tok/s", "note": "本机 48+4 格 0 错全 100% 命中；748 vs 748 完美 50/50 负载均衡，1M 中高并发反超 8 卡 TP8"},
     ],
 }
+
+
+def resolve_default_run_dir() -> Path:
+    """Resolve unified default `RUN_DIR` matching `start_console.sh` and `start_router.sh`."""
+    for env_key in ("XFLARE_RUN_DIR", "XFLARE_CONSOLE_RUN_DIR"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            return Path(raw)
+    console_root = Path("/data1/xflare-console")
+    data1 = Path("/data1")
+    if (console_root.is_dir() and os.access(console_root, os.W_OK)) or (
+        data1.is_dir() and os.access(data1, os.W_OK)
+    ):
+        return console_root / "run"
+    return _THIS_DIR / "run"
+
 
 def _run_cmd(cmd: list[str], timeout: float = 5.0) -> str:
     try:
@@ -88,6 +109,36 @@ def _mask_key(key: str) -> str:
     return f"{k[:6]}…{k[-4:]}"
 
 
+def _parse_host_header(raw_host: str) -> tuple[str | None, str | None]:
+    """Parse an HTTP `Host` header into `(hostname_lower, port_or_empty)`.
+
+    IPv6 literals preserve brackets in `hostname_lower` (e.g. `"[::1]"`).
+    Returns `(None, None)` if malformed.
+    """
+    val = (raw_host or "").strip()
+    if not val or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val):
+        return None, None
+    if val.startswith("["):
+        end = val.find("]")
+        if end <= 1:
+            return None, None
+        host_part = val[: end + 1].lower()
+        rest = val[end + 1 :]
+        if not rest:
+            return host_part, ""
+        if rest.startswith(":") and rest[1:].isascii() and rest[1:].isdigit():
+            return host_part, rest[1:]
+        return None, None
+    if ":" in val:
+        if val.count(":") > 1:
+            return None, None
+        host_part, port_part = val.split(":", 1)
+        if not host_part or not port_part.isascii() or not port_part.isdigit():
+            return None, None
+        return host_part.lower(), port_part
+    return val.lower(), ""
+
+
 class XFlareConsoleManager:
     def __init__(
         self,
@@ -100,10 +151,11 @@ class XFlareConsoleManager:
         handover_dir: Path = Path(os.environ.get("XFLARE_HANDOVER_DIR", "/data1/xflare-console/docs")),
         proxy_port: int = int(os.environ.get("XFLARE_PROXY_PORT", "8000")),
         console_port: int = int(os.environ.get("XFLARE_CONSOLE_PORT", "8100")),
+        console_bind_host: str = os.environ.get("XFLARE_CONSOLE_HOST", "127.0.0.1"),
         dsh_port: int = int(os.environ.get("XFLARE_DSH_PORT", "13031")),
         proxy_bind_host: str = os.environ.get("XFLARE_PROXY_BIND_HOST", "0.0.0.0"),
-        run_dir: Path = Path(os.environ.get("XFLARE_RUN_DIR", "/data1/xflare-console/run")),
-        router_key_file: Path = Path(os.environ.get("ROUTER_API_KEY_FILE", "/data1/xflare-console/run/router.key")),
+        run_dir: Path | None = None,
+        router_key_file: Path | None = None,
     ) -> None:
         self.repo_dir = Path(repo_dir)
         self.env_dir = Path(env_dir)
@@ -113,20 +165,30 @@ class XFlareConsoleManager:
         self.handover_dir = Path(handover_dir)
         self.proxy_port = int(proxy_port)
         self.console_port = int(console_port)
+        self.console_bind_host = str(console_bind_host or "127.0.0.1").strip()
         self.dsh_port = int(dsh_port)
-        self.proxy_bind_host = proxy_bind_host
-        self.run_dir = Path(run_dir)
+        self.proxy_bind_host = str(proxy_bind_host or "0.0.0.0").strip()
+        self.run_dir = Path(run_dir) if run_dir is not None else resolve_default_run_dir()
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        self.router_key_file = Path(router_key_file)
+
+        env_key_file = os.environ.get("ROUTER_API_KEY_FILE", "").strip()
+        if router_key_file is not None:
+            self.router_key_file = Path(router_key_file)
+        elif env_key_file:
+            self.router_key_file = Path(env_key_file)
+        else:
+            self.router_key_file = self.run_dir / "router.key"
         self.router_keys_file = self.router_key_file.with_name(self.router_key_file.name + ".keys.json")
 
+        # Always bind ProxyKeyStore directly to `self.router_key_file` and ensure atomic 0600 creation
+        # immediately so `:8000` is NEVER launched unauthenticated due to a missing `router.key`.
         self.key_store = pk.ProxyKeyStore(
             self.run_dir / "keys",
-            master_file=self.router_key_file if self.router_key_file.is_file() else None,
+            master_file=self.router_key_file,
             keys_file=self.router_keys_file,
         )
-        if not self.router_key_file.is_file():
-            self.key_store.ensure_master_key()
+        self.key_store.ensure_master_key()
+
         self.auth_enabled = os.environ.get("XFLARE_CONSOLE_NO_AUTH", "0") != "1"
         self.auth_token_file = self.run_dir / "console-auth-token"
         self._auth_token = self._load_or_create_auth_token()
@@ -167,11 +229,12 @@ class XFlareConsoleManager:
             "power_w": 0.0,
         }
         self._mon_latest: dict | None = None
-        self._mon_log_path = self.run_dir / f"stress_telemetry_{time.strftime('%Y%m%d')}.jsonl"
+        self._mon_day = time.strftime("%Y%m%d")
         self._mon_recorded_points = 0
-        if self._mon_log_path.is_file():
+        init_log = self._current_mon_log_path()
+        if init_log.is_file():
             try:
-                with self._mon_log_path.open("r", encoding="utf-8", errors="ignore") as fp:
+                with init_log.open("r", encoding="utf-8", errors="ignore") as fp:
                     self._mon_recorded_points = sum(1 for _ in fp)
             except OSError:
                 pass
@@ -179,31 +242,49 @@ class XFlareConsoleManager:
             threading.Thread(target=self._monitor_loop, daemon=True).start()
 
         self._log(
-            f"DS4.1 Dual-Mode WebUI Console initialized (adopted={det['running_card'] or det['loading_card'] or 'none'}, "
+            f"XFlare Ops Console initialized (adopted={det['running_card'] or det['loading_card'] or 'none'}, "
             f"router=:{self.proxy_port}, zero-disruption)."
         )
+
+    def allowed_hostnames(self) -> set[str]:
+        allowed = {"127.0.0.1", "localhost", "[::1]"}
+        bh = self.console_bind_host.strip().lower()
+        if bh and bh not in ("0.0.0.0", "::", "[::]"):
+            if ":" in bh and not bh.startswith("["):
+                allowed.add(f"[{bh}]")
+            else:
+                allowed.add(bh)
+        extra = os.environ.get("XFLARE_CONSOLE_ALLOWED_HOSTS", "").strip()
+        if extra:
+            for item in extra.split(","):
+                h = item.strip().lower()
+                if h and h not in ("0.0.0.0", "::", "[::]", "*"):
+                    allowed.add(h)
+        return allowed
+
+    def _current_mon_log_path(self, ts: float | None = None) -> Path:
+        t = time.localtime() if ts is None else time.localtime(ts)
+        return self.run_dir / f"stress_telemetry_{time.strftime('%Y%m%d', t)}.jsonl"
+
+    @property
+    def _mon_log_path(self) -> Path:
+        return self._current_mon_log_path()
 
     def _load_or_create_auth_token(self) -> str:
         env_tok = os.environ.get("XFLARE_CONSOLE_AUTH_TOKEN", "").strip()
         if env_tok:
             try:
-                self.auth_token_file.write_text(env_tok + "\n", encoding="utf-8")
-                if os.name == "posix":
-                    os.chmod(self.auth_token_file, 0o600)
+                pk._atomic_write_secret(self.auth_token_file, env_tok + "\n")
             except OSError:
                 pass
             return env_tok
         if self.auth_token_file.is_file():
             existing = self.auth_token_file.read_text(encoding="utf-8").strip()
             if existing:
+                pk._chmod_600(self.auth_token_file)
                 return existing
         token = "xfc_" + secrets.token_urlsafe(24)
-        self.auth_token_file.write_text(token + "\n", encoding="utf-8")
-        if os.name == "posix":
-            try:
-                os.chmod(self.auth_token_file, 0o600)
-            except OSError:
-                pass
+        pk._atomic_write_secret(self.auth_token_file, token + "\n")
         return token
 
     def auth_token(self) -> str:
@@ -288,14 +369,7 @@ class XFlareConsoleManager:
             return False
 
     def _router_api_key(self) -> str:
-        if self.router_key_file.is_file():
-            try:
-                val = self.router_key_file.read_text(encoding="utf-8").strip()
-                if val:
-                    return val
-            except OSError:
-                pass
-        return self.key_store.master_key()
+        return self.key_store.ensure_master_key()
 
     def _fetch_router_health(self) -> dict:
         try:
@@ -359,9 +433,9 @@ class XFlareConsoleManager:
                 scalars["kv_codec_crc_fails"] = scalars.get("kv_codec_crc_fails", 0.0) + fv
             elif k == 'flare_host_cache_restores_total{tier="dram"}':
                 scalars["host_cache_dram_restores"] = fv
-            elif k.startswith("flare_graph_launches_total{kind=\"prefill\""):
+            elif k.startswith('flare_graph_launches_total{kind="prefill"'):
                 scalars["prefill_launches"] = fv
-            elif k.startswith("flare_graph_launches_total{kind=\"vision\""):
+            elif k.startswith('flare_graph_launches_total{kind="vision"'):
                 scalars["vision_launches"] = fv
         scalars["_sched_exec"] = sched_exec
         scalars["_sched_ns"] = sched_ns
@@ -401,6 +475,8 @@ class XFlareConsoleManager:
 
     def _sample_monitor_once(self, *, persist: bool = False) -> dict:
         now = time.time()
+        cur_day = time.strftime("%Y%m%d", time.localtime(now))
+        cur_log_path = self._current_mon_log_path(now)
         det = self._detect_runtime_state()
         running_card = det["running_card"]
         rh = det["router_health"]
@@ -470,6 +546,15 @@ class XFlareConsoleManager:
 
         with self._mon_lock:
             prev_map = dict(self._mon_prev)
+            if cur_day != self._mon_day:
+                self._mon_day = cur_day
+                self._mon_recorded_points = 0
+                if cur_log_path.is_file():
+                    try:
+                        with cur_log_path.open("r", encoding="utf-8", errors="ignore") as fp:
+                            self._mon_recorded_points = sum(1 for _ in fp)
+                    except OSError:
+                        pass
 
         new_prev: dict[int, tuple[float, dict]] = {}
         r_ports = rinfo.get("ports") or []
@@ -657,6 +742,7 @@ class XFlareConsoleManager:
             self._mon_peaks["power_w"] = max(self._mon_peaks["power_w"], total_pwr)
             peaks_copy = dict(self._mon_peaks)
             hist_copy = list(self._mon_history)
+            recorded_pts = self._mon_recorded_points
 
         snap = {
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
@@ -664,8 +750,8 @@ class XFlareConsoleManager:
             "running_card": running_card,
             "running_label": (cc.get_card(running_card)["title"] if running_card and cc.get_card(running_card) else "OFFLINE"),
             "recording": {
-                "path": str(self._mon_log_path),
-                "points": self._mon_recorded_points,
+                "path": str(cur_log_path),
+                "points": recorded_pts,
                 "interval_s": 2,
             },
             "live": {
@@ -783,7 +869,8 @@ class XFlareConsoleManager:
                             "mem_used_gib": round(sum(g["mem_used_mib"] for g in gpus) / 1024.0, 1),
                         },
                     }
-                    with self._mon_log_path.open("a", encoding="utf-8") as fp:
+                    cur_log_path.parent.mkdir(parents=True, exist_ok=True)
+                    with cur_log_path.open("a", encoding="utf-8") as fp:
                         fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     self._mon_recorded_points += 1
                     snap["recording"]["points"] = self._mon_recorded_points
@@ -837,7 +924,7 @@ class XFlareConsoleManager:
         elif ready_backends > 0 or any_tmux:
             loading_card = cc.CARD_DS41_4X2_ID
 
-        out = {
+        return {
             "p8000": p8000,
             "p30000": False,
             "p30001": bool(ports_open.get(30001)),
@@ -850,7 +937,6 @@ class XFlareConsoleManager:
             "ports_open": ports_open,
             "tmux_open": tmux_open,
         }
-        return out
 
     def _collect_live_logs(self, det: dict) -> list[str]:
         with self._lock:
@@ -885,21 +971,32 @@ class XFlareConsoleManager:
         if not router_py.is_file():
             self._log(f"ERROR: router script missing: {router_py}")
             return self.proxy_status()
+
+        # Guarantee atomic 0600 `router.key` exists before starting `:8000`.
+        master_key = self.key_store.ensure_master_key()
+        if not master_key or not self.router_key_file.is_file():
+            self._log(f"ERROR: failed to initialize gateway master key at {self.router_key_file}")
+            return self.proxy_status()
+
         card = cc.get_card(cc.CARD_DS41_4X2_ID)
         ports_csv = ",".join(str(p) for p in card["backend_ports"])
-        key_arg = f"--api-key-file {shlex.quote(str(self.router_key_file))}" if self.router_key_file.is_file() else ""
-        subprocess.run(["tmux", "kill-session", "-t", "xf_router_8000"], check=False, timeout=5)
+        key_arg = f"--api-key-file {shlex.quote(str(self.router_key_file))}"
+        for rsess in ROUTER_TMUX_SESSIONS:
+            if _tmux_has(rsess):
+                subprocess.run(["tmux", "kill-session", "-t", rsess], check=False, timeout=5)
         time.sleep(0.5)
-        log_file = self.run_dir / "router-8000.log"
+        log_file = self.run_dir / f"router-{int(self.proxy_port)}.log"
         log_file.parent.mkdir(parents=True, exist_ok=True)
         cmd = (
             f"{shlex.quote(sys.executable)} -u {shlex.quote(str(router_py))} "
-            f"--host 0.0.0.0 --port {int(self.proxy_port)} --ports {ports_csv} "
+            f"--host {shlex.quote(self.proxy_bind_host)} --port {int(self.proxy_port)} --ports {shlex.quote(ports_csv)} "
             f"--max-inflight 24 --max-skew 10 {key_arg} "
-            f"2>&1 | tee {shlex.quote(str(log_file))}"
+            f"2>&1 | tee -a {shlex.quote(str(log_file))}"
         )
         subprocess.run(["tmux", "new-session", "-d", "-s", "xf_router_8000", cmd], check=False, timeout=5)
-        self._log(f"Started :8000 sticky multi-key gateway -> [{ports_csv}] ({card['tag']})")
+        self._log(
+            f"Started :{self.proxy_port} sticky multi-key gateway on {self.proxy_bind_host} -> [{ports_csv}] ({card['tag']})"
+        )
         for _ in range(20):
             if self._port_open(self.proxy_port):
                 break
@@ -915,7 +1012,7 @@ class XFlareConsoleManager:
             "online": bool(rh.get("online")),
             "backend_healthy": bool(rh.get("backend_online")),
             "backend": ",".join(f"127.0.0.1:{p}" for p in (rh.get("backend_ports") or [])),
-            "backend_label": rh.get("backend_label") or ("8-GPU TP8" if det["running_card"] == cc.CARD_DS41_TP8_ID else "4+4 Ultra"),
+            "backend_label": rh.get("backend_label") or "XFlare 4+4 Cluster",
             "healthy_ports": router_info.get("healthy_ports") or [],
             "inflight": sum(router_info.get("inflight_reqs") or [0]),
             "hits": int(router_info.get("hits", 0)),
@@ -929,8 +1026,6 @@ class XFlareConsoleManager:
             "router_keys_file": str(self.router_keys_file),
             "router_key_masked": _mask_key(rkey),
         }
-        if self.router_key_file.is_file():
-            self.key_store.master_file = self.router_key_file
         return {
             "proxy": live,
             "port": self.proxy_port,
@@ -942,17 +1037,18 @@ class XFlareConsoleManager:
             "running_card": det["running_card"] or det["loading_card"] or "",
         }
 
-    def create_router_key(self, *, name: str = "", days: int | str = 0) -> dict:
-        if self.router_key_file.is_file():
-            self.key_store.master_file = self.router_key_file
+    def create_router_key(self, *, name: str = "", days: int | str = 0, max_requests: int | str = 0) -> dict:
+        self.key_store.ensure_master_key()
         clean = " ".join(str(name or "").split())
         if not clean:
             clean = f"test-{time.strftime('%m%d-%H%M%S')}"
             existing_names = {e.get("name") for e in self.key_store.entries()}
             if clean in existing_names:
                 clean = f"{clean}-{secrets.token_hex(2)}"
-        created = self.key_store.create(name=clean, days=days, max_requests=0)
-        self._log(f"Created gateway test API key: name={created['name']} id={created['id']} days={days}")
+        created = self.key_store.create(name=clean, days=days, max_requests=max_requests)
+        self._log(
+            f"Created gateway test API key: name={created['name']} id={created['id']} days={days} max_requests={max_requests}"
+        )
         return {
             "ok": True,
             "created": created,
@@ -960,8 +1056,6 @@ class XFlareConsoleManager:
         }
 
     def delete_router_key(self, key_id: str) -> dict:
-        if self.router_key_file.is_file():
-            self.key_store.master_file = self.router_key_file
         kid = str(key_id or "").strip()
         if not kid or kid == "master":
             raise ValueError("系统主 Key 不能删除")
@@ -972,7 +1066,7 @@ class XFlareConsoleManager:
             "keys": self.key_store.public_entries(include_secret=True),
         }
 
-    # -------------------- Backend Launchpad (8-GPU TP8 <-> 4+4 Ultra) --------------------
+    # -------------------- Backend Launchpad --------------------
     def select_card(self, card_id: str) -> dict:
         if cc.get_card(card_id) is None:
             raise ValueError(f"Unknown card: {card_id}")
@@ -1017,25 +1111,110 @@ class XFlareConsoleManager:
             self._options[card_id] = cc.get_default_options(card_id)
         return self.launchpad_state()
 
-    def _stop_all_inference_sync(self) -> None:
-        self._log("Gracefully stopping existing 4+4 XFlare instances & :8000 gateway...")
-        sessions = ["xf_4x2_a", "xf_4x2_b", "xf_tp4_fast_serve", "xf_tp4_20m_serve", "xf_tp2_serve"]
+    def _collect_managed_inference_pids(self, sessions: tuple[str, ...], ports: list[int]) -> set[int]:
+        """Find `xflare-serve` PIDs belonging ONLY to managed tmux sessions or managed backend ports."""
+        managed_roots: set[int] = set()
         for sess in sessions:
             if _tmux_has(sess):
+                raw_panes = _run_cmd(["tmux", "list-panes", "-t", sess, "-F", "#{pane_pid}"], timeout=2.0)
+                for tok in raw_panes.splitlines():
+                    t = tok.strip()
+                    if t.isdigit():
+                        managed_roots.add(int(t))
+
+        target_pids: set[int] = set()
+        # Inspect process table to walk descendants of managed tmux panes and match managed `--bind ...:<port>`.
+        ps_out = _run_cmd(["ps", "-eo", "pid=,ppid=,comm=,args="], timeout=3.0)
+        if ps_out:
+            children_by_ppid: dict[int, list[int]] = {}
+            comm_by_pid: dict[int, str] = {}
+            port_patterns = tuple(f":{int(p)}" for p in ports)
+            for line in ps_out.splitlines():
+                parts = line.strip().split(None, 3)
+                if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+                    continue
+                pid = int(parts[0])
+                ppid = int(parts[1])
+                comm = parts[2]
+                args_str = parts[3] if len(parts) > 3 else ""
+                children_by_ppid.setdefault(ppid, []).append(pid)
+                comm_by_pid[pid] = comm
+                if "xflare-serve" in comm and any(pat in args_str for pat in port_patterns):
+                    target_pids.add(pid)
+
+            queue = list(managed_roots)
+            visited: set[int] = set()
+            while queue:
+                cur = queue.pop()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                if "xflare-serve" in comm_by_pid.get(cur, ""):
+                    target_pids.add(cur)
+                queue.extend(children_by_ppid.get(cur, ()))
+
+        # Also check listening sockets on managed ports via lsof if available.
+        if shutil.which("lsof") is not None:
+            for p in ports:
+                raw_lsof = _run_cmd(["lsof", "-ti", f"TCP:{int(p)}", "-sTCP:LISTEN"], timeout=2.0)
+                for tok in raw_lsof.splitlines():
+                    t = tok.strip()
+                    if t.isdigit():
+                        target_pids.add(int(t))
+
+        my_pid = os.getpid()
+        target_pids.discard(my_pid)
+        return {pid for pid in target_pids if pid > 1}
+
+    @staticmethod
+    def _alive_pids(pids: set[int]) -> set[int]:
+        alive: set[int] = set()
+        for pid in pids:
+            try:
+                os.kill(pid, 0)
+                alive.add(pid)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                alive.add(pid)
+            except OSError:
+                pass
+        return alive
+
+    def _stop_all_inference_sync(self) -> None:
+        self._log("Gracefully stopping managed 4+4 XFlare instances & :8000 gateway...")
+        card = cc.get_card(cc.CARD_DS41_4X2_ID) or {}
+        managed_ports = [int(p) for p in card.get("backend_ports", [30001, 30002])]
+        managed_pids = self._collect_managed_inference_pids(INFERENCE_TMUX_SESSIONS, managed_ports)
+
+        for sess in INFERENCE_TMUX_SESSIONS:
+            if _tmux_has(sess):
                 subprocess.run(["tmux", "send-keys", "-t", sess, "C-c"], check=False, timeout=3)
-        if _tmux_has("xf_router_8000"):
-            subprocess.run(["tmux", "kill-session", "-t", "xf_router_8000"], check=False, timeout=4)
+        for rsess in ROUTER_TMUX_SESSIONS:
+            if _tmux_has(rsess):
+                subprocess.run(["tmux", "kill-session", "-t", rsess], check=False, timeout=4)
 
         for i in range(45):
-            p_xf = subprocess.run(["pgrep", "-x", "xflare-serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-            if not p_xf:
+            managed_pids |= self._collect_managed_inference_pids(INFERENCE_TMUX_SESSIONS, managed_ports)
+            alive = self._alive_pids(managed_pids)
+            if not alive:
                 break
             if i == 15:
-                subprocess.run(["pkill", "-TERM", "-x", "xflare-serve"], check=False, timeout=3)
+                for pid in alive:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
             time.sleep(1.0)
 
-        subprocess.run(["pkill", "-KILL", "-x", "xflare-serve"], check=False, timeout=3)
-        for sess in sessions:
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        for pid in self._alive_pids(managed_pids):
+            try:
+                os.kill(pid, sigkill)
+            except OSError:
+                pass
+
+        for sess in INFERENCE_TMUX_SESSIONS:
             if _tmux_has(sess):
                 subprocess.run(["tmux", "kill-session", "-t", sess], check=False, timeout=4)
         for _ in range(30):
@@ -1044,7 +1223,7 @@ class XFlareConsoleManager:
             if not vals or max(vals) < 2048:
                 break
             time.sleep(1.5)
-        self._log("Previous inference sessions stopped; all 8 GPUs released.")
+        self._log("Previous managed inference sessions stopped; GPUs released.")
 
     def start_backend(self, card_id: str | None = None) -> dict:
         with self._lock:
@@ -1060,12 +1239,20 @@ class XFlareConsoleManager:
         core_prof = opts.get("core_profile", "tp4_12m")
         core_name = cc.get_core_name(core_prof)
         hot_slots_val = cc.get_profile_hot_slots(core_prof)
+        env_sh = self.env_dir / "env.sh"
         core_path = self.env_dir / "cores" / core_name
         serve_bin = self.env_dir / "bin" / "xflare-serve"
         pub_key = self.env_dir / "cores" / "_ignition_cache" / "development-publisher.json"
         pool_manifest = self.env_dir / "pools" / "ds41-1214-1n" / "manifest.json"
-        for label, p in (("TP4 Core", core_path), ("xflare-serve", serve_bin), ("Publisher Key", pub_key), ("1n XFW1 Pool", pool_manifest)):
-            if not p.exists():
+        preflight = (
+            ("env.sh", env_sh, env_sh.is_file()),
+            ("TP4 Core", core_path, core_path.exists()),
+            ("xflare-serve", serve_bin, serve_bin.is_file()),
+            ("Publisher Key", pub_key, pub_key.is_file()),
+            ("1n XFW1 Pool", pool_manifest, pool_manifest.is_file()),
+        )
+        for label, p, exists_ok in preflight:
+            if not exists_ok:
                 msg = f"未找到 {label}: {p}"
                 with self._lock:
                     self._last_error = msg
@@ -1099,7 +1286,8 @@ class XFlareConsoleManager:
                     log_path = self.env_dir / "logs" / inst["log_file"]
                     log_path.parent.mkdir(parents=True, exist_ok=True)
                     cmd = (
-                        f"source {shlex.quote(str(self.env_dir / 'env.sh'))} && "
+                        f"ulimit -c 0 2>/dev/null || true; "
+                        f"source {shlex.quote(str(env_sh))} && "
                         f"XFLARE_NUMA_NODE={shlex.quote(inst['numa_node'])} "
                         f"XFLARE_HOST_NUMA_MASK={shlex.quote(inst['numa_mask'])} "
                         f"XFLARE_STAGE_SLABS={shlex.quote(opts['stage_slabs'])} "
@@ -1113,8 +1301,9 @@ class XFlareConsoleManager:
                         f"--prestash-k {shlex.quote(opts['prestash_k'])} "
                         f"--dyn-swaps {shlex.quote(opts['dyn_swaps'])} "
                         f"--gpu-reserve-gib {shlex.quote(opts['gpu_reserve_gib'])} "
+                        f"--no-nta "
                         f"{' '.join(extra)} "
-                        f"--bind 127.0.0.1:{int(inst['port'])} 2>&1 | tee {shlex.quote(str(log_path))}"
+                        f"--bind 127.0.0.1:{int(inst['port'])} 2>&1 | tee -a {shlex.quote(str(log_path))}"
                     )
                     self._log(
                         f"Launching 4+4 实例 {inst['name']} ({inst['tmux']} on :{inst['port']}, "
@@ -1124,7 +1313,7 @@ class XFlareConsoleManager:
                     time.sleep(1.5)
 
                 self.start_proxy(restart=True)
-                self._log("4+4 双 TP4 实例与 :8000 粘滞网关已启动，等待双路 NUMA 专家池与 ZKV1 就绪...")
+                self._log("XFlare 4+4 双 TP4 实例与 :8000 粘滞网关已启动，等待双路 NUMA 专家池与 ZKV1 就绪...")
             except Exception as exc:
                 msg = f"4+4 启动失败: {exc}"
                 with self._lock:
@@ -1241,7 +1430,7 @@ class XFlareConsoleManager:
             stage_msg = f"正在启动 {lc['title']}（{det['ready_backends']}/{det['expected_backends']} 就绪）…"
         else:
             status_label = "OFFLINE"
-            stage_msg = "8×RTX PRO 5000 72GB 空闲 · 选择左侧「4+4 双 TP4 集群」卡片一键启动（GPU 0-3 NUMA 0 + GPU 4-7 NUMA 1）"
+            stage_msg = "8×RTX PRO 5000 72GB 空闲 · 选择左侧「XFlare 4+4 双 TP4 集群」卡片一键启动（GPU 0-3 NUMA 0 + GPU 4-7 NUMA 1）"
 
         inflight = sum(rinfo.get("inflight_reqs") or [0])
         return {
@@ -1410,7 +1599,6 @@ class XFlareConsoleManager:
             },
         ]
 
-        # Also expose 本机 TP2 20-cell detailed grid (and TP4 when ready)
         tp2_cells = {}
         for r in tp2_rows:
             k = f"{r.get('label')}x{r.get('c')}"
@@ -1431,6 +1619,10 @@ class XFlareConsoleManager:
         }
 
     def run_online_bench(self, *, concurrency: int = 1, max_tokens: int = 128, prompt_chars: int = 256) -> dict:
+        capped_conc = max(1, min(16, int(concurrency)))
+        capped_tokens = max(1, min(MAX_BENCH_TOKENS, int(max_tokens)))
+        capped_chars = max(32, min(MAX_BENCH_PROMPT_CHARS, int(prompt_chars)))
+
         with self._bench_lock:
             if self._bench_state["running"]:
                 return {"ok": False, "error": "已有测速任务正在运行，请稍候。"}
@@ -1439,14 +1631,16 @@ class XFlareConsoleManager:
         def _worker() -> None:
             t_start = time.time()
             key = self._router_api_key()
-            base_prompt = ("请用简洁的中文分点总结混合 MoE 推理中 PCIe 5.0 与双路 NUMA DDR5 的协同原则。" * 24)[: max(32, prompt_chars)]
+            unit = "请用简洁的中文分点总结混合 MoE 推理中 PCIe 5.0 与双路 NUMA DDR5 的协同原则。"
+            repeats = max(24, (capped_chars // len(unit)) + 2)
+            base_prompt = (unit * repeats)[:capped_chars]
 
             def _one(idx: int) -> dict:
                 payload = json.dumps(
                     {
                         "model": "DeepSeek-V4.1-Flash",
                         "messages": [{"role": "user", "content": f"[bench-{int(t_start)}-{idx}] {base_prompt}"}],
-                        "max_tokens": max_tokens,
+                        "max_tokens": capped_tokens,
                         "temperature": 0.0,
                         "stream": True,
                         "stream_options": {"include_usage": True},
@@ -1500,18 +1694,17 @@ class XFlareConsoleManager:
                 except Exception as exc:
                     return {"ok": False, "error": str(exc), "elapsed_s": round(time.time() - t0, 3)}
 
-            c = max(1, min(16, int(concurrency)))
-            with ThreadPoolExecutor(max_workers=c) as ex:
-                results = list(ex.map(_one, range(c)))
+            with ThreadPoolExecutor(max_workers=capped_conc) as ex:
+                results = list(ex.map(_one, range(capped_conc)))
             ok_runs = [r for r in results if r.get("ok")]
             total_s = max(time.time() - t_start, 1e-3)
             total_toks = sum(r.get("tokens", 0) for r in ok_runs)
             summary = {
                 "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "concurrency": c,
-                "max_tokens": max_tokens,
+                "concurrency": capped_conc,
+                "max_tokens": capped_tokens,
                 "ok_count": len(ok_runs),
-                "total_count": c,
+                "total_count": capped_conc,
                 "avg_ttft_s": round(sum(r["ttft_s"] for r in ok_runs) / len(ok_runs), 3) if ok_runs else None,
                 "agg_tps": round(total_toks / total_s, 2) if ok_runs else 0.0,
                 "mean_decode_tps": round(sum(r["decode_tps"] for r in ok_runs) / len(ok_runs), 2) if ok_runs else 0.0,
@@ -1522,7 +1715,7 @@ class XFlareConsoleManager:
                 self._bench_state = {"running": False, "last": summary}
 
         threading.Thread(target=_worker, daemon=True).start()
-        return {"ok": True, "running": True}
+        return {"ok": True, "running": True, "max_tokens": capped_tokens, "concurrency": capped_conc}
 
     def bench_snapshot(self) -> dict:
         with self._bench_lock:
@@ -1725,12 +1918,83 @@ class XFlareConsoleManager:
 def make_console_handler(mgr: XFlareConsoleManager):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 30
+
+        def handle_one_request(self) -> None:
+            try:
+                super().handle_one_request()
+            except (ConnectionResetError, BrokenPipeError, TimeoutError, socket.timeout, OSError):
+                self.close_connection = True
 
         def log_message(self, fmt: str, *args) -> None:
             return
 
         def _client_ip(self) -> str:
             return self.client_address[0] if self.client_address else "unknown"
+
+        def _validate_host_header(self) -> bool:
+            """Defeat DNS Rebinding by allowing only loopback or explicitly configured `--host`."""
+            host_headers = self.headers.get_all("Host") or []
+            if len(host_headers) != 1:
+                self.close_connection = True
+                self._send_json(403, {"ok": False, "error": "Forbidden: missing or duplicate Host header"})
+                return False
+            hostname, _port = _parse_host_header(host_headers[0])
+            if hostname is None or hostname not in mgr.allowed_hostnames():
+                self.close_connection = True
+                self._send_json(403, {"ok": False, "error": "Forbidden: Host header rejected"})
+                return False
+            return True
+
+        def _validate_post_csrf(self) -> bool:
+            """Enforce Same-Origin (`Origin` / `Sec-Fetch-Site`) + `Content-Type: application/json` on all POSTs."""
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sfs and sfs not in ("same-origin", "none"):
+                self.close_connection = True
+                self._send_json(403, {"ok": False, "error": "Forbidden: cross-site request blocked"})
+                return False
+
+            raw_host = (self.headers.get("Host") or "").strip().lower()
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                if origin.lower() == "null":
+                    self.close_connection = True
+                    self._send_json(403, {"ok": False, "error": "Forbidden: null Origin blocked"})
+                    return False
+                po = urlsplit(origin)
+                ohost, _oport = _parse_host_header(po.netloc)
+                if (
+                    po.scheme.lower() not in ("http", "https")
+                    or not po.netloc
+                    or ohost is None
+                    or ohost not in mgr.allowed_hostnames()
+                    or po.netloc.lower() != raw_host
+                ):
+                    self.close_connection = True
+                    self._send_json(403, {"ok": False, "error": "Forbidden: cross-origin POST blocked"})
+                    return False
+            else:
+                referer = (self.headers.get("Referer") or "").strip()
+                if referer:
+                    pr = urlsplit(referer)
+                    rhost, _rport = _parse_host_header(pr.netloc)
+                    if (
+                        pr.scheme.lower() not in ("http", "https")
+                        or not pr.netloc
+                        or rhost is None
+                        or rhost not in mgr.allowed_hostnames()
+                        or pr.netloc.lower() != raw_host
+                    ):
+                        self.close_connection = True
+                        self._send_json(403, {"ok": False, "error": "Forbidden: cross-origin Referer blocked"})
+                        return False
+
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self.close_connection = True
+                self._send_json(415, {"ok": False, "error": "Content-Type: application/json required"})
+                return False
+            return True
 
         def _is_authenticated(self) -> bool:
             if not mgr.auth_enabled:
@@ -1771,19 +2035,82 @@ def make_console_handler(mgr: XFlareConsoleManager):
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
-        def _read_json(self) -> dict:
-            length = int(self.headers.get("Content-Length") or "0")
-            raw = self.rfile.read(length) if length > 0 else b"{}"
+        def _read_json(self) -> dict | None:
+            """Read and parse a bounded (`<= 1 MiB`) JSON object body, sending `400`/`413` on error."""
+            cl_headers = self.headers.get_all("Content-Length") or []
+            te_headers = self.headers.get_all("Transfer-Encoding") or []
+            if te_headers or len(cl_headers) > 1:
+                self.close_connection = True
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length or Transfer-Encoding"})
+                return None
+            raw_cl = cl_headers[0].strip() if cl_headers else "0"
+            if not raw_cl.isascii() or not raw_cl.isdigit():
+                self.close_connection = True
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+                return None
+            length = int(raw_cl)
+            if length > MAX_CONSOLE_JSON_BYTES:
+                self.close_connection = True
+                self._send_json(413, {"ok": False, "error": "Request body too large (max 1 MiB)"})
+                return None
+            if length == 0:
+                return {}
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                self.close_connection = True
+                self._send_json(400, {"ok": False, "error": "Incomplete request body"})
+                return None
             try:
                 val = json.loads(raw)
-                return val if isinstance(val, dict) else {}
             except ValueError:
-                return {}
+                self.close_connection = True
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return None
+            if not isinstance(val, dict):
+                self.close_connection = True
+                self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+                return None
+            return val
+
+        def _stream_monitor_export(self, lp: Path) -> None:
+            try:
+                st = lp.stat()
+            except OSError:
+                self._send_json(404, {"ok": False, "error": "暂无落盘采样记录"})
+                return
+            with lp.open("rb") as fp:
+                start_offset = 0
+                if st.st_size > MAX_MONITOR_EXPORT_BYTES:
+                    start_offset = st.st_size - MAX_MONITOR_EXPORT_BYTES
+                    fp.seek(start_offset)
+                    skip_partial = fp.readline()
+                    start_offset += len(skip_partial)
+                remaining = max(0, st.st_size - start_offset)
+                fp.seek(start_offset)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{lp.name}"')
+                self.send_header("Content-Length", str(remaining))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                to_send = remaining
+                while to_send > 0:
+                    chunk = fp.read(min(65536, to_send))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    to_send -= len(chunk)
+                self.wfile.flush()
 
         def do_GET(self) -> None:
+            if not self._validate_host_header():
+                return
             parsed = urlsplit(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
@@ -1794,6 +2121,7 @@ def make_console_handler(mgr: XFlareConsoleManager):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -1804,17 +2132,11 @@ def make_console_handler(mgr: XFlareConsoleManager):
             elif path == "/api/monitor":
                 self._send_json(200, mgr.monitor_snapshot())
             elif path == "/api/monitor/export":
-                lp = mgr._mon_log_path
+                lp = mgr._current_mon_log_path()
                 if not lp.is_file():
                     self._send_json(404, {"ok": False, "error": "暂无落盘采样记录"})
                     return
-                body = lp.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-                self.send_header("Content-Disposition", f'attachment; filename="{lp.name}"')
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._stream_monitor_export(lp)
             elif path == "/api/bench":
                 self._send_json(200, mgr.bench_snapshot())
             elif path == "/api/proxy":
@@ -1843,13 +2165,22 @@ def make_console_handler(mgr: XFlareConsoleManager):
                 self._send_json(404, {"ok": False, "error": f"Unknown path: {path}"})
 
         def do_POST(self) -> None:
+            if not self._validate_host_header():
+                return
+            if not self._validate_post_csrf():
+                return
+
+            # Pre-auth body size & JSON framing validation (prevents multi-GB pre-auth allocation).
+            data = self._read_json()
+            if data is None:
+                return
+
             path = urlsplit(self.path).path
             if path == "/auth/login":
                 ip = self._client_ip()
                 if not mgr.check_auth_rate_limit(ip):
                     self._send_json(429, {"ok": False, "error": "尝试次数过多，请 5 分钟后再试"})
                     return
-                data = self._read_json()
                 if mgr.verify_auth_token(str(data.get("token", ""))):
                     sid = mgr.create_session()
                     body = json.dumps({"ok": True}).encode("utf-8")
@@ -1857,6 +2188,7 @@ def make_console_handler(mgr: XFlareConsoleManager):
                     self._set_auth_cookie_header(sid)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     self.wfile.write(body)
                     return
@@ -1870,12 +2202,12 @@ def make_console_handler(mgr: XFlareConsoleManager):
                 self.send_header("Set-Cookie", "xflare_console_auth=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
                 return
             if not self._require_auth(is_api=True):
                 return
-            data = self._read_json()
             try:
                 if path == "/api/card/select":
                     self._send_json(200, mgr.select_card(str(data.get("card_id", ""))))
@@ -1904,6 +2236,7 @@ def make_console_handler(mgr: XFlareConsoleManager):
                         mgr.create_router_key(
                             name=str(data.get("name", "")),
                             days=data.get("days", 0),
+                            max_requests=data.get("max_requests", 0),
                         ),
                     )
                 elif path == "/api/proxy/keys/delete":
@@ -1926,7 +2259,7 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="DS4.1 Dual-Mode WebUI Console (8-GPU TP8 & XFlare 4+4 Ultra)")
+    ap = argparse.ArgumentParser(description="XFlare Ops Console (4+4 Dual-TP4 Cluster & Sticky Gateway)")
     ap.add_argument("--host", default=os.environ.get("XFLARE_CONSOLE_HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("XFLARE_CONSOLE_PORT", "8100")))
     ap.add_argument("--proxy-host", default=os.environ.get("XFLARE_PROXY_BIND_HOST", "0.0.0.0"))
@@ -1936,9 +2269,10 @@ def main() -> int:
     ap.add_argument("--xflare-repo", default=os.environ.get("XFLARE_REPO", "/data1/xflare"))
     ap.add_argument("--hyperflare-root", default=os.environ.get("HYPERFLARE_ROOT", "/data1/xflare-console"))
     ap.add_argument("--handover-dir", default=os.environ.get("XFLARE_HANDOVER_DIR", "/data1/xflare-console/docs"))
-    ap.add_argument("--run-dir", default=os.environ.get("XFLARE_RUN_DIR", "/data1/xflare-console/run"))
+    ap.add_argument("--run-dir", default="")
     args = ap.parse_args()
 
+    resolved_run_dir = Path(args.run_dir) if args.run_dir.strip() else resolve_default_run_dir()
     mgr = XFlareConsoleManager(
         repo_dir=Path(args.repo_dir),
         env_dir=Path(args.env_dir),
@@ -1948,11 +2282,12 @@ def main() -> int:
         proxy_port=args.proxy_port,
         proxy_bind_host=args.proxy_host,
         console_port=args.port,
-        run_dir=Path(args.run_dir),
+        console_bind_host=args.host,
+        run_dir=resolved_run_dir,
     )
     srv = ReusableThreadingHTTPServer((args.host, args.port), make_console_handler(mgr))
     print(
-        f"[xflare-ds41-console] WebUI listening on http://{args.host}:{args.port} "
+        f"[xflare-ops-console] WebUI listening on http://{args.host}:{args.port} "
         f"(router=:{args.proxy_port}, auth={mgr.auth_enabled}, token_file={mgr.auth_token_file})",
         flush=True,
     )

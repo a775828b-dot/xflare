@@ -334,6 +334,24 @@ __device__ __forceinline__ void st_rel_sys_u32(uint32_t* ptr, uint32_t val) {
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val));
 }
 
+inline void check_decode_mailbox_dims(int32_t T, int32_t H) {
+    TORCH_CHECK(
+        T >= 0 && T <= static_cast<int32_t>(MAX_MAILBOX_TOKENS) &&
+        H > 0 && H <= static_cast<int32_t>(MAX_MAILBOX_HIDDEN) && (H % 8 == 0),
+        "xflare hybrid_moe: require 0 <= T <= ", MAX_MAILBOX_TOKENS,
+        " and 0 < H <= ", MAX_MAILBOX_HIDDEN,
+        " (H % 8 == 0), got T=", T, ", H=", H
+    );
+}
+
+inline void check_prefill_mailbox_hidden(int32_t T, int32_t H, int32_t h_align = 8) {
+    TORCH_CHECK(
+        T >= 0 && H > 0 && H <= static_cast<int32_t>(MAX_MAILBOX_HIDDEN) && (H % h_align == 0),
+        "xflare hybrid_moe: require T >= 0 and 0 < H <= ", MAX_MAILBOX_HIDDEN,
+        " (H % ", h_align, " == 0), got T=", T, ", H=", H
+    );
+}
+
 // Fast decode / speculative verification dispatch (T <= 64):
 //   - Remaps routes into GPU-hot (`local_ids`, `local_weights`) and CPU-miss (`mb->routes`)
 //   - Copies raw BF16 activations `x_bf16[T, H]` in vectorized 16B chunks to Node-0 mapped host
@@ -355,8 +373,13 @@ __global__ void hybrid_moe_dispatch_kernel(
 ) {
     const int tid = threadIdx.x;
     __shared__ uint32_t s_cpu_count;
-    if (tid == 0) s_cpu_count = 0;
+    __shared__ uint32_t s_cpu_active;
+    if (tid == 0) {
+        s_cpu_count = 0;
+        s_cpu_active = decode_cpu_enabled(mb) ? 1u : 0u;
+    }
     __syncthreads();
+    const bool cpu_active = (s_cpu_active != 0u);
 
     const int total_routes = T * K;
     for (int idx = tid; idx < total_routes; idx += blockDim.x) {
@@ -372,7 +395,7 @@ __global__ void hybrid_moe_dispatch_kernel(
         } else {
             local_ids[idx] = -1;
             local_weights[idx] = 0.0f;
-            if (eid >= 0 && eid < E && wt != 0.0f) {
+            if (cpu_active && eid >= 0 && eid < E && wt != 0.0f) {
                 uint32_t pos = atomicAdd(&s_cpu_count, 1u);
                 if (pos < MAX_MAILBOX_ROUTES) {
                     CpuRoute r;
@@ -387,8 +410,8 @@ __global__ void hybrid_moe_dispatch_kernel(
     }
     __syncthreads();
 
-    const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES);
-    if (n_cpu == 0 || !mailbox_is_ready(mb)) {
+    const uint32_t n_cpu = cpu_active ? min(s_cpu_count, MAX_MAILBOX_ROUTES) : 0u;
+    if (!cpu_active || n_cpu == 0u) {
         if (tid == 0) dev_seq_state[1] = 0ULL;
         return;
     }
@@ -519,7 +542,7 @@ __global__ void hybrid_moe_chunked_cpu_kernel(
     __shared__ uint32_t s_cpu_count;
     __shared__ int s_ok;
 
-    if (!mailbox_is_ready(mb)) return;
+    if (!decode_cpu_enabled(mb)) return;
 
     for (int32_t t0 = 0; t0 < T; t0 += static_cast<int32_t>(MAX_MAILBOX_TOKENS)) {
         const int32_t chunk_t = min(static_cast<int32_t>(MAX_MAILBOX_TOKENS), T - t0);
@@ -625,9 +648,11 @@ __global__ void hybrid_moe_dispatch_v4_kernel(
 ) {
     const int tid = threadIdx.x;
     __shared__ uint32_t s_cpu_count;
+    __shared__ uint32_t s_cpu_active;
     __shared__ uint32_t s_hot_hits[MAX_HOT_SLOTS_TRACKED];
     if (tid == 0) {
         s_cpu_count = 0;
+        s_cpu_active = decode_cpu_enabled(mb) ? 1u : 0u;
         if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)
             && mb->layer_hot[layer_id].initialized == 0u
             && mailbox_is_ready(mb)) {
@@ -643,8 +668,12 @@ __global__ void hybrid_moe_dispatch_v4_kernel(
         }
     }
     const int tracked = min(hot_slots, static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
-    for (int s = tid; s < tracked; s += blockDim.x) {
-        s_hot_hits[s] = 0u;
+    __syncthreads();
+    const bool cpu_active = (s_cpu_active != 0u);
+    if (cpu_active) {
+        for (int s = tid; s < tracked; s += blockDim.x) {
+            s_hot_hits[s] = 0u;
+        }
     }
     __syncthreads();
 
@@ -653,19 +682,19 @@ __global__ void hybrid_moe_dispatch_v4_kernel(
         const int32_t eid = route_ids[idx];
         const float wt = route_weights[idx];
         int32_t slot = -1;
-        if (eid >= 0 && eid < E) {
+        if (eid >= 0 && eid < E && hot_slots > 0) {
             slot = __ldcg(&hot_slot_map[eid]);
         }
         if (slot >= 0) {
             local_ids[idx] = slot;
             local_weights[idx] = wt;
-            if (slot < tracked && wt != 0.0f) {
+            if (cpu_active && slot < tracked && wt != 0.0f) {
                 atomicAdd(&s_hot_hits[slot], 1u);
             }
         } else {
             local_ids[idx] = -1;
             local_weights[idx] = 0.0f;
-            if (eid >= 0 && eid < E && wt != 0.0f) {
+            if (cpu_active && eid >= 0 && eid < E && wt != 0.0f) {
                 uint32_t pos = atomicAdd(&s_cpu_count, 1u);
                 if (pos < MAX_MAILBOX_ROUTES) {
                     CpuRoute r;
@@ -680,8 +709,8 @@ __global__ void hybrid_moe_dispatch_v4_kernel(
     }
     __syncthreads();
 
-    const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES);
-    if (n_cpu == 0 || !mailbox_is_ready(mb)) {
+    const uint32_t n_cpu = cpu_active ? min(s_cpu_count, MAX_MAILBOX_ROUTES) : 0u;
+    if (!cpu_active || n_cpu == 0u) {
         if (tid == 0) dev_seq_state[1] = 0ULL;
         return;
     }
@@ -730,6 +759,7 @@ void hybrid_moe_dispatch(
     const int32_t K = static_cast<int32_t>(route_ids.size(1));
     const int32_t H = static_cast<int32_t>(x_bf16.size(1));
     const int32_t E = static_cast<int32_t>(hot_slot_map.size(0));
+    check_decode_mailbox_dims(T, H);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_moe_dispatch_kernel<<<1, 256, 0, stream>>>(
         reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
@@ -753,6 +783,7 @@ void hybrid_moe_combine(
 ) {
     const int32_t T = static_cast<int32_t>(out_bf16.size(0));
     const int32_t H = static_cast<int32_t>(out_bf16.size(1));
+    check_decode_mailbox_dims(T, H);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_moe_combine_kernel<<<1, 512, 0, stream>>>(
         reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
@@ -778,6 +809,7 @@ void hybrid_moe_chunked_cpu(
     const int32_t K = static_cast<int32_t>(route_ids.size(1));
     const int32_t H = static_cast<int32_t>(x_bf16.size(1));
     const int32_t E = static_cast<int32_t>(hot_slot_map.size(0));
+    check_prefill_mailbox_hidden(T, H);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_moe_chunked_cpu_kernel<<<1, 256, 0, stream>>>(
         reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
@@ -1009,6 +1041,7 @@ void hybrid_moe_dispatch_v4(
     const int32_t K = static_cast<int32_t>(route_ids.size(1));
     const int32_t H = static_cast<int32_t>(x_bf16.size(1));
     const int32_t E = static_cast<int32_t>(hot_slot_map.size(0));
+    check_decode_mailbox_dims(T, H);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_moe_dispatch_v4_kernel<<<1, 256, 0, stream>>>(
         reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
@@ -1042,7 +1075,8 @@ __global__ void hybrid_publish_tiles_kernel(
 ) {
     if (threadIdx.x != 0) return;
     if (layer_id < 0 || layer_id >= static_cast<int32_t>(MAX_HOT_LAYERS)) return;
-    if (mb->layer_tiles[layer_id].initialized != 0u) return;
+    if (num_tiles <= 0 || tile_eids_2d == nullptr || tile_maps_2d == nullptr) return;
+    if (mb->layer_tiles[layer_id].initialized != 0u && mb->layer_tiles[layer_id].tile_maps_ptr != 0ULL) return;
     if (!mailbox_is_ready(mb)) return;
     mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
     mb->layer_tiles[layer_id].tile_maps_ptr = reinterpret_cast<uint64_t>(tile_maps_2d);
@@ -1080,6 +1114,7 @@ __global__ void hybrid_moe_dispatch_v5_kernel(
 ) {
     const int tid = threadIdx.x;
     __shared__ uint32_t s_cpu_count;
+    __shared__ uint32_t s_cpu_active;
     __shared__ uint32_t s_hot_hits[MAX_HOT_SLOTS_TRACKED];
     __shared__ uint32_t s_tok_mask[8];
     if (tid < 8) {
@@ -1087,9 +1122,11 @@ __global__ void hybrid_moe_dispatch_v5_kernel(
     }
     if (tid == 0) {
         s_cpu_count = 0;
+        s_cpu_active = decode_cpu_enabled(mb) ? 1u : 0u;
         if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)) {
             const bool need_hot = (mb->layer_hot[layer_id].initialized == 0u);
-            const bool need_tiles = (mb->layer_tiles[layer_id].initialized == 0u);
+            const bool need_tiles = (num_tiles > 0 && tile_eids_2d != nullptr && tile_maps_2d != nullptr &&
+                (mb->layer_tiles[layer_id].initialized == 0u || mb->layer_tiles[layer_id].tile_maps_ptr == 0ULL));
             if ((need_hot || need_tiles) && mailbox_is_ready(mb)) {
                 if (need_tiles) {
                     mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
@@ -1113,8 +1150,12 @@ __global__ void hybrid_moe_dispatch_v5_kernel(
         }
     }
     const int tracked = min(hot_slots, static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
-    for (int s = tid; s < tracked; s += blockDim.x) {
-        s_hot_hits[s] = 0u;
+    __syncthreads();
+    const bool cpu_active = (s_cpu_active != 0u);
+    if (cpu_active) {
+        for (int s = tid; s < tracked; s += blockDim.x) {
+            s_hot_hits[s] = 0u;
+        }
     }
     __syncthreads();
 
@@ -1123,19 +1164,19 @@ __global__ void hybrid_moe_dispatch_v5_kernel(
         const int32_t eid = route_ids[idx];
         const float wt = route_weights[idx];
         int32_t slot = -1;
-        if (eid >= 0 && eid < E) {
+        if (eid >= 0 && eid < E && hot_slots > 0) {
             slot = __ldcg(&hot_slot_map[eid]);
         }
         if (slot >= 0) {
             local_ids[idx] = slot;
             local_weights[idx] = wt;
-            if (slot < tracked && wt != 0.0f) {
+            if (cpu_active && slot < tracked && wt != 0.0f) {
                 atomicAdd(&s_hot_hits[slot], 1u);
             }
         } else {
             local_ids[idx] = -1;
             local_weights[idx] = 0.0f;
-            if (eid >= 0 && eid < E && wt != 0.0f) {
+            if (cpu_active && eid >= 0 && eid < E && wt != 0.0f) {
                 uint32_t pos = atomicAdd(&s_cpu_count, 1u);
                 if (pos < MAX_MAILBOX_ROUTES) {
                     const uint32_t tok = static_cast<uint32_t>(idx / K);
@@ -1154,8 +1195,8 @@ __global__ void hybrid_moe_dispatch_v5_kernel(
     }
     __syncthreads();
 
-    const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES);
-    if (n_cpu == 0 || !mailbox_is_ready(mb)) {
+    const uint32_t n_cpu = cpu_active ? min(s_cpu_count, MAX_MAILBOX_ROUTES) : 0u;
+    if (!cpu_active || n_cpu == 0u) {
         if (tid == 0) dev_seq_state[1] = 0ULL;
         return;
     }
@@ -1220,6 +1261,7 @@ void hybrid_moe_dispatch_v5(
     const int32_t K = static_cast<int32_t>(route_ids.size(1));
     const int32_t H = static_cast<int32_t>(x_bf16.size(1));
     const int32_t E = static_cast<int32_t>(hot_slot_map.size(0));
+    check_decode_mailbox_dims(T, H);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_moe_dispatch_v5_kernel<<<1, 512, 0, stream>>>(
         reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
@@ -1700,34 +1742,78 @@ __global__ void hybrid_cpushare_prep_mxfp8_kernel(
     mb->cpushare.compact_overflow = 0u;
 }
 
+__device__ __forceinline__ void copy_bytes_cta(
+    uint8_t* __restrict__ dst,
+    const uint8_t* __restrict__ src,
+    int32_t nbytes
+) {
+    const uintptr_t align_or = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
+    if ((align_or & 15u) == 0u) {
+        const int32_t n16 = nbytes >> 4;
+        uint4* dst16 = reinterpret_cast<uint4*>(dst);
+        const uint4* src16 = reinterpret_cast<const uint4*>(src);
+        for (int32_t i = threadIdx.x; i < n16; i += blockDim.x) {
+            dst16[i] = src16[i];
+        }
+        const int32_t tail_base = n16 << 4;
+        for (int32_t i = tail_base + threadIdx.x; i < nbytes; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    } else if ((align_or & 7u) == 0u) {
+        const int32_t n8 = nbytes >> 3;
+        uint2* dst8 = reinterpret_cast<uint2*>(dst);
+        const uint2* src8 = reinterpret_cast<const uint2*>(src);
+        for (int32_t i = threadIdx.x; i < n8; i += blockDim.x) {
+            dst8[i] = src8[i];
+        }
+        const int32_t tail_base = n8 << 3;
+        for (int32_t i = tail_base + threadIdx.x; i < nbytes; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    } else if ((align_or & 3u) == 0u) {
+        const int32_t n4 = nbytes >> 2;
+        uint32_t* dst4 = reinterpret_cast<uint32_t*>(dst);
+        const uint32_t* src4 = reinterpret_cast<const uint32_t*>(src);
+        for (int32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            dst4[i] = src4[i];
+        }
+        const int32_t tail_base = n4 << 2;
+        for (int32_t i = tail_base + threadIdx.x; i < nbytes; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    } else {
+        for (int32_t i = threadIdx.x; i < nbytes; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    }
+}
+
 __global__ void hybrid_cpushare_compact_mxfp8_kernel(
     XFlareMailbox* __restrict__ mb,
     const uint8_t* __restrict__ a_fp8,   // [T, H]
     const uint8_t* __restrict__ a_sc,    // [T, H/32]
     const int32_t* __restrict__ ids,     // [T, K]
-    uint8_t* __restrict__ tmp_bytes,     // >= chunk_cap * (H + H/32) bytes (16B aligned)
+    uint8_t* __restrict__ tmp_bytes,     // >= chunk_cap * (H + H/32) bytes
     int32_t T,
     int32_t K,
     int32_t H,
     int32_t chunk_cap
 ) {
-    __shared__ uint32_t s_mask[16]; // supports up to 512 experts
+    __shared__ uint32_t s_mask[32]; // supports up to 1024 experts
     __shared__ uint32_t s_cidx;
     const uint32_t cnt = mb->cpushare.num_cpu_experts;
     if (cnt == 0u) return;
 
-    if (threadIdx.x < 16) s_mask[threadIdx.x] = 0u;
+    for (int i = threadIdx.x; i < 32; i += blockDim.x) s_mask[i] = 0u;
     __syncthreads();
     if (threadIdx.x < cnt) {
         const uint32_t e = mb->cpushare.cpu_eids[threadIdx.x];
-        if (e < 512u) atomicOr(&s_mask[e >> 5], 1u << (e & 31u));
+        if (e < 1024u) atomicOr(&s_mask[e >> 5], 1u << (e & 31u));
     }
     __syncthreads();
 
-    const int32_t sc_len = H >> 5;            // 160 B for H=5120
-    const int32_t row_stride = H + sc_len;    // 5280 B (divisible by 16!)
-    const int32_t fp8_vec16 = H >> 4;         // 320 uint4s
-    const int32_t sc_vec16 = sc_len >> 4;     // 10 uint4s
+    const int32_t sc_len = H >> 5;            // e.g. 160 B for H=5120, 88 B for H=2816
+    const int32_t row_stride = H + sc_len;    // may be 8B/4B/1B aligned when H % 512 != 0!
     const uint32_t cap = static_cast<uint32_t>(chunk_cap);
 
     for (int32_t t = blockIdx.x; t < T; t += gridDim.x) {
@@ -1736,7 +1822,7 @@ __global__ void hybrid_cpushare_compact_mxfp8_kernel(
             const int32_t base = t * K;
             for (int32_t k = 0; k < K; ++k) {
                 const int32_t e = ids[base + k];
-                if (e >= 0 && e < 512 && ((s_mask[e >> 5] & (1u << (e & 31))) != 0u)) {
+                if (e >= 0 && e < 1024 && ((s_mask[e >> 5] & (1u << (e & 31))) != 0u)) {
                     hit = true;
                     break;
                 }
@@ -1758,16 +1844,8 @@ __global__ void hybrid_cpushare_compact_mxfp8_kernel(
         const uint32_t cidx = s_cidx;
         if (cidx != 0xFFFFFFFFu) {
             uint8_t* dst_row = tmp_bytes + static_cast<size_t>(cidx) * row_stride;
-            const uint4* src_f = reinterpret_cast<const uint4*>(a_fp8 + static_cast<size_t>(t) * H);
-            uint4* dst_f = reinterpret_cast<uint4*>(dst_row);
-            for (int32_t i = threadIdx.x; i < fp8_vec16; i += blockDim.x) {
-                dst_f[i] = src_f[i];
-            }
-            const uint4* src_s = reinterpret_cast<const uint4*>(a_sc + static_cast<size_t>(t) * sc_len);
-            uint4* dst_s = reinterpret_cast<uint4*>(dst_row + H);
-            for (int32_t i = threadIdx.x; i < sc_vec16; i += blockDim.x) {
-                dst_s[i] = src_s[i];
-            }
+            copy_bytes_cta(dst_row, a_fp8 + static_cast<size_t>(t) * H, H);
+            copy_bytes_cta(dst_row + H, a_sc + static_cast<size_t>(t) * sc_len, sc_len);
         }
         __syncthreads();
     }
@@ -1824,6 +1902,7 @@ void hybrid_cpushare_start_mxfp8(
     const int32_t T = static_cast<int32_t>(a_fp8.size(0));
     const int32_t H = static_cast<int32_t>(a_fp8.size(1));
     const int32_t K = static_cast<int32_t>(route_ids.size(1));
+    check_prefill_mailbox_hidden(T, H, 32);
     const int32_t chunk_cap = static_cast<int32_t>(std::min<int64_t>(tmp_bf16.size(0), static_cast<int64_t>(MAX_CPUSHARE_BATCH_ROWS)));
     hybrid_cpushare_prep_mxfp8_kernel<<<1, 32, 0, stream>>>(
         mb,
@@ -1867,6 +1946,9 @@ void hybrid_cpushare_start(
     int64_t layer_id,
     int64_t timeout_ns
 ) {
+    const int32_t T = static_cast<int32_t>(x_bf16.size(0));
+    const int32_t H = static_cast<int32_t>(x_bf16.size(1));
+    check_prefill_mailbox_hidden(T, H);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_cpushare_start_kernel<<<1, 32, 0, stream>>>(
         reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
@@ -1900,6 +1982,8 @@ void hybrid_cpushare_collect_batch(
     int64_t layer_id,
     int64_t timeout_ns
 ) {
+    const int32_t H = static_cast<int32_t>(out0.size(1));
+    check_prefill_mailbox_hidden(0, H);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     auto* mb = reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>());
     hybrid_cpushare_request_batch_kernel<<<1, 32, 0, stream>>>(
@@ -1954,6 +2038,113 @@ __device__ __forceinline__ uint32_t recall_prefill_idx(uint32_t pos) {
 
 __device__ __forceinline__ uint32_t recall_dec_idx(uint32_t ds, uint32_t cursor) {
     return RECALL_PREFILL_SIZE + ds * RECALL_DEC_SUBRING + (cursor & RECALL_DEC_MASK);
+}
+
+inline uint32_t derive_recall_num_dec_slots(
+    const torch::Tensor& ring_tokens,
+    const torch::Tensor& ring_meta
+) {
+    const int64_t total = ring_tokens.numel();
+    const int64_t dec_ring_total = (total > static_cast<int64_t>(RECALL_PREFILL_SIZE))
+        ? (total - static_cast<int64_t>(RECALL_PREFILL_SIZE))
+        : 0;
+    uint32_t num_dec_slots = std::max<uint32_t>(
+        1u,
+        std::min<uint32_t>(16u, static_cast<uint32_t>(dec_ring_total / RECALL_DEC_SUBRING))
+    );
+    const int64_t meta_n = ring_meta.numel();
+    if (num_dec_slots > 4u) {
+        const uint32_t extra_slots = (meta_n > 16) ? static_cast<uint32_t>((meta_n - 16) / 2) : 0u;
+        num_dec_slots = std::min<uint32_t>(num_dec_slots, 4u + extra_slots);
+    }
+    if (meta_n < 12) {
+        num_dec_slots = 1u;
+    }
+    return num_dec_slots;
+}
+
+__device__ __forceinline__ uint32_t recall_dec_cursor_shift(uint32_t num_dec_slots) {
+    return (num_dec_slots > 4u) ? 27u : 29u;
+}
+
+__device__ __forceinline__ uint32_t recall_dec_cursor_mask(uint32_t num_dec_slots) {
+    return (num_dec_slots > 4u) ? 0x07FFFFFFu : 0x1FFFFFFFu;
+}
+
+__device__ __forceinline__ uint32_t recall_dec_slot_mask(uint32_t num_dec_slots) {
+    return (num_dec_slots > 4u) ? 0xFu : 0x3u;
+}
+
+__device__ __forceinline__ uint32_t recall_pack_dec_ent(
+    uint32_t ds,
+    uint32_t cursor,
+    uint32_t num_dec_slots
+) {
+    const uint32_t sh = recall_dec_cursor_shift(num_dec_slots);
+    const uint32_t cm = recall_dec_cursor_mask(num_dec_slots);
+    const uint32_t sm = recall_dec_slot_mask(num_dec_slots);
+    return RECALL_TAG_DEC | ((ds & sm) << sh) | (cursor & cm);
+}
+
+__device__ __forceinline__ void recall_unpack_dec_ent(
+    uint32_t ent,
+    uint32_t num_dec_slots,
+    uint32_t& ds_out,
+    uint32_t& c_out,
+    uint32_t& cursor_mask_out
+) {
+    const uint32_t sh = recall_dec_cursor_shift(num_dec_slots);
+    cursor_mask_out = recall_dec_cursor_mask(num_dec_slots);
+    ds_out = (ent >> sh) & recall_dec_slot_mask(num_dec_slots);
+    c_out = ent & cursor_mask_out;
+}
+
+__device__ __forceinline__ uint32_t recall_meta_dhead(const uint32_t* __restrict__ ring_meta, uint32_t ds) {
+    return (ds < 4u) ? ring_meta[4u + ds] : ring_meta[16u + (ds - 4u) * 2u];
+}
+
+__device__ __forceinline__ void recall_meta_set_dhead(uint32_t* __restrict__ ring_meta, uint32_t ds, uint32_t val) {
+    if (ds < 4u) {
+        ring_meta[4u + ds] = val;
+    } else {
+        ring_meta[16u + (ds - 4u) * 2u] = val;
+    }
+}
+
+__device__ __forceinline__ uint32_t recall_meta_gentag(const uint32_t* __restrict__ ring_meta, uint32_t ds) {
+    return (ds < 4u) ? ring_meta[8u + ds] : ring_meta[16u + (ds - 4u) * 2u + 1u];
+}
+
+__device__ __forceinline__ void recall_meta_set_gentag(uint32_t* __restrict__ ring_meta, uint32_t ds, uint32_t val) {
+    if (ds < 4u) {
+        ring_meta[8u + ds] = val;
+    } else {
+        ring_meta[16u + (ds - 4u) * 2u + 1u] = val;
+    }
+}
+
+__device__ __forceinline__ bool recall_ent_valid(
+    uint32_t ent,
+    uint32_t min_p,
+    uint32_t min_rem,
+    uint32_t prefill_head,
+    const uint32_t* __restrict__ ring_meta,
+    uint32_t num_dec_slots
+) {
+    if (ent == 0u) return false;
+    if ((ent & RECALL_TAG_DEC) == 0u) {
+        const uint32_t pref_win = RECALL_PREFILL_SIZE - 32u;
+        if (prefill_head <= ent) return false;
+        const uint32_t diff = prefill_head - ent;
+        return (ent >= min_p) && (diff > min_rem) && (diff <= pref_win);
+    }
+    uint32_t ds = 0u, c = 0u, cmask = 0x1FFFFFFFu;
+    recall_unpack_dec_ent(ent, num_dec_slots, ds, c, cmask);
+    if (ds >= num_dec_slots) return false;
+    const uint32_t dh = recall_meta_dhead(ring_meta, ds);
+    const uint32_t dec_win = RECALL_DEC_SUBRING - 32u;
+    const uint32_t diff = (dh - c) & cmask;
+    return (dh >= diff + min_p) && (diff > min_rem) && (diff <= dec_win);
 }
 
 __device__ __forceinline__ uint32_t recall_mix32(uint32_t x) {
@@ -2111,14 +2302,68 @@ __global__ void hybrid_recall_prefill_index_kernel(
 // Any token whose primary direct-mapped way already holds a larger `pos` claims the first empty
 // way `(w0 + d) % 7` in strict ascending `pos` order -> 100% bit-exact across TP ranks AND
 // preserves full 7-way associativity (0 collisions for <=7 distinct contexts per n-gram).
+__device__ __forceinline__ void recall_spill_place_entry(
+    uint32_t* __restrict__ bkt,
+    uint32_t w_primary,
+    uint32_t pos,
+    uint32_t min_p,
+    uint32_t prefill_head,
+    const uint32_t* __restrict__ ring_meta,
+    uint32_t num_dec_slots
+) {
+    // Reclaim primary way (or recency way 7) directly if occupied by an expired entry (e.g. old decode tag >= 0x80000000u).
+    if (!recall_ent_valid(bkt[7], min_p, 0u, prefill_head, ring_meta, num_dec_slots) || pos > bkt[7]) {
+        bkt[7] = pos;
+    }
+    if (!recall_ent_valid(bkt[w_primary], min_p, 0u, prefill_head, ring_meta, num_dec_slots)) {
+        bkt[w_primary] = pos;
+        return;
+    }
+    // Pass 1: claim the first empty spillover way (0u) in deterministic cyclic order.
+    for (uint32_t d = 1u; d < 7u; ++d) {
+        uint32_t ww = w_primary + d;
+        if (ww >= 7u) ww -= 7u;
+        if (bkt[ww] == 0u) {
+            bkt[ww] = pos;
+            return;
+        }
+    }
+    // Pass 2: reclaim expired entries (!ent_valid(...)) in spillover ways 1..3 (and remaining ways if 1..3 are live).
+    for (uint32_t d = 1u; d <= 3u; ++d) {
+        uint32_t ww = w_primary + d;
+        if (ww >= 7u) ww -= 7u;
+        if (!recall_ent_valid(bkt[ww], min_p, 0u, prefill_head, ring_meta, num_dec_slots)) {
+            bkt[ww] = pos;
+            return;
+        }
+    }
+    for (uint32_t ww = 1u; ww <= 3u; ++ww) {
+        if (ww != w_primary && !recall_ent_valid(bkt[ww], min_p, 0u, prefill_head, ring_meta, num_dec_slots)) {
+            bkt[ww] = pos;
+            return;
+        }
+    }
+    for (uint32_t d = 4u; d < 7u; ++d) {
+        uint32_t ww = w_primary + d;
+        if (ww >= 7u) ww -= 7u;
+        if (!recall_ent_valid(bkt[ww], min_p, 0u, prefill_head, ring_meta, num_dec_slots)) {
+            bkt[ww] = pos;
+            return;
+        }
+    }
+}
+
 __device__ __forceinline__ void recall_spill_span_warp(
     const int32_t* __restrict__ ring_tokens,
+    const uint32_t* __restrict__ ring_meta,
     uint32_t* __restrict__ ht_5gram,
     uint32_t* __restrict__ ht_3gram,
     uint32_t base,
-    uint32_t span
+    uint32_t span,
+    uint32_t num_dec_slots
 ) {
     const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t prefill_head = ring_meta[0];
     for (uint32_t off = 0u; off < span; off += 32u) {
         const uint32_t i = off + lane;
         uint32_t pos = 0u;
@@ -2157,14 +2402,7 @@ __device__ __forceinline__ void recall_spill_span_warp(
             const uint32_t l = static_cast<uint32_t>(__ffs(static_cast<int>(m4)) - 1);
             m4 &= (m4 - 1u);
             if (lane == l) {
-                for (uint32_t d = 1u; d < 7u; ++d) {
-                    uint32_t ww = w4 + d;
-                    if (ww >= 7u) ww -= 7u;
-                    if (bkt4[ww] == 0u) {
-                        bkt4[ww] = pos;
-                        break;
-                    }
-                }
+                recall_spill_place_entry(bkt4, w4, pos, 20u, prefill_head, ring_meta, num_dec_slots);
             }
             __syncwarp();
         }
@@ -2173,14 +2411,7 @@ __device__ __forceinline__ void recall_spill_span_warp(
             const uint32_t l = static_cast<uint32_t>(__ffs(static_cast<int>(m5)) - 1);
             m5 &= (m5 - 1u);
             if (lane == l) {
-                for (uint32_t d = 1u; d < 7u; ++d) {
-                    uint32_t ww = w5 + d;
-                    if (ww >= 7u) ww -= 7u;
-                    if (bkt5[ww] == 0u) {
-                        bkt5[ww] = pos;
-                        break;
-                    }
-                }
+                recall_spill_place_entry(bkt5, w5, pos, 21u, prefill_head, ring_meta, num_dec_slots);
             }
             __syncwarp();
         }
@@ -2191,12 +2422,13 @@ __global__ void hybrid_recall_prefill_spill_kernel(
     const int32_t* __restrict__ ring_tokens,
     const uint32_t* __restrict__ ring_meta,
     uint32_t* __restrict__ ht_5gram,
-    uint32_t* __restrict__ ht_3gram
+    uint32_t* __restrict__ ht_3gram,
+    uint32_t num_dec_slots
 ) {
     const uint32_t base = ring_meta[1];
     const uint32_t n_live = ring_meta[2];
     if (n_live == 0u) return;
-    recall_spill_span_warp(ring_tokens, ht_5gram, ht_3gram, base, n_live);
+    recall_spill_span_warp(ring_tokens, ring_meta, ht_5gram, ht_3gram, base, n_live, num_dec_slots);
 }
 
 void hybrid_recall_ingest_prefill(
@@ -2236,10 +2468,12 @@ void hybrid_recall_ingest_prefill(
         reinterpret_cast<uint32_t*>(ht_5gram.data_ptr<int32_t>()),
         reinterpret_cast<uint32_t*>(ht_3gram.data_ptr<int32_t>())
     );
+    const uint32_t num_dec_slots = derive_recall_num_dec_slots(ring_tokens, ring_meta);
     hybrid_recall_prefill_spill_kernel<<<1, 32, 0, stream>>>(
         ring_ptr, meta_ptr,
         reinterpret_cast<uint32_t*>(ht_5gram.data_ptr<int32_t>()),
-        reinterpret_cast<uint32_t*>(ht_3gram.data_ptr<int32_t>())
+        reinterpret_cast<uint32_t*>(ht_3gram.data_ptr<int32_t>()),
+        num_dec_slots
     );
 }
 
@@ -2416,7 +2650,8 @@ __global__ void hybrid_recall_prefill_packed_spill_kernel(
     const int32_t* __restrict__ query_start_loc,
     const int32_t* __restrict__ lengths,
     int32_t num_rows,
-    int32_t max_tokens
+    int32_t max_tokens,
+    uint32_t num_dec_slots
 ) {
     if (ring_meta[2] == 0u) return;
     const uint32_t base0 = ring_meta[1];
@@ -2426,7 +2661,9 @@ __global__ void hybrid_recall_prefill_packed_spill_kernel(
         const int32_t len = min(lengths[r], max_tokens - q0);
         if (len <= 0) continue;
         const uint32_t r_base = base0 + static_cast<uint32_t>(q0) + static_cast<uint32_t>(r);
-        recall_spill_span_warp(ring_tokens, ht_5gram, ht_3gram, r_base, static_cast<uint32_t>(len));
+        recall_spill_span_warp(
+            ring_tokens, ring_meta, ht_5gram, ht_3gram, r_base, static_cast<uint32_t>(len), num_dec_slots
+        );
     }
 }
 
@@ -2481,6 +2718,7 @@ void hybrid_recall_ingest_prefill_packed(
         num_rows,
         max_tokens
     );
+    const uint32_t num_dec_slots = derive_recall_num_dec_slots(ring_tokens, ring_meta);
     hybrid_recall_prefill_packed_spill_kernel<<<1, 32, 0, stream>>>(
         ring_ptr, meta_ptr,
         reinterpret_cast<uint32_t*>(ht_5gram.data_ptr<int32_t>()),
@@ -2488,7 +2726,8 @@ void hybrid_recall_ingest_prefill_packed(
         query_start_loc.data_ptr<int32_t>(),
         lengths.data_ptr<int32_t>(),
         num_rows,
-        max_tokens
+        max_tokens,
+        num_dec_slots
     );
 }
 
@@ -2527,7 +2766,8 @@ __global__ void hybrid_recall_propose_override_kernel(
     int32_t V_local,
     int32_t V_full,
     int32_t n_tiles,
-    bool deferred_norm
+    bool deferred_norm,
+    uint32_t num_dec_slots
 ) {
     const int32_t b = blockIdx.x;
     if (b >= B) return;
@@ -2568,47 +2808,50 @@ __global__ void hybrid_recall_propose_override_kernel(
                 }
 
                 auto ent_valid = [&](uint32_t ent, uint32_t min_p, uint32_t min_rem) -> bool {
-                    if (ent == 0u) return false;
-                    if ((ent & RECALL_TAG_DEC) == 0u) {
-                        return (ent >= min_p) && (ent + min_rem < prefill_head) && ((prefill_head - ent) < (RECALL_PREFILL_SIZE - 32u));
-                    }
-                    const uint32_t ds = (ent >> 29) & 3u;
-                    const uint32_t c = ent & 0x1FFFFFFFu;
-                    const uint32_t dh = ring_meta[4u + ds];
-                    return (c >= min_p) && (c + min_rem < dh) && ((dh - c) < (RECALL_DEC_SUBRING - 32u));
+                    return recall_ent_valid(ent, min_p, min_rem, prefill_head, ring_meta, num_dec_slots);
                 };
                 auto ent_read = [&](uint32_t ent, int32_t off) -> int32_t {
                     if ((ent & RECALL_TAG_DEC) == 0u) {
                         return ring_tokens[recall_prefill_idx(static_cast<uint32_t>(static_cast<int32_t>(ent) + off))];
                     }
-                    const uint32_t ds = (ent >> 29) & 3u;
-                    const uint32_t c = ent & 0x1FFFFFFFu;
+                    uint32_t ds = 0u, c = 0u, cmask = 0x1FFFFFFFu;
+                    recall_unpack_dec_ent(ent, num_dec_slots, ds, c, cmask);
                     return ring_tokens[recall_dec_idx(ds, static_cast<uint32_t>(static_cast<int32_t>(c) + off))];
                 };
                 auto ent_rem = [&](uint32_t ent) -> uint32_t {
                     if ((ent & RECALL_TAG_DEC) == 0u) {
                         return (prefill_head > ent + 1u) ? (prefill_head - 1u - ent) : 0u;
                     }
-                    const uint32_t ds = (ent >> 29) & 3u;
-                    const uint32_t c = ent & 0x1FFFFFFFu;
-                    const uint32_t dh = ring_meta[4u + ds];
-                    return (dh > c + 1u) ? (dh - 1u - c) : 0u;
+                    uint32_t ds = 0u, c = 0u, cmask = 0x1FFFFFFFu;
+                    recall_unpack_dec_ent(ent, num_dec_slots, ds, c, cmask);
+                    const uint32_t dh = recall_meta_dhead(ring_meta, ds);
+                    const uint32_t dist = (dh - c) & cmask;
+                    return (dist > 1u) ? (dist - 1u) : 0u;
                 };
-                auto ent_rank = [](uint32_t ent) -> uint32_t {
-                    return ((ent & RECALL_TAG_DEC) != 0u) ? (0x80000000u | (ent & 0x1FFFFFFFu)) : ent;
+                auto ent_rank = [&](uint32_t ent) -> uint32_t {
+                    if ((ent & RECALL_TAG_DEC) == 0u) return ent;
+                    uint32_t ds = 0u, c = 0u, cmask = 0x1FFFFFFFu;
+                    recall_unpack_dec_ent(ent, num_dec_slots, ds, c, cmask);
+                    const uint32_t dh = recall_meta_dhead(ring_meta, ds);
+                    const uint32_t dist = (dh - c) & cmask;
+                    const uint32_t true_c = (dh >= dist) ? (dh - dist) : c;
+                    return 0x80000000u | min(true_c, 0x7FFFFFFFu);
                 };
                 auto ent_max_back = [&](uint32_t ent) -> int32_t {
                     if ((ent & RECALL_TAG_DEC) == 0u) {
                         const uint32_t dist = prefill_head - ent;
                         const uint32_t avail_back = (RECALL_PREFILL_SIZE - 32u > dist) ? (RECALL_PREFILL_SIZE - 32u - dist) : 0u;
-                        return static_cast<int32_t>(min(min(ent - 16u, avail_back), 16u));
+                        const uint32_t since_start = (ent > 16u) ? (ent - 16u) : 0u;
+                        return static_cast<int32_t>(min(min(since_start, avail_back), 16u));
                     }
-                    const uint32_t ds = (ent >> 29) & 3u;
-                    const uint32_t c = ent & 0x1FFFFFFFu;
-                    const uint32_t dh = ring_meta[4u + ds];
-                    const uint32_t dist = dh - c;
+                    uint32_t ds = 0u, c = 0u, cmask = 0x1FFFFFFFu;
+                    recall_unpack_dec_ent(ent, num_dec_slots, ds, c, cmask);
+                    const uint32_t dh = recall_meta_dhead(ring_meta, ds);
+                    const uint32_t dist = (dh - c) & cmask;
+                    const uint32_t true_c = (dh >= dist) ? (dh - dist) : c;
+                    const uint32_t since_start = (true_c > 16u) ? (true_c - 16u) : 0u;
                     const uint32_t avail_back = (RECALL_DEC_SUBRING - 32u > dist) ? (RECALL_DEC_SUBRING - 32u - dist) : 0u;
-                    return static_cast<int32_t>(min(min(c - 16u, avail_back), 16u));
+                    return static_cast<int32_t>(min(min(since_start, avail_back), 16u));
                 };
 
                 // Slide d_start = 0 .. min(D - 2, d_chain_ok) for Chain Suffix Grafting!
@@ -2882,6 +3125,7 @@ void hybrid_recall_propose_override(
     const int32_t D = static_cast<int32_t>(drafts.size(1));
     const int32_t V = static_cast<int32_t>(probabilities.size(2));
     if (B <= 0 || D <= 0 || V <= 0) return;
+    const uint32_t num_dec_slots = derive_recall_num_dec_slots(ring_tokens, ring_meta);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_recall_propose_override_kernel<<<B, 512, 0, stream>>>(
         ring_tokens.data_ptr<int32_t>(),
@@ -2901,7 +3145,7 @@ void hybrid_recall_propose_override(
         nullptr,
         nullptr,
         nullptr,
-        B, D, V, V, 0, false
+        B, D, V, V, 0, false, num_dec_slots
     );
 }
 
@@ -2935,6 +3179,7 @@ void hybrid_recall_propose_override_vp(
     float* tm_ptr = (tile_masses.dim() >= 3 && tile_masses.numel() > 0) ? tile_masses.data_ptr<float>() : nullptr;
     const int32_t n_tiles = (tm_ptr != nullptr) ? static_cast<int32_t>(tile_masses.size(2)) : 0;
     float* ns_ptr = (norm_stats.dim() >= 3 && norm_stats.numel() > 0) ? norm_stats.data_ptr<float>() : nullptr;
+    const uint32_t num_dec_slots = derive_recall_num_dec_slots(ring_tokens, ring_meta);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_recall_propose_override_kernel<<<B, 512, 0, stream>>>(
         ring_tokens.data_ptr<int32_t>(),
@@ -2954,7 +3199,7 @@ void hybrid_recall_propose_override_vp(
         v_off_ptr,
         tm_ptr,
         ns_ptr,
-        B, D, V_local, V_full, n_tiles, deferred_norm
+        B, D, V_local, V_full, n_tiles, deferred_norm, num_dec_slots
     );
 }
 
@@ -2973,9 +3218,11 @@ __global__ void hybrid_recall_ingest_decode_kernel(
     const int64_t* __restrict__ emitted_ids, // [B, W]
     const int32_t* __restrict__ emitted_count, // [B]
     int32_t B,
-    int32_t W
+    int32_t W,
+    uint32_t num_dec_slots
 ) {
     if (threadIdx.x != 0) return;
+    const uint32_t prefill_head = ring_meta[0];
     for (int32_t b = 0; b < B; ++b) {
         const int32_t cnt = emitted_count[b];
         const int32_t slot = row_slot_ids[b];
@@ -2987,15 +3234,15 @@ __global__ void hybrid_recall_ingest_decode_kernel(
         int32_t cur_len = same_gen ? static_cast<int32_t>(slot_meta[slot * 2 + 1]) : 0;
         if (cur_len < 0 || cur_len > RECALL_TAIL_LEN) cur_len = 0;
 
-        const uint32_t ds = static_cast<uint32_t>(slot) & (RECALL_DEC_SLOTS - 1u);
-        uint32_t dhead = ring_meta[4u + ds];
+        const uint32_t ds = static_cast<uint32_t>(slot) % num_dec_slots;
+        uint32_t dhead = recall_meta_dhead(ring_meta, ds);
         if (dhead < 16u) dhead = 16u;
         const uint32_t gen_tag = static_cast<uint32_t>(gen ^ (gen >> 32)) ^ (static_cast<uint32_t>(slot + 1) * 0x9e3779b9u) | 1u;
         // Insert -1 boundary sentinel whenever this sub-ring switches to a new request generation
         // (even after prefill already initialized slot_meta[slot*2+0] = gen!).
-        if (ring_meta[8u + ds] != gen_tag) {
+        if (recall_meta_gentag(ring_meta, ds) != gen_tag) {
             ring_tokens[recall_dec_idx(ds, dhead++)] = -1;
-            ring_meta[8u + ds] = gen_tag;
+            recall_meta_set_gentag(ring_meta, ds, gen_tag);
         }
 
         for (int32_t j = 0; j < n; ++j) {
@@ -3011,7 +3258,8 @@ __global__ void hybrid_recall_ingest_decode_kernel(
             }
             const uint32_t c = dhead++;
             ring_tokens[recall_dec_idx(ds, c)] = tok;
-            const uint32_t tagged = RECALL_TAG_DEC | (ds << 29) | (c & 0x1FFFFFFFu);
+            recall_meta_set_dhead(ring_meta, ds, dhead);
+            const uint32_t tagged = recall_pack_dec_ent(ds, c, num_dec_slots);
             if (c >= 21u) {
                 const int32_t r1 = ring_tokens[recall_dec_idx(ds, c - 3u)];
                 const int32_t r2 = ring_tokens[recall_dec_idx(ds, c - 2u)];
@@ -3026,6 +3274,15 @@ __global__ void hybrid_recall_ingest_decode_kernel(
                     for (uint32_t w = 0u; w < 7u; ++w) {
                         if (bkt4[w] == 0u) { bkt4[w] = tagged; placed4 = true; break; }
                     }
+                    if (!placed4) {
+                        for (uint32_t w = 0u; w < 7u; ++w) {
+                            if (!recall_ent_valid(bkt4[w], 20u, 0u, prefill_head, ring_meta, num_dec_slots)) {
+                                bkt4[w] = tagged;
+                                placed4 = true;
+                                break;
+                            }
+                        }
+                    }
                     if (!placed4) bkt4[recall_way7(r0, rm1)] = tagged;
                     bkt4[7] = tagged;
                     if (r0 >= 0) {
@@ -3037,13 +3294,22 @@ __global__ void hybrid_recall_ingest_decode_kernel(
                         for (uint32_t w = 0u; w < 7u; ++w) {
                             if (bkt5[w] == 0u) { bkt5[w] = tagged; placed5 = true; break; }
                         }
+                        if (!placed5) {
+                            for (uint32_t w = 0u; w < 7u; ++w) {
+                                if (!recall_ent_valid(bkt5[w], 21u, 0u, prefill_head, ring_meta, num_dec_slots)) {
+                                    bkt5[w] = tagged;
+                                    placed5 = true;
+                                    break;
+                                }
+                            }
+                        }
                         if (!placed5) bkt5[recall_way7(rm1, rm2)] = tagged;
                         bkt5[7] = tagged;
                     }
                 }
             }
         }
-        ring_meta[4u + ds] = dhead;
+        recall_meta_set_dhead(ring_meta, ds, dhead);
         slot_meta[slot * 2 + 0] = gen;
         slot_meta[slot * 2 + 1] = static_cast<int64_t>(cur_len);
     }
@@ -3065,6 +3331,7 @@ void hybrid_recall_ingest_decode(
     const int32_t B = static_cast<int32_t>(candidates.size(0));
     const int32_t W = static_cast<int32_t>(candidates.size(1));
     if (B <= 0 || W <= 0) return;
+    const uint32_t num_dec_slots = derive_recall_num_dec_slots(ring_tokens, ring_meta);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_recall_ingest_decode_kernel<<<1, 32, 0, stream>>>(
         ring_tokens.data_ptr<int32_t>(),
@@ -3078,7 +3345,7 @@ void hybrid_recall_ingest_decode(
         candidates.data_ptr<int64_t>(),
         emitted_ids.data_ptr<int64_t>(),
         emitted_count.data_ptr<int32_t>(),
-        B, W
+        B, W, num_dec_slots
     );
 }
 
@@ -3197,7 +3464,8 @@ __global__ void hybrid_moe_dispatch_v9_kernel(
         s_cpu_active = decode_cpu_enabled(mb) ? 1u : 0u;
         if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)) {
             const bool need_hot = (mb->layer_hot_v9[layer_id].initialized == 0u);
-            const bool need_tiles = (num_tiles > 0 && mb->layer_tiles[layer_id].initialized == 0u);
+            const bool need_tiles = (num_tiles > 0 && tile_eids_2d != nullptr && tile_maps_2d != nullptr &&
+                (mb->layer_tiles[layer_id].initialized == 0u || mb->layer_tiles[layer_id].tile_maps_ptr == 0ULL));
             if ((need_hot || need_tiles) && mailbox_is_ready(mb)) {
                 if (need_tiles) {
                     mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
@@ -3535,6 +3803,7 @@ void hybrid_moe_dispatch_v9(
     const int32_t K = static_cast<int32_t>(route_ids.size(1));
     const int32_t H = static_cast<int32_t>(x_bf16.size(1));
     const int32_t E = static_cast<int32_t>(hot_slot_map.size(0));
+    check_decode_mailbox_dims(T, H);
     const int32_t num_tiles = (tile_eids_2d.dim() == 2) ? static_cast<int32_t>(tile_eids_2d.size(0)) : 0;
     const int32_t tile_size = (tile_eids_2d.dim() == 2) ? static_cast<int32_t>(tile_eids_2d.size(1)) : 0;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -3580,6 +3849,7 @@ void hybrid_moe_chunked_cpu_v9(
     const int32_t K = static_cast<int32_t>(route_ids.size(1));
     const int32_t H = static_cast<int32_t>(x_bf16.size(1));
     const int32_t E = static_cast<int32_t>(hot_slot_map.size(0));
+    check_prefill_mailbox_hidden(T, H);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_moe_chunked_cpu_v9_kernel<<<1, 512, 0, stream>>>(
         reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
@@ -3668,17 +3938,20 @@ __global__ void hybrid_moe_dispatch_v9_elastic_kernel(
     const int tid = threadIdx.x;
     const int total_hot_slots = base_hot_slots + elastic_slots;
     __shared__ uint32_t s_cpu_count;
-    __shared__ uint32_t s_hot_hits[MAX_HOT_SLOTS_TRACKED];
+    __shared__ uint32_t s_cpu_active;
+    __shared__ uint32_t s_hot_hits[MAX_HOT_SLOTS_EXT];
     __shared__ uint32_t s_tok_mask[8];
     if (tid < 8) {
         s_tok_mask[tid] = 0u;
     }
     if (tid == 0) {
         s_cpu_count = 0;
+        s_cpu_active = decode_cpu_enabled(mb) ? 1u : 0u;
         if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)) {
             const bool need_hot = (mb->layer_hot_v9[layer_id].initialized == 0u);
             const bool need_elas = (elastic_slots > 0 && mb->layer_elastic_v9[layer_id].initialized == 0u);
-            const bool need_tiles = (num_tiles > 0 && mb->layer_tiles[layer_id].initialized == 0u);
+            const bool need_tiles = (num_tiles > 0 && tile_eids_2d != nullptr && tile_maps_2d != nullptr &&
+                (mb->layer_tiles[layer_id].initialized == 0u || mb->layer_tiles[layer_id].tile_maps_ptr == 0ULL));
             if ((need_hot || need_elas || need_tiles) && mailbox_is_ready(mb)) {
                 if (need_tiles) {
                     mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
@@ -3719,9 +3992,13 @@ __global__ void hybrid_moe_dispatch_v9_elastic_kernel(
             }
         }
     }
-    const int tracked = min(total_hot_slots, static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
-    for (int s = tid; s < tracked; s += blockDim.x) {
-        s_hot_hits[s] = 0u;
+    const int tracked = min(total_hot_slots, static_cast<int32_t>(MAX_HOT_SLOTS_EXT));
+    __syncthreads();
+    const bool cpu_active = (s_cpu_active != 0u);
+    if (cpu_active) {
+        for (int s = tid; s < tracked; s += blockDim.x) {
+            s_hot_hits[s] = 0u;
+        }
     }
     __syncthreads();
 
@@ -3736,13 +4013,13 @@ __global__ void hybrid_moe_dispatch_v9_elastic_kernel(
         if (slot >= 0 && slot < total_hot_slots) {
             local_ids[idx] = slot;
             local_weights[idx] = wt;
-            if (slot < tracked && wt != 0.0f) {
+            if (cpu_active && slot < tracked && wt != 0.0f) {
                 atomicAdd(&s_hot_hits[slot], 1u);
             }
         } else {
             local_ids[idx] = -1;
             local_weights[idx] = 0.0f;
-            if (eid >= 0 && eid < E && wt != 0.0f) {
+            if (cpu_active && eid >= 0 && eid < E && wt != 0.0f) {
                 uint32_t pos = atomicAdd(&s_cpu_count, 1u);
                 if (pos < MAX_MAILBOX_ROUTES_V9) {
                     const uint32_t tok = static_cast<uint32_t>(idx / K);
@@ -3761,14 +4038,21 @@ __global__ void hybrid_moe_dispatch_v9_elastic_kernel(
     }
     __syncthreads();
 
-    const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES_V9);
-    if (n_cpu == 0 || !mailbox_is_ready(mb)) {
+    const uint32_t n_cpu = cpu_active ? min(s_cpu_count, MAX_MAILBOX_ROUTES_V9) : 0u;
+    if (!cpu_active || n_cpu == 0u) {
         if (tid == 0) dev_seq_state[1] = 0ULL;
         return;
     }
 
-    for (int s = tid; s < tracked; s += blockDim.x) {
+    const int tracked_base = min(tracked, static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
+    for (int s = tid; s < tracked_base; s += blockDim.x) {
         mb->hot_hits[s] = s_hot_hits[s];
+    }
+    const bool use_ext_hits = (tracked > static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
+    if (use_ext_hits) {
+        for (int s = tid; s < tracked; s += blockDim.x) {
+            mb->tp_coop.hot_hits_ext[s] = s_hot_hits[s];
+        }
     }
 
     const int row_vec16 = H >> 3;
@@ -3792,7 +4076,12 @@ __global__ void hybrid_moe_dispatch_v9_elastic_kernel(
         mb->door.num_tokens = static_cast<uint32_t>(T);
         mb->door.num_routes = n_cpu;
         mb->door.hidden_size = static_cast<uint32_t>(H);
-        mb->door.flags = MAILBOX_FLAG_HOT_HITS | MAILBOX_FLAG_ACTIVE_TOK_MASK | MAILBOX_FLAG_ROUTES_EXT;
+        uint32_t dflags = MAILBOX_FLAG_HOT_HITS | MAILBOX_FLAG_ACTIVE_TOK_MASK | MAILBOX_FLAG_ROUTES_EXT;
+        if (use_ext_hits) {
+            mb->tp_coop.hot_slots_ext = static_cast<uint32_t>(tracked);
+            dflags |= MAILBOX_FLAG_HOT_HITS_EXT;
+        }
+        mb->door.flags = dflags;
         for (int w = 0; w < 4; ++w) {
             mb->door.active_tok_mask[w] =
                 static_cast<uint64_t>(s_tok_mask[2 * w]) |
@@ -3846,17 +4135,20 @@ __global__ void hybrid_moe_dispatch_v9_elastic_split_kernel(
     const int tid = threadIdx.x;
     const int total_hot_slots = base_hot_slots + elastic_slots;
     __shared__ uint32_t s_cpu_count;
-    __shared__ uint32_t s_hot_hits[MAX_HOT_SLOTS_TRACKED];
+    __shared__ uint32_t s_cpu_active;
+    __shared__ uint32_t s_hot_hits[MAX_HOT_SLOTS_EXT];
     __shared__ uint32_t s_tok_mask[8];
     if (tid < 8) {
         s_tok_mask[tid] = 0u;
     }
     if (tid == 0) {
         s_cpu_count = 0;
+        s_cpu_active = decode_cpu_enabled(mb) ? 1u : 0u;
         if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)) {
             const bool need_hot = (mb->layer_hot_v9[layer_id].initialized == 0u);
             const bool need_elas = (elastic_slots > 0 && mb->layer_elastic_v9[layer_id].initialized == 0u);
-            const bool need_tiles = (num_tiles > 0 && mb->layer_tiles[layer_id].initialized == 0u);
+            const bool need_tiles = (num_tiles > 0 && tile_eids_2d != nullptr && tile_maps_2d != nullptr &&
+                (mb->layer_tiles[layer_id].initialized == 0u || mb->layer_tiles[layer_id].tile_maps_ptr == 0ULL));
             if ((need_hot || need_elas || need_tiles) && mailbox_is_ready(mb)) {
                 if (need_tiles) {
                     mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
@@ -3897,9 +4189,13 @@ __global__ void hybrid_moe_dispatch_v9_elastic_split_kernel(
             }
         }
     }
-    const int tracked = min(total_hot_slots, static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
-    for (int s = tid; s < tracked; s += blockDim.x) {
-        s_hot_hits[s] = 0u;
+    const int tracked = min(total_hot_slots, static_cast<int32_t>(MAX_HOT_SLOTS_EXT));
+    __syncthreads();
+    const bool cpu_active = (s_cpu_active != 0u);
+    if (cpu_active) {
+        for (int s = tid; s < tracked; s += blockDim.x) {
+            s_hot_hits[s] = 0u;
+        }
     }
     __syncthreads();
 
@@ -3916,7 +4212,7 @@ __global__ void hybrid_moe_dispatch_v9_elastic_split_kernel(
             base_weights[idx] = wt;
             elas_ids[idx] = -1;
             elas_weights[idx] = 0.0f;
-            if (slot < tracked && wt != 0.0f) {
+            if (cpu_active && slot < tracked && wt != 0.0f) {
                 atomicAdd(&s_hot_hits[slot], 1u);
             }
         } else if (slot >= base_hot_slots && slot < total_hot_slots) {
@@ -3924,7 +4220,7 @@ __global__ void hybrid_moe_dispatch_v9_elastic_split_kernel(
             base_weights[idx] = 0.0f;
             elas_ids[idx] = slot - base_hot_slots;
             elas_weights[idx] = wt;
-            if (slot < tracked && wt != 0.0f) {
+            if (cpu_active && slot < tracked && wt != 0.0f) {
                 atomicAdd(&s_hot_hits[slot], 1u);
             }
         } else {
@@ -3932,7 +4228,7 @@ __global__ void hybrid_moe_dispatch_v9_elastic_split_kernel(
             base_weights[idx] = 0.0f;
             elas_ids[idx] = -1;
             elas_weights[idx] = 0.0f;
-            if (eid >= 0 && eid < E && wt != 0.0f) {
+            if (cpu_active && eid >= 0 && eid < E && wt != 0.0f) {
                 uint32_t pos = atomicAdd(&s_cpu_count, 1u);
                 if (pos < MAX_MAILBOX_ROUTES_V9) {
                     const uint32_t tok = static_cast<uint32_t>(idx / K);
@@ -3951,14 +4247,21 @@ __global__ void hybrid_moe_dispatch_v9_elastic_split_kernel(
     }
     __syncthreads();
 
-    const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES_V9);
-    if (n_cpu == 0 || !mailbox_is_ready(mb)) {
+    const uint32_t n_cpu = cpu_active ? min(s_cpu_count, MAX_MAILBOX_ROUTES_V9) : 0u;
+    if (!cpu_active || n_cpu == 0u) {
         if (tid == 0) dev_seq_state[1] = 0ULL;
         return;
     }
 
-    for (int s = tid; s < tracked; s += blockDim.x) {
+    const int tracked_base = min(tracked, static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
+    for (int s = tid; s < tracked_base; s += blockDim.x) {
         mb->hot_hits[s] = s_hot_hits[s];
+    }
+    const bool use_ext_hits = (tracked > static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
+    if (use_ext_hits) {
+        for (int s = tid; s < tracked; s += blockDim.x) {
+            mb->tp_coop.hot_hits_ext[s] = s_hot_hits[s];
+        }
     }
 
     const int row_vec16 = H >> 3;
@@ -3982,7 +4285,12 @@ __global__ void hybrid_moe_dispatch_v9_elastic_split_kernel(
         mb->door.num_tokens = static_cast<uint32_t>(T);
         mb->door.num_routes = n_cpu;
         mb->door.hidden_size = static_cast<uint32_t>(H);
-        mb->door.flags = MAILBOX_FLAG_HOT_HITS | MAILBOX_FLAG_ACTIVE_TOK_MASK | MAILBOX_FLAG_ROUTES_EXT;
+        uint32_t dflags = MAILBOX_FLAG_HOT_HITS | MAILBOX_FLAG_ACTIVE_TOK_MASK | MAILBOX_FLAG_ROUTES_EXT;
+        if (use_ext_hits) {
+            mb->tp_coop.hot_slots_ext = static_cast<uint32_t>(tracked);
+            dflags |= MAILBOX_FLAG_HOT_HITS_EXT;
+        }
+        mb->door.flags = dflags;
         for (int w = 0; w < 4; ++w) {
             mb->door.active_tok_mask[w] =
                 static_cast<uint64_t>(s_tok_mask[2 * w]) |
@@ -4212,11 +4520,14 @@ __global__ void hybrid_stage_ring_prefetch_v9_kernel(
     }
     if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS) &&
         num_tiles > 0u && tile_eids_2d != nullptr &&
-        mb->layer_tiles[layer_id].initialized == 0u) {
+        mb->layer_tiles[layer_id].initialized == 0u &&
+        mb->layer_tiles[layer_id].tile_eids_ptr == 0ULL) {
         mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
         mb->layer_tiles[layer_id].num_tiles = num_tiles;
         mb->layer_tiles[layer_id].tile_size = tile_size;
-        mb->layer_tiles[layer_id].initialized = 1u;
+        // Leave `initialized = 0u` because `tile_maps_ptr` is unavailable here; decode `dispatch_v9*`
+        // will publish `tile_maps_ptr` and release `initialized = 1u`!
+        __threadfence_system();
     }
     populate_stage_ring_desc_v9(
         mb, stage_arena_ptr, buf_stride, s1_off, g1_off, w2_off, s2_off, g2_off, num_bufs, expert_format
@@ -4382,6 +4693,7 @@ void hybrid_moe_dispatch_v9_elastic(
     const int32_t K = static_cast<int32_t>(route_ids.size(1));
     const int32_t H = static_cast<int32_t>(x_bf16.size(1));
     const int32_t E = static_cast<int32_t>(hot_slot_map.size(0));
+    check_decode_mailbox_dims(T, H);
     const int32_t num_tiles = (tile_eids_2d.dim() == 2) ? static_cast<int32_t>(tile_eids_2d.size(0)) : 0;
     const int32_t tile_size = (tile_eids_2d.dim() == 2) ? static_cast<int32_t>(tile_eids_2d.size(1)) : 0;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -4452,6 +4764,7 @@ void hybrid_moe_dispatch_v9_elastic_split(
     const int32_t K = static_cast<int32_t>(route_ids.size(1));
     const int32_t H = static_cast<int32_t>(x_bf16.size(1));
     const int32_t E = static_cast<int32_t>(hot_slot_map.size(0));
+    check_decode_mailbox_dims(T, H);
     const int32_t num_tiles = (tile_eids_2d.dim() == 2) ? static_cast<int32_t>(tile_eids_2d.size(0)) : 0;
     const int32_t tile_size = (tile_eids_2d.dim() == 2) ? static_cast<int32_t>(tile_eids_2d.size(1)) : 0;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -4499,6 +4812,7 @@ void hybrid_moe_combine_elastic(
 ) {
     const int32_t T = static_cast<int32_t>(out_bf16.size(0));
     const int32_t H = static_cast<int32_t>(out_bf16.size(1));
+    check_decode_mailbox_dims(T, H);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_moe_combine_elastic_kernel<<<1, 512, 0, stream>>>(
         reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
@@ -4740,7 +5054,8 @@ __global__ void hybrid_moe_dispatch_v9_miss_gpu_kernel(
 ) {
     const int tid = threadIdx.x;
     __shared__ uint32_t s_cpu_count;
-    __shared__ uint32_t s_hot_hits[MAX_HOT_SLOTS_TRACKED];
+    __shared__ uint32_t s_cpu_active;
+    __shared__ uint32_t s_hot_hits[MAX_HOT_SLOTS_EXT];
     __shared__ uint32_t s_tok_mask[8];
     __shared__ uint32_t s_miss_cnt[MAX_MISS_GPU_EXPERTS];
     __shared__ uint32_t s_unique_miss;
@@ -4756,6 +5071,7 @@ __global__ void hybrid_moe_dispatch_v9_miss_gpu_kernel(
     }
     if (tid == 0) {
         s_cpu_count = 0u;
+        s_cpu_active = decode_cpu_enabled(mb) ? 1u : 0u;
         s_unique_miss = 0u;
         s_stolen_cnt = 0u;
         s_stolen_eid[0] = 0xFFFFu;
@@ -4764,7 +5080,8 @@ __global__ void hybrid_moe_dispatch_v9_miss_gpu_kernel(
         s_stolen_poff[1] = MISS_GPU_UNPINNED;
         if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)) {
             const bool need_hot = (mb->layer_hot_v9[layer_id].initialized == 0u);
-            const bool need_tiles = (num_tiles > 0 && mb->layer_tiles[layer_id].initialized == 0u);
+            const bool need_tiles = (num_tiles > 0 && tile_eids_2d != nullptr && tile_maps_2d != nullptr &&
+                (mb->layer_tiles[layer_id].initialized == 0u || mb->layer_tiles[layer_id].tile_maps_ptr == 0ULL));
             if ((need_hot || need_tiles) && mailbox_is_ready(mb)) {
                 if (need_tiles) {
                     mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
@@ -4791,14 +5108,18 @@ __global__ void hybrid_moe_dispatch_v9_miss_gpu_kernel(
             }
         }
     }
-    const int tracked = min(hot_slots, static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
-    for (int s = tid; s < tracked; s += blockDim.x) {
-        s_hot_hits[s] = 0u;
-    }
+    const int tracked = min(hot_slots, static_cast<int32_t>(MAX_HOT_SLOTS_EXT));
     const int miss_entries = T * static_cast<int>(MAX_MISS_GPU_SLOTS);
     for (int i = tid; i < miss_entries; i += blockDim.x) {
         miss_ids[i] = -1;
         miss_weights[i] = 0.0f;
+    }
+    __syncthreads();
+    const bool cpu_active = (s_cpu_active != 0u);
+    if (cpu_active) {
+        for (int s = tid; s < tracked; s += blockDim.x) {
+            s_hot_hits[s] = 0u;
+        }
     }
     __syncthreads();
 
@@ -4814,13 +5135,13 @@ __global__ void hybrid_moe_dispatch_v9_miss_gpu_kernel(
         if (slot >= 0) {
             local_ids[idx] = slot;
             local_weights[idx] = wt;
-            if (slot < tracked && wt != 0.0f) {
+            if (cpu_active && slot < tracked && wt != 0.0f) {
                 atomicAdd(&s_hot_hits[slot], 1u);
             }
         } else {
             local_ids[idx] = -1;
             local_weights[idx] = 0.0f;
-            if (eid >= 0 && eid < E && wt != 0.0f && eid < static_cast<int32_t>(MAX_MISS_GPU_EXPERTS)) {
+            if (cpu_active && eid >= 0 && eid < E && wt != 0.0f && eid < static_cast<int32_t>(MAX_MISS_GPU_EXPERTS)) {
                 if (atomicAdd(&s_miss_cnt[eid], 1u) == 0u) {
                     atomicAdd(&s_unique_miss, 1u);
                 }
@@ -4830,11 +5151,9 @@ __global__ void hybrid_moe_dispatch_v9_miss_gpu_kernel(
     __syncthreads();
 
     // Select up to k <= 2 highest-M pinned RAM miss experts to steal for GPU SM UVA execution
-    if (tid == 0) {
-        const bool ready = mailbox_is_ready(mb);
+    if (tid == 0 && cpu_active) {
         uint32_t stolen_routes = 0u;
-        if (ready
-            && ld_acq_sys_u32(&mb->miss_gpu.enabled) != 0u
+        if (ld_acq_sys_u32(&mb->miss_gpu.enabled) != 0u
             && layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS)
             && E <= static_cast<int32_t>(MAX_MISS_GPU_EXPERTS)) {
             const uint32_t max_s = min(mb->miss_gpu.max_steal, MAX_MISS_GPU_SLOTS);
@@ -4870,20 +5189,20 @@ __global__ void hybrid_moe_dispatch_v9_miss_gpu_kernel(
                 s_stolen_cnt += 1u;
             }
         }
-        if (ready) {
-            mb->miss_gpu.active_stolen_count = s_stolen_cnt;
-            mb->miss_gpu.active_layer = static_cast<uint32_t>(layer_id);
-            mb->miss_gpu.active_stolen_eids[0] = s_stolen_eid[0];
-            mb->miss_gpu.active_stolen_eids[1] = s_stolen_eid[1];
-            mb->miss_gpu.active_stolen_page_off[0] = s_stolen_poff[0];
-            mb->miss_gpu.active_stolen_page_off[1] = s_stolen_poff[1];
-            mb->miss_gpu.load_block_counter = 0u;
-            if (s_stolen_cnt > 0u) {
-                mb->miss_gpu.steal_calls += 1ULL;
-                mb->miss_gpu.stolen_experts_total += static_cast<uint64_t>(s_stolen_cnt);
-                mb->miss_gpu.stolen_routes_total += static_cast<uint64_t>(stolen_routes);
-            }
+        mb->miss_gpu.active_stolen_count = s_stolen_cnt;
+        mb->miss_gpu.active_layer = static_cast<uint32_t>(layer_id);
+        mb->miss_gpu.active_stolen_eids[0] = s_stolen_eid[0];
+        mb->miss_gpu.active_stolen_eids[1] = s_stolen_eid[1];
+        mb->miss_gpu.active_stolen_page_off[0] = s_stolen_poff[0];
+        mb->miss_gpu.active_stolen_page_off[1] = s_stolen_poff[1];
+        mb->miss_gpu.load_block_counter = 0u;
+        if (s_stolen_cnt > 0u) {
+            mb->miss_gpu.steal_calls += 1ULL;
+            mb->miss_gpu.stolen_experts_total += static_cast<uint64_t>(s_stolen_cnt);
+            mb->miss_gpu.stolen_routes_total += static_cast<uint64_t>(stolen_routes);
         }
+    } else if (tid == 0 && mailbox_is_ready(mb)) {
+        mb->miss_gpu.active_stolen_count = 0u;
     }
     __syncthreads();
 
@@ -4891,46 +5210,58 @@ __global__ void hybrid_moe_dispatch_v9_miss_gpu_kernel(
     const uint32_t n_stolen = s_stolen_cnt;
     const uint16_t st0 = s_stolen_eid[0];
     const uint16_t st1 = s_stolen_eid[1];
-    for (int idx = tid; idx < total_routes; idx += blockDim.x) {
-        if (local_ids[idx] >= 0) continue;
-        const int32_t eid = route_ids[idx];
-        const float wt = route_weights[idx];
-        if (eid < 0 || eid >= E || wt == 0.0f) continue;
-        const uint32_t tok = static_cast<uint32_t>(idx / K);
-        if (n_stolen >= 1u && static_cast<uint16_t>(eid) == st0) {
-            miss_ids[tok * MAX_MISS_GPU_SLOTS + 0u] = 0;
-            miss_weights[tok * MAX_MISS_GPU_SLOTS + 0u] = wt;
-        } else if (n_stolen >= 2u && static_cast<uint16_t>(eid) == st1) {
-            miss_ids[tok * MAX_MISS_GPU_SLOTS + 1u] = 1;
-            miss_weights[tok * MAX_MISS_GPU_SLOTS + 1u] = wt;
-        } else {
-            uint32_t pos = atomicAdd(&s_cpu_count, 1u);
-            if (pos < MAX_MAILBOX_ROUTES_V9) {
-                CpuRoute r;
-                r.expert_id = static_cast<uint16_t>(eid);
-                r.token_id = static_cast<uint8_t>(tok);
-                r.flags = 0u;
-                r.weight = wt;
-                mb->routes_ext[pos] = r;
-                if (tok < MAX_MAILBOX_TOKENS) {
-                    atomicOr(&s_tok_mask[tok >> 5], 1u << (tok & 31u));
+    if (cpu_active) {
+        for (int idx = tid; idx < total_routes; idx += blockDim.x) {
+            if (local_ids[idx] >= 0) continue;
+            const int32_t eid = route_ids[idx];
+            const float wt = route_weights[idx];
+            if (eid < 0 || eid >= E || wt == 0.0f) continue;
+            const uint32_t tok = static_cast<uint32_t>(idx / K);
+            if (n_stolen >= 1u && static_cast<uint16_t>(eid) == st0) {
+                miss_ids[tok * MAX_MISS_GPU_SLOTS + 0u] = 0;
+                miss_weights[tok * MAX_MISS_GPU_SLOTS + 0u] = wt;
+            } else if (n_stolen >= 2u && static_cast<uint16_t>(eid) == st1) {
+                miss_ids[tok * MAX_MISS_GPU_SLOTS + 1u] = 1;
+                miss_weights[tok * MAX_MISS_GPU_SLOTS + 1u] = wt;
+            } else {
+                uint32_t pos = atomicAdd(&s_cpu_count, 1u);
+                if (pos < MAX_MAILBOX_ROUTES_V9) {
+                    CpuRoute r;
+                    r.expert_id = static_cast<uint16_t>(eid);
+                    r.token_id = static_cast<uint8_t>(tok);
+                    r.flags = 0u;
+                    r.weight = wt;
+                    mb->routes_ext[pos] = r;
+                    if (tok < MAX_MAILBOX_TOKENS) {
+                        atomicOr(&s_tok_mask[tok >> 5], 1u << (tok & 31u));
+                    }
                 }
             }
         }
     }
     __syncthreads();
 
-    const uint32_t n_cpu = min(s_cpu_count, MAX_MAILBOX_ROUTES_V9);
-    if (n_cpu == 0u || !mailbox_is_ready(mb)) {
+    const uint32_t n_cpu = cpu_active ? min(s_cpu_count, MAX_MAILBOX_ROUTES_V9) : 0u;
+    if (!cpu_active || n_cpu == 0u) {
         if (tid == 0) {
-            if (n_stolen > 0u) __threadfence_system();
+            if (cpu_active && n_stolen > 0u) {
+                dev_seq_state[0] += 1ULL;
+                __threadfence_system();
+            }
             dev_seq_state[1] = 0ULL;
         }
         return;
     }
 
-    for (int s = tid; s < tracked; s += blockDim.x) {
+    const int tracked_base = min(tracked, static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
+    for (int s = tid; s < tracked_base; s += blockDim.x) {
         mb->hot_hits[s] = s_hot_hits[s];
+    }
+    const bool use_ext_hits = (tracked > static_cast<int32_t>(MAX_HOT_SLOTS_TRACKED));
+    if (use_ext_hits) {
+        for (int s = tid; s < tracked; s += blockDim.x) {
+            mb->tp_coop.hot_hits_ext[s] = s_hot_hits[s];
+        }
     }
 
     const int row_vec16 = H >> 3;
@@ -4954,10 +5285,15 @@ __global__ void hybrid_moe_dispatch_v9_miss_gpu_kernel(
         mb->door.num_tokens = static_cast<uint32_t>(T);
         mb->door.num_routes = n_cpu;
         mb->door.hidden_size = static_cast<uint32_t>(H);
-        mb->door.flags = MAILBOX_FLAG_HOT_HITS
-                       | MAILBOX_FLAG_ACTIVE_TOK_MASK
-                       | MAILBOX_FLAG_ROUTES_EXT
-                       | (n_stolen > 0u ? MAILBOX_FLAG_MISS_GPU_STOLEN : 0u);
+        uint32_t dflags = MAILBOX_FLAG_HOT_HITS
+                        | MAILBOX_FLAG_ACTIVE_TOK_MASK
+                        | MAILBOX_FLAG_ROUTES_EXT
+                        | (n_stolen > 0u ? MAILBOX_FLAG_MISS_GPU_STOLEN : 0u);
+        if (use_ext_hits) {
+            mb->tp_coop.hot_slots_ext = static_cast<uint32_t>(tracked);
+            dflags |= MAILBOX_FLAG_HOT_HITS_EXT;
+        }
+        mb->door.flags = dflags;
         for (int w = 0; w < 4; ++w) {
             mb->door.active_tok_mask[w] =
                 static_cast<uint64_t>(s_tok_mask[2 * w]) |
@@ -5153,6 +5489,7 @@ void hybrid_moe_dispatch_v9_miss_gpu(
     const int32_t K = static_cast<int32_t>(route_ids.size(1));
     const int32_t H = static_cast<int32_t>(x_bf16.size(1));
     const int32_t E = static_cast<int32_t>(hot_slot_map.size(0));
+    check_decode_mailbox_dims(T, H);
     const int32_t num_tiles = (tile_eids_2d.dim() == 2) ? static_cast<int32_t>(tile_eids_2d.size(0)) : 0;
     const int32_t tile_size = (tile_eids_2d.dim() == 2) ? static_cast<int32_t>(tile_eids_2d.size(1)) : 0;
     auto stream = at::cuda::getCurrentCUDAStream().stream();

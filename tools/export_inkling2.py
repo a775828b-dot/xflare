@@ -239,6 +239,8 @@ def main() -> int:
             model_name="Inkling-2-Small",
             layer_formats=layer_fmts,
             elastic_hot_slots=eff_elas,
+            hot_slots=args.hot_slots,
+            cold_rank_order=getattr(prepared, "xflare_cold_rank_order", None),
         )
         exp_s = round(time.monotonic() - t_exp, 2)
         export_info = {

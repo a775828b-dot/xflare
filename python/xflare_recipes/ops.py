@@ -11,8 +11,12 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
-import torch
-from torch.utils.cpp_extension import load as load_cpp_ext
+try:
+    import torch
+    from torch.utils.cpp_extension import load as load_cpp_ext
+except ImportError:  # pragma: no cover
+    torch = None  # type: ignore[assignment]
+    load_cpp_ext = None  # type: ignore[assignment]
 
 _EXT: Any = None
 _OPS_REGISTERED = False
@@ -64,7 +68,7 @@ def load_hybrid_ops() -> Any:
 def ensure_custom_ops_registered() -> None:
     """Register `xflare::*` custom ops + FakeTensor meta implementations for `torch.compile`."""
     global _OPS_REGISTERED
-    if _OPS_REGISTERED:
+    if _OPS_REGISTERED or torch is None:
         return
 
     @torch.library.custom_op(
@@ -1881,3 +1885,70 @@ def install_fast_ngram_copy_hook() -> None:
 
     nd._copy_requests = _FastCopyRequestsLauncher()
     _NGRAM_COPY_HOOK_INSTALLED = True
+
+
+def _xflare_side_stream_require_open(self: Any) -> None:
+    """Guard `side_streams.Task._require_open` against unbacked SymInt `self.handle` in Ignition AOT workers.
+
+    `ignition.preparation.aot.aot_forward` patches `unbacked_sources` to match `.*handle`, turning
+    `Task.handle` into an unbacked SymInt during TorchDynamo tracing inside spawned compile workers
+    (where `_TASKS` is also empty). Skip the `_TASKS` dict membership check strictly while
+    `torch.compiler.is_compiling()` is True, preserving full eager/runtime validation.
+    """
+    from hyperflare_recipes.components import side_streams as _ss
+
+    if getattr(self, "_closed", False) or self.run is None:
+        raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
+    if not torch.compiler.is_compiling() and self.handle not in _ss._TASKS:
+        raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
+
+
+def _install_side_stream_compile_guard() -> None:
+    """Idempotently guard `side_streams.Task._require_open` inside both rank and spawned AOT compile workers."""
+    try:
+        from hyperflare_recipes.components import side_streams as _ss
+
+        task_cls = getattr(_ss, "Task", None)
+        if task_cls is not None and getattr(task_cls, "_require_open", None) is not _xflare_side_stream_require_open:
+            task_cls._require_open = _xflare_side_stream_require_open
+    except Exception:
+        pass
+
+
+def _install_b12x_sm110_split_lagged_fix() -> None:
+    """Zero-intrusion runtime shim for upstream b12x `readonly_fn_{m8,wide}_grid_ctas` on 96..127-SM GPUs
+    (e.g. 110-SM RTX PRO 5000) where `budget = ((sm_count - 8) // 8) * 8 = 96` exceeded
+    `split_lagged_partials_shape` (`folded = 80`)."""
+    try:
+        import b12x.norm.mhc._split_lagged as _sl
+    except Exception:
+        return
+
+    if getattr(_sl, "_xflare_sm110_patched", False):
+        return
+    orig_m8 = _sl.readonly_fn_m8_grid_ctas
+    orig_wide = _sl.readonly_fn_wide_grid_ctas
+
+    def _patched_m8(hidden: int, sm_count: int, *, k_steps: int | None = None) -> int:
+        res = int(orig_m8(hidden, sm_count, k_steps=k_steps))
+        if k_steps is None:
+            folded = (int(hidden) // 32) // int(_sl.mhc_ro_m8_k_steps(hidden, k_steps=None))
+            return min(res, folded)
+        return res
+
+    def _patched_wide(hidden: int, sm_count: int, *, k_steps: int | None = None) -> int:
+        res = int(orig_wide(hidden, sm_count, k_steps=k_steps))
+        if k_steps is None:
+            folded = (int(hidden) // 32) // int(_sl.mhc_ro_k_steps(hidden, k_steps=None))
+            return min(res, folded)
+        return res
+
+    _sl.readonly_fn_m8_grid_ctas = _patched_m8
+    _sl.readonly_fn_wide_grid_ctas = _patched_wide
+    _sl._xflare_sm110_patched = True
+
+
+# Install both compile-worker-safe guards idempotently on `xflare_recipes.ops` import so every
+# spawned Ignition AOT `compile_worker` unpickling any XFlare or Recall graph gets them automatically!
+_install_b12x_sm110_split_lagged_fix()
+_install_side_stream_compile_guard()

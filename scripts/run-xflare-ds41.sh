@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Launch pure-Rust XFlare (`xflare-serve`) for DeepSeek-V4.1-Flash-1017-Uncensored under WebUI / xtier-dev.scope.
+# Launch pure-Rust XFlare (`xflare-serve` v2.8) for DeepSeek-V4.1-Flash-1214 (v28) under WebUI / xtier-dev.scope.
 #
 # Environment variables (set by deploy/xflare_console_models.py or caller):
 #   PORT                     Listening port (default 39504, matching :8000 Usage Proxy backend)
-#   XFLARE_SERVED_MODEL      Served OpenAI model name (default DeepSeek-V4.1-Flash-1017)
+#   XFLARE_SERVED_MODEL      Served OpenAI model name (default DeepSeek-V4.1-Flash-1214)
 #   XFLARE_CORE              Path to exported SM120 TP1 Ignition Core directory
 #   XFLARE_POOL              Path to 4x9100 PRO striped XFW1 pool manifest.json
 #   XFLARE_SEED_PROFILE      Path to 40-layer hot/cold-tail profile JSON

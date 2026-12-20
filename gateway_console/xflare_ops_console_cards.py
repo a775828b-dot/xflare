@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-card 4+4 (Dual TP4) launch definition for XFlare DS4.1-1214 WebUI Console."""
+"""Single-card 4+4 (Dual TP4) launch definition for XFlare Ops Console."""
 
 from __future__ import annotations
 
@@ -32,8 +32,8 @@ CORE_PROFILES: dict[str, dict[str, str]] = {
 CARDS: list[dict] = [
     {
         "id": CARD_DS41_4X2_ID,
-        "code": "XFlare 4+4 (TP4 + TP4) · 实例 A (GPU 0-3 / NUMA 0 :30001) + 实例 B (GPU 4-7 / NUMA 1 :30002) · 48 并发",
-        "title": "DeepSeek-V4.1-Flash-1214 · 4+4 双 TP4 集群",
+        "code": "XFlare 4+4 Cluster (TP4 + TP4) · 实例 A (GPU 0-3 / NUMA 0 :30001) + 实例 B (GPU 4-7 / NUMA 1 :30002) · 48 并发",
+        "title": "DeepSeek-V4.1-Flash-1214 · XFlare 4+4 双 TP4 集群",
         "tag": "4+4 TP4+TP4",
         "mode": "4x2",
         "served_model": "DeepSeek-V4.1-Flash",

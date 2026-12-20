@@ -15,7 +15,10 @@ import json
 from pathlib import Path
 from typing import Iterable
 
-import torch
+try:
+    import torch
+except ImportError:  # pragma: no cover
+    torch = None  # type: ignore[assignment]
 
 EXPERT_FMT_B12X_MXFP4 = 0
 EXPERT_FMT_ROW_NVFP4 = 1
@@ -55,16 +58,35 @@ def load_hot_expert_profile(
         po = raw["knapsack.priority_order"].to(torch.int64).tolist()
         alloc = [clamped_slots] * num_layers
         if weighted_knapsack and "knapsack.layer_weights" in raw:
-            lw = raw["knapsack.layer_weights"].float().tolist()
+            lw = raw["knapsack.layer_weights"].float().tolist()[:num_layers]
+            if len(lw) < num_layers:
+                lw.extend([1.0] * (num_layers - len(lw)))
             total_w = sum(lw)
             budget = clamped_slots * num_layers
-            # Clamp minimum per layer >= 8 so b12x route_topk always fits cleanly
-            alloc = [max(8, min(num_experts, int(round(w / total_w * budget)))) for w in lw]
+            min_slots = min(8, num_experts)
+            # Clamp per layer into [min_slots, num_experts] so b12x route_topk always fits cleanly
+            if total_w > 0:
+                alloc = [
+                    max(min_slots, min(num_experts, int(round(w / total_w * budget))))
+                    for w in lw
+                ]
+            else:
+                alloc = [max(min_slots, min(num_experts, clamped_slots))] * num_layers
             diff = budget - sum(alloc)
-            if diff != 0:
-                order = sorted(range(num_layers), key=lambda i: lw[i], reverse=(diff > 0))
-                for idx in order[: abs(diff)]:
-                    alloc[idx] += 1 if diff > 0 else -1
+            order = sorted(range(num_layers), key=lambda i: lw[i], reverse=(diff > 0))
+            while diff != 0:
+                moved = False
+                step = 1 if diff > 0 else -1
+                for idx in order:
+                    if diff == 0:
+                        break
+                    nxt = alloc[idx] + step
+                    if min_slots <= nxt <= num_experts:
+                        alloc[idx] = nxt
+                        diff -= step
+                        moved = True
+                if not moved:
+                    break
         return [[int(x) for x in po[l][: alloc[l]]] for l in range(num_layers)]
 
     raw = json.loads(p.read_text())
@@ -117,25 +139,35 @@ def write_hot_init_manifest(
     model_name: str = "",
     layer_formats: list[str] | None = None,
     elastic_hot_slots: int = 0,
+    hot_slots: int | None = None,
+    cold_rank_order: list[list[int]] | None = None,
 ) -> Path:
-    """Persist exact initial GPU hot-slot `[layer][slot]` expert IDs to `<export_dir>/xflare_hot_init.json`
-    so `xflare-serve --vram-exclusive` excludes the exact same experts from Host RAM."""
+    """Persist exact initial GPU hot-slot `[layer][slot]` expert IDs (and optional per-layer
+    `cold_rank_order`) to `<export_dir>/xflare_hot_init.json` so `xflare-serve --vram-exclusive`
+    excludes the exact same experts from Host RAM and seeds Stage-DMA tiles identically."""
     out_dir = Path(export_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "xflare_hot_init.json"
+    if hot_slots is not None:
+        resolved_hot_slots = max(0, int(hot_slots))
+    else:
+        non_empty = [len(row) for row in hot_ids_per_layer if len(row) > 0]
+        resolved_hot_slots = int(round(sum(non_empty) / len(non_empty))) if non_empty else 0
     payload: dict[str, object] = {
         "num_layers": len(hot_ids_per_layer),
-        "hot_slots": len(hot_ids_per_layer[0]) if hot_ids_per_layer else 0,
+        "hot_slots": resolved_hot_slots,
         "elastic_hot_slots": max(0, int(elastic_hot_slots)),
         "mailbox_abi_version": MAILBOX_ABI_VERSION,
         "mailbox_struct_bytes": MAILBOX_STRUCT_BYTES,
         "hot_eids": [[int(e) for e in row] for row in hot_ids_per_layer],
     }
+    if cold_rank_order is not None:
+        payload["cold_rank_order"] = [[int(e) for e in row] for row in cold_rank_order]
     if model_name:
         payload["model_name"] = model_name
     if layer_formats is not None:
         payload["layer_formats"] = list(layer_formats)
-    out_path.write_text(json.dumps(payload, indent=2) + "\n")
+    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return out_path
 
 

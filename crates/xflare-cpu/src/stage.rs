@@ -166,17 +166,26 @@ impl StageSlabLayout {
     }
 }
 
-/// Write a 64-byte aligned cache line non-temporally (`_mm512_stream_si512` -> zero RFO, zero cache snoop).
+/// Write a 64-byte SIMD vector non-temporally when 64B-aligned, falling back safely to unaligned store.
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn stream_or_storeu_si512(dst: *mut __m512i, v: __m512i) {
+    unsafe {
+        if ((dst as usize) & 63) == 0 {
+            _mm512_stream_si512(dst, v);
+        } else {
+            _mm512_storeu_si512(dst, v);
+        }
+    }
+}
+
+/// Write a 64-byte cache line non-temporally when 64B-aligned (`_mm512_stream_si512` -> zero RFO, zero cache snoop).
 #[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn stream_u32x16(dst: *mut u32, line: &[u32; 16]) {
     unsafe {
         let v = _mm512_loadu_si512(line.as_ptr() as *const __m512i);
-        if ((dst as usize) & 63) == 0 {
-            _mm512_stream_si512(dst as *mut __m512i, v);
-        } else {
-            _mm512_storeu_si512(dst as *mut __m512i, v);
-        }
+        stream_or_storeu_si512(dst as *mut __m512i, v);
     }
 }
 
@@ -278,9 +287,51 @@ unsafe fn repack_expert_node_range_mxfp4_b12x_avx512(
         let gu_base = shard.gate_up_ptr(global_eid);
         let up_row_base = shard.inter_col_offset;
         let gate_row_base = inter + up_row_base;
+        let gu_end = gu_r1.min(shard.inter_per_node);
 
-        let mut rb = gu_r0;
-        while rb + 32 <= gu_r1 {
+        let repack_gu_single_row = |r: usize| {
+            let r_u = up_row_base + r;
+            let nt_u = r_u >> 8;
+            let n8c_u = (r_u & 255) >> 5;
+            let n8_u = (r_u & 31) >> 3;
+            let r8_u = r_u & 7;
+
+            let r_g = gate_row_base + r;
+            let nt_g = r_g >> 8;
+            let n8c_g = (r_g & 255) >> 5;
+            let n8_g = (r_g & 31) >> 3;
+            let r8_g = r_g & 7;
+
+            let rp = gu_base.add(r * gu_rb);
+            for kt in 0..kt1 {
+                let sg = std::ptr::read_unaligned(rp.add(kt * 4) as *const u32);
+                let su = std::ptr::read_unaligned(rp.add(h_blks + kt * 4) as *const u32);
+                std::ptr::write_unaligned(s1_dst.add((nt_u * kt1 + kt) * 256 + (r_u & 255)), su);
+                std::ptr::write_unaligned(s1_dst.add((nt_g * kt1 + kt) * 256 + (r_g & 255)), sg);
+
+                let tile_u_kt = w1_dst.add((nt_u * kt1 + kt) * 4096 + (n8c_u << 7));
+                let tile_g_kt = w1_dst.add((nt_g * kt1 + kt) * 4096 + (n8c_g << 7));
+                let wp = rp.add(2 * h_blks + kt * 128);
+                for k32 in 0..4usize {
+                    let bo = k32 * 32;
+                    let base_u = (k32 << 10) + (r8_u << 4) + n8_u;
+                    let base_g = (k32 << 10) + (r8_g << 4) + n8_g;
+                    for cgrp in 0..4usize {
+                        let wg = std::ptr::read_unaligned(wp.add(bo + cgrp * 4) as *const u32);
+                        let wu = std::ptr::read_unaligned(wp.add(bo + 16 + cgrp * 4) as *const u32);
+                        std::ptr::write_unaligned(tile_g_kt.add(base_g + (cgrp << 2)), wg);
+                        std::ptr::write_unaligned(tile_u_kt.add(base_u + (cgrp << 2)), wu);
+                    }
+                }
+            }
+        };
+
+        let mut rb = gu_r0.min(gu_end);
+        while rb < gu_end && (((up_row_base + rb) & 31) != 0 || ((gate_row_base + rb) & 31) != 0) {
+            repack_gu_single_row(rb);
+            rb += 1;
+        }
+        while rb + 32 <= gu_end {
             let r_u0 = up_row_base + rb;
             let nt_u = r_u0 >> 8;
             let n8c_u = (r_u0 & 255) >> 5;
@@ -341,22 +392,54 @@ unsafe fn repack_expert_node_range_mxfp4_b12x_avx512(
                         let g01 = _mm256_permute2x128_si256::<0x20>(r0, r1);
                         let g23 = _mm256_permute2x128_si256::<0x20>(r2, r3);
                         let g_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(g01), g23);
-                        _mm512_stream_si512(tile_g_kt.add(k_off) as *mut __m512i, g_z);
+                        stream_or_storeu_si512(tile_g_kt.add(k_off) as *mut __m512i, g_z);
                         let u01 = _mm256_permute2x128_si256::<0x31>(r0, r1);
                         let u23 = _mm256_permute2x128_si256::<0x31>(r2, r3);
                         let u_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(u01), u23);
-                        _mm512_stream_si512(tile_u_kt.add(k_off) as *mut __m512i, u_z);
+                        stream_or_storeu_si512(tile_u_kt.add(k_off) as *mut __m512i, u_z);
                     }
                 }
             }
             rb += 32;
         }
+        while rb < gu_end {
+            repack_gu_single_row(rb);
+            rb += 1;
+        }
 
         let dn_base = shard.down_ptr(global_eid);
         let dn_row_base = shard.hidden_col_offset;
+        let dn_end = dn_r1.min(shard.hidden_per_node);
 
-        let mut rb = dn_r0;
-        while rb + 32 <= dn_r1 {
+        let repack_dn_single_row = |r: usize| {
+            let row = dn_row_base + r;
+            let nt = row >> 8;
+            let n8c = (row & 255) >> 5;
+            let n8 = (row & 31) >> 3;
+            let r8 = row & 7;
+            let rp = dn_base.add(r * dn_rb);
+            for kt in 0..kt2 {
+                let sd = std::ptr::read_unaligned(rp.add(kt * 4) as *const u32);
+                std::ptr::write_unaligned(s2_dst.add((nt * kt2 + kt) * 256 + (row & 255)), sd);
+                let tile_kt = w2_dst.add((nt * kt2 + kt) * 4096 + (n8c << 7));
+                let wp = rp.add(i_blks + kt * 64);
+                for k32 in 0..4usize {
+                    let bo = k32 * 16;
+                    let base_d = (k32 << 10) + (r8 << 4) + n8;
+                    for cgrp in 0..4usize {
+                        let wd = std::ptr::read_unaligned(wp.add(bo + cgrp * 4) as *const u32);
+                        std::ptr::write_unaligned(tile_kt.add(base_d + (cgrp << 2)), wd);
+                    }
+                }
+            }
+        };
+
+        let mut rb = dn_r0.min(dn_end);
+        while rb < dn_end && ((dn_row_base + rb) & 31) != 0 {
+            repack_dn_single_row(rb);
+            rb += 1;
+        }
+        while rb + 32 <= dn_end {
             let row0 = dn_row_base + rb;
             let nt = row0 >> 8;
             let n8c = (row0 & 255) >> 5;
@@ -402,11 +485,15 @@ unsafe fn repack_expert_node_range_mxfp4_b12x_avx512(
                         let d01 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r0), r1);
                         let d23 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r2), r3);
                         let d_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(d01), d23);
-                        _mm512_stream_si512(tile_kt.add(k_off) as *mut __m512i, d_z);
+                        stream_or_storeu_si512(tile_kt.add(k_off) as *mut __m512i, d_z);
                     }
                 }
             }
             rb += 32;
+        }
+        while rb < dn_end {
+            repack_dn_single_row(rb);
+            rb += 1;
         }
         _mm_sfence();
     }
@@ -1026,8 +1113,57 @@ pub unsafe fn unpack_expert_node_range_from_slab(
 
                 let up_row_base = shard.inter_col_offset;
                 let gate_row_base = inter + up_row_base;
-                let mut rb = gu_r0;
-                while rb + 32 <= gu_r1 {
+                let gu_end = gu_r1.min(shard.inter_per_node);
+                let unpack_gu_single_row = |r: usize| {
+                    let r_u = up_row_base + r;
+                    let nt_u = r_u >> 8;
+                    let n8c_u = (r_u & 255) >> 5;
+                    let n8_u = (r_u & 31) >> 3;
+                    let r8_u = r_u & 7;
+
+                    let r_g = gate_row_base + r;
+                    let nt_g = r_g >> 8;
+                    let n8c_g = (r_g & 255) >> 5;
+                    let n8_g = (r_g & 31) >> 3;
+                    let r8_g = r_g & 7;
+
+                    let rp = gu_dst_base.add(r * gu_rb);
+                    for kt in 0..kt1 {
+                        std::ptr::write_unaligned(
+                            rp.add(kt * 4) as *mut u32,
+                            *s1_src.add((nt_g * kt1 + kt) * 256 + (r_g & 255)),
+                        );
+                        std::ptr::write_unaligned(
+                            rp.add(h_blks + kt * 4) as *mut u32,
+                            *s1_src.add((nt_u * kt1 + kt) * 256 + (r_u & 255)),
+                        );
+                        let tile_u_kt = w1_src.add((nt_u * kt1 + kt) * 4096 + (n8c_u << 7));
+                        let tile_g_kt = w1_src.add((nt_g * kt1 + kt) * 4096 + (n8c_g << 7));
+                        let wp = rp.add(2 * h_blks + kt * 128);
+                        for k32 in 0..4usize {
+                            let bo = k32 * 32;
+                            let base_u = (k32 << 10) + (r8_u << 4) + n8_u;
+                            let base_g = (k32 << 10) + (r8_g << 4) + n8_g;
+                            for w4 in 0..4usize {
+                                std::ptr::write_unaligned(
+                                    wp.add(bo + w4 * 4) as *mut u32,
+                                    *tile_g_kt.add(base_g + w4 * 4),
+                                );
+                                std::ptr::write_unaligned(
+                                    wp.add(bo + 16 + w4 * 4) as *mut u32,
+                                    *tile_u_kt.add(base_u + w4 * 4),
+                                );
+                            }
+                        }
+                    }
+                };
+
+                let mut rb = gu_r0.min(gu_end);
+                while rb < gu_end && (((up_row_base + rb) & 31) != 0 || ((gate_row_base + rb) & 31) != 0) {
+                    unpack_gu_single_row(rb);
+                    rb += 1;
+                }
+                while rb + 32 <= gu_end {
                     let r_u0 = up_row_base + rb;
                     let nt_u = r_u0 >> 8;
                     let n8c_u = (r_u0 & 255) >> 5;
@@ -1078,10 +1214,46 @@ pub unsafe fn unpack_expert_node_range_from_slab(
                     }
                     rb += 32;
                 }
+                while rb < gu_end {
+                    unpack_gu_single_row(rb);
+                    rb += 1;
+                }
 
                 let dn_row_base = shard.hidden_col_offset;
-                let mut rb = dn_r0;
-                while rb + 32 <= dn_r1 {
+                let dn_end = dn_r1.min(shard.hidden_per_node);
+                let unpack_dn_single_row = |r: usize| {
+                    let row = dn_row_base + r;
+                    let nt = row >> 8;
+                    let n8c = (row & 255) >> 5;
+                    let n8 = (row & 31) >> 3;
+                    let r8 = row & 7;
+                    let rp = dn_dst_base.add(r * dn_rb);
+                    for kt in 0..kt2 {
+                        std::ptr::write_unaligned(
+                            rp.add(kt * 4) as *mut u32,
+                            *s2_src.add((nt * kt2 + kt) * 256 + (row & 255)),
+                        );
+                        let tile_kt = w2_src.add((nt * kt2 + kt) * 4096 + (n8c << 7));
+                        let wp = rp.add(i_blks + kt * 64);
+                        for k32 in 0..4usize {
+                            let bo = k32 * 16;
+                            let base_d = (k32 << 10) + (r8 << 4) + n8;
+                            for w4 in 0..4usize {
+                                std::ptr::write_unaligned(
+                                    wp.add(bo + w4 * 4) as *mut u32,
+                                    *tile_kt.add(base_d + w4 * 4),
+                                );
+                            }
+                        }
+                    }
+                };
+
+                let mut rb = dn_r0.min(dn_end);
+                while rb < dn_end && ((dn_row_base + rb) & 31) != 0 {
+                    unpack_dn_single_row(rb);
+                    rb += 1;
+                }
+                while rb + 32 <= dn_end {
                     let row0 = dn_row_base + rb;
                     let nt = row0 >> 8;
                     let n8c = (row0 & 255) >> 5;
@@ -1115,6 +1287,10 @@ pub unsafe fn unpack_expert_node_range_from_slab(
                         }
                     }
                     rb += 32;
+                }
+                while rb < dn_end {
+                    unpack_dn_single_row(rb);
+                    rb += 1;
                 }
             }
         }
@@ -1241,82 +1417,128 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_256_avx512(
 
         {
             let sh_lo = shard.inter_col_offset;
-            let ov_lo = (sh_lo + gu_r0).max(i_start);
+            let ov_lo = (sh_lo + gu_r0.min(shard.inter_per_node)).max(i_start);
             let ov_hi = (sh_lo + gu_r1.min(shard.inter_per_node)).min(i_end);
             if ov_lo < ov_hi {
-            let gu_base = shard.gate_up_ptr(global_eid);
-            let mut rb_g = ov_lo;
-            while rb_g + 32 <= ov_hi {
-                let rb = rb_g - sh_lo;
-                let r_u0 = rb_g - i_start;
-                let nt_u = r_u0 >> 8;
-                let n8c_u = (r_u0 & 255) >> 5;
-                let w_blk_u = n8c_u << 7;
-                let s_blk_u = n8c_u << 5;
+                let gu_base = shard.gate_up_ptr(global_eid);
+                let repack_gu256_row = |rg: usize| {
+                    let rb = rg - sh_lo;
+                    let r_u = rg - i_start;
+                    let nt_u = r_u >> 8;
+                    let n8c_u = (r_u & 255) >> 5;
+                    let n8_u = (r_u & 31) >> 3;
+                    let r8_u = r_u & 7;
 
-                let r_g0 = inter_shard + r_u0;
-                let nt_g = r_g0 >> 8;
-                let n8c_g = (r_g0 & 255) >> 5;
-                let w_blk_g = n8c_g << 7;
-                let s_blk_g = n8c_g << 5;
+                    let r_g = inter_shard + r_u;
+                    let nt_g = r_g >> 8;
+                    let n8c_g = (r_g & 255) >> 5;
+                    let n8_g = (r_g & 31) >> 3;
+                    let r8_g = r_g & 7;
 
-                for kt in 0..kt1 {
-                    let mut su_lo = [0u32; 16];
-                    let mut su_hi = [0u32; 16];
-                    let mut sg_lo = [0u32; 16];
-                    let mut sg_hi = [0u32; 16];
-                    let s_off_g = kt * 4;
-                    let s_off_u = h_blks + kt * 4;
-                    for j in 0..16 {
-                        let rp0 = gu_base.add((rb + j) * gu_rb);
-                        let rp1 = gu_base.add((rb + 16 + j) * gu_rb);
-                        sg_lo[j] = std::ptr::read_unaligned(rp0.add(s_off_g) as *const u32);
-                        su_lo[j] = std::ptr::read_unaligned(rp0.add(s_off_u) as *const u32);
-                        sg_hi[j] = std::ptr::read_unaligned(rp1.add(s_off_g) as *const u32);
-                        su_hi[j] = std::ptr::read_unaligned(rp1.add(s_off_u) as *const u32);
-                    }
-                    let s_dst_u = s1_dst.add((nt_u * kt1 + kt) * 256 + s_blk_u);
-                    let s_dst_g = s1_dst.add((nt_g * kt1 + kt) * 256 + s_blk_g);
-                    stream_u32x16(s_dst_u, &su_lo);
-                    stream_u32x16(s_dst_u.add(16), &su_hi);
-                    stream_u32x16(s_dst_g, &sg_lo);
-                    stream_u32x16(s_dst_g.add(16), &sg_hi);
+                    let rp = gu_base.add(rb * gu_rb);
+                    for kt in 0..kt1 {
+                        let sg = std::ptr::read_unaligned(rp.add(kt * 4) as *const u32);
+                        let su = std::ptr::read_unaligned(rp.add(h_blks + kt * 4) as *const u32);
+                        std::ptr::write_unaligned(s1_dst.add((nt_u * kt1 + kt) * 256 + (r_u & 255)), su);
+                        std::ptr::write_unaligned(s1_dst.add((nt_g * kt1 + kt) * 256 + (r_g & 255)), sg);
 
-                    let tile_u_kt = w1_dst.add((nt_u * kt1 + kt) * 4096 + w_blk_u);
-                    let tile_g_kt = w1_dst.add((nt_g * kt1 + kt) * 4096 + w_blk_g);
-                    for r8 in 0..8usize {
-                        let p0 = gu_base.add((rb + r8) * gu_rb + 2 * h_blks + kt * 128);
-                        let p1 = gu_base.add((rb + r8 + 8) * gu_rb + 2 * h_blks + kt * 128);
-                        let p2 = gu_base.add((rb + r8 + 16) * gu_rb + 2 * h_blks + kt * 128);
-                        let p3 = gu_base.add((rb + r8 + 24) * gu_rb + 2 * h_blks + kt * 128);
-                        let row_off = r8 << 4;
+                        let tile_u_kt = w1_dst.add((nt_u * kt1 + kt) * 4096 + (n8c_u << 7));
+                        let tile_g_kt = w1_dst.add((nt_g * kt1 + kt) * 4096 + (n8c_g << 7));
+                        let wp = rp.add(2 * h_blks + kt * 128);
                         for k32 in 0..4usize {
                             let bo = k32 * 32;
-                            let k_off = (k32 << 10) + row_off;
-                            let v0 = _mm256_loadu_si256(p0.add(bo) as *const __m256i);
-                            let v1 = _mm256_loadu_si256(p1.add(bo) as *const __m256i);
-                            let v2 = _mm256_loadu_si256(p2.add(bo) as *const __m256i);
-                            let v3 = _mm256_loadu_si256(p3.add(bo) as *const __m256i);
-                            let t0 = _mm256_unpacklo_epi32(v0, v1);
-                            let t1 = _mm256_unpacklo_epi32(v2, v3);
-                            let t2 = _mm256_unpackhi_epi32(v0, v1);
-                            let t3 = _mm256_unpackhi_epi32(v2, v3);
-                            let r0 = _mm256_unpacklo_epi64(t0, t1);
-                            let r1 = _mm256_unpackhi_epi64(t0, t1);
-                            let r2 = _mm256_unpacklo_epi64(t2, t3);
-                            let r3 = _mm256_unpackhi_epi64(t2, t3);
-                            let g01 = _mm256_permute2x128_si256::<0x20>(r0, r1);
-                            let g23 = _mm256_permute2x128_si256::<0x20>(r2, r3);
-                            let g_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(g01), g23);
-                            _mm512_stream_si512(tile_g_kt.add(k_off) as *mut __m512i, g_z);
-                            let u01 = _mm256_permute2x128_si256::<0x31>(r0, r1);
-                            let u23 = _mm256_permute2x128_si256::<0x31>(r2, r3);
-                            let u_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(u01), u23);
-                            _mm512_stream_si512(tile_u_kt.add(k_off) as *mut __m512i, u_z);
+                            let base_u = (k32 << 10) + (r8_u << 4) + n8_u;
+                            let base_g = (k32 << 10) + (r8_g << 4) + n8_g;
+                            for cgrp in 0..4usize {
+                                let wg = std::ptr::read_unaligned(wp.add(bo + cgrp * 4) as *const u32);
+                                let wu = std::ptr::read_unaligned(wp.add(bo + 16 + cgrp * 4) as *const u32);
+                                std::ptr::write_unaligned(tile_g_kt.add(base_g + (cgrp << 2)), wg);
+                                std::ptr::write_unaligned(tile_u_kt.add(base_u + (cgrp << 2)), wu);
+                            }
                         }
                     }
+                };
+
+                let mut rb_g = ov_lo;
+                while rb_g < ov_hi && (((rb_g - i_start) & 31) != 0 || ((inter_shard + (rb_g - i_start)) & 31) != 0) {
+                    repack_gu256_row(rb_g);
+                    rb_g += 1;
                 }
-                rb_g += 32;
+                while rb_g + 32 <= ov_hi {
+                    let rb = rb_g - sh_lo;
+                    let r_u0 = rb_g - i_start;
+                    let nt_u = r_u0 >> 8;
+                    let n8c_u = (r_u0 & 255) >> 5;
+                    let w_blk_u = n8c_u << 7;
+                    let s_blk_u = n8c_u << 5;
+
+                    let r_g0 = inter_shard + r_u0;
+                    let nt_g = r_g0 >> 8;
+                    let n8c_g = (r_g0 & 255) >> 5;
+                    let w_blk_g = n8c_g << 7;
+                    let s_blk_g = n8c_g << 5;
+
+                    for kt in 0..kt1 {
+                        let mut su_lo = [0u32; 16];
+                        let mut su_hi = [0u32; 16];
+                        let mut sg_lo = [0u32; 16];
+                        let mut sg_hi = [0u32; 16];
+                        let s_off_g = kt * 4;
+                        let s_off_u = h_blks + kt * 4;
+                        for j in 0..16 {
+                            let rp0 = gu_base.add((rb + j) * gu_rb);
+                            let rp1 = gu_base.add((rb + 16 + j) * gu_rb);
+                            sg_lo[j] = std::ptr::read_unaligned(rp0.add(s_off_g) as *const u32);
+                            su_lo[j] = std::ptr::read_unaligned(rp0.add(s_off_u) as *const u32);
+                            sg_hi[j] = std::ptr::read_unaligned(rp1.add(s_off_g) as *const u32);
+                            su_hi[j] = std::ptr::read_unaligned(rp1.add(s_off_u) as *const u32);
+                        }
+                        let s_dst_u = s1_dst.add((nt_u * kt1 + kt) * 256 + s_blk_u);
+                        let s_dst_g = s1_dst.add((nt_g * kt1 + kt) * 256 + s_blk_g);
+                        stream_u32x16(s_dst_u, &su_lo);
+                        stream_u32x16(s_dst_u.add(16), &su_hi);
+                        stream_u32x16(s_dst_g, &sg_lo);
+                        stream_u32x16(s_dst_g.add(16), &sg_hi);
+
+                        let tile_u_kt = w1_dst.add((nt_u * kt1 + kt) * 4096 + w_blk_u);
+                        let tile_g_kt = w1_dst.add((nt_g * kt1 + kt) * 4096 + w_blk_g);
+                        for r8 in 0..8usize {
+                            let p0 = gu_base.add((rb + r8) * gu_rb + 2 * h_blks + kt * 128);
+                            let p1 = gu_base.add((rb + r8 + 8) * gu_rb + 2 * h_blks + kt * 128);
+                            let p2 = gu_base.add((rb + r8 + 16) * gu_rb + 2 * h_blks + kt * 128);
+                            let p3 = gu_base.add((rb + r8 + 24) * gu_rb + 2 * h_blks + kt * 128);
+                            let row_off = r8 << 4;
+                            for k32 in 0..4usize {
+                                let bo = k32 * 32;
+                                let k_off = (k32 << 10) + row_off;
+                                let v0 = _mm256_loadu_si256(p0.add(bo) as *const __m256i);
+                                let v1 = _mm256_loadu_si256(p1.add(bo) as *const __m256i);
+                                let v2 = _mm256_loadu_si256(p2.add(bo) as *const __m256i);
+                                let v3 = _mm256_loadu_si256(p3.add(bo) as *const __m256i);
+                                let t0 = _mm256_unpacklo_epi32(v0, v1);
+                                let t1 = _mm256_unpacklo_epi32(v2, v3);
+                                let t2 = _mm256_unpackhi_epi32(v0, v1);
+                                let t3 = _mm256_unpackhi_epi32(v2, v3);
+                                let r0 = _mm256_unpacklo_epi64(t0, t1);
+                                let r1 = _mm256_unpackhi_epi64(t0, t1);
+                                let r2 = _mm256_unpacklo_epi64(t2, t3);
+                                let r3 = _mm256_unpackhi_epi64(t2, t3);
+                                let g01 = _mm256_permute2x128_si256::<0x20>(r0, r1);
+                                let g23 = _mm256_permute2x128_si256::<0x20>(r2, r3);
+                                let g_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(g01), g23);
+                                stream_or_storeu_si512(tile_g_kt.add(k_off) as *mut __m512i, g_z);
+                                let u01 = _mm256_permute2x128_si256::<0x31>(r0, r1);
+                                let u23 = _mm256_permute2x128_si256::<0x31>(r2, r3);
+                                let u_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(u01), u23);
+                                stream_or_storeu_si512(tile_u_kt.add(k_off) as *mut __m512i, u_z);
+                            }
+                        }
+                    }
+                    rb_g += 32;
+                }
+                while rb_g < ov_hi {
+                    repack_gu256_row(rb_g);
+                    rb_g += 1;
                 }
             }
         }
@@ -1325,7 +1547,34 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_256_avx512(
             let dn_base = shard.down_ptr(global_eid);
             let dn_row_base = shard.hidden_col_offset;
             let dn_end = dn_r1.min(shard.hidden_per_node);
-            let mut rb = dn_r0;
+            let repack_dn256_row = |r: usize| {
+                let row = dn_row_base + r;
+                let nt = row >> 8;
+                let n8c = (row & 255) >> 5;
+                let n8 = (row & 31) >> 3;
+                let r8 = row & 7;
+                let rp = dn_base.add(r * dn_rb);
+                for kt in 0..kt2 {
+                    let sd = std::ptr::read_unaligned(rp.add(i_col_blk_off + kt * 4) as *const u32);
+                    std::ptr::write_unaligned(s2_dst.add((nt * kt2 + kt) * 256 + (row & 255)), sd);
+                    let tile_kt = w2_dst.add((nt * kt2 + kt) * 4096 + (n8c << 7));
+                    let wp = rp.add(i_blks_full + i_col_byte_off + kt * 64);
+                    for k32 in 0..4usize {
+                        let bo = k32 * 16;
+                        let base_d = (k32 << 10) + (r8 << 4) + n8;
+                        for cgrp in 0..4usize {
+                            let wd = std::ptr::read_unaligned(wp.add(bo + cgrp * 4) as *const u32);
+                            std::ptr::write_unaligned(tile_kt.add(base_d + (cgrp << 2)), wd);
+                        }
+                    }
+                }
+            };
+
+            let mut rb = dn_r0.min(dn_end);
+            while rb < dn_end && ((dn_row_base + rb) & 31) != 0 {
+                repack_dn256_row(rb);
+                rb += 1;
+            }
             while rb + 32 <= dn_end {
                 let row0 = dn_row_base + rb;
                 let nt = row0 >> 8;
@@ -1372,11 +1621,15 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_256_avx512(
                             let d01 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r0), r1);
                             let d23 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r2), r3);
                             let d_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(d01), d23);
-                            _mm512_stream_si512(tile_kt.add(k_off) as *mut __m512i, d_z);
+                            stream_or_storeu_si512(tile_kt.add(k_off) as *mut __m512i, d_z);
                         }
                     }
                 }
                 rb += 32;
+            }
+            while rb < dn_end {
+                repack_dn256_row(rb);
+                rb += 1;
             }
         }
         _mm_sfence();
@@ -1437,82 +1690,147 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_n64_avx512(
         let w2_dst = (slab_base.add(layout.w2_fp4_off) as *mut u32).add(slot * w2_expert_words);
         let s2_dst_u8 = slab_base.add(layout.w2_bs_off + slot * s2_expert_bytes);
 
+        let full_nt2 = h / 128;
+        let tail_rows2 = h % 128;
+        let n64_subblock_word_off = |n_rows: usize, n32: usize, in_32: usize, k32: usize, cgrp: usize| -> usize {
+            let blk_rows = n_rows.saturating_sub(n32 * 32).min(32);
+            let k_base = k32 * (n_rows * 4) + n32 * 128;
+            if blk_rows == 32 {
+                let n8 = in_32 >> 3;
+                let r8 = in_32 & 7;
+                k_base + (r8 << 4) + (cgrp << 2) + n8
+            } else if blk_rows > 0 && (blk_rows & 7) == 0 {
+                let n8_cnt = blk_rows >> 3;
+                let n8 = in_32 >> 3;
+                let r8 = in_32 & 7;
+                k_base + (r8 * 4 + cgrp) * n8_cnt + n8
+            } else {
+                k_base + in_32 * 4 + cgrp
+            }
+        };
+
         {
             let sh_lo = shard.inter_col_offset;
-            let ov_lo = (sh_lo + gu_r0).max(i_start);
+            let ov_lo = (sh_lo + gu_r0.min(shard.inter_per_node)).max(i_start);
             let ov_hi = (sh_lo + gu_r1.min(shard.inter_per_node)).min(i_end);
             if ov_lo < ov_hi {
-            let gu_base = shard.gate_up_ptr(global_eid);
-            let mut rb_g = ov_lo;
-            while rb_g + 32 <= ov_hi {
-                let rb = rb_g - sh_lo;
-                let r_local = rb_g - i_start;
-                let nt = r_local / 128;
-                let n_rows = if nt < full_nt1 { 128 } else { tail_rows1 };
-                let n32 = (r_local % 128) / 32;
-                let n32_cnt = n_rows / 32;
-                let nt_w_base = nt * 128 * q_cols1;
-                let nt_s_base = nt * 128 * s_cols1;
+                let gu_base = shard.gate_up_ptr(global_eid);
+                let repack_gu_n64_row = |rg: usize| {
+                    let rb = rg - sh_lo;
+                    let r_local = rg - i_start;
+                    let nt = r_local / 128;
+                    let in_nt = r_local % 128;
+                    let n_rows = if nt < full_nt1 { 128 } else { tail_rows1 };
+                    let n32 = in_nt / 32;
+                    let in_32 = in_nt % 32;
+                    let nt_w_base = nt * 128 * q_cols1;
+                    let nt_s_base = nt * 128 * s_cols1;
+                    let rp = gu_base.add(rb * gu_rb);
+                    for kt in 0..kt1 {
+                        let sg = std::ptr::read_unaligned(rp.add(kt * 4) as *const u32);
+                        let su = std::ptr::read_unaligned(rp.add(h_blks + kt * 4) as *const u32);
+                        let s_u32_idx = nt_s_base / 4 + kt * n_rows + in_nt;
+                        std::ptr::write_unaligned(s1_dst.add(s_u32_idx), su);
+                        std::ptr::write_unaligned(s1_dst.add(group_s1_u32 + s_u32_idx), sg);
 
-                for kt in 0..kt1 {
-                    let mut su_lo = [0u32; 16];
-                    let mut su_hi = [0u32; 16];
-                    let mut sg_lo = [0u32; 16];
-                    let mut sg_hi = [0u32; 16];
-                    let s_off_g = kt * 4;
-                    let s_off_u = h_blks + kt * 4;
-                    for j in 0..16 {
-                        let rp0 = gu_base.add((rb + j) * gu_rb);
-                        let rp1 = gu_base.add((rb + 16 + j) * gu_rb);
-                        sg_lo[j] = std::ptr::read_unaligned(rp0.add(s_off_g) as *const u32);
-                        su_lo[j] = std::ptr::read_unaligned(rp0.add(s_off_u) as *const u32);
-                        sg_hi[j] = std::ptr::read_unaligned(rp1.add(s_off_g) as *const u32);
-                        su_hi[j] = std::ptr::read_unaligned(rp1.add(s_off_u) as *const u32);
-                    }
-                    let s_u32_off = (nt_s_base + kt * n_rows * 4) / 4 + n32 * 32;
-                    let s_dst_u = s1_dst.add(s_u32_off);
-                    let s_dst_g = s1_dst.add(group_s1_u32 + s_u32_off);
-                    stream_u32x16(s_dst_u, &su_lo);
-                    stream_u32x16(s_dst_u.add(16), &su_hi);
-                    stream_u32x16(s_dst_g, &sg_lo);
-                    stream_u32x16(s_dst_g.add(16), &sg_hi);
-
-                    let tile_off = nt_w_base + kt * n_rows * 16;
-                    let tile_u_kt = w1_dst.add(tile_off);
-                    let tile_g_kt = w1_dst.add(group_w1_words + tile_off);
-                    for r8 in 0..8usize {
-                        let p0 = gu_base.add((rb + r8) * gu_rb + 2 * h_blks + kt * 128);
-                        let p1 = gu_base.add((rb + r8 + 8) * gu_rb + 2 * h_blks + kt * 128);
-                        let p2 = gu_base.add((rb + r8 + 16) * gu_rb + 2 * h_blks + kt * 128);
-                        let p3 = gu_base.add((rb + r8 + 24) * gu_rb + 2 * h_blks + kt * 128);
-                        let row_off = r8 << 4;
+                        let tile_off = nt_w_base + kt * n_rows * 16;
+                        let tile_u_kt = w1_dst.add(tile_off);
+                        let tile_g_kt = w1_dst.add(group_w1_words + tile_off);
+                        let wp = rp.add(2 * h_blks + kt * 128);
                         for k32 in 0..4usize {
                             let bo = k32 * 32;
-                            let k_off = ((k32 * n32_cnt + n32) << 7) + row_off;
-                            let v0 = _mm256_loadu_si256(p0.add(bo) as *const __m256i);
-                            let v1 = _mm256_loadu_si256(p1.add(bo) as *const __m256i);
-                            let v2 = _mm256_loadu_si256(p2.add(bo) as *const __m256i);
-                            let v3 = _mm256_loadu_si256(p3.add(bo) as *const __m256i);
-                            let t0 = _mm256_unpacklo_epi32(v0, v1);
-                            let t1 = _mm256_unpacklo_epi32(v2, v3);
-                            let t2 = _mm256_unpackhi_epi32(v0, v1);
-                            let t3 = _mm256_unpackhi_epi32(v2, v3);
-                            let r0 = _mm256_unpacklo_epi64(t0, t1);
-                            let r1 = _mm256_unpackhi_epi64(t0, t1);
-                            let r2 = _mm256_unpacklo_epi64(t2, t3);
-                            let r3 = _mm256_unpackhi_epi64(t2, t3);
-                            let g01 = _mm256_permute2x128_si256::<0x20>(r0, r1);
-                            let g23 = _mm256_permute2x128_si256::<0x20>(r2, r3);
-                            let g_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(g01), g23);
-                            _mm512_stream_si512(tile_g_kt.add(k_off) as *mut __m512i, g_z);
-                            let u01 = _mm256_permute2x128_si256::<0x31>(r0, r1);
-                            let u23 = _mm256_permute2x128_si256::<0x31>(r2, r3);
-                            let u_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(u01), u23);
-                            _mm512_stream_si512(tile_u_kt.add(k_off) as *mut __m512i, u_z);
+                            for cgrp in 0..4usize {
+                                let w_off = n64_subblock_word_off(n_rows, n32, in_32, k32, cgrp);
+                                let wg = std::ptr::read_unaligned(wp.add(bo + cgrp * 4) as *const u32);
+                                let wu = std::ptr::read_unaligned(wp.add(bo + 16 + cgrp * 4) as *const u32);
+                                std::ptr::write_unaligned(tile_g_kt.add(w_off), wg);
+                                std::ptr::write_unaligned(tile_u_kt.add(w_off), wu);
+                            }
                         }
                     }
+                };
+
+                let mut rb_g = ov_lo;
+                while rb_g < ov_hi && ((rb_g - i_start) & 31) != 0 {
+                    repack_gu_n64_row(rb_g);
+                    rb_g += 1;
                 }
-                rb_g += 32;
+                while rb_g + 32 <= ov_hi {
+                    let r_local = rb_g - i_start;
+                    let nt = r_local / 128;
+                    let in_nt = r_local % 128;
+                    let n_rows = if nt < full_nt1 { 128 } else { tail_rows1 };
+                    if in_nt + 32 > n_rows {
+                        break;
+                    }
+                    let rb = rb_g - sh_lo;
+                    let n32 = in_nt / 32;
+                    let nt_w_base = nt * 128 * q_cols1;
+                    let nt_s_base = nt * 128 * s_cols1;
+
+                    for kt in 0..kt1 {
+                        let mut su_lo = [0u32; 16];
+                        let mut su_hi = [0u32; 16];
+                        let mut sg_lo = [0u32; 16];
+                        let mut sg_hi = [0u32; 16];
+                        let s_off_g = kt * 4;
+                        let s_off_u = h_blks + kt * 4;
+                        for j in 0..16 {
+                            let rp0 = gu_base.add((rb + j) * gu_rb);
+                            let rp1 = gu_base.add((rb + 16 + j) * gu_rb);
+                            sg_lo[j] = std::ptr::read_unaligned(rp0.add(s_off_g) as *const u32);
+                            su_lo[j] = std::ptr::read_unaligned(rp0.add(s_off_u) as *const u32);
+                            sg_hi[j] = std::ptr::read_unaligned(rp1.add(s_off_g) as *const u32);
+                            su_hi[j] = std::ptr::read_unaligned(rp1.add(s_off_u) as *const u32);
+                        }
+                        let s_u32_off = (nt_s_base + kt * n_rows * 4) / 4 + n32 * 32;
+                        let s_dst_u = s1_dst.add(s_u32_off);
+                        let s_dst_g = s1_dst.add(group_s1_u32 + s_u32_off);
+                        stream_u32x16(s_dst_u, &su_lo);
+                        stream_u32x16(s_dst_u.add(16), &su_hi);
+                        stream_u32x16(s_dst_g, &sg_lo);
+                        stream_u32x16(s_dst_g.add(16), &sg_hi);
+
+                        let tile_off = nt_w_base + kt * n_rows * 16;
+                        let tile_u_kt = w1_dst.add(tile_off);
+                        let tile_g_kt = w1_dst.add(group_w1_words + tile_off);
+                        for r8 in 0..8usize {
+                            let p0 = gu_base.add((rb + r8) * gu_rb + 2 * h_blks + kt * 128);
+                            let p1 = gu_base.add((rb + r8 + 8) * gu_rb + 2 * h_blks + kt * 128);
+                            let p2 = gu_base.add((rb + r8 + 16) * gu_rb + 2 * h_blks + kt * 128);
+                            let p3 = gu_base.add((rb + r8 + 24) * gu_rb + 2 * h_blks + kt * 128);
+                            let row_off = r8 << 4;
+                            for k32 in 0..4usize {
+                                let bo = k32 * 32;
+                                let k_off = k32 * (n_rows * 4) + (n32 << 7) + row_off;
+                                let v0 = _mm256_loadu_si256(p0.add(bo) as *const __m256i);
+                                let v1 = _mm256_loadu_si256(p1.add(bo) as *const __m256i);
+                                let v2 = _mm256_loadu_si256(p2.add(bo) as *const __m256i);
+                                let v3 = _mm256_loadu_si256(p3.add(bo) as *const __m256i);
+                                let t0 = _mm256_unpacklo_epi32(v0, v1);
+                                let t1 = _mm256_unpacklo_epi32(v2, v3);
+                                let t2 = _mm256_unpackhi_epi32(v0, v1);
+                                let t3 = _mm256_unpackhi_epi32(v2, v3);
+                                let r0 = _mm256_unpacklo_epi64(t0, t1);
+                                let r1 = _mm256_unpackhi_epi64(t0, t1);
+                                let r2 = _mm256_unpacklo_epi64(t2, t3);
+                                let r3 = _mm256_unpackhi_epi64(t2, t3);
+                                let g01 = _mm256_permute2x128_si256::<0x20>(r0, r1);
+                                let g23 = _mm256_permute2x128_si256::<0x20>(r2, r3);
+                                let g_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(g01), g23);
+                                stream_or_storeu_si512(tile_g_kt.add(k_off) as *mut __m512i, g_z);
+                                let u01 = _mm256_permute2x128_si256::<0x31>(r0, r1);
+                                let u23 = _mm256_permute2x128_si256::<0x31>(r2, r3);
+                                let u_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(u01), u23);
+                                stream_or_storeu_si512(tile_u_kt.add(k_off) as *mut __m512i, u_z);
+                            }
+                        }
+                    }
+                    rb_g += 32;
+                }
+                while rb_g < ov_hi {
+                    repack_gu_n64_row(rb_g);
+                    rb_g += 1;
                 }
             }
         }
@@ -1521,11 +1839,67 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_n64_avx512(
             let dn_base = shard.down_ptr(global_eid);
             let dn_row_base = shard.hidden_col_offset;
             let dn_end = dn_r1.min(shard.hidden_per_node);
-            let mut rb = dn_r0;
+            let repack_dn_n64_row = |r: usize| {
+                let row0 = dn_row_base + r;
+                let nt = row0 / 128;
+                let in_nt = row0 % 128;
+                let n_rows = if nt < full_nt2 { 128 } else { tail_rows2 };
+                let n32 = in_nt / 32;
+                let in_32 = in_nt % 32;
+                let nt_w_base = nt * 128 * q_cols2;
+                let nt_s_base = nt * 128 * s_cols2;
+                let rp = dn_base.add(r * dn_rb);
+
+                for kt in 0..full_kt2 {
+                    let sd = std::ptr::read_unaligned(rp.add(i_col_blk_off + kt * 4) as *const u32);
+                    let s_dst = s2_dst_u8.add(nt_s_base + kt * n_rows * 4 + in_nt * 4) as *mut u32;
+                    std::ptr::write_unaligned(s_dst, sd);
+
+                    let tile_kt = w2_dst.add(nt_w_base + kt * n_rows * 16);
+                    let wp = rp.add(i_blks_full + i_col_byte_off + kt * 64);
+                    for k32 in 0..4usize {
+                        let bo = k32 * 16;
+                        for cgrp in 0..4usize {
+                            let w_off = n64_subblock_word_off(n_rows, n32, in_32, k32, cgrp);
+                            let wd = std::ptr::read_unaligned(wp.add(bo + cgrp * 4) as *const u32);
+                            std::ptr::write_unaligned(tile_kt.add(w_off), wd);
+                        }
+                    }
+                }
+
+                if rem_k_words2 > 0 {
+                    let s_off = i_col_blk_off + full_kt2 * 4;
+                    let s_tail_dst = s2_dst_u8.add(nt_s_base + full_kt2 * n_rows * 4 + in_nt * rem_s_cols2);
+                    std::ptr::copy_nonoverlapping(rp.add(s_off), s_tail_dst, rem_s_cols2);
+
+                    let tile_kt = w2_dst.add(nt_w_base + full_kt2 * n_rows * 16);
+                    let wp = rp.add(i_blks_full + i_col_byte_off + full_kt2 * 64);
+                    let k32_cnt = rem_k_words2 / 4;
+                    for k32 in 0..k32_cnt {
+                        let bo = k32 * 16;
+                        for cgrp in 0..4usize {
+                            let w_off = n64_subblock_word_off(n_rows, n32, in_32, k32, cgrp);
+                            let wd = std::ptr::read_unaligned(wp.add(bo + cgrp * 4) as *const u32);
+                            std::ptr::write_unaligned(tile_kt.add(w_off), wd);
+                        }
+                    }
+                }
+            };
+
+            let mut rb = dn_r0.min(dn_end);
+            while rb < dn_end && ((dn_row_base + rb) & 31) != 0 {
+                repack_dn_n64_row(rb);
+                rb += 1;
+            }
             while rb + 32 <= dn_end {
                 let row0 = dn_row_base + rb;
                 let nt = row0 / 128;
-                let n32 = (row0 % 128) / 32;
+                let in_nt = row0 % 128;
+                let n_rows = if nt < full_nt2 { 128 } else { tail_rows2 };
+                if in_nt + 32 > n_rows {
+                    break;
+                }
+                let n32 = in_nt / 32;
                 let nt_w_base = nt * 128 * q_cols2;
                 let nt_s_base = nt * 128 * s_cols2;
 
@@ -1539,11 +1913,11 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_n64_avx512(
                         sd_lo[j] = std::ptr::read_unaligned(rp0.add(s_off) as *const u32);
                         sd_hi[j] = std::ptr::read_unaligned(rp1.add(s_off) as *const u32);
                     }
-                    let s_dst = s2_dst_u8.add(nt_s_base + kt * 128 * 4 + n32 * 32 * 4) as *mut u32;
+                    let s_dst = s2_dst_u8.add(nt_s_base + kt * n_rows * 4 + n32 * 32 * 4) as *mut u32;
                     stream_u32x16(s_dst, &sd_lo);
                     stream_u32x16(s_dst.add(16), &sd_hi);
 
-                    let tile_kt = w2_dst.add(nt_w_base + kt * 128 * 16);
+                    let tile_kt = w2_dst.add(nt_w_base + kt * n_rows * 16);
                     let w_base_off = i_blks_full + i_col_byte_off + kt * 64;
                     for r8 in 0..8usize {
                         let p0 = dn_base.add((rb + r8) * dn_rb + w_base_off);
@@ -1553,7 +1927,7 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_n64_avx512(
                         let row_off = r8 << 4;
                         for k32 in 0..4usize {
                             let bo = k32 * 16;
-                            let k_off = ((k32 * 4 + n32) << 7) + row_off;
+                            let k_off = k32 * (n_rows * 4) + (n32 << 7) + row_off;
                             let v0 = _mm_loadu_si128(p0.add(bo) as *const __m128i);
                             let v1 = _mm_loadu_si128(p1.add(bo) as *const __m128i);
                             let v2 = _mm_loadu_si128(p2.add(bo) as *const __m128i);
@@ -1569,20 +1943,20 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_n64_avx512(
                             let d01 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r0), r1);
                             let d23 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r2), r3);
                             let d_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(d01), d23);
-                            _mm512_stream_si512(tile_kt.add(k_off) as *mut __m512i, d_z);
+                            stream_or_storeu_si512(tile_kt.add(k_off) as *mut __m512i, d_z);
                         }
                     }
                 }
 
                 if rem_k_words2 > 0 {
                     let s_off = i_col_blk_off + full_kt2 * 4;
-                    let s_tail_dst = s2_dst_u8.add(nt_s_base + full_kt2 * 128 * 4 + n32 * 32 * rem_s_cols2);
+                    let s_tail_dst = s2_dst_u8.add(nt_s_base + full_kt2 * n_rows * 4 + n32 * 32 * rem_s_cols2);
                     for j in 0..32 {
                         let rp = dn_base.add((rb + j) * dn_rb + s_off);
                         std::ptr::copy_nonoverlapping(rp, s_tail_dst.add(j * rem_s_cols2), rem_s_cols2);
                     }
 
-                    let tile_kt = w2_dst.add(nt_w_base + full_kt2 * 128 * 16);
+                    let tile_kt = w2_dst.add(nt_w_base + full_kt2 * n_rows * 16);
                     let w_base_off = i_blks_full + i_col_byte_off + full_kt2 * 64;
                     let k32_cnt = rem_k_words2 / 4;
                     for r8 in 0..8usize {
@@ -1593,7 +1967,7 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_n64_avx512(
                         let row_off = r8 << 4;
                         for k32 in 0..k32_cnt {
                             let bo = k32 * 16;
-                            let k_off = ((k32 * 4 + n32) << 7) + row_off;
+                            let k_off = k32 * (n_rows * 4) + (n32 << 7) + row_off;
                             let v0 = _mm_loadu_si128(p0.add(bo) as *const __m128i);
                             let v1 = _mm_loadu_si128(p1.add(bo) as *const __m128i);
                             let v2 = _mm_loadu_si128(p2.add(bo) as *const __m128i);
@@ -1609,11 +1983,15 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_n64_avx512(
                             let d01 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r0), r1);
                             let d23 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r2), r3);
                             let d_z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(d01), d23);
-                            _mm512_stream_si512(tile_kt.add(k_off) as *mut __m512i, d_z);
+                            stream_or_storeu_si512(tile_kt.add(k_off) as *mut __m512i, d_z);
                         }
                     }
                 }
                 rb += 32;
+            }
+            while rb < dn_end {
+                repack_dn_n64_row(rb);
+                rb += 1;
             }
         }
         _mm_sfence();
@@ -1873,6 +2251,106 @@ mod tp_slice_tests {
                 }
             }
             assert_eq!(&s_new[o1..o1 + lay1.slab_bytes], &s_old[o2..o2 + lay1.slab_bytes], "TP1 slice mismatch");
+        }
+    }
+
+    #[test]
+    fn test_misaligned_slab_and_non_32_row_remainders() {
+        let (shards, _w1, _s1, _w3, _s3, _w2, _s2) = build_synthetic_shards(1, 512, 768);
+        let geom = MoeGeometry { hidden: 512, inter: 768, num_experts: 1, act: GatedAct::SwiGlu };
+
+        // 1. Non-64B aligned destination pointer + non-32-multiple row ranges in TP1 repack & unpack roundtrip
+        let lay1 = StageSlabLayout::for_mxfp4_b12x_slice(512, 768, 1);
+        let mut ref_slab = vec![0u8; lay1.slab_bytes + 64];
+        let mut mis_slab = vec![0u8; lay1.slab_bytes + 128];
+        let aligned_off = (64 - (ref_slab.as_ptr() as usize % 64)) % 64;
+        // Force +16 byte misalignment relative to 64B cache line
+        let misaligned_off = ((64 - (mis_slab.as_ptr() as usize % 64)) % 64) + 16;
+
+        let gu_splits = [(0usize, 19usize), (19, 53), (53, 301), (301, 768)];
+        let dn_splits = [(0usize, 13usize), (13, 77), (77, 250), (250, 512)];
+        unsafe {
+            repack_expert_node_to_b12x(&shards[0], geom, &lay1, 0, 0, 0, ref_slab.as_mut_ptr().add(aligned_off));
+            for i in 0..4 {
+                repack_expert_node_range_to_b12x(
+                    &shards[0],
+                    geom,
+                    &lay1,
+                    0,
+                    0,
+                    0,
+                    mis_slab.as_mut_ptr().add(misaligned_off),
+                    gu_splits[i].0,
+                    gu_splits[i].1,
+                    dn_splits[i].0,
+                    dn_splits[i].1,
+                );
+            }
+        }
+        assert_eq!(
+            &mis_slab[misaligned_off..misaligned_off + lay1.slab_bytes],
+            &ref_slab[aligned_off..aligned_off + lay1.slab_bytes],
+            "Misaligned + non-32-row split TP1 repack mismatch"
+        );
+
+        // Verify non-32-row split unpack roundtrip back into a blank synthetic shard
+        let dst_shard = NodeWeightShard::alloc_synthetic(geom, 1, 0, 1, false).unwrap();
+        unsafe {
+            let dst_off = dst_shard.slot_offset_for(0, 0);
+            for i in 0..4 {
+                unpack_expert_node_range_from_slab(
+                    &dst_shard,
+                    geom,
+                    ExpertFormat::Mxfp4Block32,
+                    1,
+                    0,
+                    mis_slab.as_ptr().add(misaligned_off),
+                    dst_off,
+                    gu_splits[i].0,
+                    gu_splits[i].1,
+                    dn_splits[i].0,
+                    dn_splits[i].1,
+                );
+            }
+            let src_bytes = std::slice::from_raw_parts(shards[0].gate_up_ptr(0), shards[0].stride_lut[0] as usize);
+            let dst_bytes = std::slice::from_raw_parts(dst_shard.gate_up_ptr(0), dst_shard.stride_lut[0] as usize);
+            assert_eq!(dst_bytes, src_bytes, "Non-32-row split unpack roundtrip mismatch");
+        }
+
+        // 2. Non-64B aligned + non-32-row splits for TP2 (256x128) and TP4 (n64_repack)
+        for &tp_world in &[2usize, 4usize] {
+            let inter_s = 768 / tp_world;
+            let lay = StageSlabLayout::for_mxfp4_b12x_slice(512, inter_s, 1);
+            for rank in 0..tp_world {
+                let mut ref_tp = vec![0u8; lay.slab_bytes + 64];
+                let mut split_tp = vec![0u8; lay.slab_bytes + 128];
+                let ro = (64 - (ref_tp.as_ptr() as usize % 64)) % 64;
+                let mo = ((64 - (split_tp.as_ptr() as usize % 64)) % 64) + 16;
+                unsafe {
+                    repack_expert_tp_slice_mxfp4_b12x(&shards, geom, &lay, 0, 0, ref_tp.as_mut_ptr().add(ro), rank, tp_world);
+                    for i in 0..4 {
+                        repack_expert_tp_slice_shard_range_mxfp4_b12x(
+                            &shards[0],
+                            geom,
+                            &lay,
+                            0,
+                            0,
+                            split_tp.as_mut_ptr().add(mo),
+                            rank,
+                            tp_world,
+                            gu_splits[i].0,
+                            gu_splits[i].1,
+                            dn_splits[i].0,
+                            dn_splits[i].1,
+                        );
+                    }
+                }
+                assert_eq!(
+                    &split_tp[mo..mo + lay.slab_bytes],
+                    &ref_tp[ro..ro + lay.slab_bytes],
+                    "Misaligned + non-32-row split TP{tp_world} rank={rank} mismatch"
+                );
+            }
         }
     }
 }

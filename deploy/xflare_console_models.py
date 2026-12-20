@@ -1,7 +1,7 @@
 """Private WebUI console wiring for XFlare pure-Rust SM120 Hybrid MoE (zero modifications to /data/fast/workspaces/xtier).
 
 Registers XFlare's pure-Rust SM120 hybrid MoE launch card inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`):
-  - `XFLARE-DS41-1214-U` (`:39504`, `DeepSeek-V4.1-Flash-1214` Native Uncensored v2.7 · 1M, `order=29`; Core `v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl`, zero-copy dual-Optane `1214` Engram)
+  - `XFLARE-DS41-1214-U` (`:39504`, `DeepSeek-V4.1-Flash-1214` Native Uncensored v2.8 · 1M, `order=29`; Core `v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115`, zero-copy dual-Optane `1214` Engram)
   - Note (2026-12-15): Production switched to `1214`; `1017` weights/Engram archived to FX700 (`/data/fast/ds41/models/DeepSeek-V4.1-Flash-1017*`) and `XFLARE-DS41` / `XFLARE-DS41-U` retired so WebUI keeps only one XFlare DS4.1 card (`XFLARE-DS41-1214-U`).
   - Note (2026-12-14): `XFLARE-GLM53` hidden from WebUI launchpad per user request (keep XTier `glm53`; code retained).
   - Note (2026-12-08): `Inkling-2-Small` archived to FX700 (`/data/fast/ds41/models/Inkling-2-Small*`); retired from both XTier & XFlare WebUI.

@@ -32,7 +32,12 @@ from .common import (
     EXPERT_FMT_ROW_MXFP8,
     EXPERT_FMT_ROW_NVFP4,
 )
-from .ops import ensure_custom_ops_registered
+from .ops import (
+    _install_b12x_sm110_split_lagged_fix,
+    _install_side_stream_compile_guard,
+    _xflare_side_stream_require_open,
+    ensure_custom_ops_registered,
+)
 
 # Register `torch.ops.xflare.*` schemas + FakeTensor metas at import time so
 # Ignition's `compile_workers` subprocesses always see the custom ops cleanly
@@ -3865,31 +3870,5 @@ def install_prepared_situ_experts_hook() -> None:
     _SITU_HOOK_INSTALLED = True
 
 
-def _xflare_side_stream_require_open(self) -> None:
-    """Guard `side_streams.Task._require_open` against unbacked SymInt `self.handle` in Ignition AOT workers.
-
-    `ignition.preparation.aot.aot_forward` patches `unbacked_sources` to match `.*handle`, turning
-    `Task.handle` into an unbacked SymInt during TorchDynamo tracing inside spawned compile workers
-    (where `_TASKS` is also empty). Skip the `_TASKS` dict membership check strictly while
-    `torch.compiler.is_compiling()` is True, preserving full eager/runtime validation.
-    """
-    from hyperflare_recipes.components import side_streams as _ss
-
-    if getattr(self, "_closed", False) or self.run is None:
-        raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
-    if not torch.compiler.is_compiling() and self.handle not in _ss._TASKS:
-        raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
-
-
-def _install_side_stream_compile_guard() -> None:
-    try:
-        from hyperflare_recipes.components import side_streams as _ss
-
-        task_cls = getattr(_ss, "Task", None)
-        if task_cls is not None and getattr(task_cls, "_require_open", None) is not _xflare_side_stream_require_open:
-            task_cls._require_open = _xflare_side_stream_require_open
-    except Exception:
-        pass
-
-
+_install_b12x_sm110_split_lagged_fix()
 _install_side_stream_compile_guard()

@@ -30,7 +30,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Iterable
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +71,8 @@ PYTHON_SYMBOL_SPECS: list[dict[str, Any]] = [
         "symbol": "DeepSeekWeightLoader",
         "kind": "hook_or_override",
         "required_attrs": ["_selected_names", "load_layer", "load_experts", "load_tensor", "load_linear"],
+        "optional_attrs": ["load_mxfp4_experts"],
+        "critical_defaults": ["expert_scale_compression", "weight_pack"],
     },
     {
         "module": "hyperflare_recipes.recipes.deepseek41.weights",
@@ -269,7 +271,30 @@ PYTHON_SYMBOL_SPECS: list[dict[str, Any]] = [
         "symbol": "prepare_weights",
         "kind": "api",
     },
+    {
+        "module": "b12x.moe.fused_moe.planning",
+        "symbol": "prepare_weights",
+        "kind": "api",
+        "optional": True,
+        "required_params": ["plan", "weights"],
+        "critical_defaults": ["w4a8_weight_pack", "weight_pack"],
+    },
 ]
+
+# Critical parameter names whose default value changes (or removal behind `**kwargs`) can silently
+# corrupt layout/quantization contracts (e.g., upstream #529 `w4a8_weight_pack="canonical_presplit"`).
+CRITICAL_DEFAULT_PARAMS: frozenset[str] = frozenset(
+    {
+        "weight_pack",
+        "w4a8_weight_pack",
+        "scale_compression",
+        "expert_scale_compression",
+        "w13_layout",
+        "activation_mode",
+        "mla_compute_mode",
+        "output_index_space",
+    }
+)
 
 # Rust tokens expected inside `hyperflare-inference/helios` for `crates/xflare-runtime`
 RUST_HELIOS_TOKENS: list[str] = [
@@ -309,6 +334,17 @@ def ast_fingerprint(obj: Any) -> str | None:
         return None
 
 
+def _default_repr(val: Any) -> str:
+    """Stable pointer-free representation of parameter defaults for contract diffing."""
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return repr(val)
+    if isinstance(val, tuple) and all(
+        x is None or isinstance(x, (bool, int, float, str)) for x in val
+    ):
+        return repr(val)
+    return f"<{type(val).__module__}.{type(val).__qualname__}>"
+
+
 def signature_record(obj: Any) -> list[dict[str, Any]] | None:
     target = obj
     if inspect.isclass(obj):
@@ -323,13 +359,15 @@ def signature_record(obj: Any) -> list[dict[str, Any]] | None:
     for name, p in sig.parameters.items():
         if name == "self":
             continue
-        params.append(
-            {
-                "name": name,
-                "kind": str(p.kind.name),
-                "has_default": p.default is not inspect.Parameter.empty,
-            }
-        )
+        has_def = p.default is not inspect.Parameter.empty
+        rec: dict[str, Any] = {
+            "name": name,
+            "kind": str(p.kind.name),
+            "has_default": has_def,
+        }
+        if has_def:
+            rec["default_repr"] = _default_repr(p.default)
+        params.append(rec)
     return params
 
 
@@ -353,10 +391,12 @@ def inspect_current_upstream(env_root: Path) -> dict[str, Any]:
         mod_name = spec["module"]
         sym_name = spec["symbol"]
         key = f"{mod_name}:{sym_name}"
+        is_optional = bool(spec.get("optional", False))
         try:
             mod = importlib.import_module(mod_name)
         except Exception as exc:
-            errors.append(f"Missing module {mod_name}: {exc}")
+            if not is_optional:
+                errors.append(f"Missing module {mod_name}: {exc}")
             continue
 
         resolved_name = sym_name
@@ -366,33 +406,72 @@ def inspect_current_upstream(env_root: Path) -> dict[str, Any]:
                     resolved_name = alt
                     break
         if not hasattr(mod, resolved_name):
-            errors.append(f"Missing symbol {key}")
+            if not is_optional:
+                errors.append(f"Missing symbol {key}")
             continue
 
         obj = getattr(mod, resolved_name)
-        req_attrs = spec.get("required_attrs", [])
+        req_attrs = list(spec.get("required_attrs", []))
+        opt_attrs = list(spec.get("optional_attrs", []))
         missing_attrs = [a for a in req_attrs if not hasattr(obj, a)]
         if missing_attrs:
             errors.append(f"Symbol {key} missing required attributes: {missing_attrs}")
 
         attr_sigs: dict[str, Any] = {}
         attr_asts: dict[str, str | None] = {}
-        for a in req_attrs:
+        for a in [*req_attrs, *(x for x in opt_attrs if x not in req_attrs)]:
             if hasattr(obj, a):
                 sub = getattr(obj, a)
                 attr_sigs[a] = signature_record(sub)
                 attr_asts[a] = ast_fingerprint(sub)
 
-        records[key] = {
+        sig_rec = signature_record(obj)
+        req_params = list(spec.get("required_params", []))
+        if req_params:
+            if sig_rec is None:
+                errors.append(f"Symbol {key} declares required_params {req_params} but has no inspectable signature")
+            else:
+                explicit_names = {
+                    p["name"]
+                    for p in sig_rec
+                    if p["kind"] not in ("VAR_POSITIONAL", "VAR_KEYWORD")
+                }
+                missing_req = [rp for rp in req_params if rp not in explicit_names]
+                if missing_req:
+                    errors.append(f"Symbol {key} missing explicit required_params: {missing_req}")
+
+        attr_req_params: dict[str, list[str]] = dict(spec.get("attr_required_params", {}))
+        for attr_name, a_reqs in attr_req_params.items():
+            a_sig = attr_sigs.get(attr_name)
+            if a_sig is None:
+                errors.append(f"Symbol {key}.{attr_name} declares required_params {a_reqs} but has no signature")
+            else:
+                explicit_a = {
+                    p["name"]
+                    for p in a_sig
+                    if p["kind"] not in ("VAR_POSITIONAL", "VAR_KEYWORD")
+                }
+                missing_a = [rp for rp in a_reqs if rp not in explicit_a]
+                if missing_a:
+                    errors.append(f"Symbol {key}.{attr_name} missing explicit required_params: {missing_a}")
+
+        rec_entry: dict[str, Any] = {
             "resolved_symbol": resolved_name,
             "kind": spec["kind"],
             "type": type(obj).__name__,
-            "signature": signature_record(obj),
+            "signature": sig_rec,
             "ast_sha256_16": ast_fingerprint(obj),
             "required_attrs": req_attrs,
             "attr_signatures": attr_sigs,
             "attr_asts": attr_asts,
         }
+        if req_params:
+            rec_entry["required_params"] = req_params
+        if attr_req_params:
+            rec_entry["attr_required_params"] = attr_req_params
+        if spec.get("critical_defaults"):
+            rec_entry["critical_defaults"] = list(spec["critical_defaults"])
+        records[key] = rec_entry
 
     # Check Rust `flare-helios` source surface
     helios_src = hi_dir / "helios" / "src"
@@ -416,17 +495,61 @@ def inspect_current_upstream(env_root: Path) -> dict[str, Any]:
     }
 
 
-def signature_compatible(expected: list[dict[str, Any]] | None, actual: list[dict[str, Any]] | None) -> tuple[bool, str]:
-    if expected is None or actual is None:
+def signature_compatible(
+    expected: list[dict[str, Any]] | None,
+    actual: list[dict[str, Any]] | None,
+    *,
+    critical_defaults: Iterable[str] | None = None,
+    required_params: Iterable[str] | None = None,
+) -> tuple[bool, str]:
+    if expected is None:
         return True, "ok"
+    if actual is None:
+        return False, "callable signature disappeared"
+
+    crit_set = set(CRITICAL_DEFAULT_PARAMS)
+    if critical_defaults is not None:
+        crit_set.update(critical_defaults)
+    req_set = set(required_params) if required_params is not None else set()
+
     act_map = {p["name"]: p for p in actual}
+    explicit_act_names = {
+        p["name"]
+        for p in actual
+        if p["kind"] not in ("VAR_POSITIONAL", "VAR_KEYWORD")
+    }
     has_var_kw = any(p["kind"] == "VAR_KEYWORD" for p in actual)
-    # 1. Every parameter that existed previously must still exist (or be absorbed by **kwargs)
+
+    # 0. Explicit `required_params` must remain explicit named parameters even on `**kwargs` functions
+    for rp in sorted(req_set):
+        if rp not in explicit_act_names:
+            return False, f"missing explicit required parameter '{rp}'"
+
+    # 1. Every parameter that existed previously must still exist (or be absorbed by **kwargs,
+    #    except critical/required parameters which must never silently vanish behind **kwargs)
     for ep in expected:
         if ep["kind"] in ("VAR_POSITIONAL", "VAR_KEYWORD"):
             continue
-        if ep["name"] not in act_map and not has_var_kw:
-            return False, f"removed parameter '{ep['name']}'"
+        ename = ep["name"]
+        must_stay_explicit = (ename in crit_set) or (ename in req_set)
+        if ename not in act_map:
+            if must_stay_explicit or not has_var_kw:
+                return False, f"removed parameter '{ename}'"
+            continue
+        ap = act_map[ename]
+        if ep.get("has_default") and not ap.get("has_default"):
+            return False, f"parameter '{ename}' lost its default value"
+        if (
+            ename in crit_set
+            and "default_repr" in ep
+            and "default_repr" in ap
+            and ep["default_repr"] != ap["default_repr"]
+        ):
+            return (
+                False,
+                f"changed default on critical parameter '{ename}': {ep['default_repr']} -> {ap['default_repr']}",
+            )
+
     # 2. Any NEW parameter added upstream MUST have a default value so existing callers don't break
     exp_names = {p["name"] for p in expected}
     for ap in actual:
@@ -443,19 +566,42 @@ def compare_against_contract(baseline: dict[str, Any], current: dict[str, Any], 
 
     base_syms = baseline.get("symbols", {})
     curr_syms = current.get("symbols", {})
+    spec_by_key = {f"{s['module']}:{s['symbol']}": s for s in PYTHON_SYMBOL_SPECS}
 
     for key, b_rec in base_syms.items():
         if key not in curr_syms:
             breaking.append(f"Contract symbol disappeared: {key}")
             continue
         c_rec = curr_syms[key]
-        ok, reason = signature_compatible(b_rec.get("signature"), c_rec.get("signature"))
+        spec = spec_by_key.get(key, {})
+        crit_defs = [
+            *CRITICAL_DEFAULT_PARAMS,
+            *(b_rec.get("critical_defaults") or ()),
+            *(c_rec.get("critical_defaults") or ()),
+            *(spec.get("critical_defaults") or ()),
+        ]
+        req_params = list(b_rec.get("required_params") or spec.get("required_params") or ())
+        ok, reason = signature_compatible(
+            b_rec.get("signature"),
+            c_rec.get("signature"),
+            critical_defaults=crit_defs,
+            required_params=req_params,
+        )
         if not ok:
             breaking.append(f"Signature breakage on {key}: {reason}")
 
+        attr_req_map: dict[str, list[str]] = {
+            **(spec.get("attr_required_params") or {}),
+            **(b_rec.get("attr_required_params") or {}),
+        }
         for attr, b_asig in (b_rec.get("attr_signatures") or {}).items():
             c_asig = (c_rec.get("attr_signatures") or {}).get(attr)
-            ok_a, reason_a = signature_compatible(b_asig, c_asig)
+            ok_a, reason_a = signature_compatible(
+                b_asig,
+                c_asig,
+                critical_defaults=crit_defs,
+                required_params=attr_req_map.get(attr),
+            )
             if not ok_a:
                 breaking.append(f"Signature breakage on {key}.{attr}: {reason_a}")
 

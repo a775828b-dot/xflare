@@ -70,9 +70,11 @@ if [ -n "${XFLARE_EXTRA_ENV:-}" ]; then
   ENV_VARS="${ENV_VARS} ${XFLARE_EXTRA_ENV}"
 fi
 
-tmux kill-session -t xf_4x2_a 2>/dev/null || true
-tmux kill-session -t xf_4x2_b 2>/dev/null || true
-tmux kill-session -t xf_4x2_router 2>/dev/null || true
+for _sess in xf_4x2_a xf_4x2_b xf_4x2_router xf_router_8000; do
+  if tmux has-session -t "${_sess}" 2>/dev/null; then
+    tmux kill-session -t "${_sess}" 2>/dev/null || true
+  fi
+done
 sleep 1
 
 echo "[xflare-4x2] Launching Instance A (NUMA 0, GPUs 0,1,2,3 -> :${PORT_A}, c=${PER_GROUP_CONCURRENCY}, host_kv=${HOST_KV_GIB}G, reserve=${GPU_RESERVE_GIB_A}G)"

@@ -22,6 +22,8 @@ set -euo pipefail
 
 OPTANE0="/data/fast/p5800x1/xflare-engram/engram-0-weights.safetensors"
 OPTANE1="/data/fast/p5800x2/xflare-engram/engram-1-weights.safetensors"
+HF_OPTANE0="${XFLARE_ENGRAM_SHARD0:-/data/fast/p5800x1/dsv41-1214-engram/model-00047-of-00048.safetensors}"
+HF_OPTANE1="${XFLARE_ENGRAM_SHARD1:-/data/fast/p5800x2/dsv41-1214-engram/model-00048-of-00048.safetensors}"
 ENGRAM0_PID="3a9e87f6527dbe09bf3354ff83883aaa8010086cb850022335a4a44521a8d37e"
 ENGRAM1_PID="14d4e3d9e72e365f52158339088e5a530cd652e8f29628fd972fb864a73e21d9"
 ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
@@ -106,6 +108,11 @@ bind_one_file() {
 
 bind_core() {
   local core_dir="$1"
+  if [[ ! -f "${OPTANE0}" || ! -f "${OPTANE1}" ]] && [[ -f "${HF_OPTANE0}" && -f "${HF_OPTANE1}" ]]; then
+    echo "[bind-engram-optane] Legacy Optane Engram files absent; delegating --bind to zero-copy HF shards (${HF_OPTANE0}, ${HF_OPTANE1})"
+    bind_core_hf "${core_dir}" "${HF_OPTANE0}" "${HF_OPTANE1}"
+    return 0
+  fi
   check_optane_mounts
   if [[ ! -d "${core_dir}/weights" ]]; then
     echo "[bind-engram-optane] FATAL: invalid core dir ${core_dir}" >&2
@@ -177,6 +184,9 @@ ensure_core_hf() {
 ensure_core() {
   local core_dir="$1"
   if [[ ! -f "${OPTANE0}" || ! -f "${OPTANE1}" ]]; then
+    if [[ -f "${HF_OPTANE0}" && -f "${HF_OPTANE1}" ]]; then
+      ensure_core_hf "${core_dir}" "${HF_OPTANE0}" "${HF_OPTANE1}"
+    fi
     return 0
   fi
   bind_core "${core_dir}"
@@ -246,6 +256,14 @@ PY
 
 preseed_cache() {
   check_optane_mounts
+  if [[ ! -f "${OPTANE0}" || ! -f "${OPTANE1}" ]]; then
+    if [[ -f "${HF_OPTANE0}" && -f "${HF_OPTANE1}" ]]; then
+      echo "[bind-engram-optane] Zero-copy HF Optane Engram mode active (${HF_OPTANE0}, ${HF_OPTANE1}); core-cache pre-seeding skipped."
+      return 0
+    fi
+    echo "[bind-engram-optane] FATAL: Optane Engram backing files not found (${OPTANE0} or ${HF_OPTANE0})" >&2
+    exit 1
+  fi
   local blobs="${ENV_ROOT}/core-cache/blobs"
   mkdir -p "${blobs}"
   local b0="${blobs}/${ENGRAM0_PID}.safetensors"

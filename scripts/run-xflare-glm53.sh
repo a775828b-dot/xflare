@@ -52,7 +52,7 @@ PRESTASH_K="${XFLARE_PRESTASH_K:-6}"
 DYN_SWAPS="${XFLARE_DYN_SWAPS:-8}"
 VRAM_EXCL="${XFLARE_VRAM_EXCLUSIVE:-1}"
 HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-12}"
-if [[ -z "${XFLARE_COLD_TAIL_PCT+x}" ]]; then
+if [[ -z "${XFLARE_COLD_TAIL_PCT:+x}" ]]; then
   if [[ "${HOST_KV_GIB}" != "0" && -n "${HOST_KV_GIB}" ]]; then
     COLD_TAIL_PCT="5.0"
   else
@@ -60,6 +60,12 @@ if [[ -z "${XFLARE_COLD_TAIL_PCT+x}" ]]; then
   fi
 else
   COLD_TAIL_PCT="${XFLARE_COLD_TAIL_PCT}"
+fi
+if [[ "${XFLARE_ALLOW_LOW_COLD_TAIL:-0}" != "1" ]]; then
+  if awk -v hkv="${HOST_KV_GIB:-0}" -v ct="${COLD_TAIL_PCT:-}" 'BEGIN { exit !((hkv + 0.0) > 8.0 && (ct == "" || (ct + 0.0) < 5.0)) }'; then
+    echo "[xflare] FATAL (Redline #5): XFLARE_HOST_KV_GIB=${HOST_KV_GIB} (> 8 GiB) requires XFLARE_COLD_TAIL_PCT >= 5.0 (got '${COLD_TAIL_PCT}') to prevent Host-RAM OOM/swap; set XFLARE_ALLOW_LOW_COLD_TAIL=1 to override." >&2
+    exit 1
+  fi
 fi
 DRAFT_TOKENS="${XFLARE_MTP_DRAFT_TOKENS:-}"
 
@@ -85,7 +91,7 @@ if [[ -f "${ENV_ROOT}/env.sh" ]]; then
 fi
 
 if [[ "${XFLARE_DROP_CACHES:-0}" == "1" ]] && sudo -n true 2>/dev/null; then
-  sudo -n sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null || true
+  sudo -n sh -c 'echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null || true
 fi
 
 EXTRA_ARGS=()

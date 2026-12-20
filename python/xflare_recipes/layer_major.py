@@ -1126,12 +1126,23 @@ class LayerMajorPreparedDecoder:
         # so alias `moe_out_full` onto the 100% disjoint slice [83.9M..167.8M) inside `shared_in` -> saves 160 MiB
         # during `session.tune()` (unlocks S=61 with ~1.98M VRAM KV cleanly!).
         _max_moe_chunk = 16384
+        _configured_moe_chunk: int | None = None
         for _w_idx in range(self.decoder_start):
             _hyb = getattr(getattr(weights.layers[_w_idx], "experts", None), "experts", None)
             _rcfg = getattr(getattr(_hyb, "runtime", None), "config", None)
             if _rcfg is not None and getattr(_rcfg, "max_moe_chunk_tokens", None):
-                _max_moe_chunk = max(16384, min(max_cap, int(_rcfg.max_moe_chunk_tokens)))
+                _configured_moe_chunk = int(_rcfg.max_moe_chunk_tokens)
+                _max_moe_chunk = max(16384, min(max_cap, _configured_moe_chunk))
                 break
+        _eff_moe_chunk_bound = min(
+            total_tokens,
+            _configured_moe_chunk if _configured_moe_chunk is not None else _max_moe_chunk,
+        )
+        if self.sub_chunk > _eff_moe_chunk_bound:
+            raise ValueError(
+                f"LayerMajorPreparedDecoder requires lm_sub_chunk ({self.sub_chunk}) <= "
+                f"max_moe_chunk ({_eff_moe_chunk_bound})"
+            )
         self._max_moe_chunk = _max_moe_chunk
         moe_chunk_elems = _max_moe_chunk * 5120
         if shared_in.numel() >= 2 * moe_chunk_elems:
@@ -1261,6 +1272,70 @@ class LayerMajorPreparedDecoder:
             and bool(row_shard_surfaces(runtime))
             and os.environ.get("XFLARE_LM_ROW_SHARD", "1").strip().lower() not in ("0", "false", "no", "off")
         )
+        # Pre-check ALL Row-Shard eligibility requirements (Engram `projection_full`, sub-chunk Gather/RS,
+        # Engram AllToAll, and 128-row suffix GatherShards) BEFORE skipping `ConcurrentAllReduce` and BEFORE
+        # calling `.functional(session=session)` on any row-shard collective/MHC plans!
+        if want_row_shard:
+            _pre_st = self.sub_chunk // world
+            _pre_top_k = int(sub_scratch.router.ids.shape[1])
+            _pre_packed_cols = 5120 + 4 * _pre_top_k
+            _has_engram = any(weights.layers[i].engram is not None for i in range(self.decoder_start))
+            _engram_proj_ok = all(
+                "projection_full" in weights.layers[i].engram
+                for i in range(self.decoder_start)
+                if weights.layers[i].engram is not None
+            )
+            if not _engram_proj_ok:
+                want_row_shard = False
+            else:
+                _pre_ffn_in = declaration_tensor(
+                    examples, "lm.sh.ffn_packed_in", (_pre_st, _pre_packed_cols), torch.bfloat16, device
+                )
+                _pre_ffn_out = declaration_tensor(
+                    examples, "lm.sh.ffn_packed_out", (self.sub_chunk, _pre_packed_cols), torch.bfloat16, device
+                )
+                _fits_sub = (
+                    PreparedGatherShards.fits(
+                        runtime,
+                        sub_scratch.attention_hc.normalized[:_pre_st],
+                        sub_scratch.attention_hc.normalized[: self.sub_chunk],
+                    )
+                    and PreparedReduceScatter.fits(
+                        runtime,
+                        sub_scratch.attention.output[: self.sub_chunk],
+                        sub_scratch.attention_output[:_pre_st],
+                    )
+                    and PreparedGatherShards.fits(runtime, _pre_ffn_in, _pre_ffn_out)
+                    and PreparedReduceScatter.fits(
+                        runtime,
+                        sub_scratch.mlp_partial[: self.sub_chunk],
+                        sub_scratch.mlp_output[:_pre_st],
+                    )
+                )
+                if _fits_sub and _has_engram:
+                    _eg_cols = 6144 // world
+                    _pre_a2a_in = declaration_tensor(
+                        examples, "lm.sh.engram_a2a_in", (world, _pre_st, _eg_cols), torch.bfloat16, device
+                    )
+                    _pre_a2a_out = declaration_tensor(
+                        examples, "lm.sh.engram_a2a_out", (world, _pre_st, _eg_cols), torch.bfloat16, device
+                    )
+                    _fits_engram = bool(PreparedAllToAll.fits(runtime, _pre_a2a_in, _pre_a2a_out))
+                else:
+                    _fits_engram = True
+                if _fits_sub and _fits_engram:
+                    _pre_suf_in = declaration_tensor(
+                        examples, "lm.sh.suffix_in", (128, 20488), torch.bfloat16, device
+                    )
+                    _pre_suf_out = declaration_tensor(
+                        examples, "lm.sh.suffix_out", (world * 128, 20488), torch.bfloat16, device
+                    )
+                    _fits_suffix = bool(PreparedGatherShards.fits(runtime, _pre_suf_in, _pre_suf_out))
+                else:
+                    _fits_suffix = False
+                if not (_fits_sub and _fits_engram and _fits_suffix):
+                    want_row_shard = False
+
         from ignition.preparation.persistent import persistent_copy
 
         self._row_shard_world = world if want_row_shard else 1
@@ -1771,6 +1846,14 @@ class LayerMajorPreparedDecoder:
             if examples is not None:
                 examples[cap_bundle_key] = (full_experts, full_engram_lookups)
 
+        for _fe in self.full_experts:
+            _fe_mc = getattr(_fe, "moe_chunk_tokens", None)
+            if _fe_mc is not None and self.sub_chunk > int(_fe_mc):
+                raise ValueError(
+                    f"LayerMajorPreparedDecoder requires lm_sub_chunk ({self.sub_chunk}) <= "
+                    f"moe_chunk_tokens ({int(_fe_mc)})"
+                )
+
         # Suffix Decoder (L20..L39, T=128) + Head for terminal_prefill — shared across ALL terminal_prefill capacities!
         self.suffix_layers: list[PreparedLayer] = []
         self.head = None
@@ -1950,6 +2033,10 @@ class LayerMajorPreparedDecoder:
             if srm is not None:
                 for rm in srm:
                     max_moe_ws = max(max_moe_ws, int(getattr(rm, "workspace_nbytes", 0)))
+        if B > moe_chunk_t:
+            raise ValueError(
+                f"LayerMajorPreparedDecoder requires lm_sub_chunk ({B}) <= moe_chunk_tokens ({moe_chunk_t})"
+            )
         n_moe_chunks = T // moe_chunk_t
         engram_cols = int(getattr(self, "_engram_lookup_cols", 6144))
         engram_bytes = (T * engram_cols * 2) if self.full_engram_lookups else 0

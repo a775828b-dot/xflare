@@ -31,7 +31,6 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
-import resource
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
@@ -240,6 +239,8 @@ def main(cli_args: list[str] | None = None) -> int:
         return 0
 
     try:
+        import resource
+
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         target = min(65536, hard if hard > 0 else 65536)
         if soft < target:
@@ -321,6 +322,7 @@ def main(cli_args: list[str] | None = None) -> int:
         context_recall=bool(args.context_recall),
         layer_major_prefill=bool(args.layer_major_prefill),
         lm_sub_chunk=int(args.lm_sub_chunk),
+        cold_rank_order=info.get("cold_rank_order"),
     )
     if out_path.is_symlink() or out_path.exists():
         if out_path.is_symlink():

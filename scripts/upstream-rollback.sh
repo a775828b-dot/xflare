@@ -8,9 +8,23 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MODE="${1:---dry-run}"
-ENV_ROOT="${XFLARE_ENV:-/data/fast/nvme1/xflare-env}"
-SNAP_DIR="${2:-${ENV_ROOT}/rollback/20261207-pre-upgrade}"
+ENV_ROOT="${XFLARE_ENV_ROOT:-${XFLARE_ENV:-/data/fast/nvme1/xflare-env}}"
+if [[ -n "${2:-}" ]]; then
+  SNAP_DIR="$2"
+else
+  ROLLBACK_ROOT="${ENV_ROOT}/rollback"
+  SNAP_DIR=""
+  if [[ -d "${ROLLBACK_ROOT}" ]]; then
+    SNAP_DIR="$(find "${ROLLBACK_ROOT}" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | awk 'BEGIN{best=-1; dir=""} {t=$1+0; sub(/^[^ ]+ /, ""); if (t > best || (t == best && $0 > dir)) {best=t; dir=$0}} END{if (dir != "") print dir}')"
+  fi
+  if [[ -z "${SNAP_DIR}" ]]; then
+    echo "[rollback] FATAL: no snapshot directory specified and none found under ${ROLLBACK_ROOT}" >&2
+    exit 1
+  fi
+fi
 
 if [[ ! -d "${SNAP_DIR}" ]]; then
   echo "[rollback] FATAL: snapshot directory not found: ${SNAP_DIR}" >&2
@@ -49,17 +63,42 @@ if pgrep -x xflare-serve >/dev/null 2>&1; then
   exit 1
 fi
 
+git -C "${ENV_ROOT}/src/hyperflare-inference" checkout -- .
 git -C "${ENV_ROOT}/src/hyperflare-inference" checkout "${HI_BRANCH}"
+git -C "${ENV_ROOT}/src/hyperflare-recipes" checkout -- .
 git -C "${ENV_ROOT}/src/hyperflare-recipes" checkout "${HR_BRANCH}"
+
+PATCH_FILE=""
+if [[ -f "${SNAP_DIR}/helios-xflare-runtime.patch" ]]; then
+  PATCH_FILE="${SNAP_DIR}/helios-xflare-runtime.patch"
+elif [[ -f "${REPO_ROOT}/patches/helios-xflare-runtime.patch" ]]; then
+  PATCH_FILE="${REPO_ROOT}/patches/helios-xflare-runtime.patch"
+fi
+if [[ -n "${PATCH_FILE}" ]]; then
+  if git -C "${ENV_ROOT}/src/hyperflare-inference" apply --check "${PATCH_FILE}" 2>/dev/null; then
+    git -C "${ENV_ROOT}/src/hyperflare-inference" apply "${PATCH_FILE}"
+    echo "[rollback] Re-applied runtime patch: ${PATCH_FILE}"
+  elif git -C "${ENV_ROOT}/src/hyperflare-inference" apply --reverse --check "${PATCH_FILE}" 2>/dev/null; then
+    echo "[rollback] Runtime patch already included in ${HI_BRANCH}: ${PATCH_FILE}"
+  else
+    echo "[rollback] NOTE: runtime patch not applicable to ${HI_BRANCH}, skipping: ${PATCH_FILE}"
+  fi
+fi
+
 cp -af "${SNAP_DIR}/env.sh" "${ENV_ROOT}/env.sh"
 cp -af "${SNAP_DIR}/xflare-serve" "${ENV_ROOT}/target/release/xflare-serve"
 if [[ -x "${SNAP_DIR}/xflare_pack" ]]; then
   cp -af "${SNAP_DIR}/xflare_pack" "${ENV_ROOT}/target/release/xflare_pack"
 fi
 if [[ -f "${SNAP_DIR}/flashinfer-site-packages.tar" ]]; then
-  rm -rf "${ENV_ROOT}/venv/lib/python3.12/site-packages/flashinfer" \
-         "${ENV_ROOT}/venv/lib/python3.12/site-packages"/flashinfer_python-*.dist-info
-  tar -xf "${SNAP_DIR}/flashinfer-site-packages.tar" -C "${ENV_ROOT}/venv/lib/python3.12/site-packages"
+  SITE_PACKAGES="$("${ENV_ROOT}/venv/bin/python" -c "import site; print(site.getsitepackages()[0])")"
+  if [[ -z "${SITE_PACKAGES}" || ! -d "${SITE_PACKAGES}" ]]; then
+    echo "[rollback] FATAL: failed to resolve site-packages via ${ENV_ROOT}/venv/bin/python" >&2
+    exit 1
+  fi
+  rm -rf "${SITE_PACKAGES}/flashinfer" \
+         "${SITE_PACKAGES}"/flashinfer_python-*.dist-info
+  tar -xf "${SNAP_DIR}/flashinfer-site-packages.tar" -C "${SITE_PACKAGES}"
 fi
 uv pip install --python "${ENV_ROOT}/venv/bin/python" --no-deps --reinstall "${ENV_ROOT}/src/hyperflare-inference/heliopause" >/dev/null
 

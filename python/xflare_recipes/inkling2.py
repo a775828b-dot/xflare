@@ -102,6 +102,7 @@ from .common import (
     EXPERT_FMT_ROW_NVFP4,
     SelectiveExpertLoaderMixin,
     load_hot_expert_profile,
+    write_hot_init_manifest,
 )
 from .hybrid_moe import (
     HybridLayerExperts,
@@ -1001,6 +1002,7 @@ def prepare_inkling2_tp1(
         if (config.context_recall and config.drafting and config.host_mode == "mailbox")
         else None
     )
+    has_hot_profile = bool(config.hot_profile_path and Path(config.hot_profile_path).is_file())
     hot_ids = load_hot_expert_profile(
         config.hot_profile_path,
         num_layers=num_layers,
@@ -1008,12 +1010,16 @@ def prepare_inkling2_tp1(
         hot_slots=config.hot_slots,
         weighted_knapsack=config.weighted_knapsack,
     )
-    cold_order = load_hot_expert_profile(
-        config.hot_profile_path,
-        num_layers=num_layers,
-        num_experts=text.experts,
-        hot_slots=text.experts,
-        weighted_knapsack=False,
+    cold_order = (
+        load_hot_expert_profile(
+            config.hot_profile_path,
+            num_layers=num_layers,
+            num_experts=text.experts,
+            hot_slots=text.experts,
+            weighted_knapsack=False,
+        )
+        if has_hot_profile
+        else None
     )
 
     with phase(progress, "Load weights"):
@@ -1655,4 +1661,28 @@ def prepare_inkling2_tp1(
         ),
         close_resources=tuple(c for c in (scoring, hybrid_rt) if c is not None),
     )
+    prepared.xflare_hot_ids = hot_ids
+    prepared.xflare_cold_rank_order = cold_order
     return prepared, hot_ids, layer_fmt_names
+
+
+def write_inkling2_hot_init_manifest(
+    export_dir: Path | str,
+    hot_ids_per_layer: list[list[int]],
+    *,
+    model_name: str = "Inkling-2-Small",
+    layer_formats: list[str] | None = None,
+    elastic_hot_slots: int = 0,
+    hot_slots: int | None = None,
+    cold_rank_order: list[list[int]] | None = None,
+) -> Path:
+    """Write `xflare_hot_init.json` for Inkling-2-Small with optional per-layer `cold_rank_order`."""
+    return write_hot_init_manifest(
+        export_dir,
+        hot_ids_per_layer,
+        model_name=model_name,
+        layer_formats=layer_formats,
+        elastic_hot_slots=elastic_hot_slots,
+        hot_slots=hot_slots,
+        cold_rank_order=cold_rank_order,
+    )

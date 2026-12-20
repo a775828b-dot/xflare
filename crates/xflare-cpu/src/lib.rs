@@ -681,11 +681,11 @@ impl NumaTopology {
         for n in 0..MAX_NODES {
             let path = format!("/sys/devices/system/node/node{n}/cpulist");
             let Ok(text) = std::fs::read_to_string(&path) else {
-                break;
+                continue;
             };
             let raw_cpus = parse_cpu_list(&text);
             if raw_cpus.is_empty() {
-                break;
+                continue;
             }
             all_nodes.push((n, raw_cpus));
         }
@@ -722,6 +722,70 @@ impl NumaTopology {
             return idx;
         }
         phys_node.min(self.node_cpus.len().saturating_sub(1))
+    }
+}
+
+/// Construct an `mbind` / `set_mempolicy` physical NUMA bitmask from `phys_node_ids`.
+/// When `exclude_first_when_gt2` is `true` and `phys_node_ids.len() > 2`, excludes `phys_node_ids[0]`
+/// so the primary GPU/mailbox NUMA node keeps headroom (`[4, 5, 6, 7] -> 0xE0`, `[0..=7] -> 0xFE`,
+/// `[0, 1] -> 0x03`, `[4, 5] -> 0x30`, `[4] -> 0x10`). When `false`, includes all `phys_node_ids`
+/// (`[4, 5, 6, 7] -> 0xF0`).
+#[inline]
+pub fn build_phys_numa_mask(phys_node_ids: &[usize], exclude_first_when_gt2: bool) -> u64 {
+    let mut all = 0u64;
+    for &p in phys_node_ids {
+        if p < 63 {
+            all |= 1u64 << p;
+        }
+    }
+    if all == 0 {
+        return 0x01;
+    }
+    if exclude_first_when_gt2 && phys_node_ids.len() > 2 {
+        let first = phys_node_ids[0].min(62);
+        let excl = all & !(1u64 << first);
+        if excl != 0 { excl } else { all }
+    } else {
+        all
+    }
+}
+
+/// Compute `(spill_mask, same_socket_sibling_mask, sibling_phys_node, remote_socket_mask)`
+/// for `NumaBuffer::alloc_inner` when reserving headroom on the primary physical NUMA node.
+#[inline]
+pub fn compute_primary_numa_spill_masks(
+    node: usize,
+    phys_node_ids: &[usize],
+) -> Option<(u64, u64, Option<usize>, u64)> {
+    if phys_node_ids.len() < 2 {
+        return None;
+    }
+    let first_phys = phys_node_ids[0];
+    if node != first_phys || node >= 63 {
+        return None;
+    }
+    let all_mask = build_phys_numa_mask(phys_node_ids, false);
+    let spill_mask = all_mask & !(1u64 << node);
+    if spill_mask == 0 {
+        return None;
+    }
+    if phys_node_ids.len() >= 8 {
+        let mut s_local = 0u64;
+        for &p in &phys_node_ids[1..4] {
+            if p < 63 {
+                s_local |= 1u64 << p;
+            }
+        }
+        let mut s_remote = 0u64;
+        for &p in &phys_node_ids[4..] {
+            if p < 63 {
+                s_remote |= 1u64 << p;
+            }
+        }
+        let rem = if s_remote != 0 { s_remote } else { spill_mask };
+        Some((spill_mask, s_local, Some(phys_node_ids[1]), rem))
+    } else {
+        Some((spill_mask, 0, None, spill_mask))
     }
 }
 
@@ -849,20 +913,23 @@ impl NumaBuffer {
             ((addr + TWO_MB - 1) & !(TWO_MB - 1)) as *mut u8
         };
 
-        let mut split_local_len: Option<(usize, u64)> = None;
-        if !use_hugetlb && node == 0 && num_nodes >= 2 && reserve_bytes > 0 {
-            if let Some(node0_total) = read_numa_node_memtotal_bytes(0) {
-                let local_cap = node0_total.saturating_sub(reserve_bytes) & !(TWO_MB - 1);
-                if aligned_len > local_cap {
-                    let spill_mask: u64 = ((1u64 << num_nodes.min(64)) - 1) & !1u64;
-                    if spill_mask != 0 {
-                        split_local_len = Some((local_cap, spill_mask));
+        let mut split_local_len: Option<(usize, u64, u64, Option<usize>, u64)> = None;
+        if !use_hugetlb && num_nodes >= 2 && reserve_bytes > 0 {
+            let topo = NumaTopology::detect();
+            if let Some((spill_mask, s_local_mask, sib_phys, rem_sock_mask)) =
+                compute_primary_numa_spill_masks(node, &topo.phys_node_ids)
+            {
+                if let Some(primary_total) = read_numa_node_memtotal_bytes(node) {
+                    let local_cap = primary_total.saturating_sub(reserve_bytes) & !(TWO_MB - 1);
+                    if aligned_len > local_cap {
+                        split_local_len =
+                            Some((local_cap, spill_mask, s_local_mask, sib_phys, rem_sock_mask));
                     }
                 }
             }
         }
 
-        if let Some((local_cap, spill_mask)) = split_local_len {
+        if let Some((local_cap, spill_mask, s0_mask, sib_phys_opt, rem_sock_mask)) = split_local_len {
             let mask0: u64 = 1u64 << node;
             if local_cap > 0 {
                 let rc0 = unsafe {
@@ -883,14 +950,13 @@ impl NumaBuffer {
                 }
             }
             let spill_len = aligned_len - local_cap;
-            // On 8-NUMA dual-socket (NPS=4), prefer same-socket sibling nodes {1,2,3} (`0x0E`)
-            // to avoid cross-socket xGMI hops at the 8-NUMA barrier, overflowing to `0xF0` only
-            // if Socket-0 sibling headroom (leaving >= 2.25 GiB free/node) is exceeded!
-            let s0_mask: u64 = if num_nodes == 8 { 0x0Eu64 } else { 0 };
+            // On 8-NUMA dual-socket (NPS=4), prefer same-socket sibling nodes (`s0_mask`)
+            // to avoid cross-socket xGMI hops at the 8-NUMA barrier, overflowing to `rem_sock_mask` only
+            // if local-socket sibling headroom (leaving >= 2.25 GiB free/node) is exceeded!
             let s0_spill = if s0_mask != 0 {
-                if let Some(node1_total) = read_numa_node_memtotal_bytes(1) {
+                if let Some(sib_total) = sib_phys_opt.and_then(read_numa_node_memtotal_bytes) {
                     let per_node_margin = (2usize << 30) + (256usize << 20); // 2.25 GiB/node headroom
-                    let per_node_avail = node1_total.saturating_sub(aligned_len.saturating_add(per_node_margin));
+                    let per_node_avail = sib_total.saturating_sub(aligned_len.saturating_add(per_node_margin));
                     let s0_cap = (per_node_avail.saturating_mul(3)) & !(TWO_MB - 1);
                     spill_len.min(s0_cap) & !(TWO_MB - 1)
                 } else {
@@ -918,15 +984,15 @@ impl NumaBuffer {
                 }
             }
             let rem_spill = spill_len - s0_spill;
+            let eff_rem_mask: u64 = if s0_spill > 0 { rem_sock_mask } else { spill_mask };
             if rem_spill > 0 {
-                let rem_mask: u64 = if s0_spill > 0 { 0xF0u64 } else { spill_mask };
                 let rc2 = unsafe {
                     libc::syscall(
                         libc::SYS_mbind,
                         aligned_ptr.add(local_cap + s0_spill) as *mut c_void,
                         rem_spill,
                         3i32, // MPOL_INTERLEAVE
-                        &rem_mask as *const u64,
+                        &eff_rem_mask as *const u64,
                         64usize,
                         1u32, // MPOL_MF_STRICT
                     )
@@ -938,11 +1004,14 @@ impl NumaBuffer {
                 }
             }
             eprintln!(
-                "[xflare-cpu] Node 0 NUMA spill: {:.2} GiB local (Node 0) + {:.2} GiB Socket-0 (0x0e) + {:.2} GiB remote (mask=0x{:x}, reserved {:.2} GiB for Host-RAM KV + OS)",
+                "[xflare-cpu] Node {} NUMA spill: {:.2} GiB local (Node {}) + {:.2} GiB same-socket (0x{:x}) + {:.2} GiB spill (mask=0x{:x}, reserved {:.2} GiB for Host-RAM KV + OS)",
+                node,
                 local_cap as f64 / (1024.0 * 1024.0 * 1024.0),
+                node,
                 s0_spill as f64 / (1024.0 * 1024.0 * 1024.0),
+                s0_mask,
                 rem_spill as f64 / (1024.0 * 1024.0 * 1024.0),
-                if s0_spill > 0 { 0xF0u64 } else { spill_mask },
+                eff_rem_mask,
                 reserve_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             );
         } else {
@@ -1301,6 +1370,7 @@ struct SharedExec {
     num_nodes: usize,
     lanes_per_node: usize,
     max_lanes_per_node: usize,
+    active_lanes_per_node: AtomicUsize,
     phys_cores_per_node: usize,
     smt_route_thresh: usize,
     m1_phys_only: bool,
@@ -1325,6 +1395,7 @@ struct SharedExec {
     groups: Box<[ExpertGroup]>,
     prestash_count: AtomicU32,
     prestash_completed: AtomicU32,
+    prestash_expert_done_lanes: [AtomicU32; 32],
     prestash_experts: [u16; 32],
     // Phase 3 double-buffered GPU H2D staging parameters
     stage_start: AtomicU32,
@@ -1363,10 +1434,9 @@ struct SharedExec {
     node_phase_b_done_lanes: [AlignedAtomicU32; MAX_NODES],
     node_done_seq: [AlignedAtomicU64; MAX_NODES],
 
-    // Inline Pass-1 cold-tail O_DIRECT pread slots executed by each node's highest lane
-    // (`lane == lanes_per_node - 1`) in parallel with `lanes 0..lanes_per_node - 1` compute
-    // (0 extra OS threads, 0 CFS preemption, 0.5 us submit, 24.3 GB/s across 4x9100 PRO!).
-    cold_io_active: AtomicBool,
+    // Inline Pass-1 cold-tail O_DIRECT pread slots executed by each node's helper lane
+    // (`lane == job_lanes`) in parallel with `lanes 0..job_lanes` compute ONLY when the exact
+    // `seq`'s `pack_job` word carries `JOB_COLD_IO_PASS1_BIT` (eliminating subset-lane data races!).
     cold_io_ops: [std::cell::UnsafeCell<Vec<cold_tier::ColdIoReadOp>>; MAX_NODES],
     cold_io_err: [AtomicI32; MAX_NODES],
     node_cold_io_done_seq: [AlignedAtomicU64; MAX_NODES],
@@ -1378,27 +1448,88 @@ struct SharedExec {
 unsafe impl Send for SharedExec {}
 unsafe impl Sync for SharedExec {}
 
-/// Atomically pack `(seq, active_lanes, task_kind)` into a single 64-bit doorbell word so
-/// subset-lane jobs (e.g. physical-core-only `PrestashL3` or `M=1` downshift) are 100% race-free
-/// even if a skipped SMT lane wakes late after the next job has already been published.
+const JOB_COLD_IO_PASS1_BIT: u64 = 1u64 << 16;
+
+/// Clamp `lanes_per_node` into the valid `1..=MAX_LANES_PER_NODE (128)` range.
 #[inline(always)]
-const fn pack_job(seq: u64, job_lanes: usize, kind: TaskKind) -> u64 {
-    (seq << 16) | (((job_lanes as u64) & 0xFF) << 8) | ((kind as u64) & 0xFF)
+pub const fn clamp_lanes_per_node(lanes_per_node: usize) -> usize {
+    if lanes_per_node < 1 {
+        1
+    } else if lanes_per_node > MAX_LANES_PER_NODE {
+        MAX_LANES_PER_NODE
+    } else {
+        lanes_per_node
+    }
+}
+
+/// Compute `max_lanes_per_node` bounded strictly to `1..=MAX_LANES_PER_NODE (128)`.
+#[inline(always)]
+pub fn compute_max_lanes_per_node(
+    lanes_per_node: usize,
+    elastic_req: usize,
+    min_node_cpus: usize,
+) -> usize {
+    let base = clamp_lanes_per_node(lanes_per_node);
+    if elastic_req > base {
+        elastic_req.min(min_node_cpus).clamp(base, MAX_LANES_PER_NODE)
+    } else {
+        base
+    }
+}
+
+/// Atomically pack `(47-bit seq, 1-bit cold_io_pass1, 8-bit active_lanes, 8-bit task_kind)` into a
+/// single 64-bit doorbell word so subset-lane jobs (`PrestashL3`, `M=1` downshift, `set_active_lanes_per_node`,
+/// and Pass-1 `cold_io_pass1`) are 100% race-free even if a skipped lane wakes after the next job publishes.
+#[inline(always)]
+const fn pack_job(seq: u64, job_lanes: usize, kind: TaskKind, cold_io_pass1: bool) -> u64 {
+    (seq << 17)
+        | (if cold_io_pass1 { JOB_COLD_IO_PASS1_BIT } else { 0 })
+        | (((job_lanes as u64) & 0xFF) << 8)
+        | ((kind as u64) & 0xFF)
 }
 
 #[inline(always)]
-const fn unpack_job(packed: u64) -> (u64, usize, u32) {
-    (packed >> 16, ((packed >> 8) & 0xFF) as usize, (packed & 0xFF) as u32)
+const fn unpack_job(packed: u64) -> (u64, usize, u32, bool) {
+    (
+        packed >> 17,
+        ((packed >> 8) & 0xFF) as usize,
+        (packed & 0xFF) as u32,
+        (packed & JOB_COLD_IO_PASS1_BIT) != 0,
+    )
 }
 
 impl SharedExec {
     #[inline]
     fn publish_job(&self, seq: u64, job_lanes: usize, kind: TaskKind) {
-        self.job_seq.0.swap(pack_job(seq, job_lanes, kind), Ordering::SeqCst);
+        self.publish_job_ex(seq, job_lanes, kind, false);
+    }
+
+    #[inline]
+    fn publish_job_ex(&self, seq: u64, job_lanes: usize, kind: TaskKind, cold_io_pass1: bool) {
+        self.job_seq
+            .0
+            .swap(pack_job(seq, job_lanes, kind, cold_io_pass1), Ordering::SeqCst);
         if self.sleeping_workers.0.load(Ordering::SeqCst) != 0 {
             self.worker_futex.0.fetch_add(1, Ordering::SeqCst);
             futex_wake_all(&self.worker_futex);
         }
+    }
+
+    #[inline]
+    fn record_prestash_expert_lane_done(&self, k: usize, total_active_lanes: u32) {
+        if k < 32 {
+            if self.prestash_expert_done_lanes[k].fetch_add(1, Ordering::AcqRel) + 1 == total_active_lanes {
+                self.prestash_completed.fetch_max((k + 1) as u32, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn set_active_lanes_per_node(&self, lanes: usize) -> usize {
+        let cap = self.max_lanes_per_node.min(MAX_LANES_PER_NODE).max(1);
+        let clamped = lanes.clamp(1, cap);
+        self.active_lanes_per_node.store(clamped, Ordering::Release);
+        clamped
     }
 }
 
@@ -3014,7 +3145,16 @@ unsafe fn prestash_range_into_l3(ptr: *const u8, len: usize) -> u64 {
 }
 
 #[inline(always)]
-fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, job_lanes: usize, kind: u32, blackhole: &mut u64) {
+fn run_worker_job(
+    exec: &SharedExec,
+    node: usize,
+    lane: usize,
+    seq: u64,
+    job_lanes: usize,
+    kind: u32,
+    cold_io_pass1: bool,
+    blackhole: &mut u64,
+) {
     let lanes = exec.lanes_per_node as u32;
     let shard_node = &exec.shards[node];
     let i_n = shard_node.inter_per_node;
@@ -3195,6 +3335,7 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, job_lan
         if lane >= pl {
             return;
         }
+        let total_active_lanes = (exec.num_nodes * pl) as u32;
         let cnt = exec.prestash_count.load(Ordering::Relaxed) as usize;
         let shard = &exec.shards[node];
         const STRIPE: usize = 8192; // check abort every 8 KiB (~1.5-2 us) for crisp zero-stall abort without breaking HW prefetcher
@@ -3204,6 +3345,7 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, job_lan
             }
             let eid = exec.prestash_experts[k] as usize;
             if !shard.is_ram_resident(eid) {
+                exec.record_prestash_expert_lane_done(k, total_active_lanes);
                 continue;
             }
             let bytes = shard.total_expert_bytes(eid);
@@ -3224,9 +3366,7 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, job_lan
                     cur += step;
                 }
             }
-            if node == 0 && lane == 0 {
-                exec.prestash_completed.store((k + 1) as u32, Ordering::Relaxed);
-            }
+            exec.record_prestash_expert_lane_done(k, total_active_lanes);
         }
         if exec.node_phase_b_done_lanes[node].0.fetch_add(1, Ordering::AcqRel) + 1 == (pl as u32) {
             exec.node_phase_b_done_lanes[node].0.store(0, Ordering::Relaxed);
@@ -3241,7 +3381,7 @@ fn run_worker_job(exec: &SharedExec, node: usize, lane: usize, seq: u64, job_lan
         let lanes_usize = job_lanes;
         let lanes = job_lanes as u32;
         if lane >= lanes_usize {
-            if lane == lanes_usize && exec.cold_io_active.load(Ordering::Relaxed) {
+            if cold_io_pass1 && lane == lanes_usize {
                 let mut err = 0i32;
                 let ops = unsafe { &*exec.cold_io_ops[node].get() };
                 for &op in ops.iter() {
@@ -3567,8 +3707,8 @@ fn worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) {
             return;
         }
         last_packed = packed;
-        let (seq, job_lanes, kind) = unpack_job(packed);
-        run_worker_job(&exec, node, lane, seq, job_lanes, kind, &mut blackhole);
+        let (seq, job_lanes, kind, cold_io_pass1) = unpack_job(packed);
+        run_worker_job(&exec, node, lane, seq, job_lanes, kind, cold_io_pass1, &mut blackhole);
     }
 }
 
@@ -3624,8 +3764,8 @@ fn smt_worker_main(exec: Arc<SharedExec>, node: usize, lane: usize, cpu: usize) 
             return;
         }
         last_packed = packed;
-        let (seq, job_lanes, kind) = unpack_job(packed);
-        run_worker_job(&exec, node, lane, seq, job_lanes, kind, &mut blackhole);
+        let (seq, job_lanes, kind, cold_io_pass1) = unpack_job(packed);
+        run_worker_job(&exec, node, lane, seq, job_lanes, kind, cold_io_pass1, &mut blackhole);
     }
 }
 
@@ -3659,9 +3799,13 @@ pub struct MailboxServeConfig {
     pub rank0_numa_node: Option<usize>,
     /// Optional per-layer initial hot expert IDs from `xflare_hot_init.json` to pre-seed Host-RAM cold tile mirror.
     pub initial_hot_eids: Option<Vec<Vec<u16>>>,
+    /// Optional per-layer Zipf cold expert rank ordering from `xflare_hot_init.json` matching `register_layer_map`.
+    pub cold_rank_order: Option<Vec<Vec<u16>>>,
     /// Stage-DMA tile width from `xflare_hot_init.json` (default: 32).
     pub stage_tile_experts: usize,
 }
+
+pub type MoECpuConfig = MailboxServeConfig;
 
 impl Default for MailboxServeConfig {
     fn default() -> Self {
@@ -3680,6 +3824,7 @@ impl Default for MailboxServeConfig {
             tp_peers: Vec::new(),
             rank0_numa_node: None,
             initial_hot_eids: None,
+            cold_rank_order: None,
             stage_tile_experts: stage::STAGE_TILE_EXPERTS,
         }
     }
@@ -4185,15 +4330,21 @@ impl HostExpertEngine {
 
         let fmts_vec = layer_formats.to_vec();
         let mut shard_handles = Vec::with_capacity(num_nodes);
+        let inter_per_node = geom.inter / num_nodes;
+        let hidden_per_node = geom.hidden / num_nodes;
         for n in 0..num_nodes {
             let cpu0 = topo.node_cpus[n][0];
+            let bind_phys_node = topo.phys_node_ids[n];
             let fmts_n = fmts_vec.clone();
             shard_handles.push(thread::spawn(move || {
                 pin_current_thread(cpu0);
-                NodeWeightShard::alloc_synthetic_with_formats(
+                NodeWeightShard::alloc_synthetic_nonuniform(
                     geom,
-                    num_nodes,
-                    n,
+                    bind_phys_node,
+                    n * inter_per_node,
+                    inter_per_node,
+                    n * hidden_per_node,
+                    hidden_per_node,
                     &fmts_n,
                     num_experts_per_layer,
                     use_hugetlb,
@@ -4230,6 +4381,7 @@ impl HostExpertEngine {
         let mut shard_handles = Vec::with_capacity(num_nodes);
         for n in 0..num_nodes {
             let cpu0 = topo.node_cpus[n][0];
+            let bind_phys_node = topo.phys_node_ids[n];
             let fmts_n = fmts_vec.clone();
             let i_n = inter_blocks[n] * 32;
             let h_n = hidden_blocks[n] * 32;
@@ -4241,7 +4393,7 @@ impl HostExpertEngine {
                 pin_current_thread(cpu0);
                 NodeWeightShard::alloc_synthetic_nonuniform(
                     geom,
-                    n,
+                    bind_phys_node,
                     ic,
                     i_n,
                     hc,
@@ -4320,17 +4472,14 @@ impl HostExpertEngine {
             alloc_zeroed(Layout::from_size_align(MAX_ROUTES * geom.inter * 2, 64).unwrap()) as *mut u16
         };
 
+        let lanes_per_node = clamp_lanes_per_node(lanes_per_node);
         let phys_cores_per_node = detect_phys_cores_on_node(&topo.node_cpus[0]);
         let min_node_cpus = topo.node_cpus.iter().map(|c| c.len()).min().unwrap_or(lanes_per_node);
         let elastic_req: usize = std::env::var("XFLARE_ELASTIC_SMT_LANES")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0);
-        let max_lanes_per_node = if elastic_req > lanes_per_node {
-            elastic_req.min(min_node_cpus).min(MAX_LANES_PER_NODE).max(lanes_per_node)
-        } else {
-            lanes_per_node
-        };
+        let max_lanes_per_node = compute_max_lanes_per_node(lanes_per_node, elastic_req, min_node_cpus);
         let smt_route_thresh: usize = std::env::var("XFLARE_SMT_ROUTE_THRESH")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -4363,6 +4512,7 @@ impl HostExpertEngine {
             num_nodes,
             lanes_per_node,
             max_lanes_per_node,
+            active_lanes_per_node: AtomicUsize::new(lanes_per_node),
             phys_cores_per_node,
             smt_route_thresh,
             m1_phys_only,
@@ -4383,6 +4533,7 @@ impl HostExpertEngine {
             groups: vec![ExpertGroup::default(); MAX_ROUTES].into_boxed_slice(),
             prestash_count: AtomicU32::new(0),
             prestash_completed: AtomicU32::new(0),
+            prestash_expert_done_lanes: std::array::from_fn(|_| AtomicU32::new(0)),
             prestash_experts: [0u16; 32],
             stage_start: AtomicU32::new(0),
             stage_count: AtomicU32::new(0),
@@ -4411,7 +4562,6 @@ impl HostExpertEngine {
             node_phase_b_next: std::array::from_fn(|_| AlignedAtomicI32(AtomicI32::new(0))),
             node_phase_b_done_lanes: std::array::from_fn(|_| AlignedAtomicU32(AtomicU32::new(0))),
             node_done_seq: std::array::from_fn(|_| AlignedAtomicU64(AtomicU64::new(0))),
-            cold_io_active: AtomicBool::new(false),
             cold_io_ops: std::array::from_fn(|_| std::cell::UnsafeCell::new(Vec::with_capacity(16))),
             cold_io_err: std::array::from_fn(|_| AtomicI32::new(0)),
             node_cold_io_done_seq: std::array::from_fn(|_| AlignedAtomicU64(AtomicU64::new(0))),
@@ -4532,7 +4682,7 @@ impl HostExpertEngine {
         self.exec.publish_job(seq, jl, TaskKind::UnpackSingleExpert);
 
         let disp_lane = self.exec.lanes_per_node - 1;
-        run_worker_job(&self.exec, 0, disp_lane, seq, jl, TaskKind::UnpackSingleExpert as u32, &mut self.blackhole);
+        run_worker_job(&self.exec, 0, disp_lane, seq, jl, TaskKind::UnpackSingleExpert as u32, false, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
                 std::hint::spin_loop();
@@ -4577,6 +4727,24 @@ impl HostExpertEngine {
         self.exec.use_nta_for_cold.store(enabled, Ordering::Relaxed);
     }
 
+    /// Dynamically adjust active compute lanes per NUMA node, clamped strictly to
+    /// `1..=self.max_lanes_per_node.min(MAX_LANES_PER_NODE)`.
+    pub fn set_active_lanes_per_node(&mut self, lanes: usize) -> usize {
+        self.exec.set_active_lanes_per_node(lanes)
+    }
+
+    pub fn active_lanes_per_node(&self) -> usize {
+        self.exec.active_lanes_per_node.load(Ordering::Acquire)
+    }
+
+    pub fn lanes_per_node(&self) -> usize {
+        self.exec.lanes_per_node
+    }
+
+    pub fn max_lanes_per_node(&self) -> usize {
+        self.exec.max_lanes_per_node
+    }
+
     /// Complete any pending L+1 async `io_uring` cold-expert lookahead prefetch and bind its RAM slot.
     #[inline]
     pub fn complete_cold_lookahead_if_any(&mut self) {
@@ -4590,7 +4758,7 @@ impl HostExpertEngine {
     }
 
     /// Submit an async L+1 cold-expert lookahead prefetch via `io_uring` during GPU Attention.
-    pub fn submit_cold_lookahead(&mut self, layer_id: usize, local_eids: &[u16], swap_pin_mask: &[u64; 8]) {
+    pub fn submit_cold_lookahead(&mut self, layer_id: usize, local_eids: &[u16], swap_pin_mask: &[u64]) {
         if local_eids.is_empty() {
             return;
         }
@@ -4615,7 +4783,7 @@ impl HostExpertEngine {
         }
         self.complete_cold_lookahead_if_any();
         let num_e = self.exec.geom.num_experts;
-        let mut by_layer: Vec<(usize, [u64; 8], Vec<u16>)> = Vec::new();
+        let mut by_layer: Vec<(usize, cold_tier::ExpertPinMask, Vec<u16>)> = Vec::new();
         for &gid_u16 in global_experts {
             if gid_u16 == u16::MAX {
                 continue;
@@ -4626,12 +4794,10 @@ impl HostExpertEngine {
             let idx = if let Some(pos) = by_layer.iter().position(|x| x.0 == lid) {
                 pos
             } else {
-                by_layer.push((lid, [0u64; 8], Vec::new()));
+                by_layer.push((lid, [0u64; cold_tier::EXPERT_PIN_MASK_WORDS], Vec::new()));
                 by_layer.len() - 1
             };
-            if (eid >> 6) < 8 {
-                by_layer[idx].1[eid >> 6] |= 1u64 << (eid & 63);
-            }
+            cold_tier::pin_active_expert(&mut by_layer[idx].1, eid);
             if !self.exec.shards[0].is_ram_resident(gid) && !by_layer[idx].2.contains(&(eid as u16)) {
                 by_layer[idx].2.push(eid as u16);
             }
@@ -4667,7 +4833,7 @@ impl HostExpertEngine {
         self.exec.publish_job(seq, jl, TaskKind::RepackSingleExpert);
 
         let disp_lane = self.exec.lanes_per_node - 1;
-        run_worker_job(&self.exec, 0, disp_lane, seq, jl, TaskKind::RepackSingleExpert as u32, &mut self.blackhole);
+        run_worker_job(&self.exec, 0, disp_lane, seq, jl, TaskKind::RepackSingleExpert as u32, false, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
                 std::hint::spin_loop();
@@ -4681,7 +4847,7 @@ impl HostExpertEngine {
         let seq = self.seq;
         let jl = self.exec.lanes_per_node;
         self.exec.publish_job(seq, jl, TaskKind::EmptyPing);
-        run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, jl, TaskKind::EmptyPing as u32, &mut self.blackhole);
+        run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, jl, TaskKind::EmptyPing as u32, false, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
                 std::hint::spin_loop();
@@ -4718,7 +4884,7 @@ impl HostExpertEngine {
         self.exec.stage_slab_ptr.store(slab_ptr as u64, Ordering::Relaxed);
         let jl = self.exec.lanes_per_node;
         self.exec.publish_job(seq, jl, TaskKind::StageB12xTile);
-        run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, jl, TaskKind::StageB12xTile as u32, &mut self.blackhole);
+        run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, jl, TaskKind::StageB12xTile as u32, false, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
                 std::hint::spin_loop();
@@ -4748,11 +4914,14 @@ impl HostExpertEngine {
         } else {
             self.exec.lanes_per_node
         };
+        for k in 0..cnt {
+            self.exec.prestash_expert_done_lanes[k].store(0, Ordering::Relaxed);
+        }
         self.exec.prestash_count.store(cnt as u32, Ordering::Relaxed);
         self.exec.prestash_completed.store(0, Ordering::Relaxed);
         self.exec.publish_job(seq, pl, TaskKind::PrestashL3);
         if pl == self.exec.lanes_per_node {
-            run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, pl, TaskKind::PrestashL3 as u32, &mut self.blackhole);
+            run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, pl, TaskKind::PrestashL3 as u32, false, &mut self.blackhole);
         }
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
@@ -4787,12 +4956,15 @@ impl HostExpertEngine {
         } else {
             self.exec.lanes_per_node
         };
+        for k in 0..cnt {
+            self.exec.prestash_expert_done_lanes[k].store(0, Ordering::Relaxed);
+        }
         self.exec.prestash_count.store(cnt as u32, Ordering::Relaxed);
         self.exec.prestash_completed.store(0, Ordering::Relaxed);
         self.exec.publish_job(seq, pl, TaskKind::PrestashL3);
 
         let mut aborted = false;
-        let mut completed_cnt = 0usize;
+        let total_active_lanes = (self.exec.num_nodes * pl) as u32;
         if pl == self.exec.lanes_per_node {
             // Dispatcher runs its own lane (node=0, lane=pl-1) while polling GPU doorbell every 8 KiB!
             let shard = &self.exec.shards[0];
@@ -4805,6 +4977,7 @@ impl HostExpertEngine {
                 }
                 let eid = self.exec.prestash_experts[k] as usize;
                 if !shard.is_ram_resident(eid) {
+                    self.exec.record_prestash_expert_lane_done(k, total_active_lanes);
                     continue;
                 }
                 let bytes = shard.total_expert_bytes(eid);
@@ -4825,7 +4998,7 @@ impl HostExpertEngine {
                     }
                     cur += step;
                 }
-                completed_cnt = k + 1;
+                self.exec.record_prestash_expert_lane_done(k, total_active_lanes);
             }
             if self.exec.node_phase_b_done_lanes[0].0.fetch_add(1, Ordering::AcqRel) + 1 == (pl as u32) {
                 self.exec.node_phase_b_done_lanes[0].0.store(0, Ordering::Relaxed);
@@ -4844,9 +5017,7 @@ impl HostExpertEngine {
                 std::hint::spin_loop();
             }
         }
-        if pl < self.exec.lanes_per_node {
-            completed_cnt = self.exec.prestash_completed.load(Ordering::Relaxed) as usize;
-        }
+        let completed_cnt = self.exec.prestash_completed.load(Ordering::Acquire) as usize;
         (aborted, completed_cnt)
     }
 
@@ -4875,7 +5046,14 @@ impl HostExpertEngine {
             }
         }
         self.exec.x_bf16_ext.store(0, Ordering::Relaxed);
-        self.dispatch_routes_tiered(num_tokens, [u64::MAX; 4], routes, &[0u64; 8], out_f32, ptr::null_mut());
+        self.dispatch_routes_tiered(
+            num_tokens,
+            [u64::MAX; 4],
+            routes,
+            &[0u64; cold_tier::EXPERT_PIN_MASK_WORDS],
+            out_f32,
+            ptr::null_mut(),
+        );
     }
 
     /// Execute full two-phase hybrid CPU MoE forward directly from raw contiguous BF16 activations.
@@ -4895,7 +5073,7 @@ impl HostExpertEngine {
             active_tok_mask,
             x_bf16,
             routes,
-            &[0u64; 8],
+            &[0u64; cold_tier::EXPERT_PIN_MASK_WORDS],
             out_f32,
             out_bf16_opt,
         );
@@ -4913,7 +5091,7 @@ impl HostExpertEngine {
         active_tok_mask: [u64; 4],
         x_bf16: &[u16],
         routes: &[CpuRoute],
-        swap_pin_mask: &[u64; 8],
+        swap_pin_mask: &[u64],
         out_f32: &mut [f32],
         out_bf16_opt: *mut u16,
     ) {
@@ -4936,7 +5114,15 @@ impl HostExpertEngine {
         routes: &[CpuRoute],
         out_f32: &mut [f32],
     ) {
-        self.forward_bf16_tiered_direct(num_tokens, [u64::MAX; 4], x_bf16, routes, &[0u64; 8], out_f32, ptr::null_mut());
+        self.forward_bf16_tiered_direct(
+            num_tokens,
+            [u64::MAX; 4],
+            x_bf16,
+            routes,
+            &[0u64; cold_tier::EXPERT_PIN_MASK_WORDS],
+            out_f32,
+            ptr::null_mut(),
+        );
     }
 
     fn dispatch_routes_tiered(
@@ -4944,7 +5130,7 @@ impl HostExpertEngine {
         num_tokens: usize,
         active_tok_mask: [u64; 4],
         routes: &[CpuRoute],
-        swap_pin_mask: &[u64; 8],
+        swap_pin_mask: &[u64],
         out_f32: &mut [f32],
         out_bf16_opt: *mut u16,
     ) {
@@ -4964,14 +5150,14 @@ impl HostExpertEngine {
         let mut any_missing = false;
         let mut first_missing_layer = usize::MAX;
         let mut multi_layer_missing = false;
-        let mut seen_access = [0u64; 8];
+        let mut seen_access = [0u64; cold_tier::EXPERT_PIN_MASK_WORDS];
         let base_layer = (routes[0].expert_id as usize) / num_e;
 
         for r in &routes[..max_r] {
             let gid = r.expert_id as usize;
             let lid = gid / num_e;
             let eid = gid % num_e;
-            if lid == base_layer && (eid >> 6) < 8 {
+            if lid == base_layer && (eid >> 6) < cold_tier::EXPERT_PIN_MASK_WORDS {
                 let bit = 1u64 << (eid & 63);
                 if (seen_access[eid >> 6] & bit) == 0 {
                     seen_access[eid >> 6] |= bit;
@@ -5008,8 +5194,10 @@ impl HostExpertEngine {
         let mut ram_routes: Vec<CpuRoute> = Vec::with_capacity(max_r);
         let mut cold_routes: Vec<CpuRoute> = Vec::with_capacity(32);
         let mut missing_unique: Vec<u16> = Vec::with_capacity(16);
-        let mut missing_mask = [0u64; 8];
-        let mut pass1_pin_mask = *swap_pin_mask;
+        let mut missing_mask = [0u64; cold_tier::EXPERT_PIN_MASK_WORDS];
+        let mut pass1_pin_mask = [0u64; cold_tier::EXPERT_PIN_MASK_WORDS];
+        let copy_words = swap_pin_mask.len().min(cold_tier::EXPERT_PIN_MASK_WORDS);
+        pass1_pin_mask[..copy_words].copy_from_slice(&swap_pin_mask[..copy_words]);
 
         for &r in &routes[..max_r] {
             let gid = r.expert_id as usize;
@@ -5017,15 +5205,14 @@ impl HostExpertEngine {
             let eid = gid % num_e;
             if self.exec.shards[0].is_ram_resident(gid) {
                 ram_routes.push(r);
-                if lid == layer_id && (eid >> 6) < 8 {
-                    pass1_pin_mask[eid >> 6] |= 1u64 << (eid & 63);
+                if lid == layer_id {
+                    cold_tier::pin_active_expert(&mut pass1_pin_mask, eid);
                 }
             } else {
                 cold_routes.push(r);
-                if (eid >> 6) < 8 {
-                    let bit = 1u64 << (eid & 63);
-                    if (missing_mask[eid >> 6] & bit) == 0 {
-                        missing_mask[eid >> 6] |= bit;
+                if !cold_tier::is_expert_pinned(&missing_mask, eid) {
+                    cold_tier::pin_active_expert(&mut missing_mask, eid);
+                    if !missing_unique.contains(&(eid as u16)) {
                         missing_unique.push(eid as u16);
                     }
                 }
@@ -5149,15 +5336,12 @@ impl HostExpertEngine {
                 ct.complete_inflight(&self.exec.shards, plan)
                     .expect("[xflare-cold-tier] overlapped complete_inflight failed");
             }
-            let mut batch_mask = [0u64; 8];
-            for &e in &missing_unique[..overlap_cnt] {
-                let ei = e as usize;
-                batch_mask[ei >> 6] |= 1u64 << (ei & 63);
-            }
+            let mut batch_mask = [0u64; cold_tier::EXPERT_PIN_MASK_WORDS];
+            cold_tier::pin_active_experts(&mut batch_mask, &missing_unique[..overlap_cnt]);
             batch_routes.clear();
             for &r in &cold_routes {
                 let ei = (r.expert_id as usize) % num_e;
-                if (batch_mask[ei >> 6] & (1u64 << (ei & 63))) != 0 {
+                if cold_tier::is_expert_pinned(&batch_mask, ei) || missing_unique[..overlap_cnt].contains(&(ei as u16)) {
                     batch_routes.push(r);
                 }
             }
@@ -5183,15 +5367,12 @@ impl HostExpertEngine {
                     ct.complete_inflight(&self.exec.shards, plan)
                         .expect("[xflare-cold-tier] overflow complete_inflight failed");
                 }
-                let mut batch_mask = [0u64; 8];
-                for &e in chunk {
-                    let ei = e as usize;
-                    batch_mask[ei >> 6] |= 1u64 << (ei & 63);
-                }
+                let mut batch_mask = [0u64; cold_tier::EXPERT_PIN_MASK_WORDS];
+                cold_tier::pin_active_experts(&mut batch_mask, chunk);
                 batch_routes.clear();
                 for &r in &cold_routes {
                     let ei = (r.expert_id as usize) % num_e;
-                    if (batch_mask[ei >> 6] & (1u64 << (ei & 63))) != 0 {
+                    if cold_tier::is_expert_pinned(&batch_mask, ei) || chunk.contains(&(ei as u16)) {
                         batch_routes.push(r);
                     }
                 }
@@ -5319,23 +5500,27 @@ impl HostExpertEngine {
         // 3. SMT-aware single-pass static partitioning (`n_groups <= 128`, `lanes <= 16`):
         // Dynamically engages parked SMT siblings ONLY on compute-heavy batches (`max_r >= smt_route_thresh`)
         // so `c=1` keeps 100% uncontested physical-core DDR5 bandwidth while `c=2/c=4` scales Zen 4 BF16 compute!
+        let active_base = self
+            .exec
+            .active_lanes_per_node
+            .load(Ordering::Relaxed)
+            .clamp(1, self.exec.max_lanes_per_node.min(MAX_LANES_PER_NODE));
         let use_smt = !cold_io_in_pass1
-            && self.exec.max_lanes_per_node > self.exec.lanes_per_node
+            && self.exec.max_lanes_per_node > active_base
             && max_r >= self.exec.smt_route_thresh;
         let downshift_m1 = !cold_io_in_pass1
             && self.exec.m1_phys_only
-            && self.exec.lanes_per_node > self.exec.phys_cores_per_node
+            && active_base > self.exec.phys_cores_per_node
             && max_r <= n_groups;
         let lanes = if cold_io_in_pass1 {
-            self.exec.lanes_per_node - 1
+            (self.exec.lanes_per_node - 1).max(1)
         } else if use_smt {
             self.exec.max_lanes_per_node
         } else if downshift_m1 {
             self.exec.phys_cores_per_node.max(1)
         } else {
-            self.exec.lanes_per_node
+            active_base
         };
-        self.exec.cold_io_active.store(cold_io_in_pass1, Ordering::Relaxed);
         let phys = self.exec.phys_cores_per_node;
         let static_part = !self.exec.force_guided && n_groups <= 128 && lanes <= MAX_LANES_PER_NODE;
         self.exec.use_static_partition.store(static_part, Ordering::Relaxed);
@@ -5444,16 +5629,28 @@ impl HostExpertEngine {
 
         self.seq += 1;
         let seq = self.seq;
-        self.exec.publish_job(seq, lanes, TaskKind::MoeForward);
-        if use_smt {
+        self.exec.publish_job_ex(seq, lanes, TaskKind::MoeForward, cold_io_in_pass1);
+        if lanes > self.exec.lanes_per_node {
             self.exec.smt_wake_calls.fetch_add(1, Ordering::Relaxed);
-            self.exec.smt_job_seq.0.swap(pack_job(seq, lanes, TaskKind::MoeForward), Ordering::SeqCst);
+            self.exec
+                .smt_job_seq
+                .0
+                .swap(pack_job(seq, lanes, TaskKind::MoeForward, cold_io_in_pass1), Ordering::SeqCst);
             if self.exec.smt_parked.0.load(Ordering::SeqCst) > 0 {
                 self.exec.smt_futex.0.fetch_add(1, Ordering::SeqCst);
                 futex_wake_all(&self.exec.smt_futex);
             }
         }
-        run_worker_job(&self.exec, 0, self.exec.lanes_per_node - 1, seq, lanes, TaskKind::MoeForward as u32, &mut self.blackhole);
+        run_worker_job(
+            &self.exec,
+            0,
+            self.exec.lanes_per_node - 1,
+            seq,
+            lanes,
+            TaskKind::MoeForward as u32,
+            cold_io_in_pass1,
+            &mut self.blackhole,
+        );
 
         // Wait for all 8 NUMA nodes to finish Phase B
         for n in 0..self.exec.num_nodes {
@@ -5474,7 +5671,6 @@ impl HostExpertEngine {
                 }
             }
             io_wait_ns = t_w.elapsed().as_nanos() as u64;
-            self.exec.cold_io_active.store(false, Ordering::Relaxed);
         }
         io_wait_ns
     }
@@ -5510,7 +5706,7 @@ impl HostExpertEngine {
         self.exec.publish_job(seq, jl, TaskKind::RepackTpSingleExpert);
 
         let disp_lane = self.exec.lanes_per_node - 1;
-        run_worker_job(&self.exec, 0, disp_lane, seq, jl, TaskKind::RepackTpSingleExpert as u32, &mut self.blackhole);
+        run_worker_job(&self.exec, 0, disp_lane, seq, jl, TaskKind::RepackTpSingleExpert as u32, false, &mut self.blackhole);
         for n in 0..self.exec.num_nodes {
             while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
                 std::hint::spin_loop();
@@ -5651,11 +5847,18 @@ impl HostExpertEngine {
                                 .filter_map(|(e, c)| if e < num_experts { Some((e, c.as_f64().unwrap_or(0.0))) } else { None })
                                 .collect();
                             pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                            let layer_hot_slots = cfg
+                                .initial_hot_eids
+                                .as_ref()
+                                .and_then(|m| m.get(lid))
+                                .map(|v| v.len())
+                                .filter(|&n| n > 0)
+                                .unwrap_or(cfg.hot_slots);
                             let top_cnt = pairs.first().map(|x| x.1).unwrap_or(1.0).max(1e-9);
                             for (rank, &(e, cnt)) in pairs.iter().enumerate() {
                                 if cnt > 0.0 && rank < 160 {
                                     let frac = (cnt / top_cnt).clamp(0.0, 1.0) as f32;
-                                    seed_ema_priors[lid][e] = if rank < cfg.hot_slots {
+                                    seed_ema_priors[lid][e] = if rank < layer_hot_slots {
                                         // Gentle prior for known top-S experts so cold-start aligns quickly without freezing live domain shifts
                                         1.2 + 1.4 * frac.sqrt()
                                     } else {
@@ -5663,7 +5866,7 @@ impl HostExpertEngine {
                                     };
                                 }
                             }
-                            let start = cfg.hot_slots.min(pairs.len());
+                            let start = layer_hot_slots.min(pairs.len());
                             let end = (start + 24).min(pairs.len());
                             let top_cold = pairs.get(start).map(|x| x.1).unwrap_or(1.0).max(1e-9);
                             for &(e, cnt) in &pairs[start..end] {
@@ -5756,7 +5959,12 @@ impl HostExpertEngine {
         }
         swapper.set_seed_priors(&seed_ema_priors);
         if let Some(ref init_hot) = cfg.initial_hot_eids {
-            swapper.seed_initial_tiles_from_hot_eids(init_hot, cfg.stage_tile_experts, cfg.dyn_swaps_per_step > 0);
+            swapper.seed_initial_tiles_from_hot_eids_with_cold_order(
+                init_hot,
+                cfg.cold_rank_order.as_deref(),
+                cfg.stage_tile_experts,
+                cfg.dyn_swaps_per_step > 0,
+            );
         }
         let shared_layer_tiles = swapper.shared_layer_tiles();
         let mut stage_dma: Option<swap::StageDmaEngine> = None;
@@ -5884,6 +6092,9 @@ impl HostExpertEngine {
                                 }
                                 p_idle_spins = 0;
                                 p_last_seq = seq;
+                                if pmb.abort.abort_flag.load(Ordering::Acquire) != 0 {
+                                    pmb.abort.abort_flag.store(0, Ordering::Release);
+                                }
                                 let cmd = pmb.door.cmd;
                                 let l_id = (pmb.door.layer_id as usize).min(num_layers.saturating_sub(1));
                                 let n_t = pmb.door.num_tokens as usize;
@@ -5903,13 +6114,15 @@ impl HostExpertEngine {
                                             let pos = (r.token_id as usize).min(stage::STAGE_TILE_EXPERTS - 1);
                                             pref_tiles[b][pos] = layer_off + r.expert_id;
                                         }
-                                        let next_l = (l_id + 1) % num_layers.max(1);
-                                        let next_fmt = p_exec.shards[0].expert_format(next_l * num_experts);
                                         let mut signaled = false;
                                         let ok = eng.execute_prefetch_ring_v9(
                                             l_id,
                                             num_layers,
-                                            next_fmt,
+                                            |nl| {
+                                                let sh0 = &p_exec.shards[0];
+                                                let idx = (nl * num_experts).min(sh0.expert_fmt.len().saturating_sub(1));
+                                                sh0.expert_format(idx)
+                                            },
                                             &pref_tiles[..n_pref],
                                             &pmb.stage_ring_v9,
                                             &pmb.layer_tiles,
@@ -5990,7 +6203,7 @@ impl HostExpertEngine {
                                         };
                                         let next_opt = if has_next { Some(&next_ids) } else { None };
                                         let mut signaled = false;
-                                        let ok = eng.execute_tile_planes(
+                                        let ok = eng.execute_tile_planes_with_layer_fmt(
                                             l_id,
                                             &cur_ids,
                                             next_opt,
@@ -6000,6 +6213,11 @@ impl HostExpertEngine {
                                             &pmb.door.doorbell_seq,
                                             p_last_seq,
                                             &planes,
+                                            |nl| {
+                                                let sh0 = &p_exec.shards[0];
+                                                let idx = (nl * num_experts).min(sh0.expert_fmt.len().saturating_sub(1));
+                                                sh0.expert_format(idx)
+                                            },
                                             |ids, s0, s1, slab_ptr| {
                                                 p_repack_pool.repack_tile_range(
                                                     &p_exec.shards,
@@ -6273,14 +6491,16 @@ impl HostExpertEngine {
                             let pos = (r.token_id as usize).min(stage::STAGE_TILE_EXPERTS - 1);
                             pref_tiles[b][pos] = layer_off + r.expert_id;
                         }
-                        let next_l = (layer_id + 1) % num_layers.max(1);
-                        let next_fmt = self.exec.shards[0].expert_format(next_l * num_experts);
                         let eng_ptr: *mut HostExpertEngine = self;
                         let mut signaled = false;
                         let ok = eng.execute_prefetch_ring_v9(
                             layer_id,
                             num_layers,
-                            next_fmt,
+                            |nl| unsafe {
+                                let sh0 = &(&(*eng_ptr).exec).shards[0];
+                                let idx = (nl * num_experts).min(sh0.expert_fmt.len().saturating_sub(1));
+                                sh0.expert_format(idx)
+                            },
                             &pref_tiles[..n_pref],
                             &mb.stage_ring_v9,
                             &mb.layer_tiles,
@@ -6384,13 +6604,17 @@ impl HostExpertEngine {
                         } else {
                             mb.stage_bufs.w1_fp4_ptr[0]
                         };
-                        match swap::StageDmaEngine::init_with_max_slab(
-                            self.exec.geom,
+                        match swap::StageDmaEngine::init_with_max_slab_on_numa(
+                            slice_geom,
                             max_tile_slab_bytes,
                             cfg.cuda_context,
                             hint_ptr,
+                            cfg.rank0_numa_node,
                         ) {
-                            Ok(eng) => stage_dma = Some(eng),
+                            Ok(mut eng) => {
+                                eng.set_host_layer_tiles(Arc::clone(&shared_layer_tiles));
+                                stage_dma = Some(eng);
+                            }
                             Err(e) => {
                                 eprintln!("[xflare-stage-dma] FATAL: {e}");
                                 stage_dma_failed = true;
@@ -6436,7 +6660,7 @@ impl HostExpertEngine {
                         let next_opt = if has_next { Some(&next_ids) } else { None };
                         let eng_ptr: *mut HostExpertEngine = self;
                         let mut signaled = false;
-                        let ok = eng.execute_tile_planes(
+                        let ok = eng.execute_tile_planes_with_layer_fmt(
                             layer_id,
                             &cur_ids,
                             next_opt,
@@ -6446,6 +6670,11 @@ impl HostExpertEngine {
                             &mb.door.doorbell_seq,
                             last_seq,
                             &planes,
+                            |nl| unsafe {
+                                let sh0 = &(&(*eng_ptr).exec).shards[0];
+                                let idx = (nl * num_experts).min(sh0.expert_fmt.len().saturating_sub(1));
+                                sh0.expert_format(idx)
+                            },
                             |ids, s0, s1, slab_ptr| unsafe {
                                 if tp_world > 1 {
                                     if let Some(ref mut pool) = r0_repack_pool {
@@ -6642,7 +6871,7 @@ impl HostExpertEngine {
                         active_routes = num_routes;
                         t_after_zero_ns = t0.elapsed().as_nanos() as u64;
 
-                        let mut swap_pin_mask = [0u64; 8];
+                        let mut swap_pin_mask = [0u64; cold_tier::EXPERT_PIN_MASK_WORDS];
                         if self.cold_tier.is_some() && swapper.is_enabled() {
                             swapper.fill_inflight_eid_mask(layer_id, &mut swap_pin_mask);
                         }
@@ -6650,8 +6879,8 @@ impl HostExpertEngine {
                             let n_st = (mb.miss_gpu.active_stolen_count as usize).min(mailbox::MAX_MISS_GPU_SLOTS);
                             for s in 0..n_st {
                                 let se = mb.miss_gpu.active_stolen_eids[s] as usize;
-                                if se < num_experts && (se >> 6) < 8 {
-                                    swap_pin_mask[se >> 6] |= 1u64 << (se & 63);
+                                if se < num_experts {
+                                    cold_tier::pin_active_expert(&mut swap_pin_mask, se);
                                 }
                             }
                         }
@@ -6680,7 +6909,7 @@ impl HostExpertEngine {
                     let mut miss_local_cnt = 0usize;
                     if active_routes > 0 {
                         let layer_off = layer_id * num_experts;
-                        let mut seen = [0u64; 8];
+                        let mut seen = [0u64; cold_tier::EXPERT_PIN_MASK_WORDS];
                         let ps_match = last_prestashed_layer == layer_id;
                         if is_decode_step {
                             for v in miss_scores[layer_id].iter_mut() {
@@ -6697,7 +6926,7 @@ impl HostExpertEngine {
                                 miss_counts[layer_id][local_e] += 1;
                                 let w = local_e >> 6;
                                 let bit = 1u64 << (local_e & 63);
-                                if w < 8 && (seen[w] & bit) == 0 {
+                                if w < cold_tier::EXPERT_PIN_MASK_WORDS && (seen[w] & bit) == 0 {
                                     seen[w] |= bit;
                                     unique_cnt += 1;
                                     if is_decode_step {
@@ -6842,7 +7071,7 @@ impl HostExpertEngine {
                                 if self.cold_tier.is_some() && top_val[0] >= 1.5 {
                                     let cand_e = top_idx[0] as usize;
                                     if !self.is_expert_ram_resident(next_l, cand_e) {
-                                        let mut swap_pin_next = [0u64; 8];
+                                        let mut swap_pin_next = [0u64; cold_tier::EXPERT_PIN_MASK_WORDS];
                                         if swapper.is_enabled() {
                                             swapper.fill_inflight_eid_mask(next_l, &mut swap_pin_next);
                                         }
@@ -8685,5 +8914,78 @@ mod p64_tests {
             assert!(rel < 1e-5, "SMT/M1 parity failed: rel_l2={rel}");
         }
         drop(eng);
+    }
+
+    #[test]
+    fn test_pack_job_cold_io_bit_and_lanes_clamping() {
+        // C5: Verify 47-bit `seq` + 1-bit `cold_io_pass1` + 8-bit `job_lanes` + 8-bit `kind` roundtrip
+        for &cold_io in &[false, true] {
+            for &lanes in &[1usize, 8, 16, 64, MAX_LANES_PER_NODE] {
+                for &seq in &[1u64, 42, (1u64 << 46) - 1] {
+                    let p = pack_job(seq, lanes, TaskKind::MoeForward, cold_io);
+                    let (u_seq, u_lanes, u_kind, u_cold_io) = unpack_job(p);
+                    assert_eq!(u_seq, seq);
+                    assert_eq!(u_lanes, lanes);
+                    assert_eq!(u_kind, TaskKind::MoeForward as u32);
+                    assert_eq!(u_cold_io, cold_io);
+                }
+            }
+        }
+
+        // C3: Verify `lanes_per_node > 128` clamping and `compute_max_lanes_per_node` never exceeds `MAX_LANES_PER_NODE` (128)
+        assert_eq!(clamp_lanes_per_node(0), 1);
+        assert_eq!(clamp_lanes_per_node(16), 16);
+        assert_eq!(clamp_lanes_per_node(128), 128);
+        assert_eq!(clamp_lanes_per_node(256), MAX_LANES_PER_NODE);
+        assert_eq!(compute_max_lanes_per_node(200, 300, 256), MAX_LANES_PER_NODE);
+        assert_eq!(compute_max_lanes_per_node(200, 0, 256), MAX_LANES_PER_NODE);
+        assert_eq!(compute_max_lanes_per_node(16, 32, 24), 24);
+        assert_eq!(compute_max_lanes_per_node(16, 32, 8), 16);
+
+        // Verify `HostExpertEngine::from_shards` clamps `lanes_per_node > 128` and `set_active_lanes_per_node` clamps cleanly
+        let geom = MoeGeometry {
+            hidden: 256,
+            inter: 256,
+            num_experts: 4,
+            act: GatedAct::SwiGlu,
+        };
+        let mut eng = HostExpertEngine::new_synthetic(geom, 4, 300, false, false).unwrap();
+        assert_eq!(eng.lanes_per_node(), MAX_LANES_PER_NODE);
+        assert!(eng.max_lanes_per_node() <= MAX_LANES_PER_NODE);
+        assert_eq!(eng.set_active_lanes_per_node(0), 1);
+        assert_eq!(eng.active_lanes_per_node(), 1);
+        assert_eq!(eng.set_active_lanes_per_node(999), eng.max_lanes_per_node());
+        assert_eq!(eng.set_active_lanes_per_node(4), 4);
+        eng.empty_ping();
+        drop(eng);
+    }
+
+    #[test]
+    fn test_physical_numa_mask_mapping_socket1_isolated() {
+        // H7: Socket-1 isolated runs (`XFLARE_NUMA_NODE=4-7`) MUST bind to Socket 1 (`0xE0` / `0xF0`), never Socket 0!
+        assert_eq!(build_phys_numa_mask(&[4, 5, 6, 7], false), 0xF0);
+        assert_eq!(build_phys_numa_mask(&[4, 5, 6, 7], true), 0xE0);
+        assert_eq!(build_phys_numa_mask(&[0, 1, 2, 3], false), 0x0F);
+        assert_eq!(build_phys_numa_mask(&[0, 1, 2, 3], true), 0x0E);
+        assert_eq!(build_phys_numa_mask(&[0, 1, 2, 3, 4, 5, 6, 7], true), 0xFE);
+        assert_eq!(build_phys_numa_mask(&[4, 5], true), 0x30);
+        assert_eq!(build_phys_numa_mask(&[4], true), 0x10);
+
+        // Primary spill masks on Socket 1 `[4, 5, 6, 7]` (primary = node 4 -> spill = `0xE0`)
+        let (spill_s1, s_loc_s1, sib_s1, rem_s1) =
+            compute_primary_numa_spill_masks(4, &[4, 5, 6, 7]).unwrap();
+        assert_eq!(spill_s1, 0xE0);
+        assert_eq!(s_loc_s1, 0);
+        assert_eq!(sib_s1, None);
+        assert_eq!(rem_s1, 0xE0);
+        assert!(compute_primary_numa_spill_masks(0, &[4, 5, 6, 7]).is_none());
+
+        // Primary spill masks on full 8-NUMA `[0..=7]` (primary = node 0 -> same-socket `0x0E`, remote `0xF0`)
+        let (spill_all, s_loc_all, sib_all, rem_all) =
+            compute_primary_numa_spill_masks(0, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+        assert_eq!(spill_all, 0xFE);
+        assert_eq!(s_loc_all, 0x0E);
+        assert_eq!(sib_all, Some(1));
+        assert_eq!(rem_all, 0xF0);
     }
 }

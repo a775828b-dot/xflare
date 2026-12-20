@@ -192,7 +192,12 @@ pub struct PoolTierConfig {
 
 impl PoolTierConfig {
     pub fn is_full_ram(&self) -> bool {
-        (!self.vram_exclusive || self.hot_slots == 0) && self.cold_tail_experts == 0
+        let has_explicit_hot = self
+            .explicit_hot_eids
+            .as_ref()
+            .is_some_and(|m| m.iter().any(|r| !r.is_empty()));
+        (!self.vram_exclusive || (self.hot_slots == 0 && !has_explicit_hot))
+            && self.cold_tail_experts == 0
     }
 }
 
@@ -269,24 +274,6 @@ pub fn build_tier_plan(num_layers: usize, num_experts: usize, cfg: &PoolTierConf
         .as_deref()
         .and_then(|p| parse_seed_counts(p, num_layers, num_experts));
 
-    let hot_excl = if cfg.vram_exclusive {
-        cfg.hot_slots.min(num_experts)
-    } else {
-        0
-    };
-    let max_cold = num_experts.saturating_sub(hot_excl);
-    let cold_k = cfg.cold_tail_experts.min(max_cold);
-    let spare_swap = if hot_excl > 0 {
-        cfg.spare_swap_slots_per_layer.max(1)
-    } else {
-        0
-    };
-    let spare_cold = if cold_k > 0 {
-        cfg.spare_cold_slots_per_layer.max(2).min(cold_k)
-    } else {
-        0
-    };
-
     let mut ram_slot_of_eid = vec![vec![u16::MAX; num_experts]; num_layers];
     let mut eid_of_ram_slot = Vec::with_capacity(num_layers);
     let mut layer_ram_slots = Vec::with_capacity(num_layers);
@@ -298,6 +285,7 @@ pub fn build_tier_plan(num_layers: usize, num_experts: usize, cfg: &PoolTierConf
         .explicit_hot_eids
         .as_ref()
         .is_some_and(|m| m.iter().any(|r| !r.is_empty()));
+    let mut any_hot_excl = false;
 
     for l in 0..num_layers {
         // Skip RAM allocation & NVMe loading for dense layers (e.g. GLM-5.3 L0..2) that carry
@@ -316,6 +304,34 @@ pub fn build_tier_plan(num_layers: usize, num_experts: usize, cfg: &PoolTierConf
             continue;
         }
 
+        let layer_hot_slots = cfg
+            .explicit_hot_eids
+            .as_ref()
+            .and_then(|m| m.get(l))
+            .map(|v| v.len())
+            .filter(|&n| n > 0)
+            .unwrap_or(cfg.hot_slots);
+        let hot_excl = if cfg.vram_exclusive {
+            layer_hot_slots.min(num_experts)
+        } else {
+            0
+        };
+        if hot_excl > 0 {
+            any_hot_excl = true;
+        }
+        let max_cold = num_experts.saturating_sub(hot_excl);
+        let cold_k = cfg.cold_tail_experts.min(max_cold);
+        let spare_swap = if hot_excl > 0 {
+            cfg.spare_swap_slots_per_layer.max(1)
+        } else {
+            0
+        };
+        let spare_cold = if cold_k > 0 {
+            cfg.spare_cold_slots_per_layer.max(2).min(cold_k)
+        } else {
+            0
+        };
+
         // Deterministic frequency ranking: descending count, tie-break ascending expert_id!
         let mut order: Vec<usize> = (0..num_experts).collect();
         if let Some(ref c_all) = counts_opt {
@@ -330,11 +346,15 @@ pub fn build_tier_plan(num_layers: usize, num_experts: usize, cfg: &PoolTierConf
         let mut is_gpu_hot = vec![false; num_experts];
         if hot_excl > 0 {
             if let Some(ref exp_hot) = cfg.explicit_hot_eids {
-                if l < exp_hot.len() {
+                if l < exp_hot.len() && !exp_hot[l].is_empty() {
                     for &e in exp_hot[l].iter() {
                         if (e as usize) < num_experts {
                             is_gpu_hot[e as usize] = true;
                         }
+                    }
+                } else {
+                    for &e in order.iter().take(hot_excl) {
+                        is_gpu_hot[e] = true;
                     }
                 }
             } else {
@@ -388,7 +408,7 @@ pub fn build_tier_plan(num_layers: usize, num_experts: usize, cfg: &PoolTierConf
     }
 
     TieredPoolPlan {
-        vram_exclusive: hot_excl > 0,
+        vram_exclusive: any_hot_excl,
         num_layers,
         num_experts,
         ram_slot_of_eid,
@@ -864,4 +884,56 @@ pub fn write_xfw_header(file: &mut File, hdr: &XfwHeader) -> io::Result<()> {
 pub fn write_xfw_header_v2(file: &mut File, hdr: &XfwHeader, ext: &XfwHeaderV2Ext) -> io::Result<()> {
     let page = hdr.to_page_bytes_v2(ext);
     file.write_all(&page)
+}
+
+#[cfg(test)]
+mod tier_plan_tests {
+    use super::*;
+
+    #[test]
+    fn test_build_tier_plan_per_layer_explicit_hot_eids_asymmetric() {
+        // Simulate Enc256 / Dec216 + dense L0 + weighted knapsack L3 (180 hot) with scalar hot_slots = 216
+        let num_layers = 4;
+        let num_experts = 256;
+        let explicit_hot_eids = vec![
+            Vec::new(),                              // L0: dense layer -> 0 RAM slots
+            (0..256u16).collect::<Vec<u16>>(),       // L1: Enc256 (all 256 in VRAM) -> max_cold=0
+            (0..216u16).collect::<Vec<u16>>(),       // L2: Dec216 -> max_cold=40
+            (0..180u16).collect::<Vec<u16>>(),       // L3: Knapsack 180 -> max_cold=76
+        ];
+        let cfg = PoolTierConfig {
+            vram_exclusive: true,
+            hot_slots: 216,
+            seed_profile_path: None,
+            explicit_hot_eids: Some(explicit_hot_eids),
+            cold_tail_experts: 50,
+            spare_swap_slots_per_layer: 2,
+            spare_cold_slots_per_layer: 4,
+            node0_reserve_bytes: 0,
+        };
+        assert!(!cfg.is_full_ram());
+        let plan = build_tier_plan(num_layers, num_experts, &cfg);
+        assert!(plan.vram_exclusive);
+
+        // L0: dense skipped
+        assert_eq!(plan.layer_ram_slots[0], 0);
+
+        // L1: 256 GPU-hot -> max_cold = 0, cold_k = 0, warm = 0, spare_swap = 2, spare_cold = 0
+        assert_eq!(plan.layer_ram_slots[1], 2);
+        assert_eq!(plan.free_swap_slots[1].len(), 2);
+        assert_eq!(plan.free_cold_slots[1].len(), 0);
+        assert!(plan.ram_slot_of_eid[1].iter().all(|&s| s == u16::MAX));
+
+        // L2: 216 GPU-hot -> max_cold = 40, cold_k = min(50, 40) = 40, warm = 0, spare_swap = 2, spare_cold = 4
+        assert_eq!(plan.layer_ram_slots[2], 6);
+        assert_eq!(plan.free_swap_slots[2].len(), 2);
+        assert_eq!(plan.free_cold_slots[2].len(), 4);
+
+        // L3: 180 GPU-hot -> max_cold = 76, cold_k = min(50, 76) = 50, warm = 26, spare_swap = 2, spare_cold = 4
+        assert_eq!(plan.layer_ram_slots[3], 26 + 2 + 4);
+        assert_eq!(plan.free_swap_slots[3].len(), 2);
+        assert_eq!(plan.free_cold_slots[3].len(), 4);
+        let warm_cnt = plan.ram_slot_of_eid[3].iter().filter(|&&s| s != u16::MAX).count();
+        assert_eq!(warm_cnt, 26);
+    }
 }

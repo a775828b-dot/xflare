@@ -67,7 +67,11 @@ def main() -> int:
     ap.add_argument("--mla-compute-mode", choices=("bf16", "auto"), default="bf16")
     ap.add_argument("--stage-prefill", action="store_true", help="Enable Phase 3 double-buffered GPU PCIe 5.0 H2D cold-expert streaming for T>=1024 prefill")
     ap.add_argument("--no-stage-dma", action="store_true", help="Disable ABI v6 direct Hardware Copy Engine DMA (fallback to legacy Mapped-Host slab)")
-    ap.add_argument("--layer-major-prefill", action="store_true", help="Enable Phase 3.6 Option C Layer-Major superblock prefill for T>16384 (24K..64K)")
+    ap.add_argument(
+        "--layer-major-prefill",
+        action="store_true",
+        help="Accepted for CLI parity (no-op on GLM-5.3: glm_moe_dsa uses standard 64K Stage-DMA prefill rather than DS4.1's 4-stream mHC LayerMajorPreparedDecoder)",
+    )
     ap.add_argument("--mtp-only", action="store_true", help="Skip duplicate -no-mtp graphs (saves ~1.5 GiB CUDA Graph driver VRAM + 2x faster capture)")
     ap.add_argument("--dynamic-hot-swap", action="store_true", help="Enable Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swapping")
     ap.add_argument("--cpushare-prefill", action="store_true", help="Enable v2.3 zero-VRAM cooperative Prefill CPU-Share (offload last 2 cold tiles to 64 EPYC cores)")
@@ -81,6 +85,13 @@ def main() -> int:
     ap.add_argument("--staging-dir", default=str(Path(default_env_root) / "export-staging"), help="Temporary export staging directory (may reside on fast NVMe / Optane)")
     ap.add_argument("--skip-export", action="store_true", help="Only run prepare_rank_tp1 + memory_report")
     args = ap.parse_args()
+    if args.layer_major_prefill:
+        print(
+            "[T0.6b] WARNING: --layer-major-prefill is ignored by glm_moe_dsa; "
+            "GLM-5.3 uses standard 64K Stage-DMA prefill rather than DS4.1's 4-stream mHC LayerMajorPreparedDecoder.",
+            file=sys.stderr,
+            flush=True,
+        )
 
     is_spike = args.mode == "spike"
     hot_slots = args.hot_slots if args.hot_slots is not None else (8 if is_spike else 60)
@@ -222,23 +233,38 @@ def main() -> int:
                     staging=staging_dir,
                     form="directory",
                 )
-        from xflare_recipes.glm_dsa import load_glm_hot_expert_profile
-        routed_hot = load_glm_hot_expert_profile(
-            cfg.hot_profile_path,
-            num_layers=75,
-            num_experts=256,
-            hot_slots=hot_slots,
-            weighted_knapsack=cfg.weighted_knapsack,
-            first_routed_layer=3,
-            include_mtp=use_dspark,
-        )
-        hot_ids_export = [[], [], []] + routed_hot
+        from xflare_recipes.glm_dsa import load_glm_cold_rank_order, load_glm_hot_expert_profile
+        hot_ids_export = getattr(prepared, "xflare_hot_ids", None)
+        if hot_ids_export is None:
+            routed_hot = load_glm_hot_expert_profile(
+                cfg.hot_profile_path,
+                num_layers=75,
+                num_experts=256,
+                hot_slots=hot_slots,
+                weighted_knapsack=cfg.weighted_knapsack,
+                first_routed_layer=3,
+                include_mtp=use_dspark,
+            )
+            hot_ids_export = [[], [], []] + routed_hot
+        cold_order_export = getattr(prepared, "xflare_cold_rank_order", None)
+        if cold_order_export is None:
+            routed_cold = load_glm_cold_rank_order(
+                cfg.hot_profile_path,
+                num_layers=75,
+                num_experts=256,
+                first_routed_layer=3,
+                include_mtp=use_dspark,
+            )
+            if routed_cold is not None:
+                cold_order_export = [[], [], []] + routed_cold
         exp_fmt_name = "b12x_nvfp4" if args.native_nvfp4 else "mxfp4"
         hot_manifest_p = write_hot_init_manifest(
             export_path,
             hot_ids_export,
             model_name=Path(args.model).name,
             layer_formats=[exp_fmt_name] * len(hot_ids_export),
+            hot_slots=hot_slots,
+            cold_rank_order=cold_order_export,
         )
         exp_s = round(time.monotonic() - t_exp, 2)
         export_info = {

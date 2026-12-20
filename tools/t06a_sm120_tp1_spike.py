@@ -17,23 +17,126 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
-import torch
-from ignition.cli.config import Configuration
-from ignition.development import publisher as dev_publisher
-from ignition.parameters import PromptLogprobsParameters, SpeculationParameters
-from ignition.preparation.core_snapshot import export_options
-from ignition.preparation.model_core import export_core
-from ignition.preparation.module_images import ModuleImages
-from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, RECIPE
-from xflare_recipes.common import write_hot_init_manifest
-from xflare_recipes.deepseek41 import XFlareTP1Config, prepare_rank_tp1
-from xflare_recipes.storage import XFlareCoreStorage
+_ENGRAM_REL_TARGETS = (
+    Path("weights") / "engram-0-weights.safetensors",
+    Path("weights") / "engram-1-weights.safetensors",
+)
+_PROC_MOUNTS_PATH = Path("/proc/mounts")
+
+
+def _decode_proc_mount_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def _read_proc_mount_targets(proc_mounts: Path = _PROC_MOUNTS_PATH) -> set[str]:
+    targets: set[str] = set()
+    try:
+        if proc_mounts.is_file():
+            for line in proc_mounts.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    targets.add(os.path.abspath(_decode_proc_mount_path(parts[1])))
+    except OSError:
+        pass
+    return targets
+
+
+def _is_bind_mounted(target: Path, *, proc_targets: set[str] | None = None) -> bool:
+    """Detect whether `target` itself is an active mountpoint (Optane Engram file bind mount)."""
+    abs_target = os.path.abspath(str(target))
+    mounts = _read_proc_mount_targets() if proc_targets is None else proc_targets
+    if abs_target in mounts:
+        return True
+    if target.exists() and os.path.ismount(abs_target):
+        return True
+    if target.exists() and shutil.which("findmnt"):
+        try:
+            proc = subprocess.run(
+                ["findmnt", "-rn", "-T", abs_target, "-o", "TARGET"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for ln in proc.stdout.splitlines():
+                    if os.path.abspath(ln.strip()) == abs_target:
+                        return True
+        except OSError:
+            pass
+    return False
+
+
+def _find_active_mounts_under(export_path: Path) -> list[Path]:
+    """Return all active bind mounts at or under `export_path` (deepest paths first)."""
+    abs_root = os.path.abspath(str(export_path))
+    prefix = abs_root.rstrip(os.sep) + os.sep
+    proc_targets = _read_proc_mount_targets()
+    found: set[str] = {
+        mp for mp in proc_targets if mp == abs_root or mp.startswith(prefix)
+    }
+    for rel in _ENGRAM_REL_TARGETS:
+        cand = export_path / rel
+        if _is_bind_mounted(cand, proc_targets=proc_targets):
+            found.add(os.path.abspath(str(cand)))
+    return [Path(p) for p in sorted(found, key=lambda s: (-len(s), s))]
+
+
+def unmount_core_bind_mounts(export_path: Path) -> list[Path]:
+    """Unmount and verify any active Optane Engram bind mounts under `export_path` (Redline #4)."""
+    export_path = Path(export_path)
+    if not export_path.exists():
+        return []
+    active = _find_active_mounts_under(export_path)
+    unmounted: list[Path] = []
+    for mp in active:
+        proc = subprocess.run(
+            ["sudo", "-n", "umount", str(mp)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(
+                f"Redline #4 guard: failed to unmount active bind mount {mp} under {export_path} "
+                f"(rc={proc.returncode}): {err}"
+            )
+        if _is_bind_mounted(mp):
+            raise RuntimeError(
+                f"Redline #4 guard: bind mount {mp} under {export_path} is still mounted after sudo -n umount"
+            )
+        unmounted.append(mp)
+    remaining = _find_active_mounts_under(export_path)
+    if remaining:
+        raise RuntimeError(
+            f"Redline #4 guard: active bind mounts remain under {export_path}: {[str(p) for p in remaining]}"
+        )
+    return unmounted
+
+
+def safe_remove_core_dir(export_path: Path | str) -> None:
+    """Safely unmount and verify all Optane Engram bind mounts BEFORE removing `export_path` (Redline #4)."""
+    target = Path(export_path)
+    if not target.exists() and not target.is_symlink():
+        return
+    unmount_core_bind_mounts(target)
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.exists():
+        shutil.rmtree(target)
 
 
 def main() -> int:
@@ -82,6 +185,29 @@ def main() -> int:
     ap.add_argument("--core-cache-dir", default="/data/fast/nvme1/xflare-env/core-cache", help="Ignition content-addressed core-cache directory")
     ap.add_argument("--skip-export", action="store_true", help="Only run prepare_rank_tp1 + memory_report")
     args = ap.parse_args()
+
+    import torch
+    from ignition.cli.config import Configuration
+    from ignition.development import publisher as dev_publisher
+    from ignition.parameters import PromptLogprobsParameters, SpeculationParameters
+    from ignition.preparation.core_snapshot import export_options
+    from ignition.preparation.model_core import export_core
+    from ignition.preparation.module_images import ModuleImages
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+    from xflare_recipes.common import write_hot_init_manifest
+    from xflare_recipes.deepseek41 import XFlareTP1Config, prepare_rank_tp1
+    from xflare_recipes.storage import XFlareCoreStorage
+
+    if not args.skip_export:
+        pre_export_path = Path(args.export_dir)
+        if pre_export_path.exists():
+            # Pre-check & unmount any Optane Engram bind mounts BEFORE spending ~15 min preparing!
+            unmounted = unmount_core_bind_mounts(pre_export_path)
+            if unmounted:
+                print(
+                    f"[T0.6a] Pre-flight unmounted {len(unmounted)} active bind mount(s) under {pre_export_path}",
+                    flush=True,
+                )
 
     is_spike = args.mode == "spike"
     hot_slots = args.hot_slots if args.hot_slots is not None else (8 if is_spike else 60)
@@ -206,9 +332,8 @@ def main() -> int:
     if not args.skip_export:
         t_exp = time.monotonic()
         export_path = Path(args.export_dir)
-        if export_path.exists():
-            import shutil
-            shutil.rmtree(export_path)
+        if export_path.exists() or export_path.is_symlink():
+            safe_remove_core_dir(export_path)
         configuration = Configuration.load(None)
         pub = dev_publisher(configuration)
         options = {
@@ -222,6 +347,7 @@ def main() -> int:
             "capacity_hint": "XFlare SM120 TP1",
         }
         hot_ids_export = getattr(prepared, "xflare_hot_ids", None)
+        cold_order_export = getattr(prepared, "xflare_cold_rank_order", None)
         eff_elas_export = int(report.get("elastic_hot_slots", 0) or 0)
         with export_options(core_cache, kernel_cache=kernel_cache):
             with prepared:
@@ -244,6 +370,8 @@ def main() -> int:
                 model_name=args.served_name,
                 layer_formats=["mxfp4"] * len(hot_ids_export),
                 elastic_hot_slots=eff_elas_export,
+                hot_slots=hot_slots,
+                cold_rank_order=cold_order_export,
             )
         exp_s = round(time.monotonic() - t_exp, 2)
         export_info = {

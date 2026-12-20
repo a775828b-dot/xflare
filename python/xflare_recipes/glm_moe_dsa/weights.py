@@ -163,6 +163,42 @@ from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 
+def _supports_w4a8_weight_pack(moe_mod) -> bool:
+    """Return True if `moe.prepare_weights` (or `b12x.moe.fused_moe.planning.prepare_weights`) accepts `w4a8_weight_pack`."""
+    import inspect as _inspect
+
+    candidates = [getattr(moe_mod, "prepare_weights", None)]
+    planning_mod = getattr(moe_mod, "planning", None)
+    if planning_mod is None:
+        try:
+            from b12x.moe.fused_moe import planning as planning_mod
+        except Exception:
+            planning_mod = None
+    if planning_mod is not None:
+        candidates.append(getattr(planning_mod, "prepare_weights", None))
+    for fn in candidates:
+        if callable(fn):
+            try:
+                if "w4a8_weight_pack" in _inspect.signature(fn).parameters:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def _prepare_mxfp4_w4a8_weights(moe_mod, *, plan, weights, scale_scratch=None, allocate=persistent_empty):
+    """Prepare W4A8 MXFP4 weights in `standard` layout matching Rust `xflare_pack_glm` / `swap.rs` / `stage.rs`."""
+    prep_kw = {
+        "plan": plan,
+        "weights": weights,
+        "scale_scratch": scale_scratch,
+        "allocate": allocate,
+    }
+    if _supports_w4a8_weight_pack(moe_mod):
+        prep_kw["w4a8_weight_pack"] = "standard"
+    return moe_mod.prepare_weights(**prep_kw)
+
+
 def _quantize_block_fp8(weight: torch.Tensor):
     if (os.environ.get("GLM_BLOCK_FP8", "1") == "0"
             or not isinstance(weight, torch.Tensor)
@@ -531,8 +567,9 @@ class GlmWeightLoader(DirectWeightLoader):
             w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
             w13_global_scales=g13, w2_global_scales=g2,
         )
-        prepared = moe.prepare_weights(plan=plan, weights=packed, scale_scratch=None,
-                                       allocate=persistent_empty)
+        prepared = _prepare_mxfp4_w4a8_weights(
+            moe, plan=plan, weights=packed, scale_scratch=None, allocate=persistent_empty
+        )
         del w13, w2, s13, s2, packed
         for attr in ("w1_fp4", "w1_blockscale", "w2_fp4", "w2_blockscale"):
             t = getattr(prepared, attr, None)
@@ -593,8 +630,9 @@ class GlmWeightLoader(DirectWeightLoader):
             w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
             w13_global_scales=g13, w2_global_scales=g2,
         )
-        prepared = moe.prepare_weights(plan=plan, weights=packed, scale_scratch=None,
-                                       allocate=persistent_empty)
+        prepared = _prepare_mxfp4_w4a8_weights(
+            moe, plan=plan, weights=packed, scale_scratch=None, allocate=persistent_empty
+        )
         del w13, w2, s13, s2, packed
         for attr in ("w1_fp4", "w1_blockscale", "w2_fp4", "w2_blockscale"):
             t = getattr(prepared, attr, None)

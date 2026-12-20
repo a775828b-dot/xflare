@@ -38,7 +38,7 @@ numactl --hardware
 - Python 环境（编译期 `Ignition` 导出必需，运行期不需要 Python）：
   - `torch==2.14.1+cu132`
   - `triton==3.8.0`
-  - `transformers==5.19.0`、`safetensors==0.8.0`
+  - `transformers 5.19.0–5.23.0`（已验证 `5.19.0` 与 `5.23.0`）、`safetensors==0.8.0`
   - `flashinfer-python` / `b12x`（`1.5.1`）
   - `hyperflare-inference`（`ignition`）与 `hyperflare-recipes`
 
@@ -194,13 +194,21 @@ nohup "$XFLARE_DIR/target/release/xflare-serve" \
 ### 启动成功标志
 查看 `/var/log/xflare-glm53.log` 出现类似日志即就绪（注：首次全冷盘加载约需 **3–6 分钟** 从 NVMe 读取 `364 GiB` XFW1 池；OS 页缓存热身后仅需 **~65–130 秒**）：
 
-> 也可直接运行 `scripts/run-xflare-glm53.sh`：脚本默认按 `${XFLARE_ENV_ROOT}` 布局（`target/release/`、`cores/`、`pools/`）查找二进制、Core 与 pool manifest，检查三者存在后再 `exec xflare-serve`。按本文路径部署时覆盖对应变量即可：
+> 也可直接运行 `scripts/run-xflare-glm53.sh`：脚本默认按 `${XFLARE_ENV_ROOT}` 布局（`target/release/`、`cores/`、`pools/`）与 72 GB 档位查找二进制、Core 与 pool manifest，检查三者存在后再 `exec xflare-serve`。按本文 96 GB 方案部署时覆盖对应环境变量即可：
 >
 > ```bash
 > XFLARE_BIN="$XFLARE_DIR/target/release/xflare-serve" \
 > XFLARE_CORE="/opt/llm/xflare-cores/glm-dsa-mtp" \
 > XFLARE_POOL="/opt/llm/xflare-pools/GLM-5.3-NVFP4/manifest.json" \
+> XFLARE_HOT_SLOTS=24 \
 > XFLARE_LANES_PER_NODE=40 \
+> XFLARE_VRAM_EXCLUSIVE=0 \
+> XFLARE_HOST_KV_GIB=0 \
+> XFLARE_COLD_TAIL_PCT=0 \
+> XFLARE_PRESTASH_K=0 \
+> XFLARE_DYN_SWAPS=2 \
+> XFLARE_MTP_DRAFT_TOKENS=3 \
+> XFLARE_NO_WARMUP=1 \
 > ./scripts/run-xflare-glm53.sh
 > ```
 ```text
@@ -309,7 +317,7 @@ python "$XFLARE_DIR/tools/t06b_glm_dsa_tp1.py" \
   --max-draft-tokens 4 --dspark --mtp-only --stage-prefill --dynamic-hot-swap \
   --kv-nvfp4 --native-nvfp4 --shared-nvfp4 --host-embed --head-quant nvfp4 \
   --context-recall --snapshot-budget-mib 64 --reserve-mib 256 \
-  --staging-dir /tmp/xflare-staging \
+  --staging-dir /data/fast/nvme1/xflare-env/export-staging \
   --export-dir "$XFLARE_ENV_ROOT/cores/glm53-uncensored-512k-native-nvfp4-s20-v2-c1"
 
 # 3. 启动纯 Rust 服务（带 W-TinyLFU 抗抖动换槽参数，或通过 scripts/run-xflare-glm53.sh）

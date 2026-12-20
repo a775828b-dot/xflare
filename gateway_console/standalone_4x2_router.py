@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Standalone production HTTP/1.1 Keep-Alive streaming OpenAI `/v1/*` router for HyperFlare.
+# SPDX-License-Identifier: Apache-2.0
+"""Standalone production HTTP/1.1 Keep-Alive streaming OpenAI `/v1/*` router for XFlare.
 
-Supports both HyperFlare 4+4 (`2xTP4`, e.g. `--ports 30001,30002`) and single-instance TP8
-(`--ports 30000`) behind a single unified `:8000/v1` endpoint.
+Supports both XFlare 4+4 Cluster (`2xTP4`, e.g. `--ports 30001,30002`) and single-instance
+(`--ports 30000`) deployments behind a single unified `:8000/v1` endpoint.
 
-Zero external dependencies (Python 3.10+ stdlib only) and zero dependency on `external_proxy`:
+Zero external dependencies (Python 3.10+ stdlib only):
   - Full HTTP/1.1 Keep-Alive + `TCP_NODELAY` (client & upstream) + per-backend upstream
     connection pooling + chunked SSE streaming (`Transfer-Encoding: chunked`), avoiding
     per-request TCP/SSH-tunnel reconnect stalls while remaining backward-compatible with
@@ -12,23 +13,25 @@ Zero external dependencies (Python 3.10+ stdlib only) and zero dependency on `ex
   - Multi-turn prefix-sticky routing (BLAKE2b cumulative hash, skipping shared system/developer
     prefixes and salting `tools` so concurrent agents spread evenly while multi-turn sessions
     stay pinned to their warm continuation-state KV instance).
-  - Single-flight + stale-while-revalidate backend health probing (eliminates 32-way TTL
+  - Single-flight + stale-while-revalidate backend health probing (eliminates multi-way TTL
     thundering-herd stalls) with automatic failover when one TP4 instance restarts/degrades.
   - True chunk-by-chunk SSE streaming (`read1(65536)` + `flush()`) with chunk-boundary-safe
     `LineBufferedModelRewriter` for transparent model-name aliasing.
-  - Optional Bearer / `x-api-key` authentication (`--api-key`, `--api-key-file`, or `ROUTER_API_KEY`).
+  - Fail-closed Bearer / `x-api-key` authentication (`--api-key`, `--api-key-file`, or
+    `ROUTER_API_KEY`) with atomic hot-reloadable multi-key store & `max_requests` quota enforcement.
 
 Examples:
     # 4+4 (2xTP4)
-    python3 deploy/standalone_4x2_router.py --host 0.0.0.0 --port 8000 --ports 30001,30002
-    # Single-instance TP8
-    python3 deploy/standalone_4x2_router.py --host 0.0.0.0 --port 8000 --ports 30000 --max-inflight 32
+    python3 gateway_console/standalone_4x2_router.py --host 0.0.0.0 --port 8000 --ports 30001,30002
+    # Single-instance
+    python3 gateway_console/standalone_4x2_router.py --host 0.0.0.0 --port 8000 --ports 30000 --max-inflight 32
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import deque
+import hashlib
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,7 +42,7 @@ import socket
 import sys
 import threading
 import time
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
@@ -47,12 +50,15 @@ if _THIS_DIR not in sys.path:
 
 import xflare_dual_proxy as dp
 
-MAX_BODY_BYTES = 64 * 1024 * 1024
+MAX_BODY_BYTES = dp.MAX_BODY_BYTES
+MAX_CHUNK_TRAILER_LINES = 64
+MAX_CHUNK_TRAILER_BYTES = 16 * 1024
 DEFAULT_KEEPALIVE_TIMEOUT_S = 65.0
 DEFAULT_UPSTREAM_POOL_MAX_IDLE = 64
 DEFAULT_UPSTREAM_POOL_IDLE_TTL_S = 30.0
 DEFAULT_METRICS_POLL_S = 1.5
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+_HEX_BYTES = frozenset(b"0123456789abcdefABCDEF")
 
 
 def _set_tcp_nodelay(sock: socket.socket | None) -> None:
@@ -144,11 +150,11 @@ class _UpstreamConnPool:
 
 
 class ApiKeyAuthorizer:
-    """Thread-safe hot-reloading authorizer for a permanent master key + JSON sub-keys file.
+    """Thread-safe fail-closed hot-reloading authorizer for master key + JSON sub-keys file.
 
     Sub-keys are stored in the companion JSON format produced by ProxyKeyStore
-    (`{"version": 1, "keys": [{"id": ..., "key": ..., "expires_at": 0}, ...]}`).
-    Hot-reloads automatically on `(mtime_ns, size)` change with zero router restart.
+    (`{"version": 1, "keys": [{"id": ..., "key": ..., "expires_at": 0, "max_requests": 0}, ...]}`).
+    Hot-reloads atomically on `(mtime_ns, size, ino)` change under `self._lock` with zero restart.
     """
 
     def __init__(
@@ -160,28 +166,30 @@ class ApiKeyAuthorizer:
         self.master_key: str | None = (master_key or "").strip() or None
         self.keys_file: Path | None = Path(keys_file) if keys_file else None
         self._lock = threading.Lock()
-        self._cache_sig: tuple[int, int] | None = None
-        self._cache_keys: tuple[tuple[str, float], ...] = ()
+        self._cache_sig: tuple[int, int, int] | None = None
+        # (key_id, secret_key, expires_at, max_requests)
+        self._cache_keys: tuple[tuple[str, str, float, int], ...] = ()
+        self._request_counts: dict[str, int] = {}
 
     @property
     def enabled(self) -> bool:
-        return bool(self.master_key) or (self.keys_file is not None and self.keys_file.is_file())
+        return bool(self.master_key) or (self.keys_file is not None)
 
-    def _load_extra_keys(self) -> tuple[tuple[str, float], ...]:
+    def _load_extra_keys_locked(self) -> tuple[tuple[str, str, float, int], ...]:
         if self.keys_file is None:
             return ()
         try:
             st = self.keys_file.stat()
-            sig = (st.st_mtime_ns, st.st_size)
+            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
         except OSError:
-            with self._lock:
-                self._cache_sig = None
-                self._cache_keys = ()
+            self._cache_sig = None
+            self._cache_keys = ()
             return ()
-        with self._lock:
-            if self._cache_sig == sig:
-                return self._cache_keys
-        parsed: list[tuple[str, float]] = []
+        if self._cache_sig == sig:
+            return self._cache_keys
+
+        parsed: list[tuple[str, str, float, int]] = []
+        active_ids: set[str] = set()
         try:
             raw = json.loads(self.keys_file.read_text(encoding="utf-8"))
             items = raw.get("keys", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
@@ -190,43 +198,95 @@ class ApiKeyAuthorizer:
                     k = str(item.get("key") or "").strip()
                     if not k:
                         continue
+                    kid = str(item.get("id") or "").strip()
+                    if not kid:
+                        kid = "anon:" + hashlib.sha256(k.encode("utf-8")).hexdigest()[:16]
                     try:
                         exp = float(item.get("expires_at") or 0)
                     except (TypeError, ValueError):
                         exp = 0.0
-                    parsed.append((k, exp))
+                    try:
+                        max_req = max(0, int(item.get("max_requests") or 0))
+                    except (TypeError, ValueError):
+                        max_req = 0
+                    parsed.append((kid, k, exp, max_req))
+                    active_ids.add(kid)
         except (OSError, ValueError):
             parsed = []
+
+        # Prune request counters for deleted keys so memory stays strictly bounded.
+        for stale_id in [kid for kid in self._request_counts if kid not in active_ids]:
+            del self._request_counts[stale_id]
+
         result = tuple(parsed)
-        with self._lock:
-            self._cache_sig = sig
-            self._cache_keys = result
+        self._cache_sig = sig
+        self._cache_keys = result
         return result
+
+    def _load_extra_keys(self) -> tuple[tuple[str, str, float, int], ...]:
+        with self._lock:
+            return self._load_extra_keys_locked()
 
     def extra_key_count(self) -> int:
         now = time.time()
-        return sum(1 for _k, exp in self._load_extra_keys() if not exp or now < exp)
+        with self._lock:
+            extras = self._load_extra_keys_locked()
+            return sum(1 for _kid, _k, exp, _mr in extras if not exp or now < exp)
 
-    def verify(self, supplied: str, *, now: float | None = None) -> bool:
-        extras = self._load_extra_keys()
-        if not self.master_key and not extras:
-            return True
+    def authorize(
+        self,
+        supplied: str,
+        *,
+        now: float | None = None,
+        consume: bool = True,
+    ) -> tuple[bool, int, str]:
+        """Return `(allowed, http_status, error_message)` in fail-closed constant-time mode."""
+        if not self.enabled:
+            return True, 200, ""
         if not supplied:
-            return False
-        matched = False
-        if self.master_key and hmac.compare_digest(supplied, self.master_key):
-            matched = True
+            return False, 401, "invalid or missing API key"
+
         cur = time.time() if now is None else now
-        for key, exp in extras:
-            if hmac.compare_digest(supplied, key):
-                if not exp or cur < exp:
-                    matched = True
-        return matched
+        with self._lock:
+            extras = self._load_extra_keys_locked()
+            if not self.master_key and not extras:
+                # Fail-closed: auth is enabled, never allow access when key store is empty/unreadable!
+                return False, 401, "invalid or missing API key"
+
+            master_matched = bool(self.master_key and hmac.compare_digest(supplied, self.master_key))
+            matched_entry: tuple[str, str, float, int] | None = None
+            for entry in extras:
+                _kid, key, exp, _max_req = entry
+                if hmac.compare_digest(supplied, key):
+                    if not exp or cur < exp:
+                        matched_entry = entry
+
+            if master_matched:
+                return True, 200, ""
+            if matched_entry is None:
+                return False, 401, "invalid or missing API key"
+
+            kid, _key, _exp, max_req = matched_entry
+            if max_req > 0:
+                used = self._request_counts.get(kid, 0)
+                if used >= max_req:
+                    return False, 429, "API key request quota exceeded"
+                if consume:
+                    self._request_counts[kid] = used + 1
+            elif consume:
+                self._request_counts[kid] = self._request_counts.get(kid, 0) + 1
+            return True, 200, ""
+
+    def verify(self, supplied: str, *, now: float | None = None, consume: bool = True) -> bool:
+        ok, _code, _msg = self.authorize(supplied, now=now, consume=consume)
+        return ok
 
     def verify_master(self, supplied: str) -> bool:
-        if not self.master_key:
-            return not self.enabled
-        return bool(supplied) and hmac.compare_digest(supplied, self.master_key)
+        if not self.enabled:
+            return True
+        if not self.master_key or not supplied:
+            return False
+        return hmac.compare_digest(supplied, self.master_key)
 
 
 class _BackendMetricsPoller:
@@ -359,6 +419,7 @@ def make_streaming_router_handler(
         protocol_version = "HTTP/1.1"
         timeout = keepalive_timeout_s
         _upstream_pool = upstream_pool
+        _authorizer = authorizer
 
         def setup(self) -> None:
             super().setup()
@@ -404,11 +465,17 @@ def make_streaming_router_handler(
                 self.close_connection = True
                 self.send_header("Connection", "close")
 
-        def _send_json(self, code: int, obj: dict, *, keep_alive: bool = False) -> None:
-            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        def _send_raw(
+            self,
+            code: int,
+            raw: bytes,
+            *,
+            content_type: str,
+            keep_alive: bool = False,
+        ) -> None:
             try:
                 self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
                 self._write_connection_headers(keep_alive)
@@ -422,28 +489,83 @@ def make_streaming_router_handler(
                 else:
                     _inc_conn_stat("idle_keepalive_resets")
 
+        def _send_json(self, code: int, obj: dict, *, keep_alive: bool = False) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self._send_raw(code, raw, content_type="application/json; charset=utf-8", keep_alive=keep_alive)
+
         def _extract_supplied_key(self) -> str:
             auth = self.headers.get("Authorization", "")
             if auth.lower().startswith("bearer "):
                 return auth[7:].strip()
             return self.headers.get("x-api-key", "").strip()
 
-        def _check_auth(self) -> bool:
-            if not authorizer.enabled:
-                return True
-            return authorizer.verify(self._extract_supplied_key())
-
         def _is_loopback_client(self) -> bool:
             host = self.client_address[0] if self.client_address else ""
             return host in LOOPBACK_HOSTS
 
-        def _handle_admin(self, decoded: str, parsed, target: dict, want_keep_alive: bool) -> None:
+        def _handle_status_or_metrics(self, decoded: str, target: dict, want_keep_alive: bool) -> None:
+            if not self._is_loopback_client():
+                return self._send_json(403, {"error": "status and metrics endpoints are loopback-only"}, keep_alive=False)
+            if authorizer.enabled and not authorizer.verify(self._extract_supplied_key(), consume=False):
+                return self._send_json(401, {"error": "valid API key required"}, keep_alive=False)
+
+            rstats = router.stats(target["ports"])
+            cstats = _get_conn_stats()
+            if decoded == "/status":
+                return self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "backend_online": target["online"],
+                        "backend_mode": target["mode"],
+                        "backend_ports": target["ports"],
+                        "drained_ports": rstats["drained_ports"],
+                        "inflight_reqs": dict(zip(rstats["ports"], rstats["inflight_reqs"])),
+                        "connection_stats": cstats,
+                        "router": rstats,
+                    },
+                    keep_alive=want_keep_alive,
+                )
+
+            lines = [
+                f"xflare_router_backend_online {1 if target['online'] else 0}",
+                f"xflare_router_hits_total {rstats['hits']}",
+                f"xflare_router_misses_total {rstats['misses']}",
+                f"xflare_router_overload_fallbacks_total {rstats['overload_fallbacks']}",
+                f"xflare_router_failovers_total {rstats['failovers']}",
+                f"xflare_router_lru_entries {rstats['lru_size']}",
+                f"xflare_router_upstream_errors_total {cstats.get('upstream_errors', 0)}",
+                f"xflare_router_active_client_disconnects_total {cstats.get('active_client_disconnects', 0)}",
+            ]
+            for port, inf in zip(rstats["ports"], rstats["inflight_reqs"]):
+                lines.append(f'xflare_router_inflight_requests{{port="{port}"}} {inf}')
+            body = ("\n".join(lines) + "\n").encode("utf-8")
+            return self._send_raw(
+                200,
+                body,
+                content_type="text/plain; version=0.0.4; charset=utf-8",
+                keep_alive=want_keep_alive,
+            )
+
+        def _handle_admin(
+            self,
+            decoded: str,
+            parsed,
+            target: dict,
+            want_keep_alive: bool,
+            *,
+            content_length: int | None,
+            is_chunked: bool,
+        ) -> None:
             if not self._is_loopback_client():
                 return self._send_json(403, {"error": "admin endpoints are loopback-only"}, keep_alive=False)
             if authorizer.enabled and not authorizer.verify_master(self._extract_supplied_key()):
                 return self._send_json(401, {"error": "master API key required for admin endpoints"}, keep_alive=False)
 
             if self.command == "GET" and decoded == "/admin/status":
+                if is_chunked or (content_length or 0) > 0:
+                    want_keep_alive = False
+                    self.close_connection = True
                 rstats = router.stats(target["ports"])
                 return self._send_json(
                     200,
@@ -461,13 +583,15 @@ def make_streaming_router_handler(
             if self.command == "POST" and decoded in ("/admin/drain", "/admin/undrain"):
                 qs = parse_qs(parsed.query)
                 body_obj: dict = {}
-                raw_len = self.headers.get("Content-Length")
-                try:
-                    length = int(raw_len) if raw_len is not None else 0
-                except ValueError:
-                    return self._send_json(400, {"error": "invalid Content-Length"}, keep_alive=False)
+                length = content_length or 0
+                if is_chunked or length > 65536:
+                    want_keep_alive = False
+                    self.close_connection = True
+                    return self._send_json(413, {"error": "admin request body too large"}, keep_alive=False)
                 if 0 < length <= 65536:
                     raw = self.rfile.read(length)
+                    if len(raw) != length:
+                        return self._send_json(400, {"error": "incomplete request body"}, keep_alive=False)
                     try:
                         parsed_obj = json.loads(raw)
                         if isinstance(parsed_obj, dict):
@@ -514,8 +638,11 @@ def make_streaming_router_handler(
                 size_line = self.rfile.readline(1024)
                 if not size_line or not size_line.endswith(b"\n"):
                     return None, 400
+                hex_part = size_line.split(b";", 1)[0].strip()
+                if not hex_part or any(c not in _HEX_BYTES for c in hex_part):
+                    return None, 400
                 try:
-                    size = int(size_line.split(b";", 1)[0].strip() or b"x", 16)
+                    size = int(hex_part, 16)
                 except ValueError:
                     return None, 400
                 if size < 0:
@@ -523,10 +650,18 @@ def make_streaming_router_handler(
                 if total + size > MAX_BODY_BYTES:
                     return None, 413
                 if size == 0:
-                    while True:  # optional trailers up to the blank line
+                    trailer_lines = 0
+                    trailer_bytes = 0
+                    while True:
                         trailer = self.rfile.readline(8192)
-                        if trailer in (b"\r\n", b"\n", b""):
+                        if not trailer or not trailer.endswith(b"\n"):
+                            return None, 400
+                        if trailer in (b"\r\n", b"\n"):
                             return b"".join(parts), 200
+                        trailer_lines += 1
+                        trailer_bytes += len(trailer)
+                        if trailer_lines > MAX_CHUNK_TRAILER_LINES or trailer_bytes > MAX_CHUNK_TRAILER_BYTES:
+                            return None, 400
                 data = self.rfile.read(size)
                 if len(data) != size:
                     return None, 400
@@ -550,17 +685,30 @@ def make_streaming_router_handler(
         def _handle(self) -> None:
             headers_sent = False
             want_keep_alive = self._client_wants_keep_alive()
+
+            content_length, is_chunked, framing_ok = dp.parse_content_length_and_te(self.headers)
+            if not framing_ok:
+                self.close_connection = True
+                return self._send_json(
+                    400,
+                    {"error": "invalid or conflicting Content-Length / Transfer-Encoding"},
+                    keep_alive=False,
+                )
+
             parsed = urlsplit(self.path)
             decoded = unquote(unquote(parsed.path))
             target = probe.detect()
 
-            if self.command == "GET" and decoded == "/health":
+            if self.command == "GET" and decoded in ("/health", "/healthz"):
+                if is_chunked or (content_length or 0) > 0:
+                    want_keep_alive = False
+                    self.close_connection = True
                 rstats = router.stats(target["ports"])
                 drained = rstats.get("drained_ports") or []
                 label = target["label"]
                 if drained and target["online"]:
                     active_cnt = len([p for p in target["ports"] if p not in drained])
-                    label = f"XFlare · 4+4 ({active_cnt}/{len(router.ports)} · {len(drained)} draining)"
+                    label = f"XFlare 4+4 Cluster ({active_cnt}/{len(router.ports)} · {len(drained)} draining)"
                 return self._send_json(
                     200,
                     {
@@ -578,38 +726,48 @@ def make_streaming_router_handler(
                     keep_alive=want_keep_alive,
                 )
 
+            if self.command == "GET" and decoded in ("/status", "/metrics"):
+                if is_chunked or (content_length or 0) > 0:
+                    want_keep_alive = False
+                    self.close_connection = True
+                return self._handle_status_or_metrics(decoded, target, want_keep_alive)
+
             if decoded.startswith("/admin/"):
-                return self._handle_admin(decoded, parsed, target, want_keep_alive)
+                return self._handle_admin(
+                    decoded,
+                    parsed,
+                    target,
+                    want_keep_alive,
+                    content_length=content_length,
+                    is_chunked=is_chunked,
+                )
 
             # Errors before draining the request body MUST close the connection so unread bytes
             # cannot corrupt subsequent requests on a persistent socket.
-            if not decoded.startswith("/v1/") or any(part in (".", "..") for part in decoded.split("/")) or "\\" in decoded:
+            norm_v1_path = dp.normalize_v1_path(parsed.path)
+            if norm_v1_path is None:
                 return self._send_json(404, {"error": "only /v1/ paths allowed"}, keep_alive=False)
 
             self._in_active_request = True
 
-            if not self._check_auth():
-                return self._send_json(401, {"error": "invalid or missing API key"}, keep_alive=False)
+            auth_ok, auth_code, auth_err = authorizer.authorize(self._extract_supplied_key())
+            if not auth_ok:
+                return self._send_json(auth_code, {"error": auth_err}, keep_alive=False)
 
-            raw_length = self.headers.get("Content-Length")
-            try:
-                length = int(raw_length) if raw_length is not None else 0
-            except ValueError:
-                return self._send_json(400, {"error": "invalid Content-Length"}, keep_alive=False)
-            if length < 0 or length > MAX_BODY_BYTES:
-                return self._send_json(413, {"error": "request body too large"}, keep_alive=False)
-
-            if raw_length is None and "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-                # Without this a chunked upload was forwarded as an empty body and routed keyless.
+            if is_chunked:
                 body, chunk_status = self._read_chunked_body()
                 if body is None:
                     err_msg = "request body too large" if chunk_status == 413 else "invalid chunked body"
                     return self._send_json(chunk_status, {"error": err_msg}, keep_alive=False)
                 body = body or None
             else:
+                length = content_length or 0
+                if length < 0 or length > MAX_BODY_BYTES:
+                    return self._send_json(413, {"error": "request body too large"}, keep_alive=False)
                 body = self.rfile.read(length) if length > 0 else None
                 if length > 0 and (body is None or len(body) != length):
                     return self._send_json(400, {"error": "incomplete request body"}, keep_alive=False)
+
             payload = None
             if body:
                 try:
@@ -625,192 +783,210 @@ def make_streaming_router_handler(
             if not target["online"]:
                 return self._send_json(502, {"error": "inference backend unavailable"}, keep_alive=want_keep_alive)
 
+            tried_ports: set[int] = set()
             for attempt in range(2):
-                lease = router.acquire(
-                    decoded,
-                    payload,
-                    healthy_ports=target["ports"],
-                    raw_len=len(body) if body else 0,
-                    headers=self.headers,
-                )
-                if lease.port is None:
-                    return self._send_json(502, {"error": "no healthy hyperflare backend"}, keep_alive=want_keep_alive)
-                dest_port = lease.port
-                out_body, client_model = dp.rewrite_model_alias(
-                    body, payload, target.get("upstream_model", "")
-                )
-
-                fwd_headers = {
-                    k: v
-                    for k, v in self.headers.items()
-                    if k.lower() not in (dp.HOP_HEADERS | {"host", "authorization", "x-api-key", "accept-encoding"})
-                }
-                fwd_headers["Host"] = f"{target['host']}:{dest_port}"
-                fwd_headers["Accept-Encoding"] = "identity"
-                fwd_headers["Connection"] = "keep-alive"
-                if out_body is not None:
-                    fwd_headers["Content-Length"] = str(len(out_body))
-
-                req_path = parsed.path + ("?" + parsed.query if parsed.query else "")
-                status_code = 502
-                captured_resp_id: str | None = None
+                lease: dp.DualLease | None = None
                 conn: http.client.HTTPConnection | None = None
                 resp: http.client.HTTPResponse | None = None
+                dest_port: int | None = None
+                status_code = 502
+                captured_resp_id: str | None = None
                 upstream_reusable = False
-
-                # Acquire (or transparently refresh a stale pooled socket) and read upstream headers.
-                connect_failed = False
-                for conn_try in range(2):
-                    try:
-                        conn, reused = upstream_pool.acquire(
-                            target["host"], dest_port, connect_timeout_s=connect_timeout_s
-                        )
-                    except OSError:
-                        connect_failed = True
-                        break
-                    try:
-                        if conn.sock is not None:
-                            conn.sock.settimeout(upstream_timeout_s)
-                        conn.request(self.command, req_path, body=out_body, headers=fwd_headers)
-                        resp = conn.getresponse()
-                        break
-                    except (OSError, http.client.HTTPException):
-                        upstream_pool.release(target["host"], dest_port, conn, reusable=False)
-                        conn = None
-                        if reused and conn_try == 0:
-                            # Idle pooled socket was closed by backend; retry once on a fresh socket.
-                            continue
-                        connect_failed = True
-                        break
-
-                if connect_failed or conn is None or resp is None:
-                    router.release(lease, ok=False)
-                    if attempt == 0:
-                        probe.invalidate()
-                        target = probe.detect()
-                        if target["online"]:
-                            continue
-                    return self._send_json(502, {"error": "upstream connect failed"}, keep_alive=want_keep_alive)
+                retry_next_backend = False
 
                 try:
-                    status_code = resp.status
-                    content_type = resp.getheader("Content-Type") or ""
-                    is_sse = "text/event-stream" in content_type.lower()
-                    is_responses = decoded.rstrip("/") == "/v1/responses"
-                    rewriter = (
-                        dp.LineBufferedModelRewriter(target.get("upstream_model", ""), client_model)
-                        if (client_model and status_code == 200)
-                        else None
+                    lease = router.acquire(
+                        norm_v1_path,
+                        payload,
+                        healthy_ports=target["ports"],
+                        exclude_ports=tried_ports if tried_ports else None,
+                        raw_len=len(body) if body else 0,
+                        headers=self.headers,
                     )
-                    buffered_models = self.command == "GET" and decoded == "/v1/models" and status_code == 200
-                    buffered_json = bool(rewriter and rewriter.active and not is_sse)
-                    no_body_status = status_code in (204, 304)
+                    if lease.port is None:
+                        return self._send_json(502, {"error": "no healthy xflare backend"}, keep_alive=want_keep_alive)
+                    dest_port = lease.port
+                    tried_ports.add(dest_port)
+                    out_body, client_model = dp.rewrite_model_alias(
+                        body, payload, target.get("upstream_model", "")
+                    )
 
-                    if no_body_status:
-                        resp.read()
-                        upstream_reusable = not resp.will_close
-                        self.send_response(resp.status, resp.reason)
-                        for k, v in resp.getheaders():
-                            if k.lower() not in dp.HOP_HEADERS:
-                                self.send_header(k, v)
-                        self.send_header("X-HF-Backend-Port", str(dest_port))
-                        self.send_header("X-HF-Route", lease.reason)
-                        self._write_connection_headers(want_keep_alive)
-                        self.end_headers()
-                        headers_sent = True
-                        self.wfile.flush()
-                    elif buffered_models or buffered_json:
-                        raw_resp = resp.read()
-                        upstream_reusable = not resp.will_close
-                        if is_responses and 200 <= status_code < 300:
-                            captured_resp_id = dp.extract_response_id(raw_resp)
-                        if buffered_models:
-                            raw_resp = dp.augment_models_payload(raw_resp)
-                        elif rewriter is not None:
-                            raw_resp = dp.rewrite_response_model(
-                                raw_resp, target.get("upstream_model", ""), client_model
+                    fwd_headers = {
+                        k: v
+                        for k, v in self.headers.items()
+                        if k.lower() not in (dp.HOP_HEADERS | {"host", "authorization", "x-api-key", "accept-encoding"})
+                    }
+                    fwd_headers["Host"] = f"{target['host']}:{dest_port}"
+                    fwd_headers["Accept-Encoding"] = "identity"
+                    fwd_headers["Connection"] = "keep-alive"
+                    if out_body is not None:
+                        fwd_headers["Content-Length"] = str(len(out_body))
+
+                    fwd_path = quote(norm_v1_path, safe="/:@!$&'()*+,;=-._~")
+                    req_path = fwd_path + ("?" + parsed.query if parsed.query else "")
+
+                    connect_failed = False
+                    bad_request_err = False
+                    for conn_try in range(2):
+                        try:
+                            conn, reused = upstream_pool.acquire(
+                                target["host"], dest_port, connect_timeout_s=connect_timeout_s
                             )
-                        self.send_response(resp.status, resp.reason)
-                        for k, v in resp.getheaders():
-                            if k.lower() not in dp.HOP_HEADERS:
-                                self.send_header(k, v)
-                        self.send_header("Content-Length", str(len(raw_resp)))
-                        self.send_header("X-HF-Backend-Port", str(dest_port))
-                        self.send_header("X-HF-Route", lease.reason)
-                        self._write_connection_headers(want_keep_alive)
-                        self.end_headers()
-                        headers_sent = True
-                        self.wfile.write(raw_resp)
-                        self.wfile.flush()
+                        except OSError:
+                            connect_failed = True
+                            break
+                        try:
+                            if conn.sock is not None:
+                                conn.sock.settimeout(upstream_timeout_s)
+                            conn.request(self.command, req_path, body=out_body, headers=fwd_headers)
+                            resp = conn.getresponse()
+                            break
+                        except ValueError:
+                            # e.g. UnicodeEncodeError on non-ASCII query string or invalid header chars
+                            upstream_pool.release(target["host"], dest_port, conn, reusable=False)
+                            conn = None
+                            bad_request_err = True
+                            break
+                        except (OSError, http.client.HTTPException):
+                            upstream_pool.release(target["host"], dest_port, conn, reusable=False)
+                            conn = None
+                            if reused and conn_try == 0:
+                                continue
+                            connect_failed = True
+                            break
+
+                    if bad_request_err:
+                        router.release(lease, ok=False)
+                        return self._send_json(400, {"error": "invalid request URL or headers"}, keep_alive=False)
+
+                    if connect_failed or conn is None or resp is None:
+                        router.release(lease, ok=False)
+                        if attempt == 0:
+                            probe.invalidate()
+                            target = probe.detect()
+                            if target["online"]:
+                                retry_next_backend = True
+                        if not retry_next_backend:
+                            return self._send_json(502, {"error": "upstream connect failed"}, keep_alive=want_keep_alive)
                     else:
-                        upstream_cl_raw = resp.getheader("Content-Length")
-                        known_cl: int | None = None
-                        if (
-                            not is_sse
-                            and rewriter is None
-                            and upstream_cl_raw is not None
-                            and upstream_cl_raw.strip().isdigit()
-                        ):
-                            known_cl = int(upstream_cl_raw.strip())
+                        status_code = resp.status
+                        content_type = resp.getheader("Content-Type") or ""
+                        is_sse = "text/event-stream" in content_type.lower()
+                        is_responses = norm_v1_path.rstrip("/") == "/v1/responses"
+                        rewriter = (
+                            dp.LineBufferedModelRewriter(target.get("upstream_model", ""), client_model)
+                            if (client_model and status_code == 200)
+                            else None
+                        )
+                        buffered_models = self.command == "GET" and norm_v1_path == "/v1/models" and status_code == 200
+                        buffered_json = bool(rewriter and rewriter.active and not is_sse)
+                        no_body_status = status_code in (204, 304)
 
-                        # RFC 9112: HTTP/1.0 clients cannot parse Transfer-Encoding: chunked, so
-                        # unknown-length streams on HTTP/1.0 must terminate via Connection: close.
-                        resp_keep_alive = want_keep_alive
-                        use_chunked = False
-                        if known_cl is None:
-                            if resp_keep_alive and self.request_version >= "HTTP/1.1":
-                                use_chunked = True
-                            else:
-                                resp_keep_alive = False
+                        if no_body_status:
+                            resp.read()
+                            upstream_reusable = not resp.will_close
+                            self.send_response(resp.status, resp.reason)
+                            for k, v in resp.getheaders():
+                                if k.lower() not in dp.RESP_SKIP_HEADERS:
+                                    self.send_header(k, v)
+                            self.send_header("X-XFlare-Backend-Port", str(dest_port))
+                            self.send_header("X-XFlare-Route", lease.reason)
+                            self._write_connection_headers(want_keep_alive)
+                            self.end_headers()
+                            headers_sent = True
+                            self.wfile.flush()
+                        elif buffered_models or buffered_json:
+                            raw_resp = resp.read()
+                            upstream_reusable = not resp.will_close
+                            if is_responses and 200 <= status_code < 300:
+                                captured_resp_id = dp.extract_response_id(raw_resp)
+                            if buffered_models:
+                                raw_resp = dp.augment_models_payload(raw_resp)
+                            elif rewriter is not None:
+                                raw_resp = dp.rewrite_response_model(
+                                    raw_resp, target.get("upstream_model", ""), client_model
+                                )
+                            self.send_response(resp.status, resp.reason)
+                            for k, v in resp.getheaders():
+                                if k.lower() not in dp.RESP_SKIP_HEADERS:
+                                    self.send_header(k, v)
+                            self.send_header("Content-Length", str(len(raw_resp)))
+                            self.send_header("X-XFlare-Backend-Port", str(dest_port))
+                            self.send_header("X-XFlare-Route", lease.reason)
+                            self._write_connection_headers(want_keep_alive)
+                            self.end_headers()
+                            headers_sent = True
+                            self.wfile.write(raw_resp)
+                            self.wfile.flush()
+                        else:
+                            upstream_cl_raw = resp.getheader("Content-Length")
+                            known_cl: int | None = None
+                            if (
+                                not is_sse
+                                and not (rewriter is not None and rewriter.active)
+                                and upstream_cl_raw is not None
+                                and upstream_cl_raw.strip().isdigit()
+                            ):
+                                known_cl = int(upstream_cl_raw.strip())
 
-                        self.send_response(resp.status, resp.reason)
-                        for k, v in resp.getheaders():
-                            if k.lower() not in dp.HOP_HEADERS:
-                                self.send_header(k, v)
-                        if use_chunked:
-                            self.send_header("Transfer-Encoding", "chunked")
-                        elif known_cl is not None:
-                            self.send_header("Content-Length", str(known_cl))
-                        self.send_header("X-HF-Backend-Port", str(dest_port))
-                        self.send_header("X-HF-Route", lease.reason)
-                        self._write_connection_headers(resp_keep_alive)
-                        self.end_headers()
-                        headers_sent = True
+                            resp_keep_alive = want_keep_alive
+                            use_chunked = False
+                            if known_cl is None:
+                                if resp_keep_alive and self.request_version >= "HTTP/1.1":
+                                    use_chunked = True
+                                else:
+                                    resp_keep_alive = False
 
-                        def _emit(data: bytes) -> None:
+                            self.send_response(resp.status, resp.reason)
+                            for k, v in resp.getheaders():
+                                if k.lower() not in dp.RESP_SKIP_HEADERS:
+                                    self.send_header(k, v)
                             if use_chunked:
-                                self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
-                            else:
-                                self.wfile.write(data)
-                            if is_sse:
-                                self.wfile.flush()
+                                self.send_header("Transfer-Encoding", "chunked")
+                            elif known_cl is not None:
+                                self.send_header("Content-Length", str(known_cl))
+                            self.send_header("X-XFlare-Backend-Port", str(dest_port))
+                            self.send_header("X-XFlare-Route", lease.reason)
+                            self._write_connection_headers(resp_keep_alive)
+                            self.end_headers()
+                            headers_sent = True
 
-                        resp_id_buf = b""
-                        bytes_written = 0
-                        while True:
-                            chunk = resp.read1(65536)
-                            if not chunk:
-                                break
-                            if is_responses and captured_resp_id is None and 200 <= status_code < 300:
-                                if len(resp_id_buf) < 65536:
-                                    resp_id_buf += chunk
-                                    captured_resp_id = dp.extract_response_id(resp_id_buf)
-                            out_chunk = rewriter.feed(chunk) if rewriter is not None else chunk
-                            if out_chunk:
-                                _emit(out_chunk)
-                                bytes_written += len(out_chunk)
-                        if rewriter is not None:
-                            tail = rewriter.flush()
-                            if tail:
-                                _emit(tail)
-                                bytes_written += len(tail)
-                        if use_chunked:
-                            self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
-                        if known_cl is not None and bytes_written != known_cl:
-                            self.close_connection = True
-                        upstream_reusable = not resp.will_close
-                    return
+                            def _emit(data: bytes) -> None:
+                                if use_chunked:
+                                    self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                                else:
+                                    self.wfile.write(data)
+                                if is_sse:
+                                    self.wfile.flush()
+
+                            resp_id_buf = b""
+                            bytes_written = 0
+                            while True:
+                                chunk = resp.read1(65536)
+                                if not chunk:
+                                    break
+                                if is_responses and captured_resp_id is None and 200 <= status_code < 300:
+                                    if len(resp_id_buf) < 65536:
+                                        resp_id_buf += chunk
+                                        captured_resp_id = dp.extract_response_id(resp_id_buf)
+                                out_chunk = rewriter.feed(chunk) if rewriter is not None else chunk
+                                if out_chunk:
+                                    _emit(out_chunk)
+                                    bytes_written += len(out_chunk)
+                            if rewriter is not None:
+                                tail = rewriter.flush()
+                                if tail:
+                                    _emit(tail)
+                                    bytes_written += len(tail)
+                            if use_chunked:
+                                self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                            if known_cl is not None and bytes_written != known_cl:
+                                self.close_connection = True
+                                upstream_reusable = False
+                            else:
+                                upstream_reusable = not resp.will_close
+                        return
                 except (ConnectionResetError, BrokenPipeError):
                     upstream_reusable = False
                     self.close_connection = True
@@ -827,24 +1003,30 @@ def make_streaming_router_handler(
                             pass
                     return
                 finally:
-                    router.release(
-                        lease,
-                        ok=(200 <= status_code < 300),
-                        response_id=captured_resp_id,
-                    )
-                    upstream_pool.release(target["host"], dest_port, conn, reusable=upstream_reusable)
+                    if conn is not None and dest_port is not None:
+                        upstream_pool.release(target["host"], dest_port, conn, reusable=upstream_reusable)
+                        conn = None
+                    if lease is not None:
+                        router.release(
+                            lease,
+                            ok=(200 <= status_code < 300),
+                            response_id=captured_resp_id,
+                        )
+
+                if retry_next_backend:
+                    continue
 
     return Handler
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Standalone HTTP/1.1 Keep-Alive streaming router for HyperFlare (4+4 or single-instance TP8)"
+        description="Standalone HTTP/1.1 Keep-Alive streaming router for XFlare (4+4 Cluster or single-instance)"
     )
     ap.add_argument("--host", default=os.environ.get("ROUTER_HOST", "0.0.0.0"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("ROUTER_PORT", "8000")))
     ap.add_argument("--backend-host", default=os.environ.get("BACKEND_HOST", "127.0.0.1"))
-    ap.add_argument("--ports", default=os.environ.get("HF_PORTS", "30001,30002"))
+    ap.add_argument("--ports", default=os.environ.get("XFLARE_BACKEND_PORTS", os.environ.get("HF_PORTS", "30001,30002")))
     ap.add_argument("--max-inflight", type=int, default=int(os.environ.get("MAX_INFLIGHT", "24")))
     ap.add_argument("--max-skew", type=int, default=int(os.environ.get("MAX_SKEW", "10")))
     ap.add_argument("--max-entries", type=int, default=None,
@@ -880,7 +1062,7 @@ def main() -> int:
 
     probe = dp.BackendModeProbe(
         host=args.backend_host,
-        tp8_port=0,  # Disabled in standalone HyperFlare-only mode
+        tp8_port=0,
         hf_ports=ports,
         cache_ttl_s=args.probe_ttl_s,
         fail_threshold=args.probe_fail_threshold,
@@ -913,12 +1095,13 @@ def main() -> int:
         )
         server._metrics_poller = poller
         poller.start()
-    mode_tag = "TP8" if len(ports) == 1 else f"4+4 ({len(ports)}x)"
+    mode_tag = "Single" if len(ports) == 1 else f"4+4 Cluster ({len(ports)}x)"
+    auth_on = bool(api_key or api_keys_file is not None)
     print(
-        f"HyperFlare {mode_tag} standalone router (HTTP/1.1 Keep-Alive + TCP_NODELAY) listening on "
+        f"XFlare {mode_tag} standalone router (HTTP/1.1 Keep-Alive + TCP_NODELAY) listening on "
         f"http://{args.host}:{args.port}/v1 -> backends={list(ports)} "
         f"max_inflight={args.max_inflight} max_skew={args.max_skew} "
-        f"auth={'enabled' if api_key else 'disabled'}",
+        f"auth={'enabled' if auth_on else 'disabled'}",
         flush=True,
     )
     try:

@@ -12,15 +12,18 @@ from .common import (
     load_hot_expert_profile,
     write_hot_init_manifest,
 )
-from .hybrid_moe import (
-    HybridLayerExperts,
-    HybridMoeConfig,
-    HybridMoeRuntime,
-    PreparedHybridRoutedExperts,
-    PreparedHybridSiTUExperts,
-    install_prepared_routed_experts_hook,
-    install_prepared_situ_experts_hook,
-)
+try:
+    from .hybrid_moe import (
+        HybridLayerExperts,
+        HybridMoeConfig,
+        HybridMoeRuntime,
+        PreparedHybridRoutedExperts,
+        PreparedHybridSiTUExperts,
+        install_prepared_routed_experts_hook,
+        install_prepared_situ_experts_hook,
+    )
+except ImportError:  # pragma: no cover - allows CPU/CI tests without torch/b12x/ignition
+    pass
 
 __all__ = [
     "EXPERT_FMT_B12X_MXFP4",

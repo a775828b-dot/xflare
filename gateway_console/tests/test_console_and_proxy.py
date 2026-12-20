@@ -1,15 +1,15 @@
+import concurrent.futures
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
+import socket
+import struct
 import sys
 import tempfile
 import threading
-import concurrent.futures
-import io
-import socket
-import struct
 import time
 import unittest
 
@@ -44,7 +44,7 @@ class _MockBackendHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         else:
-            body = b"{}"
+            body = json.dumps({"path": self.path, "backend": self.server.server_port}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -52,6 +52,13 @@ class _MockBackendHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        if getattr(self.server, "drop_post", False):
+            self.close_connection = True
+            try:
+                self.connection.close()
+            except OSError:
+                pass
+            return
         n = int(self.headers.get("Content-Length") or "0")
         raw = self.rfile.read(n) if n > 0 else b"{}"
         req = json.loads(raw)
@@ -104,8 +111,9 @@ class TestXFlareConsole4x2(unittest.TestCase):
     def test_2_ui_templates(self):
         self.assertIn("4+4", ui.HTML_PAGE)
         self.assertIn("TP4+4", ui.HTML_PAGE)
+        self.assertIn("XFlare Ops Console", ui.HTML_PAGE)
 
-    def test_3_tp8_router_sticky_keepalive_streaming_and_hotkey_reload(self):
+    def test_3_xflare_router_sticky_keepalive_streaming_and_hotkey_reload(self):
         b1 = ThreadingHTTPServer(("127.0.0.1", 0), _MockBackendHandler)
         b2 = ThreadingHTTPServer(("127.0.0.1", 0), _MockBackendHandler)
         p1, p2 = b1.server_port, b2.server_port
@@ -151,7 +159,7 @@ class TestXFlareConsole4x2(unittest.TestCase):
                 ]
                 conn.request("POST", "/v1/chat/completions", body=json.dumps({"model": "DeepSeek-V4.1-Flash-1214", "messages": m1}), headers=hdrs)
                 r1 = conn.getresponse()
-                port_turn1 = int(r1.getheader("X-HF-Backend-Port"))
+                port_turn1 = int(r1.getheader("X-XFlare-Backend-Port"))
                 d1 = json.loads(r1.read())
                 self.assertEqual(r1.status, 200)
                 self.assertEqual(d1["model"], "DeepSeek-V4.1-Flash-1214")
@@ -160,11 +168,11 @@ class TestXFlareConsole4x2(unittest.TestCase):
                 m2 = m1 + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "Session Alpha turn 2"}]
                 conn.request("POST", "/v1/chat/completions", body=json.dumps({"model": "DeepSeek-V4.1-Flash-1214", "messages": m2, "stream": True}), headers=hdrs)
                 r2 = conn.getresponse()
-                port_turn2 = int(r2.getheader("X-HF-Backend-Port"))
+                port_turn2 = int(r2.getheader("X-XFlare-Backend-Port"))
                 raw_sse = r2.read().decode()
                 self.assertEqual(r2.status, 200)
                 self.assertEqual(port_turn1, port_turn2)
-                self.assertEqual(r2.getheader("X-HF-Route"), "sticky_hit")
+                self.assertEqual(r2.getheader("X-XFlare-Route"), "sticky_hit")
                 self.assertIn("DeepSeek-V4.1-Flash-1214", raw_sse)
                 self.assertIn("[DONE]", raw_sse)
 
@@ -224,10 +232,8 @@ class TestXFlareConsole4x2(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mgr.delete_router_key("master")
 
-
-
     def test_6_base64_image_does_not_inflate_est_tokens_or_big_warm(self):
-        fake_b64 = "A" * 800_000  # 800 KB Base64 image (~200K naive raw_len//4!)
+        fake_b64 = "A" * 800_000
         openai_vis = {
             "model": "DeepSeek-V4.1-Flash",
             "messages": [
@@ -253,15 +259,12 @@ class TestXFlareConsole4x2(unittest.TestCase):
         self.assertLess(est_an, 2000)
         self.assertGreaterEqual(est_an, 1024)
 
-        # Verify pure big text still triggers skew_exempt_tokens (>= 32K)
         big_text = {"messages": [{"role": "user", "content": "x" * 200_000}]}
         self.assertGreaterEqual(dp.estimate_text_tokens(big_text, 200_050), 49_000)
 
-        # Verify Base64 multimodal warm hit STILL obeys max_skew (not falsely big_warm!)
         router = dp.HyperFlareDualRouter(ports=(30001, 30002), max_inflight=24, max_skew=4, skew_exempt_tokens=32_000)
         l0 = router.acquire("/v1/chat/completions", openai_vis, healthy_ports=[30001, 30002], raw_len=800_500)
         router.release(l0, ok=True)
-        # Pile 5 requests on home backend so skew = 5 >= 4 while still below max_inflight=24
         home_idx = l0.index
         router._inflight_reqs[home_idx] = 5
         router._inflight_reqs[1 - home_idx] = 0
@@ -274,19 +277,16 @@ class TestXFlareConsole4x2(unittest.TestCase):
         router = dp.HyperFlareDualRouter(ports=(30001, 30002), max_inflight=24, max_skew=10)
         long_u1 = "Please analyze the distributed consensus protocol in our production cluster and suggest concrete fault-tolerance improvements for 2026."
 
-        # Turn 1 with timestamped system prompt v1
         p1 = {"messages": [{"role": "system", "content": "Time: 00:01:00"}, {"role": "user", "content": long_u1}]}
         l1 = router.acquire("/v1/chat/completions", p1, healthy_ports=[30001, 30002])
         home = l1.port
         router.release(l1, ok=True)
 
-        # Parallel brand-new Turn 1 with SAME long_u1 but different system must NOT trigger nosys lookup!
         p1_other = {"messages": [{"role": "system", "content": "Other system prompt"}, {"role": "user", "content": long_u1}]}
         l1b = router.acquire("/v1/chat/completions", p1_other, healthy_ports=[30001, 30002])
         self.assertNotEqual(l1b.reason, "sticky_hit")
         router.release(l1b, ok=True)
 
-        # Turn 2 of original session with MUTATED system prompt v2 -> rescued by nosys fallback!
         p2 = {"messages": [
             {"role": "system", "content": "Time: 00:02:15 (mutated)"},
             {"role": "user", "content": long_u1},
@@ -299,7 +299,6 @@ class TestXFlareConsole4x2(unittest.TestCase):
         self.assertEqual(router.stats()["nosys_fallback_hits"], 1)
         router.release(l2, ok=True)
 
-        # Short generic Turn 1 ("hi") must NOT hash at position 0, yet Turn 3 after unique assistant reply DOES stick!
         s1 = {"messages": [{"role": "system", "content": "Sys A t=1"}, {"role": "user", "content": "hi"}]}
         ls1 = router.acquire("/v1/chat/completions", s1, healthy_ports=[30001, 30002])
         router.release(ls1, ok=True)
@@ -327,7 +326,6 @@ class TestXFlareConsole4x2(unittest.TestCase):
         router = dp.HyperFlareDualRouter(
             ports=(30001, 30002), max_inflight=24, max_skew=10, skew_exempt_tokens=32_000, clock=lambda: now_box[0]
         )
-        # Equal load (5 vs 5), but 30001 has 30% reclaimable KV vs 30002 only 1% -> new miss prefers 30001!
         router.update_backend_metrics(30001, active=5, pending=0, free_kv_tokens=1_500_000, cached_kv_tokens=2_000_000, total_kv_tokens=11_700_000)
         router.update_backend_metrics(30002, active=5, pending=0, free_kv_tokens=50_000, cached_kv_tokens=100_000, total_kv_tokens=11_700_000)
         for k in range(3):
@@ -335,7 +333,6 @@ class TestXFlareConsole4x2(unittest.TestCase):
             self.assertEqual(lk.port, 30001)
             router.release(lk, ok=True)
 
-        # Warm 200K prefix on 30001: when 30001 has mild queue (active=24, pending=3 -> wait~1.8s < 8.0s recompute), STAY on 30001!
         big_200k = {"messages": [{"role": "user", "content": "B" * 800_000}]}
         lb = router.acquire("/v1/chat/completions", big_200k, healthy_ports=[30001, 30002], raw_len=800_100)
         self.assertEqual(lb.port, 30001)
@@ -348,9 +345,7 @@ class TestXFlareConsole4x2(unittest.TestCase):
         self.assertEqual(lb2.reason, "sticky_hit")
         router.release(lb2, ok=True)
 
-        # Warm 35K prefix on 30001: wait~1.8s > 1.4s recompute -> Cost-Aware Spill to 30002!
         med_35k = {"messages": [{"role": "user", "content": "M" * 140_000}]}
-        # Pin med_35k to 30001 first under balanced load
         router.update_backend_metrics(30001, active=1, pending=0, free_kv_tokens=5_000_000, cached_kv_tokens=2_000_000, total_kv_tokens=11_700_000)
         router.update_backend_metrics(30002, active=5, pending=0, free_kv_tokens=5_000_000, cached_kv_tokens=2_000_000, total_kv_tokens=11_700_000)
         lm1 = router.acquire("/v1/chat/completions", med_35k, healthy_ports=[30001, 30002], raw_len=140_100)
@@ -365,7 +360,6 @@ class TestXFlareConsole4x2(unittest.TestCase):
         self.assertGreaterEqual(router.stats()["cost_aware_spills"], 1)
         router.release(lm2, ok=True)
 
-        # Dual-saturated skew: BOTH >= 24 (30001 has 24+15=39 vs 30002 24+2=26, delta=13 >= 10) -> small warm spills!
         small_warm = {"messages": [{"role": "user", "content": "small session pinned to 30001"}]}
         router.update_backend_metrics(30001, active=1, pending=0, free_kv_tokens=5_000_000, cached_kv_tokens=2_000_000, total_kv_tokens=11_700_000)
         router.update_backend_metrics(30002, active=5, pending=0, free_kv_tokens=5_000_000, cached_kv_tokens=2_000_000, total_kv_tokens=11_700_000)
@@ -421,7 +415,6 @@ class TestXFlareConsole4x2(unittest.TestCase):
             rport = srv.server_port
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
-                # 1. Idle Keep-Alive RST -> silently absorbed & counted!
                 s = socket.create_connection(("127.0.0.1", rport), timeout=5)
                 s.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
                 resp_raw = s.recv(8192)
@@ -430,7 +423,6 @@ class TestXFlareConsole4x2(unittest.TestCase):
                 s.close()
                 time.sleep(0.15)
 
-                # 2. Active mid-stream disconnect -> upstream closes & inflight drops to 0!
                 s2 = socket.create_connection(("127.0.0.1", rport), timeout=5)
                 req_body = json.dumps({
                     "model": "DeepSeek-V4.1-Flash",
@@ -451,13 +443,14 @@ class TestXFlareConsole4x2(unittest.TestCase):
                 time.sleep(0.25)
                 self.assertTrue(b1.client_abort_event.is_set() or b2.client_abort_event.is_set())
 
-                # 3. Admin drain: sub-key must get 401; master key succeeds; draining last backend gets 409!
                 c = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
                 c.request("POST", f"/admin/drain?port={p1}", headers={"Authorization": f"Bearer {sub['key']}"})
                 r_unauth = c.getresponse()
                 r_unauth.read()
                 self.assertEqual(r_unauth.status, 401)
+                c.close()
 
+                c = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
                 m_hdrs = {"Authorization": "Bearer sk-master-admin", "Content-Type": "application/json"}
                 c.request("POST", "/admin/drain", body=json.dumps({"port": p1}), headers=m_hdrs)
                 r_dr = c.getresponse()
@@ -465,13 +458,11 @@ class TestXFlareConsole4x2(unittest.TestCase):
                 self.assertEqual(r_dr.status, 200)
                 self.assertEqual(d_dr["drained_ports"], [p1])
 
-                # Draining last healthy backend p2 without force -> 409 Conflict!
                 c.request("POST", "/admin/drain", body=json.dumps({"port": p2}), headers=m_hdrs)
                 r_409 = c.getresponse()
                 r_409.read()
                 self.assertEqual(r_409.status, 409)
 
-                # All new traffic routes exclusively to p2 while p1 is drained
                 for i in range(4):
                     c.request("POST", "/v1/chat/completions", body=json.dumps({
                         "model": "DeepSeek-V4.1-Flash",
@@ -480,9 +471,8 @@ class TestXFlareConsole4x2(unittest.TestCase):
                     rr = c.getresponse()
                     rr.read()
                     self.assertEqual(rr.status, 200)
-                    self.assertEqual(int(rr.getheader("X-HF-Backend-Port")), p2)
+                    self.assertEqual(int(rr.getheader("X-XFlare-Backend-Port")), p2)
 
-                # Undrain p1
                 c.request("POST", "/admin/undrain", body=json.dumps({"port": p1}), headers=m_hdrs)
                 r_un = c.getresponse()
                 d_un = json.loads(r_un.read())
@@ -535,7 +525,6 @@ class TestXFlareConsole4x2(unittest.TestCase):
             mgr._parse_prometheus_metrics = lambda _port: {"scalars": dict(fake_scalars), "spec_depth": {}}
             mgr.gpu_telemetry = lambda: []
             snap = mgr._sample_monitor_once(persist=False)
-            # 2 nodes x 50,000 pages x 128 tok/page = 12.80M snap_m; active = 2*(11.709-2.0-2.5-6.4) = 1.62M!
             self.assertAlmostEqual(snap["kv"]["snap_m"], 12.8, places=2)
             self.assertAlmostEqual(snap["kv"]["active_m"], 1.62, places=2)
             self.assertAlmostEqual(snap["kv"]["cached_m"], 5.0, places=2)
@@ -564,7 +553,6 @@ class TestXFlareConsole4x2(unittest.TestCase):
                 hdrs = {"Authorization": "Bearer sk-sim-stress", "Content-Type": "application/json"}
                 u1 = f"Worker-{wid:03d}: deeply analyze multi-turn agent state caching and kv reuse across dual TP4 instances."
                 ports_seen = []
-                # Turn 1 (normal or multimodal)
                 content1 = (
                     [{"type": "text", "text": u1}, {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_img}"}}]
                     if wid % 4 == 0
@@ -575,27 +563,24 @@ class TestXFlareConsole4x2(unittest.TestCase):
                 r1 = c.getresponse()
                 r1.read()
                 assert r1.status == 200
-                ports_seen.append(int(r1.getheader("X-HF-Backend-Port")))
+                ports_seen.append(int(r1.getheader("X-XFlare-Backend-Port")))
 
-                # Turn 2: half mutate system prompt (tests nosys rescue!), half keep system prompt, SSE streaming!
                 sys2 = f"Sys v2 mutated w={wid}" if wid % 2 == 0 else f"Sys v1 w={wid}"
                 m2 = [{"role": "system", "content": sys2}, {"role": "user", "content": content1}, {"role": "assistant", "content": f"Reply {wid}"}, {"role": "user", "content": "Turn 2"}]
                 c.request("POST", "/v1/chat/completions", body=json.dumps({"model": "DeepSeek-V4.1-Flash", "messages": m2, "stream": True}), headers=hdrs)
                 r2 = c.getresponse()
                 raw2 = r2.read()
                 assert r2.status == 200 and b"[DONE]" in raw2
-                ports_seen.append(int(r2.getheader("X-HF-Backend-Port")))
+                ports_seen.append(int(r2.getheader("X-XFlare-Backend-Port")))
                 c.close()
                 return ports_seen[0], ports_seen[1]
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
                 results = list(ex.map(worker, range(64)))
 
-            # Every single one of 64 sessions stuck to its home backend on Turn 2 (even mutated system & Base64 vision!)
             same_home = sum(1 for a, b in results if a == b)
             self.assertGreaterEqual(same_home, 60)
 
-            # Check A/B balance & 0 inflight leak
             cnt_p1 = sum(1 for a, _ in results if a == p1)
             cnt_p2 = sum(1 for a, _ in results if a == p2)
             self.assertLessEqual(abs(cnt_p1 - cnt_p2), 16)
@@ -614,6 +599,488 @@ class TestXFlareConsole4x2(unittest.TestCase):
             b1.server_close()
             b2.shutdown()
             b2.server_close()
+
+    def test_12_non_ascii_query_value_error_returns_400_without_inflight_leak(self):
+        b1 = ThreadingHTTPServer(("127.0.0.1", 0), _MockBackendHandler)
+        b2 = ThreadingHTTPServer(("127.0.0.1", 0), _MockBackendHandler)
+        p1, p2 = b1.server_port, b2.server_port
+        threading.Thread(target=b1.serve_forever, daemon=True).start()
+        threading.Thread(target=b2.serve_forever, daemon=True).start()
+
+        probe = dp.BackendModeProbe(host="127.0.0.1", tp8_port=0, hf_ports=(p1, p2), cache_ttl_s=5.0)
+        router = dp.HyperFlareDualRouter(ports=(p1, p2), max_inflight=4, max_skew=2)
+        handler = sr.make_streaming_router_handler(probe, router, api_key="sk-leak-test")
+        srv = sr.StreamingRouterHTTPServer(("127.0.0.1", 0), handler)
+        rport = srv.server_port
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            # Send 6 raw HTTP requests with non-ASCII UTF-8 bytes in the query string (> max_inflight=4).
+            for _ in range(6):
+                s = socket.create_connection(("127.0.0.1", rport), timeout=5)
+                raw_req = (
+                    "GET /v1/models?tag=中文测试 HTTP/1.1\r\n"
+                    "Host: 127.0.0.1\r\n"
+                    "Authorization: Bearer sk-leak-test\r\n\r\n"
+                ).encode("utf-8")
+                s.sendall(raw_req)
+                resp = s.recv(4096)
+                s.close()
+                self.assertIn(b"400 ", resp)
+
+            # Verify zero inflight request/token leaks!
+            self.assertEqual(router._inflight_reqs, [0, 0])
+            self.assertEqual(router._inflight_tokens, [0, 0])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            b1.shutdown()
+            b1.server_close()
+            b2.shutdown()
+            b2.server_close()
+
+    def test_13_fail_closed_authorizer_and_max_requests_quota(self):
+        with tempfile.TemporaryDirectory() as td:
+            missing_kf = Path(td) / "missing.keys.json"
+            # Auth configured via keys_file with no master_key MUST fail closed when missing, empty, or corrupt!
+            auth_missing = sr.ApiKeyAuthorizer(master_key=None, keys_file=missing_kf)
+            self.assertTrue(auth_missing.enabled)
+            self.assertFalse(auth_missing.verify(""))
+            self.assertFalse(auth_missing.verify("sk-anything"))
+
+            missing_kf.write_text('{"version": 1, "keys": []}\n', encoding="utf-8")
+            self.assertFalse(auth_missing.verify("sk-anything"))
+
+            missing_kf.write_text("{corrupt-json", encoding="utf-8")
+            self.assertFalse(auth_missing.verify("sk-anything"))
+
+            # Enforce max_requests quota over HTTP router
+            b1 = ThreadingHTTPServer(("127.0.0.1", 0), _MockBackendHandler)
+            threading.Thread(target=b1.serve_forever, daemon=True).start()
+            mf = Path(td) / "router.key"
+            mf.write_text("sk-master-q\n", encoding="utf-8")
+            kf = Path(str(mf) + ".keys.json")
+            store = pk.ProxyKeyStore(td, master_file=mf, keys_file=kf)
+            limited = store.create(name="quota-2", days=1, max_requests=2)
+
+            probe = dp.BackendModeProbe(host="127.0.0.1", tp8_port=0, hf_ports=(b1.server_port,), cache_ttl_s=5.0)
+            router = dp.HyperFlareDualRouter(ports=(b1.server_port,), max_inflight=16, max_skew=4)
+            handler = sr.make_streaming_router_handler(probe, router, api_key="sk-master-q", api_keys_file=kf)
+            srv = sr.StreamingRouterHTTPServer(("127.0.0.1", 0), handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                for idx in range(2):
+                    c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+                    c.request("GET", "/v1/models", headers={"Authorization": f"Bearer {limited['key']}"})
+                    r = c.getresponse()
+                    r.read()
+                    c.close()
+                    self.assertEqual(r.status, 200, f"request {idx + 1} should pass")
+
+                # 3rd request exceeds max_requests=2 -> rejected with 429 (or 402)!
+                c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+                c.request("GET", "/v1/models", headers={"Authorization": f"Bearer {limited['key']}"})
+                r3 = c.getresponse()
+                r3.read()
+                c.close()
+                self.assertIn(r3.status, (402, 429))
+
+                # Master key remains unaffected
+                c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+                c.request("GET", "/v1/models", headers={"Authorization": "Bearer sk-master-q"})
+                rm = c.getresponse()
+                rm.read()
+                c.close()
+                self.assertEqual(rm.status, 200)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                b1.shutdown()
+                b1.server_close()
+
+    def test_14_retry_exclude_ports_failover_and_stale_while_revalidate(self):
+        b1 = ThreadingHTTPServer(("127.0.0.1", 0), _MockBackendHandler)
+        b2 = ThreadingHTTPServer(("127.0.0.1", 0), _MockBackendHandler)
+        p1, p2 = b1.server_port, b2.server_port
+        threading.Thread(target=b1.serve_forever, daemon=True).start()
+        threading.Thread(target=b2.serve_forever, daemon=True).start()
+
+        probe = dp.BackendModeProbe(
+            host="127.0.0.1", tp8_port=0, hf_ports=(p1, p2), cache_ttl_s=10.0, fail_threshold=2
+        )
+        router = dp.HyperFlareDualRouter(ports=(p1, p2), max_inflight=24, max_skew=10)
+        handler = sr.make_streaming_router_handler(probe, router, api_key="sk-failover", upstream_timeout_s=1.0)
+        srv = sr.StreamingRouterHTTPServer(("127.0.0.1", 0), handler)
+        rport = srv.server_port
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            hdrs = {"Authorization": "Bearer sk-failover", "Content-Type": "application/json"}
+            c = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
+            msgs = [{"role": "user", "content": "Pin session to one backend before simulating drop_post"}]
+            c.request("POST", "/v1/chat/completions", body=json.dumps({"model": "DeepSeek-V4.1-Flash", "messages": msgs}), headers=hdrs)
+            r1 = c.getresponse()
+            home_port = int(r1.getheader("X-XFlare-Backend-Port"))
+            r1.read()
+            self.assertEqual(r1.status, 200)
+
+            # Break POST on the pinned home backend while its /health & /v1/models remain 200 OK!
+            # Without `exclude_ports=tried_ports`, probe.detect() still returns [p1, p2] and attempt==1
+            # would hit the broken sticky home backend a second time and fail with 502!
+            broken_srv = b1 if home_port == p1 else b2
+            surviving_port = p2 if home_port == p1 else p1
+            broken_srv.drop_post = True
+
+            msgs2 = msgs + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "Turn 2 failover"}]
+            c.request("POST", "/v1/chat/completions", body=json.dumps({"model": "DeepSeek-V4.1-Flash", "messages": msgs2}), headers=hdrs)
+            r2 = c.getresponse()
+            r2.read()
+            c.close()
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(int(r2.getheader("X-XFlare-Backend-Port")), surviving_port)
+            self.assertEqual(router._inflight_reqs, [0, 0])
+
+            # Verify probe.invalidate() preserves `_cached` for stale-while-revalidate while refreshing!
+            probe.invalidate()
+            self.assertIsNotNone(probe._cached)
+            self.assertEqual(probe._cached_at, 0.0)
+            with probe._lock:
+                probe._refreshing = True
+            try:
+                swr = probe.detect()
+                self.assertTrue(swr["online"])
+                self.assertEqual(swr["ports"], [p1, p2])
+            finally:
+                with probe._lock:
+                    probe._refreshing = False
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            b1.shutdown()
+            b1.server_close()
+            b2.shutdown()
+            b2.server_close()
+
+    def test_15_http_framing_smuggling_chunked_eof_traversal_and_rewriter_hygiene(self):
+        b1 = ThreadingHTTPServer(("127.0.0.1", 0), _MockBackendHandler)
+        p1 = b1.server_port
+        threading.Thread(target=b1.serve_forever, daemon=True).start()
+
+        probe = dp.BackendModeProbe(host="127.0.0.1", tp8_port=0, hf_ports=(p1,), cache_ttl_s=5.0)
+        router = dp.HyperFlareDualRouter(ports=(p1,), max_inflight=16, max_skew=4)
+        handler = sr.make_streaming_router_handler(probe, router, api_key="sk-frame")
+        srv = sr.StreamingRouterHTTPServer(("127.0.0.1", 0), handler)
+        rport = srv.server_port
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        dp_srv, _, dp_port = dp.start_standalone_dual_proxy(probe, router, api_key="sk-frame")
+        try:
+            # 1. Both Content-Length and Transfer-Encoding -> 400 Bad Request + Connection: close
+            s = socket.create_connection(("127.0.0.1", rport), timeout=5)
+            s.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Authorization: Bearer sk-frame\r\n"
+                b"Content-Length: 2\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+                b"0\r\n\r\n"
+            )
+            raw_cl_te = s.recv(4096)
+            s.close()
+            self.assertIn(b"400 ", raw_cl_te)
+            self.assertIn(b"connection: close", raw_cl_te.lower())
+
+            # 2. Multiple conflicting Content-Length headers -> 400 Bad Request
+            s = socket.create_connection(("127.0.0.1", rport), timeout=5)
+            s.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Authorization: Bearer sk-frame\r\n"
+                b"Content-Length: 2\r\n"
+                b"Content-Length: 5\r\n\r\n{}"
+            )
+            raw_dup_cl = s.recv(4096)
+            s.close()
+            self.assertIn(b"400 ", raw_dup_cl)
+
+            # 3. Incomplete chunked body (EOF after `0\r\n` without terminating `\r\n`) -> 400
+            s = socket.create_connection(("127.0.0.1", rport), timeout=5)
+            s.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Authorization: Bearer sk-frame\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+                b"2\r\n{}\r\n0\r\n"
+            )
+            s.shutdown(socket.SHUT_WR)
+            raw_trunc_chunk = s.recv(4096)
+            s.close()
+            self.assertIn(b"400 ", raw_trunc_chunk)
+
+            # 4. Path traversal `/v1/%2e%2e/metrics` rejected on BOTH routers!
+            for port in (rport, dp_port):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/%2e%2e/metrics", headers={"Authorization": "Bearer sk-frame"})
+                rt = c.getresponse()
+                rt.read()
+                c.close()
+                self.assertEqual(rt.status, 404)
+
+            # 5. Standard non-aliased 200 OK JSON preserves Content-Length & avoids duplicate Date/Server headers
+            c = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
+            c.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"model": "DeepSeek-V4.1-Flash", "messages": [{"role": "user", "content": "hi"}]}),
+                headers={"Authorization": "Bearer sk-frame", "Content-Type": "application/json"},
+            )
+            rj = c.getresponse()
+            body_j = rj.read()
+            self.assertEqual(rj.status, 200)
+            self.assertEqual(rj.getheader("Content-Length"), str(len(body_j)))
+            self.assertIsNone(rj.getheader("Transfer-Encoding"))
+            self.assertEqual(len(rj.msg.get_all("Server") or []), 1)
+            self.assertEqual(len(rj.msg.get_all("Date") or []), 1)
+
+            # 6. /healthz + auth-gated /status and /metrics
+            c.request("GET", "/healthz")
+            rhz = c.getresponse()
+            rhz.read()
+            self.assertEqual(rhz.status, 200)
+
+            c.request("GET", "/status")
+            rst_unauth = c.getresponse()
+            rst_unauth.read()
+            self.assertEqual(rst_unauth.status, 401)
+            c.close()
+
+            c = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
+            c.request("GET", "/status", headers={"Authorization": "Bearer sk-frame"})
+            rst = c.getresponse()
+            st_data = json.loads(rst.read())
+            self.assertEqual(rst.status, 200)
+            self.assertTrue(st_data["ok"])
+
+            c.request("GET", "/metrics", headers={"Authorization": "Bearer sk-frame"})
+            rmet = c.getresponse()
+            met_txt = rmet.read().decode()
+            c.close()
+            self.assertEqual(rmet.status, 200)
+            self.assertIn("xflare_router_hits_total", met_txt)
+
+            # 7. LineBufferedModelRewriter quote-injection safety, control-char rejection, & buffer cap
+            inj = 'evil","injected":true,"x":"'
+            rew = dp.LineBufferedModelRewriter("DeepSeek-V4.1-Flash", inj, max_buf_bytes=512)
+            out = rew.feed(b'{"id":"1","model":"DeepSeek-V4.1-Flash","pad":"' + (b"a" * 700)) + rew.flush() + b'"}'
+            parsed_out = json.loads(out)
+            self.assertNotIn("injected", parsed_out)
+            self.assertEqual(parsed_out["model"], inj)
+
+            ctrl_rew = dp.LineBufferedModelRewriter("DeepSeek-V4.1-Flash", "bad\nmodel")
+            self.assertFalse(ctrl_rew.active)
+
+            # 8. 512-message hash cap
+            many_msgs = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"turn {i}" * 20} for i in range(1500)]
+            self.assertLessEqual(len(dp.extract_prefix_hashes({"messages": many_msgs}, "/v1/chat/completions")), 512)
+            nosys, _ = dp.extract_nosys_fallback_hashes({"messages": many_msgs}, "/v1/chat/completions")
+            self.assertLessEqual(len(nosys), 512)
+        finally:
+            dp_srv.shutdown()
+            dp_srv.server_close()
+            srv.shutdown()
+            srv.server_close()
+            b1.shutdown()
+            b1.server_close()
+
+    def test_16_console_dns_rebinding_host_csrf_and_body_cap(self):
+        old_no_auth = os.environ.pop("XFLARE_CONSOLE_NO_AUTH", None)
+        old_mon = os.environ.get("XFLARE_MONITOR_AUTOSTART")
+        os.environ["XFLARE_MONITOR_AUTOSTART"] = "0"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                rd = Path(td) / "run"
+                rd.mkdir()
+                mgr = con.XFlareConsoleManager(
+                    repo_dir=ROOT,
+                    env_dir=Path(td),
+                    xflare_repo=Path(td),
+                    handover_dir=ROOT / "docs",
+                    console_bind_host="127.0.0.1",
+                    run_dir=rd,
+                )
+                self.assertTrue(mgr.auth_enabled)
+                srv = con.ReusableThreadingHTTPServer(("127.0.0.1", 0), con.make_console_handler(mgr))
+                cport = srv.server_port
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    tok = mgr.auth_token()
+
+                    # 1. DNS Rebinding Host header -> 403 Forbidden (even with valid token!)
+                    c = http.client.HTTPConnection("127.0.0.1", cport, timeout=5)
+                    c.putrequest("GET", "/api/proxy", skip_host=True)
+                    c.putheader("Host", f"evil-rebind.attacker.example:{cport}")
+                    c.putheader("Authorization", f"Bearer {tok}")
+                    c.endheaders()
+                    r_rebind = c.getresponse()
+                    r_rebind.read()
+                    c.close()
+                    self.assertEqual(r_rebind.status, 403)
+
+                    # 2. Cross-Origin POST -> 403 Forbidden
+                    c = http.client.HTTPConnection("127.0.0.1", cport, timeout=5)
+                    c.request(
+                        "POST",
+                        "/api/monitor/reset",
+                        body="{}",
+                        headers={
+                            "Authorization": f"Bearer {tok}",
+                            "Content-Type": "application/json",
+                            "Origin": "http://evil.attacker.example",
+                        },
+                    )
+                    r_origin = c.getresponse()
+                    r_origin.read()
+                    c.close()
+                    self.assertEqual(r_origin.status, 403)
+
+                    # 3. Cross-site Sec-Fetch-Site POST -> 403 Forbidden
+                    c = http.client.HTTPConnection("127.0.0.1", cport, timeout=5)
+                    c.request(
+                        "POST",
+                        "/api/monitor/reset",
+                        body="{}",
+                        headers={
+                            "Authorization": f"Bearer {tok}",
+                            "Content-Type": "application/json",
+                            "Sec-Fetch-Site": "cross-site",
+                        },
+                    )
+                    r_sfs = c.getresponse()
+                    r_sfs.read()
+                    c.close()
+                    self.assertEqual(r_sfs.status, 403)
+
+                    # 4. Simple-POST CSRF with Content-Type: text/plain -> blocked (415)
+                    c = http.client.HTTPConnection("127.0.0.1", cport, timeout=5)
+                    c.request(
+                        "POST",
+                        "/api/monitor/reset",
+                        body="{}",
+                        headers={"Authorization": f"Bearer {tok}", "Content-Type": "text/plain"},
+                    )
+                    r_ct = c.getresponse()
+                    r_ct.read()
+                    c.close()
+                    self.assertIn(r_ct.status, (403, 415))
+
+                    # 5. Pre-auth oversized Content-Length (> 1 MiB) -> 413
+                    s = socket.create_connection(("127.0.0.1", cport), timeout=5)
+                    s.sendall(
+                        f"POST /auth/login HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{cport}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: 2097152\r\n\r\n".encode("ascii")
+                    )
+                    raw_413 = s.recv(4096)
+                    s.close()
+                    self.assertIn(b"413 ", raw_413)
+
+                    # 6. Legitimate Same-Origin JSON POST succeeds with 200 OK
+                    c = http.client.HTTPConnection("127.0.0.1", cport, timeout=5)
+                    c.request(
+                        "POST",
+                        "/api/monitor/reset",
+                        body="{}",
+                        headers={
+                            "Authorization": f"Bearer {tok}",
+                            "Content-Type": "application/json",
+                            "Origin": f"http://127.0.0.1:{cport}",
+                            "Sec-Fetch-Site": "same-origin",
+                        },
+                    )
+                    r_ok = c.getresponse()
+                    r_ok.read()
+                    c.close()
+                    self.assertEqual(r_ok.status, 200)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+        finally:
+            if old_no_auth is not None:
+                os.environ["XFLARE_CONSOLE_NO_AUTH"] = old_no_auth
+            if old_mon is None:
+                os.environ.pop("XFLARE_MONITOR_AUTOSTART", None)
+            else:
+                os.environ["XFLARE_MONITOR_AUTOSTART"] = old_mon
+
+    def test_17_ui_esc_single_quote_xss_and_no_inline_onclick(self):
+        escaped = ui.esc_html("x'y\"z`w<a>&b")
+        self.assertEqual(escaped, "x&#39;y&quot;z&#96;w&lt;a&gt;&amp;b")
+
+        # Verify JS `esc` escapes `&`, `<`, `>`, `"`, `'` (`&#39;`), and `` ` `` (`&#96;`)
+        self.assertIn("&#39;", ui.HTML_PAGE)
+        self.assertIn("&#96;", ui.HTML_PAGE)
+        self.assertNotIn("onclick=", ui.HTML_PAGE)
+        self.assertIn('<code id="pa-base-url">http://127.0.0.1:8000/v1</code>', ui.HTML_PAGE)
+        self.assertIn("window.location.hostname", ui.HTML_PAGE)
+        ipv4s = set(re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", ui.HTML_PAGE))
+        self.assertTrue(ipv4s.issubset({"127.0.0.1", "0.0.0.0"}), f"unexpected IPv4s in UI: {ipv4s}")
+
+        # ProxyKeyStore.create rejects XSS/quote metacharacters in key names
+        with tempfile.TemporaryDirectory() as td:
+            store = pk.ProxyKeyStore(td)
+            for bad_name in ("x');alert(1)//", "<img src=x onerror=1>", "bad`tick`name"):
+                with self.assertRaises(ValueError):
+                    store.create(name=bad_name, days=1)
+
+    def test_18_unified_router_key_init_and_shell_defaults(self):
+        old_mon = os.environ.get("XFLARE_MONITOR_AUTOSTART")
+        old_rkf = os.environ.pop("ROUTER_API_KEY_FILE", None)
+        os.environ["XFLARE_MONITOR_AUTOSTART"] = "0"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                rd = Path(td) / "fresh_run"
+                # Do NOT pre-create router.key: manager must atomically initialize `<run_dir>/router.key`!
+                mgr = con.XFlareConsoleManager(
+                    repo_dir=ROOT,
+                    env_dir=Path(td),
+                    xflare_repo=Path(td),
+                    handover_dir=ROOT / "docs",
+                    proxy_bind_host="127.0.0.1",
+                    run_dir=rd,
+                )
+                expected_rk = rd / "router.key"
+                self.assertEqual(mgr.router_key_file, expected_rk)
+                self.assertEqual(mgr.key_store.master_file, expected_rk)
+                self.assertTrue(expected_rk.is_file())
+                master_val = expected_rk.read_text(encoding="utf-8").strip()
+                self.assertTrue(master_val.startswith(pk.KEY_PREFIX))
+                self.assertEqual(mgr.proxy_status()["router_key"], master_val)
+
+                # Sub-key created via console is written to `<router.key>.keys.json` and accepted by router!
+                sub_res = mgr.create_router_key(name="unified-key-test", days=1, max_requests=5)
+                sub_key = sub_res["created"]["key"]
+                self.assertTrue(mgr.router_keys_file.is_file())
+                auth = sr.ApiKeyAuthorizer(master_key=master_val, keys_file=mgr.router_keys_file)
+                self.assertTrue(auth.verify(master_val))
+                self.assertTrue(auth.verify(sub_key))
+
+                # Preflight check requires env.sh before starting backend
+                res_start = mgr.start_backend()
+                self.assertFalse(res_start["ok"])
+                self.assertIn("env.sh", res_start["error"])
+
+            # Verify start_console.sh defaults auth ON (`XFLARE_CONSOLE_NO_AUTH:-0`) and LF line endings
+            sc_bytes = (ROOT / "start_console.sh").read_bytes()
+            sr_bytes = (ROOT / "start_router.sh").read_bytes()
+            self.assertNotIn(b"\r\n", sc_bytes)
+            self.assertNotIn(b"\r\n", sr_bytes)
+            self.assertIn(b'CONSOLE_NO_AUTH="${XFLARE_CONSOLE_NO_AUTH:-0}"', sc_bytes)
+            self.assertIn(b"xflare_ops_console.py", sc_bytes)
+        finally:
+            if old_rkf is not None:
+                os.environ["ROUTER_API_KEY_FILE"] = old_rkf
+            if old_mon is None:
+                os.environ.pop("XFLARE_MONITOR_AUTOSTART", None)
+            else:
+                os.environ["XFLARE_MONITOR_AUTOSTART"] = old_mon
 
 
 if __name__ == "__main__":

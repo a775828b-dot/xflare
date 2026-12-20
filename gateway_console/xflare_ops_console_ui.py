@@ -1,14 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
-"""HTML/CSS/JS templates for DS4.1-1214 Dual-Mode WebUI Console (8-GPU TP8 & XFlare 4+4 Ultra)."""
+"""HTML/CSS/JS templates for XFlare Ops Console (4+4 Dual-TP4 Cluster & Sticky Gateway)."""
 
 from __future__ import annotations
+
+_ESC_TABLE = str.maketrans({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+    "`": "&#96;",
+})
+
+
+def esc_html(value: object) -> str:
+    """HTML/attribute context escaper matching the frontend JS `esc()` helper."""
+    if value is None:
+        return ""
+    return str(value).translate(_ESC_TABLE)
+
 
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>XFlare DS4.1 运行管理 · 4+4 (TP4+TP4) 启动台</title>
+<title>XFlare Ops Console · 4+4 (TP4+TP4) 集群管理</title>
 <style>
   :root {
     --bg: #f1f5f9;
@@ -383,8 +400,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <header class="topbar">
   <div class="brand-row">
     <div class="brand">
-      <div class="logo-badge">DS4</div>
-      <span>XFlare DS4.1 运行管理</span>
+      <div class="logo-badge">XF</div>
+      <span>XFlare Ops Console</span>
     </div>
     <nav class="tabs">
       <button class="tab-btn active" data-tab="launchpad">启动台</button>
@@ -411,7 +428,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="shell-title-wrap">
           <div class="hex-badge">XF</div>
           <div>
-            <div class="shell-title">XFLARE <span>DS4.1 DUAL-MODE CONSOLE</span></div>
+            <div class="shell-title">XFLARE <span>OPS CONSOLE · 4+4 CLUSTER</span></div>
             <div class="shell-sub">8×RTX PRO 5000 72GB · 双路 EPYC 9K65 (2.2 TiB DDR5) · 4+4 (TP4+TP4) 双 NUMA 隔离集群（统一 :8000 粘滞入口）</div>
           </div>
         </div>
@@ -419,10 +436,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="grid-3">
-        <!-- LEFT: TWO LAUNCH CARDS (8-GPU TP8 + 4+4 ULTRA) + :8000 ROUTER STATUS -->
+        <!-- LEFT: LAUNCH CARDS + :8000 ROUTER STATUS -->
         <div class="col">
           <div class="sec-kicker">MODELS · 启动模式卡片</div>
-          <div class="sec-hint">点击卡片查看参数并一键切换（两种模式共享 8 卡，自动安全互斥）</div>
+          <div class="sec-hint">点击卡片查看参数并一键切换（自动安全互斥管理）</div>
           <div id="model-cards-container"></div>
 
           <div class="rt-box">
@@ -434,7 +451,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <div class="rt-row"><span>多轮粘滞命中率</span><strong id="rt-sticky">--</strong></div>
             <div class="rt-row"><span>LRU 缓存 / 在途请求</span><strong id="rt-lru">--</strong></div>
             <div class="rt-row"><span>长上下文硬粘滞阈值</span><strong id="rt-exempt">--</strong></div>
-            <div class="rt-row"><span>鉴权 (/data/hyperflare/router.key)</span><strong id="rt-auth">--</strong></div>
+            <div class="rt-row"><span>鉴权 (router.key)</span><strong id="rt-auth">--</strong></div>
           </div>
         </div>
 
@@ -497,7 +514,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="foot-caption">
-      零中断接管模式：控制台启动不打断在跑的 4+4 实例与 :8000 网关；统一对外模型名 DeepSeek-V4.1-Flash，:8000 沿用 /data1/xflare-console/run/router.key 多 Key 热加载鉴权。
+      零中断接管模式：控制台启动不打断在跑的 4+4 实例与 :8000 网关；统一对外模型名 DeepSeek-V4.1-Flash，:8000 使用 router.key 多 Key 热加载鉴权。
     </div>
   </section>
 
@@ -643,7 +660,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
         <div>
           <div class="sec-kicker">:8000 生产路由网关 (standalone_4x2_router.py)</div>
-          <div class="sec-hint">4+4 双 TP4 集群启用多轮 BLAKE2b 前缀粘滞路由 + 最少并发均衡转发至 [:30001, :30002]，支持 router.key 多 Key 零重启热加载。</div>
+          <div class="sec-hint">XFlare 4+4 双 TP4 集群启用多轮 BLAKE2b 前缀粘滞路由 + 最少并发均衡转发至 [:30001, :30002]，支持 router.key 多 Key 零重启热加载。</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button id="btn-proxy-restart" class="btn btn-primary" type="button">仅重启 :8000 路由（不动显卡）</button>
@@ -718,7 +735,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <div class="kv-2col" style="margin-top:12px;">
         <div class="field">
-          <label>生产 API Key（/data/hyperflare/router.key）</label>
+          <label id="pa-rkey-lbl">生产 API Key（router.key）</label>
           <div class="field-copy"><code id="pa-rkey-mask">加载中…</code><button id="btn-copy-rkey" type="button" class="btn">复制完整 Key</button></div>
         </div>
         <div class="field">
@@ -767,11 +784,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="sec-kicker">DS4.1-1214 端到端冒烟测试工作台（直连 :8000 生产网关）</div>
           <div class="sec-hint" style="margin-bottom:0;">一键验证 /health、/v1/models、数学推理、两轮前缀粘滞路由命中与长文本 Needle 召回。</div>
         </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button class="btn btn-primary" onclick="runE2E('all')" type="button">▶ 运行全套 E2E</button>
-          <button class="btn" onclick="runE2E('math')" type="button">推理验收</button>
-          <button class="btn" onclick="runE2E('sticky')" type="button">两轮粘滞路由</button>
-          <button class="btn" onclick="runE2E('niah')" type="button">NIAH 召回</button>
+        <div id="e2e-btn-bar" style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn btn-primary" data-e2e-suite="all" type="button">▶ 运行全套 E2E</button>
+          <button class="btn" data-e2e-suite="math" type="button">推理验收</button>
+          <button class="btn" data-e2e-suite="sticky" type="button">两轮粘滞路由</button>
+          <button class="btn" data-e2e-suite="niah" type="button">NIAH 召回</button>
         </div>
       </div>
       <div id="e2e-results" style="margin-top:14px;"></div>
@@ -815,8 +832,35 @@ let CURRENT_HO_PATH = '';
 let ROUTER_KEY_CACHE = '';
 let MON_PAUSED = false;
 
-const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = s => String(s ?? '').replace(/[&<>"'`]/g, c => ({
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+  '`': '&#96;',
+}[c]));
 const fmtN = n => Number(n || 0).toLocaleString('zh-CN');
+
+function formatHostForUrl(h) {
+  const host = String(h || '127.0.0.1').trim() || '127.0.0.1';
+  return (host.includes(':') && !host.startsWith('[')) ? `[${host}]` : host;
+}
+
+function resolveProxyBaseUrl(d) {
+  const host = formatHostForUrl(window.location.hostname || '127.0.0.1');
+  const port = (d && d.port) || 8000;
+  const raw = String((d && d.base_url) || '').trim();
+  if (raw && /^https?:\/\//i.test(raw)) {
+    try {
+      const u = new URL(raw);
+      if (u.hostname && u.hostname !== '0.0.0.0' && u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') {
+        return raw.replace(/\/+$/, '');
+      }
+    } catch (_e) {}
+  }
+  return `http://${host}:${port}/v1`;
+}
 
 async function api(url, opts) {
   const r = await fetch(url, Object.assign({ cache: 'no-store' }, opts || {}));
@@ -851,7 +895,14 @@ function applyTheme(t) {
 }
 applyTheme(localStorage.getItem('xf_ds41_theme') || 'light');
 themeBtn.onclick = () => applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
-document.getElementById('btn-logout').onclick = async () => { await fetch('/auth/logout', { method: 'POST' }); location.reload(); };
+document.getElementById('btn-logout').onclick = async () => {
+  await fetch('/auth/logout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  location.reload();
+};
 
 document.querySelectorAll('.tab-btn').forEach(btn => {
   btn.onclick = () => {
@@ -1008,7 +1059,6 @@ function renderTelemetry() {
     headText.textContent = `OFFLINE · 8×RTX PRO 5000 空闲`;
   }
 
-  // Router summary box
   const rs = STATE.router_summary || {};
   const rb = document.getElementById('rt-badge');
   rb.textContent = rs.online ? (rs.backend_online ? 'ONLINE' : '等待后端') : 'OFFLINE';
@@ -1019,7 +1069,6 @@ function renderTelemetry() {
   document.getElementById('rt-exempt').textContent = rs.skew_exempt_tokens ? `${fmtN(rs.skew_exempt_tokens)} tok` : '关闭';
   document.getElementById('rt-auth').textContent = rs.auth_enabled ? '已启用 (Bearer)' : '未启用';
 
-  // Ring gauge
   const arc = document.getElementById('ring-arc');
   const circ = 314.16;
   let pct = 0, ringBig = 'OFF', ringSub = 'IDLE', ringColor = 'var(--border)';
@@ -1058,7 +1107,7 @@ function renderTelemetry() {
   document.getElementById('hbm-pwr').textContent = `利用率 ${avgUtil}% · ${Math.round(pwrSum)} W`;
   document.getElementById('hbm-fill').style.width = ratio.toFixed(1) + '%';
 
-  const host = location.hostname || '127.0.0.1';
+  const host = formatHostForUrl(window.location.hostname || '127.0.0.1');
   document.getElementById('ep-text').textContent = `http://${host}:${STATE.proxy_port}/v1 · DeepSeek-V4.1-Flash-1214`;
   document.getElementById('ep-tag').textContent = rc ? rc.tag : 'DS4.1';
   document.getElementById('load-meta').textContent = STATE.stage_msg || '等待启动…';
@@ -1395,19 +1444,29 @@ function renderProxyKeys(keys) {
     const expText = isMaster ? '永久（主 Key）' : (exp > 0 ? fmtTs(exp) : '永久有效');
     const delBtn = isMaster
       ? '<button type="button" class="btn btn-sm" disabled title="系统主 Key 受保护，不可删除">🔒 受保护</button>'
-      : `<button type="button" class="btn btn-sm btn-danger" onclick="deleteProxyKey('${esc(k.id)}', '${esc(k.name)}')">删除</button>`;
+      : `<button type="button" class="btn btn-sm btn-danger" data-action="delete-key" data-key-id="${esc(k.id)}" data-key-name="${esc(k.name)}">删除</button>`;
     return `<tr>
       <td><strong>${esc(k.name)}</strong>${badge}</td>
       <td class="mono">${esc(k.masked_key)}</td>
       <td class="mono">${esc(fmtTs(k.created_at))}</td>
       <td class="mono" style="${expired ? 'color:var(--danger);font-weight:700;' : ''}">${esc(expText)}</td>
       <td style="display:flex;gap:6px;flex-wrap:wrap;">
-        <button type="button" class="btn btn-sm" onclick="copyProxyKey('${esc(k.id)}', this)">复制 Key</button>
+        <button type="button" class="btn btn-sm" data-action="copy-key" data-key-id="${esc(k.id)}">复制 Key</button>
         ${delBtn}
       </td>
     </tr>`;
   }).join('');
 }
+
+document.getElementById('proxy-keys-tbody').addEventListener('click', (ev) => {
+  const btn = ev.target.closest('button[data-action]');
+  if (!btn) return;
+  if (btn.dataset.action === 'copy-key') {
+    copyProxyKey(btn.dataset.keyId, btn);
+  } else if (btn.dataset.action === 'delete-key') {
+    deleteProxyKey(btn.dataset.keyId, btn.dataset.keyName);
+  }
+});
 
 async function copyProxyKey(kid, btn) {
   const val = PROXY_KEYS_MAP[kid];
@@ -1459,12 +1518,14 @@ async function refreshProxy() {
     document.getElementById('pa-sticky-rate').textContent = `${p.sticky_hit_rate_pct ?? 0}%`;
     document.getElementById('pa-hits-misses').textContent = `${p.hits ?? 0} / ${p.misses ?? 0}`;
     document.getElementById('pa-lru-inf').textContent = `${fmtN(p.lru_size)} / ${p.inflight ?? 0}`;
-    const host = location.hostname || '127.0.0.1';
-    const baseUrl = `http://${host}:${d.port}/v1`;
+    const baseUrl = resolveProxyBaseUrl(d);
     LAST_BASE_URL = baseUrl;
     LAST_MODEL_NAME = d.model || 'DeepSeek-V4.1-Flash-1214';
     document.getElementById('pa-base-url').textContent = baseUrl;
     document.getElementById('pa-model-name').textContent = LAST_MODEL_NAME;
+    if (p.router_key_file) {
+      document.getElementById('pa-rkey-lbl').textContent = `生产 API Key（${p.router_key_file}）`;
+    }
     document.getElementById('pa-rkey-mask').textContent = p.router_key_masked || '未配置';
     document.getElementById('pa-active-mode').textContent = `${d.running_card || 'OFFLINE'} (${p.backend || '—'})`;
     renderProxyKeys(d.keys || []);
@@ -1600,13 +1661,18 @@ async function runE2E(suite) {
   refreshE2E();
   setTimeout(refreshE2E, 2000);
 }
+document.getElementById('e2e-btn-bar').addEventListener('click', (ev) => {
+  const btn = ev.target.closest('button[data-e2e-suite]');
+  if (!btn) return;
+  runE2E(btn.dataset.e2eSuite);
+});
 
 // TAB 6: DOCS
 function fmtInlineMd(s) {
   let out = esc(s);
-  out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+  out = out.replace(/&#96;([^&]*)&#96;/g, '<code>$1</code>');
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
   return out;
 }
 function renderMarkdown(md) {
@@ -1654,7 +1720,7 @@ async function refreshHandover(fname = null) {
     document.getElementById('ho-paths').innerHTML = `<span class="ho-path-pill"><span class="ho-path-tag">服务器路径</span>${esc(d.path)}</span>`;
     document.getElementById('btn-ho-dl').href = '/api/handover/download?file=' + encodeURIComponent(d.selected);
     document.getElementById('ho-files').innerHTML = (d.files || []).map(f =>
-      `<button type="button" class="ho-file-pill ${f.name === d.selected ? 'active' : ''}" onclick="refreshHandover('${esc(f.name)}')">${esc(f.name)}</button>`
+      `<button type="button" class="ho-file-pill ${f.name === d.selected ? 'active' : ''}" data-doc-name="${esc(f.name)}">${esc(f.name)}</button>`
     ).join('');
     const parsed = renderMarkdown(d.content || '');
     document.getElementById('ho-body').innerHTML = parsed.html;
@@ -1663,6 +1729,11 @@ async function refreshHandover(fname = null) {
     ).join('');
   } catch (e) { console.error(e); }
 }
+document.getElementById('ho-files').addEventListener('click', (ev) => {
+  const btn = ev.target.closest('button[data-doc-name]');
+  if (!btn) return;
+  refreshHandover(btn.dataset.docName);
+});
 document.getElementById('btn-ho-copy').onclick = async () => {
   await writeClip(CURRENT_HO_PATH);
   document.getElementById('ho-msg').textContent = '已复制服务器路径';
@@ -1690,7 +1761,7 @@ LOGIN_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>XFlare DS4.1 运行管理 · 鉴权登录</title>
+<title>XFlare Ops Console · 鉴权登录</title>
 <style>
   :root {
     --bg: #f1f5f9; --card: #ffffff; --border: #dbe3ee; --text: #0f172a; --muted: #475569;
@@ -1719,10 +1790,10 @@ LOGIN_PAGE = r"""<!DOCTYPE html>
 <body>
 <div class="box">
   <div class="brand">
-    <div class="logo">DS4</div>
-    <h1>XFlare DS4.1 运行管理</h1>
+    <div class="logo">XF</div>
+    <h1>XFlare Ops Console</h1>
   </div>
-  <p>控制台仅监听本机回环（127.0.0.1:8100，请通过 SSH 隧道加密访问）。请输入鉴权码（Console Auth Token）以继续。</p>
+  <p>控制台默认仅监听本机回环（127.0.0.1:8100，请通过 SSH 隧道加密访问）。请输入鉴权码（Console Auth Token）以继续。</p>
   <form id="f">
     <input id="tok" type="password" placeholder="输入鉴权码 xfc_..." autocomplete="current-password" autofocus required>
     <button type="submit">验证并进入控制台</button>
