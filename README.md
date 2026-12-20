@@ -1,12 +1,12 @@
 # XFlare
 
-[架构设计](docs/architecture.md) · [混合推理方法论](docs/HYBRID_MOE_METHODOLOGY.md) · [DS4.1 多卡测速报告](docs/DS41_TP1_TP2_TP4_BENCHMARK_REPORT.md) · [GLM-5.3 部署指南](docs/glm53-deployment.md) · [计划总表](docs/PLAN.md) · [开发交接](docs/HANDOVER.md)
+[架构设计](docs/architecture.md) · [混合推理方法论](docs/HYBRID_MOE_METHODOLOGY.md) · [DS4.1 多卡测速报告](docs/DS41_TP1_TP2_TP4_BENCHMARK_REPORT.md) · [4+4 线上踩坑与网关总结](docs/DS41_4X2_PRODUCTION_LESSONS.md) · [GLM-5.3 部署指南](docs/glm53-deployment.md) · [计划总表](docs/PLAN.md) · [开发交接](docs/HANDOVER.md)
 
 **XFlare** 是面向单卡（`TP1`）与多卡（`TP2 / TP4`）Blackwell GPU + 多路 NUMA DDR5 + NVMe 的**模型无关通用多精度混合 MoE 推理引擎**，基于 [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) 与 [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes)，采用「编译期 Python `Ignition` 静态 CUDA Graph 导出 + 运行期 100% 纯 Rust `Helios` + `xflare-cpu`」双阶段架构。
 
 - **三级混合专家存储（VRAM → 多路 NUMA DDR5 → 可选 NVMe）**：热专家驻留显存并步间无锁动态换槽；温专家按 NUMA 分片驻留 DDR5；超大嵌入表（DeepSeek Engram）支持驻留内存或只读直挂 Optane/NVMe；超内存冷尾可选纯 Rust `O_DIRECT + io_uring` 直读。
 - **100% 模型无关运行期**：纯 Rust/CUDA 底座零模型特化分支，原生支持 `MXFP4` / `NVFP4` / `MXFP8` 与 `SwiGLU` / `SiTU`，在 ABI v10 范围内新模型只需在 `python/xflare_recipes/` 增加编译期配方。
-- **运行期零 Python & 最小上游边界**：单一二进制 `xflare-serve` 服务；上游 `hyperflare-recipes` 与 `flashinfer` 零修改，`Helios` 运行时仅含可选轻量补丁 `patches/helios-xflare-runtime.patch`（用于 `XFLARE_ENGRAM_PIN_BASE` 核隔离与 HF safetensors 零拷贝 Engram 伴随直读），内置 `tools/check_upstream.py --strict` 契约守卫。
+- **运行期零 Python & 最小上游边界**：单一二进制 `xflare-serve` 服务；上游 `hyperflare-recipes` 与 `flashinfer` 零修改，`Helios` 运行时仅含可选轻量补丁 `patches/helios-xflare-runtime.patch`（用于 `XFLARE_ENGRAM_PIN_BASE` 核隔离、HF safetensors 零拷贝 Engram 伴随直读，以及多模态 Prefill 完成后随 GPU fence 提前归还 `image_slot`），内置 `tools/check_upstream.py --strict` 契约守卫。
 
 ## 结构
 

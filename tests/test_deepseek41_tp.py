@@ -1285,3 +1285,13 @@ def test_safe_remove_core_dir_redline4_and_scripts_and_webui_verify(tmp_path: Pa
     assert p5.MODEL_CARD_CODE == "XFLARE-DS41-1214-U"
     import inspect
     assert inspect.signature(p5.probe_proxy_8000).parameters["max_tokens"].default == 256
+
+
+def test_export_ds41_tp_sets_b12x_mhc_pdl_before_xflare_import():
+    src = (Path(__file__).resolve().parent.parent / "tools" / "export_ds41_tp.py").read_text(encoding="utf-8")
+    pdl_pos = src.find('os.environ.setdefault("B12X_MHC_PDL"')
+    imp_pos = src.find("from xflare_recipes.deepseek41_tp import")
+    assert pdl_pos != -1 and imp_pos != -1 and pdl_pos < imp_pos, (
+        "B12X_MHC_PDL must be set before importing xflare_recipes so b12x MHC _codegen_snapshot() "
+        "matches between parent and spawned compile workers"
+    )

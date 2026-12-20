@@ -166,3 +166,157 @@ index 4d1f4a2..4f5d51a 100644
                      for (delivery_rank, local) in ranks.into_iter().enumerate() {
                          bindings.push((local, shared.clone(), delivery_rank));
                      }
+diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
+index df679bb..5030c0b 100644
+--- a/helios/src/scheduler.rs
++++ b/helios/src/scheduler.rs
+@@ -926,6 +926,7 @@ pub struct RequestScheduler {
+     prefix_topology_epoch: u64,
+     cached_shared_pages: std::cell::Cell<(u64, usize)>,
+     retired: Vec<RetiredRequest>,
++    retired_image_slots: Vec<(usize, Fence)>,
+     submissions: BTreeMap<Fence, Submission>,
+     completed: Fence,
+     submitted: Fence,
+@@ -1049,6 +1050,7 @@ impl RequestScheduler {
+             prefix_topology_epoch: 0,
+             cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
+             retired: Vec::new(),
++            retired_image_slots: Vec::new(),
+             submissions: BTreeMap::new(),
+             completed: Fence(0),
+             submitted: Fence(0),
+@@ -2632,6 +2634,7 @@ impl RequestScheduler {
+                 .is_some_and(|diff| diff.rgb_buf_owner.is_some())
+             || !self.cache.pending_retirement().is_empty()
+             || !self.retired.is_empty()
++            || !self.retired_image_slots.is_empty()
+             || !self.tickets.is_empty()
+             || self.cache.has_pins()
+     }
+@@ -3857,7 +3860,8 @@ impl RequestScheduler {
+                     && self.slots.iter().filter(|slot| slot.request.is_some()).count() == 1
+                     && self.tickets.is_empty()
+                     && self.submissions.is_empty()
+-                    && self.retired.is_empty();
++                    && self.retired.is_empty()
++                    && self.retired_image_slots.is_empty();
+                 if quiescent {
+                     return Err(crate::Error::admission(
+                         crate::AdmissionError::Context,
+@@ -4751,6 +4755,7 @@ impl RequestScheduler {
+         let mut generated = Vec::new();
+         let mut boundaries = Vec::new();
+         let mut captures = Vec::new();
++        let mut early_image_slots: Vec<(usize, Fence)> = Vec::new();
+         let mut window_snapshots = Vec::new();
+         for (row, lane) in step.lanes.iter().enumerate() {
+             let kind = step.lane_kind(row);
+@@ -4939,6 +4944,15 @@ impl RequestScheduler {
+                 if !finished && request.consumed_tokens < request.prompt_tokens as u64 {
+                     request.phase = request.prompt_phase();
+                 }
++                if request.vision_patches.is_empty()
++                    && request.conditioned_windows.len() <= 1
++                    && request.consumed_tokens >= request.prompt_tokens as u64
++                    && let Some(img_slot) = request.image_slot.take()
++                {
++                    request.conditioned_features = None;
++                    request.conditioned_windows.clear();
++                    early_image_slots.push((img_slot, request.last_use.max(fence)));
++                }
+                 if !request.deferred_prefill
+                     && let Some(capture) = request.checkpoint_capture
+                     && capture.fence == fence
+@@ -4971,6 +4985,7 @@ impl RequestScheduler {
+                 request.scheduled_consumed = request.consumed_tokens.saturating_add(pending);
+             }
+         }
++        self.retired_image_slots.extend(early_image_slots);
+         self.advance_retirement(fence)?;
+         for snapshot in window_snapshots {
+             self.release_snapshot(snapshot);
+@@ -5192,6 +5207,15 @@ impl RequestScheduler {
+             }
+         }
+         self.retired = waiting;
++        let mut waiting_image_slots = Vec::new();
++        for (slot, through) in std::mem::take(&mut self.retired_image_slots) {
++            if through <= fence {
++                self.free_image_slots.insert(slot);
++            } else {
++                waiting_image_slots.push((slot, through));
++            }
++        }
++        self.retired_image_slots = waiting_image_slots;
+         self.reclaim_retired_diffusion_slots(fence);
+         Ok(())
+     }
+diff --git a/helios/src/scheduler/diffusion.rs b/helios/src/scheduler/diffusion.rs
+index 59cc015..70374be 100644
+--- a/helios/src/scheduler/diffusion.rs
++++ b/helios/src/scheduler/diffusion.rs
+@@ -907,6 +907,7 @@ impl RequestScheduler {
+             prefix_topology_epoch: 0,
+             cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
+             retired: Vec::new(),
++            retired_image_slots: Vec::new(),
+             submissions: BTreeMap::new(),
+             completed: Fence(0),
+             submitted: Fence(0),
+diff --git a/helios/src/scheduler/tests.rs b/helios/src/scheduler/tests.rs
+index b2cb5cd..f4cd9d0 100644
+--- a/helios/src/scheduler/tests.rs
++++ b/helios/src/scheduler/tests.rs
+@@ -4611,6 +4611,51 @@ fn image_slots_are_independent_and_retire_after_the_last_gpu_use() {
+     }
+ }
+ 
++#[test]
++fn image_slot_releases_after_prompt_prefill_before_decode_finishes() {
++    let mut scheduler = scheduler_with_geometry(4, 64, 8, 128, 1);
++    let first = scheduler.admit(spec(8, 4)).unwrap();
++    scheduler.set_vision_images(first, &[256]).unwrap();
++    assert_eq!(scheduler.request(first).unwrap().image_slot, Some(0));
++    assert!(!scheduler.has_available_image_slot());
++
++    init(&mut scheduler, 1);
++    let vision_step = scheduler.plan().unwrap();
++    assert_eq!(vision_step.kind, GraphKind::Vision);
++    scheduler.commit(&vision_step, Fence(2)).unwrap();
++    scheduler
++        .complete(Fence(2), &records(first, 2, 0, 0, -1, 1), Default::default())
++        .unwrap();
++    // Still awaiting prompt prefill: image_slot must remain occupied.
++    assert!(!scheduler.has_available_image_slot());
++
++    let prefill_step = scheduler.plan().unwrap();
++    assert!(prefill_step.kind.is_prefill());
++    scheduler.commit(&prefill_step, Fence(3)).unwrap();
++    // Complete prompt prefill with 1 generated token (not finished -> enters Decode).
++    scheduler
++        .complete(Fence(3), &records(first, 3, 8, 1, 42, 1), Default::default())
++        .unwrap();
++    assert!(matches!(
++        scheduler.request(first).unwrap().phase,
++        RequestPhase::Decode | RequestPhase::Snapshot
++    ));
++    assert_eq!(scheduler.request(first).unwrap().image_slot, None);
++    assert!(scheduler.has_available_image_slot());
++
++    // A second multimodal request can immediately reuse slot 0 while first is still decoding.
++    let second = scheduler.admit(spec(8, 2)).unwrap();
++    scheduler.set_vision_images(second, &[256]).unwrap();
++    assert_eq!(scheduler.request(second).unwrap().image_slot, Some(0));
++    assert!(!scheduler.has_available_image_slot());
++
++    // Finishing/cancelling first must NOT double-free slot 0 owned by second.
++    scheduler.cancel(first).unwrap();
++    assert!(!scheduler.has_available_image_slot());
++    scheduler.cancel(second).unwrap();
++    assert!(scheduler.has_available_image_slot());
++}
++
+ #[test]
+ fn conditioned_feature_ranges_compact_without_changing_canonical_indices() {
+     let mut scheduler = scheduler(1, 8, 2);

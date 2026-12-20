@@ -10,8 +10,14 @@ DEFAULT_CARD_ID = CARD_DS41_4X2_ID
 
 CORE_PROFILES: dict[str, dict[str, str]] = {
     "tp4_12m": {
+        "core_name": "ds41-1214-tp4-e256d216-c24-img24-64k-lm4k-mc32k-rs-v052-vl",
+        "label": "TP4 12M 极速版 v0.5.2 (Enc256/Dec216 Row-Shard · 24 图槽全并发多模态 · 推荐默认)",
+        "default_slabs": "128",
+        "hot_slots": "236",
+    },
+    "tp4_12m_v050": {
         "core_name": "ds41-1214-tp4-e256d216-c24-64k-lm4k-mc32k-rs-v050-vl",
-        "label": "TP4 12M 极速版 v0.5.0 (Enc256/Dec216 Row-Shard · 单实例 11.72M@1.75G预留 / 集群 23.44M 纯显存 KV · 推荐默认)",
+        "label": "TP4 12M v0.5.0 备选 (Enc256/Dec216 Row-Shard · 2 图槽 · 单实例 12.57M KV)",
         "default_slabs": "128",
         "hot_slots": "236",
     },
@@ -86,7 +92,8 @@ CARDS: list[dict] = [
                 "label": "TP4 Core 档位（双实例同款）",
                 "default": "tp4_12m",
                 "choices": [
-                    {"value": "tp4_12m", "label": "12M 极速版 v0.5.0 (Enc256/Dec216 Row-Shard · 含 #540/#swap 修复 · 推荐默认)"},
+                    {"value": "tp4_12m", "label": "12M 极速版 v0.5.2 (Enc256/Dec216 Row-Shard · 24 图槽多模态零排队 · 推荐默认)"},
+                    {"value": "tp4_12m_v050", "label": "12M v0.5.0 备选 (2 图槽 · 单实例 12.57M KV)"},
                     {"value": "tp4_12m_legacy", "label": "12M 旧版备选 (Enc256/Dec216 Row-Shard)"},
                     {"value": "tp4_20m", "label": "20.5M 大显存版 (S=186 · 集群 41.06M 纯显存 KV · 1M×24 全驻留)"},
                 ],

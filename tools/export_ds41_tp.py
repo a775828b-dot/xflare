@@ -33,6 +33,15 @@ import os
 from pathlib import Path
 import sys
 
+# Enable Blackwell SM120 PDL & DSMEM split env defaults BEFORE importing `xflare_recipes`
+# (which installs the b12x SM110 split-lagged shim and triggers `b12x.norm.mhc._kernels` init,
+# latching `_MHC_PDL` in `_codegen_snapshot()` for both parent and spawned compile workers).
+os.environ.setdefault("B12X_SM120_CONSUMER_PDL", "1")
+os.environ.setdefault("B12X_MHC_PDL", "1")
+os.environ.setdefault("B12X_SM120_DSMEM_SPLIT", "1")
+os.environ.setdefault("B12X_TC_GEMV_DSMEM_SPLIT", "1")
+os.environ.setdefault("XFLARE_B12X_RACE_BATCH", "2")
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
 from xflare_recipes.deepseek41_tp import (
