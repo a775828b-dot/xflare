@@ -185,6 +185,12 @@ PYTHON_SYMBOL_SPECS: list[dict[str, Any]] = [
         "symbol": "PreparedScoredPrefill",
         "kind": "api",
     },
+    {
+        "module": "hyperflare_recipes.components.side_streams",
+        "symbol": "Task",
+        "kind": "hook_or_override",
+        "required_attrs": ["_require_open"],
+    },
     # --- `ignition` preparation & runtime contract APIs ---
     {
         "module": "ignition.preparation.core_storage",

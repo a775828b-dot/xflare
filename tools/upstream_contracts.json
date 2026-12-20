@@ -2051,6 +2051,48 @@
       "attr_signatures": {},
       "attr_asts": {}
     },
+    "hyperflare_recipes.components.side_streams:Task": {
+      "resolved_symbol": "Task",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "run",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "purpose",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "device",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "low_priority",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        },
+        {
+          "name": "high_priority",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true
+        }
+      ],
+      "ast_sha256_16": "96b78ef4535a8107",
+      "required_attrs": [
+        "_require_open"
+      ],
+      "attr_signatures": {
+        "_require_open": []
+      },
+      "attr_asts": {
+        "_require_open": "6dbb069fd5eaed51"
+      }
+    },
     "ignition.preparation.core_storage:CoreStorage": {
       "resolved_symbol": "CoreStorage",
       "kind": "api",

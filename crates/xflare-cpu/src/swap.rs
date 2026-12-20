@@ -2526,6 +2526,13 @@ impl DynamicHotSwapper {
 /// Maximum number of differing live expert slots eligible for in-place incremental slab patching.
 const MAX_PATCH_DIFF_SLOTS: u32 = 16;
 
+/// Returns `true` only when `num_slabs` is large enough (>= 64) AND covers all recorded active
+/// cold tiles across layers so FIFO eviction does not thrash layers before they repeat.
+#[inline(always)]
+fn is_full_resident_stage_cache(num_slabs: usize, total_recorded_tiles: usize) -> bool {
+    num_slabs >= 64 && total_recorded_tiles > 0 && num_slabs >= total_recorded_tiles
+}
+
 /// Pure-CPU metadata index for `StageDmaEngine`'s pinned slab cache.
 /// Tracks exact O(1) tile lookup (`slab_index`), per-layer slab membership (`layer_slabs`),
 /// and reverse slab->layer ownership (`slab_layer`) so invalidating/evicting a slab always
@@ -3372,10 +3379,13 @@ impl StageDmaEngine {
         }
 
         if let Some(next_l) = next_layer_hint {
-            // When full-model pinned slab cache is active (`num_slabs >= 64`), all active cold tiles stay
-            // permanently resident and dynamic-swap deltas are patched in-place (0.2 ms), so skip historical
-            // `recorded_layer_tiles` pre-repack which would otherwise re-repack stale pre-swap tiles!
-            if self.num_slabs < 64 && doorbell_seq.load(Ordering::Acquire) == last_seq {
+            // Only skip historical `recorded_layer_tiles` pre-repack when `num_slabs` is large enough
+            // to keep ALL active recorded layers permanently resident (so dynamic-swap deltas are
+            // patched in-place). When `64 <= num_slabs < total_recorded` (e.g. TP1 with 64 slabs vs
+            // 220 encoder tiles), FIFO eviction still evicts `next_l`, so keep `ahead_repack` active!
+            let total_recorded: usize = self.recorded_layer_tiles.iter().map(|v| v.len()).sum();
+            let full_resident = is_full_resident_stage_cache(self.num_slabs, total_recorded);
+            if !full_resident && doorbell_seq.load(Ordering::Acquire) == last_seq {
                 let t_rep0 = std::time::Instant::now();
                 let mut next_tiles = Vec::with_capacity(self.num_slabs);
                 if next_l < self.recorded_layer_tiles.len() {
@@ -3407,9 +3417,10 @@ impl StageDmaEngine {
                         continue;
                     }
                     let dst_slab = if self.num_slabs > 32 {
-                        let s = self.next_evict % self.num_slabs;
-                        self.next_evict += 1;
-                        s
+                        match self.pick_repack_slab(None, &next_tiles) {
+                            Some(s) => s,
+                            None => break 'prepack,
+                        }
                     } else {
                         ti % self.num_slabs
                     };
@@ -4111,7 +4122,7 @@ impl StageDmaEngine {
                     }
                     let mut prot_slabs = [usize::MAX; 16];
                     let mut prot_cnt = 0usize;
-                    for pt in &next_tiles[..idx] {
+                    for pt in &next_tiles[..next_cap] {
                         if let Some(ps) = self.find_cached_slab(pt) {
                             if prot_cnt < prot_slabs.len() {
                                 prot_slabs[prot_cnt] = ps;
@@ -4140,7 +4151,7 @@ impl StageDmaEngine {
                         self.commit_slab_for_layer(next_l, ps, *tile);
                         self.layer_ahead_repacks += 1;
                     } else {
-                        let Some(dst_slab) = self.pick_repack_slab(None, &next_tiles[..idx]) else {
+                        let Some(dst_slab) = self.pick_repack_slab(None, &next_tiles[..next_cap]) else {
                             break 'prepack_next;
                         };
                         self.invalidate_slab(dst_slab);
@@ -5297,6 +5308,42 @@ mod tests {
         let mut spare_shrink = [u16::MAX; STAGE_TILE_EXPERTS];
         spare_shrink[0] = 100;
         assert_eq!(idx.find_patchable(5, &spare_shrink, 1, &[]), Some((11, 0)));
+    }
+
+    #[test]
+    fn stage_slab_full_resident_gate_and_next_cap_protection() {
+        // Default TP1 (12 slabs) and undersized 64-slab TP1 (220 encoder tiles) must keep ahead_repack on:
+        assert!(!is_full_resident_stage_cache(12, 220));
+        assert!(!is_full_resident_stage_cache(64, 220));
+        assert!(!is_full_resident_stage_cache(128, 0));
+        // Full-resident TP4 Enc256 (128 >= 80), TP4 S=186 (160 >= 140), TP1 full (220 >= 220):
+        assert!(is_full_resident_stage_cache(128, 80));
+        assert!(is_full_resident_stage_cache(160, 140));
+        assert!(is_full_resident_stage_cache(220, 220));
+
+        // Protecting all cached tiles in next_tiles[..next_cap] prevents an earlier miss from
+        // overwriting a later already-cached tile of the same layer.
+        let mut idx = StageSlabIndex::new(128);
+        let mut t1_cached = [u16::MAX; STAGE_TILE_EXPERTS];
+        t1_cached[0] = 300;
+        t1_cached[1] = 301;
+        idx.commit_for_layer(4, 22, t1_cached);
+
+        let mut t0_miss = [u16::MAX; STAGE_TILE_EXPERTS];
+        t0_miss[0] = 310;
+        t0_miss[1] = 311;
+        // Without protection, spare-to-spare would reuse slab 22:
+        assert_eq!(idx.find_patchable(4, &t0_miss, 2, &[]), Some((22, 0b11)));
+        // With next_tiles[..next_cap] protection (including later tile t1_cached -> slab 22), slab 22 is preserved:
+        let next_tiles = [t0_miss, t1_cached];
+        let mut prot = Vec::new();
+        for pt in &next_tiles {
+            if let Some(s) = idx.find_cached(pt) {
+                prot.push(s);
+            }
+        }
+        assert_eq!(prot, vec![22]);
+        assert_eq!(idx.find_patchable(4, &t0_miss, 2, &prot), None);
     }
 
     #[test]

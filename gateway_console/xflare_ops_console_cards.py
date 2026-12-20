@@ -77,7 +77,7 @@ CARDS: list[dict] = [
         "pre_summary": "默认 v0.5.0 Enc256/Dec216 Row-Shard 极速版 · 单实例 64K 33.0K / 512K 30.4K / 1M 26.9K tok/s",
         "notes": [
             "两套 TP4 实例分别硬绑 NUMA 0 / NUMA 1（各自加载 1n 269 GiB XFW1 专家池 + 独立本地 Stage-DMA 通道），完全消除跨 Socket 内存与 CPU 抢占。",
-            "支持在同一张 4+4 卡片内下拉切换 Core 档位（默认 12M 极速版 Enc256/Dec216 Row-Shard 集群 23.54M KV；或 20.5M 大显存版 S=186 集群 41.06M KV），默认满配 1,024 GiB (2×512 GiB) ZKV1。",
+            "支持在同一张 4+4 卡片内下拉切换 Core 档位（默认 12M 极速版 Enc256/Dec216 Row-Shard 集群 23.44M KV；或 20.5M 大显存版 S=186 集群 41.06M KV），默认满配 1,024 GiB (2×512 GiB) ZKV1。",
             ":8000 网关采用 BLAKE2b 前缀粘滞路由 + 最少活跃请求均衡，兼顾多轮对话高 KV 命中与 48 并发满载扩展，且支持多 Key 零重启热加载。",
         ],
         "options": [
