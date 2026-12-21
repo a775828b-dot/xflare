@@ -1273,16 +1273,26 @@ def test_safe_remove_core_dir_redline4_and_scripts_and_webui_verify(tmp_path: Pa
                 txt = fp.read_text(encoding="utf-8", errors="ignore")
                 assert not lan_ip_re.search(txt), f"Found hardcoded LAN IP in {fp}"
 
-    # Verify updated v2.8 / 1214 (v28) headers and p5_webui_verify.py single-card 1214 contract
+    # Verify updated v2.9 / v2.8 / 1214 (v29 + v28 rollback) headers, 16 GiB Host-KV default, and p5_webui_verify.py contract
     console_hdr = "\n".join((ROOT / "deploy" / "xflare_console_models.py").read_text(encoding="utf-8").splitlines()[:10])
-    ds41_sh_hdr = "\n".join((ROOT / "scripts" / "run-xflare-ds41.sh").read_text(encoding="utf-8").splitlines()[:10])
-    assert "v2.8" in console_hdr and "v28-ds41-1214u" in console_hdr
+    ds41_sh_txt = (ROOT / "scripts" / "run-xflare-ds41.sh").read_text(encoding="utf-8")
+    ds41_sh_hdr = "\n".join(ds41_sh_txt.splitlines()[:10])
+    assert "v2.8" in console_hdr and "v29-ds41-1214u" in console_hdr and "v28-ds41-1214u" in console_hdr
     assert "v2.8" in ds41_sh_hdr and "1214" in ds41_sh_hdr
+    assert 'HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-16}"' in ds41_sh_txt
+
+    sys.path.insert(0, str(ROOT / "deploy"))
+    import xflare_console_models as xcm
+    assert next(iter(xcm.UNCENSORED_1214_CORES)) == "v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl"
+    hostkv_opt = next(opt for opt in xcm._common_options(xcm.UNCENSORED_1214_CORES, "hint") if opt["key"] == "hostkv")
+    assert hostkv_opt["default"] == "16"
+    assert [c[0] for c in hostkv_opt["choices"]] == ["16", "12", "8", "0"]
 
     import p5_webui_verify as p5
     assert p5.SERVED == "DeepSeek-V4.1-Flash-1214"
     assert p5.MODEL_CARD_ID == "xflare_ds41_1214_uncensored"
     assert p5.MODEL_CARD_CODE == "XFLARE-DS41-1214-U"
+    assert p5.DEFAULT_CORE == "v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl"
     import inspect
     assert inspect.signature(p5.probe_proxy_8000).parameters["max_tokens"].default == 256
 

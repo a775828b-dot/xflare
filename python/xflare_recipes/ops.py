@@ -868,6 +868,319 @@ def ensure_custom_ops_registered() -> None:
         return None
 
     @torch.library.custom_op(
+        "xflare::hybrid_recall_ingest_prefill_sam",
+        mutates_args=("mailbox_u8", "ring_tokens", "ring_meta", "ht_5gram", "ht_3gram", "slot_tail", "slot_meta"),
+    )
+    def _hybrid_recall_ingest_prefill_sam(
+        mailbox_u8: torch.Tensor,
+        ring_tokens: torch.Tensor,
+        ring_meta: torch.Tensor,
+        ht_5gram: torch.Tensor,
+        ht_3gram: torch.Tensor,
+        slot_tail: torch.Tensor,
+        slot_meta: torch.Tensor,
+        token_ids: torch.Tensor,
+        live_counts: torch.Tensor,
+        row_slot_ids: torch.Tensor,
+        row_generations: torch.Tensor,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_recall_ingest_prefill_sam(
+            mailbox_u8,
+            ring_tokens, ring_meta, ht_5gram, ht_3gram, slot_tail, slot_meta,
+            token_ids.to(torch.int64).contiguous(), live_counts.to(torch.int32).contiguous(),
+            row_slot_ids.to(torch.int32).contiguous(), row_generations.to(torch.int64).contiguous(),
+        )
+
+    @_hybrid_recall_ingest_prefill_sam.register_fake
+    def _hybrid_recall_ingest_prefill_sam_fake(
+        mailbox_u8: torch.Tensor,
+        ring_tokens: torch.Tensor,
+        ring_meta: torch.Tensor,
+        ht_5gram: torch.Tensor,
+        ht_3gram: torch.Tensor,
+        slot_tail: torch.Tensor,
+        slot_meta: torch.Tensor,
+        token_ids: torch.Tensor,
+        live_counts: torch.Tensor,
+        row_slot_ids: torch.Tensor,
+        row_generations: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_recall_propose_override_sam",
+        mutates_args=(
+            "mailbox_u8",
+            "ring_meta",
+            "candidates",
+            "drafts",
+            "valid",
+            "probabilities",
+            "confidence",
+            "causal_confidence",
+        ),
+    )
+    def _hybrid_recall_propose_override_sam(
+        mailbox_u8: torch.Tensor,
+        ring_tokens: torch.Tensor,
+        ring_meta: torch.Tensor,
+        ht_5gram: torch.Tensor,
+        ht_3gram: torch.Tensor,
+        slot_tail: torch.Tensor,
+        slot_meta: torch.Tensor,
+        row_slot_ids: torch.Tensor,
+        row_generations: torch.Tensor,
+        submitted: torch.Tensor,
+        candidates: torch.Tensor,
+        drafts: torch.Tensor,
+        valid: torch.Tensor,
+        probabilities: torch.Tensor,
+        confidence: torch.Tensor,
+        causal_confidence: torch.Tensor,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_recall_propose_override_sam(
+            mailbox_u8,
+            ring_tokens, ring_meta, ht_5gram, ht_3gram, slot_tail, slot_meta,
+            row_slot_ids.to(torch.int32).contiguous(), row_generations.to(torch.int64).contiguous(),
+            submitted.to(torch.bool).contiguous(),
+            candidates, drafts, valid, probabilities, confidence, causal_confidence,
+        )
+
+    @_hybrid_recall_propose_override_sam.register_fake
+    def _hybrid_recall_propose_override_sam_fake(
+        mailbox_u8: torch.Tensor,
+        ring_tokens: torch.Tensor,
+        ring_meta: torch.Tensor,
+        ht_5gram: torch.Tensor,
+        ht_3gram: torch.Tensor,
+        slot_tail: torch.Tensor,
+        slot_meta: torch.Tensor,
+        row_slot_ids: torch.Tensor,
+        row_generations: torch.Tensor,
+        submitted: torch.Tensor,
+        candidates: torch.Tensor,
+        drafts: torch.Tensor,
+        valid: torch.Tensor,
+        probabilities: torch.Tensor,
+        confidence: torch.Tensor,
+        causal_confidence: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_recall_propose_override_vp_sam",
+        mutates_args=(
+            "mailbox_u8",
+            "ring_meta",
+            "candidates",
+            "drafts",
+            "valid",
+            "probabilities",
+            "confidence",
+            "causal_confidence",
+            "tile_masses",
+            "norm_stats",
+        ),
+    )
+    def _hybrid_recall_propose_override_vp_sam(
+        mailbox_u8: torch.Tensor,
+        ring_tokens: torch.Tensor,
+        ring_meta: torch.Tensor,
+        ht_5gram: torch.Tensor,
+        ht_3gram: torch.Tensor,
+        slot_tail: torch.Tensor,
+        slot_meta: torch.Tensor,
+        row_slot_ids: torch.Tensor,
+        row_generations: torch.Tensor,
+        submitted: torch.Tensor,
+        candidates: torch.Tensor,
+        drafts: torch.Tensor,
+        valid: torch.Tensor,
+        probabilities: torch.Tensor,
+        confidence: torch.Tensor,
+        causal_confidence: torch.Tensor,
+        vocab_offset: torch.Tensor,
+        tile_masses: torch.Tensor,
+        norm_stats: torch.Tensor,
+        full_vocab_size: int,
+        deferred_norm: bool,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_recall_propose_override_vp_sam(
+            mailbox_u8,
+            ring_tokens,
+            ring_meta,
+            ht_5gram,
+            ht_3gram,
+            slot_tail,
+            slot_meta,
+            row_slot_ids.to(torch.int32).contiguous(),
+            row_generations.to(torch.int64).contiguous(),
+            submitted.to(torch.bool).contiguous(),
+            candidates,
+            drafts,
+            valid,
+            probabilities,
+            confidence,
+            causal_confidence,
+            vocab_offset.to(torch.int32).contiguous(),
+            tile_masses,
+            norm_stats,
+            int(full_vocab_size),
+            bool(deferred_norm),
+        )
+
+    @_hybrid_recall_propose_override_vp_sam.register_fake
+    def _hybrid_recall_propose_override_vp_sam_fake(
+        mailbox_u8: torch.Tensor,
+        ring_tokens: torch.Tensor,
+        ring_meta: torch.Tensor,
+        ht_5gram: torch.Tensor,
+        ht_3gram: torch.Tensor,
+        slot_tail: torch.Tensor,
+        slot_meta: torch.Tensor,
+        row_slot_ids: torch.Tensor,
+        row_generations: torch.Tensor,
+        submitted: torch.Tensor,
+        candidates: torch.Tensor,
+        drafts: torch.Tensor,
+        valid: torch.Tensor,
+        probabilities: torch.Tensor,
+        confidence: torch.Tensor,
+        causal_confidence: torch.Tensor,
+        vocab_offset: torch.Tensor,
+        tile_masses: torch.Tensor,
+        norm_stats: torch.Tensor,
+        full_vocab_size: int,
+        deferred_norm: bool,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_recall_ingest_decode_sam",
+        mutates_args=("mailbox_u8", "ring_tokens", "ring_meta", "ht_5gram", "ht_3gram", "slot_tail", "slot_meta"),
+    )
+    def _hybrid_recall_ingest_decode_sam(
+        mailbox_u8: torch.Tensor,
+        ring_tokens: torch.Tensor,
+        ring_meta: torch.Tensor,
+        ht_5gram: torch.Tensor,
+        ht_3gram: torch.Tensor,
+        slot_tail: torch.Tensor,
+        slot_meta: torch.Tensor,
+        row_slot_ids: torch.Tensor,
+        row_generations: torch.Tensor,
+        candidates: torch.Tensor,
+        emitted_ids: torch.Tensor,
+        emitted_count: torch.Tensor,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_recall_ingest_decode_sam(
+            mailbox_u8,
+            ring_tokens, ring_meta, ht_5gram, ht_3gram, slot_tail, slot_meta,
+            row_slot_ids.to(torch.int32).contiguous(), row_generations.to(torch.int64).contiguous(),
+            candidates.to(torch.int64).contiguous(), emitted_ids.to(torch.int64).contiguous(),
+            emitted_count.to(torch.int32).contiguous(),
+        )
+
+    @_hybrid_recall_ingest_decode_sam.register_fake
+    def _hybrid_recall_ingest_decode_sam_fake(
+        mailbox_u8: torch.Tensor,
+        ring_tokens: torch.Tensor,
+        ring_meta: torch.Tensor,
+        ht_5gram: torch.Tensor,
+        ht_3gram: torch.Tensor,
+        slot_tail: torch.Tensor,
+        slot_meta: torch.Tensor,
+        row_slot_ids: torch.Tensor,
+        row_generations: torch.Tensor,
+        candidates: torch.Tensor,
+        emitted_ids: torch.Tensor,
+        emitted_count: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_causal_draft_truncate",
+        mutates_args=("mailbox_u8", "eff_prefix_limits"),
+    )
+    def _hybrid_causal_draft_truncate(
+        mailbox_u8: torch.Tensor,
+        causal_confidence: torch.Tensor,
+        submitted: torch.Tensor,
+        prefix_limits: torch.Tensor,
+        eff_prefix_limits: torch.Tensor,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_causal_draft_truncate(
+            mailbox_u8,
+            causal_confidence.contiguous(),
+            submitted.to(torch.bool).contiguous(),
+            prefix_limits.to(torch.int32).contiguous(),
+            eff_prefix_limits,
+        )
+
+    @_hybrid_causal_draft_truncate.register_fake
+    def _hybrid_causal_draft_truncate_fake(
+        mailbox_u8: torch.Tensor,
+        causal_confidence: torch.Tensor,
+        submitted: torch.Tensor,
+        prefix_limits: torch.Tensor,
+        eff_prefix_limits: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_causal_draft_truncate_and_publish",
+        mutates_args=(
+            "mailbox_u8",
+            "confidence_output",
+            "proposal_valid",
+            "conf_alloc_out",
+            "eff_prefix_limits",
+        ),
+    )
+    def _hybrid_causal_draft_truncate_and_publish(
+        mailbox_u8: torch.Tensor,
+        causal_confidence: torch.Tensor,
+        submitted: torch.Tensor,
+        prefix_limits: torch.Tensor,
+        frame: torch.Tensor,
+        confidence_output: torch.Tensor,
+        proposal_valid: torch.Tensor,
+        conf_alloc_out: torch.Tensor,
+        eff_prefix_limits: torch.Tensor,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_causal_draft_truncate_and_publish(
+            mailbox_u8,
+            causal_confidence.contiguous(),
+            submitted.to(torch.bool).contiguous(),
+            prefix_limits.to(torch.int32).contiguous(),
+            frame.contiguous(),
+            confidence_output,
+            proposal_valid,
+            conf_alloc_out,
+            eff_prefix_limits,
+        )
+
+    @_hybrid_causal_draft_truncate_and_publish.register_fake
+    def _hybrid_causal_draft_truncate_and_publish_fake(
+        mailbox_u8: torch.Tensor,
+        causal_confidence: torch.Tensor,
+        submitted: torch.Tensor,
+        prefix_limits: torch.Tensor,
+        frame: torch.Tensor,
+        confidence_output: torch.Tensor,
+        proposal_valid: torch.Tensor,
+        conf_alloc_out: torch.Tensor,
+        eff_prefix_limits: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
         "xflare::hybrid_moe_dispatch_v9",
         mutates_args=("mailbox_u8", "dev_seq_state", "local_ids", "local_weights"),
     )

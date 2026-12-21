@@ -129,7 +129,7 @@ def load_hot_expert_profile(
 # csrc/hybrid_moe/xflare_hybrid_ops.cu, which assert the same version, struct
 # size, and field offsets at compile time.
 MAILBOX_ABI_VERSION = 10
-MAILBOX_STRUCT_BYTES = 6_521_472
+MAILBOX_STRUCT_BYTES = 6_824_704
 
 
 def write_hot_init_manifest(
@@ -141,6 +141,8 @@ def write_hot_init_manifest(
     elastic_hot_slots: int = 0,
     hot_slots: int | None = None,
     cold_rank_order: list[list[int]] | None = None,
+    cpushare_prefill: bool = False,
+    stage_tile_experts: int = 32,
 ) -> Path:
     """Persist exact initial GPU hot-slot `[layer][slot]` expert IDs (and optional per-layer
     `cold_rank_order`) to `<export_dir>/xflare_hot_init.json` so `xflare-serve --vram-exclusive`
@@ -159,6 +161,8 @@ def write_hot_init_manifest(
         "elastic_hot_slots": max(0, int(elastic_hot_slots)),
         "mailbox_abi_version": MAILBOX_ABI_VERSION,
         "mailbox_struct_bytes": MAILBOX_STRUCT_BYTES,
+        "cpushare_prefill": bool(cpushare_prefill),
+        "stage_tile_experts": int(stage_tile_experts),
         "hot_eids": [[int(e) for e in row] for row in hot_ids_per_layer],
     }
     if cold_rank_order is not None:

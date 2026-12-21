@@ -56,6 +56,10 @@ pub const MAILBOX_CMD_ELASTIC_INVALIDATE: u32 = 9;
 pub const MAX_CPUSHARE_EXPERTS: usize = 64;
 pub const MAX_CPUSHARE_BATCH_ROWS: usize = 16384;
 pub const MAX_STAGE_RING_BUFS: usize = 8;
+pub const MAX_SAM_SLOTS: usize = 64;
+pub const MAX_SAM_INGEST_RING: usize = 256;
+pub const MAX_SAM_INLINE_TOKS: usize = 22;
+pub const MAX_SAM_PREFILL_TOKS: usize = 65536;
 
 #[repr(C, align(64))]
 pub struct DoorbellLine {
@@ -215,7 +219,9 @@ pub struct StageRingDescV9 {
     pub total_tiles: u32,
     pub cpu_ready_tiles: u32,
     pub gpu_consumed_tiles: u32,
-    pub _pad: [u32; 10],
+    pub stream_seq_started: u64,
+    pub stream_seq_done: u64,
+    pub _pad: [u32; 6],
 }
 
 impl StageRingDescV9 {
@@ -233,6 +239,35 @@ impl StageRingDescV9 {
             let p = &self.gpu_consumed_tiles as *const u32 as *const AtomicU32;
             (*p).load(Ordering::Acquire)
         }
+    }
+
+    #[inline(always)]
+    pub fn load_stream_started(&self) -> u64 {
+        unsafe {
+            let p = &self.stream_seq_started as *const u64 as *const AtomicU64;
+            (*p).load(Ordering::Acquire)
+        }
+    }
+
+    #[inline(always)]
+    pub fn load_stream_done(&self) -> u64 {
+        unsafe {
+            let p = &self.stream_seq_done as *const u64 as *const AtomicU64;
+            (*p).load(Ordering::Acquire)
+        }
+    }
+
+    #[inline(always)]
+    pub fn store_stream_done(&self, val: u64) {
+        unsafe {
+            let p = &self.stream_seq_done as *const u64 as *const AtomicU64;
+            (*p).store(val, Ordering::Release);
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_stream_idle(&self) -> bool {
+        self.load_stream_done() >= self.load_stream_started()
     }
 }
 
@@ -308,6 +343,61 @@ pub struct TpCoopDesc {
     pub hot_hits_ext: [u32; MAX_HOT_SLOTS_EXT],
 }
 
+/// ABI v10.3 GPU -> Host lock-free token commit entry for zero-wait inter-step Suffix Automaton (`128 B`).
+#[repr(C, align(64))]
+pub struct SamIngestEntry {
+    pub entry_seq: AtomicU64,
+    pub generation: i64,
+    pub slot: i32,
+    pub kind: u32,
+    pub count: u32,
+    pub next_pending: i32,
+    pub tokens: [i32; MAX_SAM_INLINE_TOKS],
+    pub _pad: [u32; 2],
+}
+
+/// ABI v10.3 Host -> GPU Seqlock suffix continuation hint (`128 B`, cache-line isolated per slot).
+#[repr(C, align(64))]
+pub struct SamSlotHint {
+    pub seq1: AtomicU64,
+    pub generation: i64,
+    pub expected_pending: i32,
+    pub lcs_len: i32,
+    pub valid_k: i32,
+    pub source_tier: u32,
+    pub recalled: [i32; 16],
+    pub _pad: [u32; 6],
+    pub seq2: AtomicU64,
+}
+
+/// ABI v10.3 Zero-Wait Inter-Step Host SAM + Strict Causal Draft Truncation control block (`303,232 B`,
+/// appended strictly after `tp_coop` inside the existing 8 MiB `MAILBOX_ALLOC_BYTES` region so all
+/// existing v10/v10.2 Cores keep 100% identical byte offsets in `0..6_521_472`!).
+#[repr(C, align(64))]
+pub struct SamRecallDesc {
+    pub enabled: AtomicU32,
+    pub trunc_enabled: AtomicU32,
+    pub tau_b1: f32,
+    pub tau_b2: f32,
+    pub tau_b4: f32,
+    pub _pad0: u32,
+    pub ingest_write_seq: AtomicU64,
+    pub ingest_read_seq: AtomicU64,
+    pub sam_hits: AtomicU64,
+    pub trunc_saved_tokens: AtomicU64,
+    pub _pad1: [u32; 2],
+    // Cache-line 1: 64K prefill chunk mirror header
+    pub prefill_write_seq: AtomicU64,
+    pub prefill_read_seq: AtomicU64,
+    pub prefill_generation: i64,
+    pub prefill_slot: i32,
+    pub prefill_len: u32,
+    pub _pad2: [u32; 8],
+    pub prefill_tokens: [i32; MAX_SAM_PREFILL_TOKS],
+    pub ingest_ring: [SamIngestEntry; MAX_SAM_INGEST_RING],
+    pub hints: [SamSlotHint; MAX_SAM_SLOTS],
+}
+
 #[repr(C, align(64))]
 pub struct XFlareMailbox {
     pub door: DoorbellLine,
@@ -338,6 +428,8 @@ pub struct XFlareMailbox {
     pub miss_gpu: MissGpuDesc,
     // ABI v10.2 Multi-GPU TP cooperative control & extended hot-slot counters (strictly appended after `miss_gpu`!)
     pub tp_coop: TpCoopDesc,
+    // ABI v10.3 Zero-Wait Host SAM + Strict Causal Draft Truncation control block (strictly appended after `tp_coop`!)
+    pub sam_ctrl: SamRecallDesc,
 }
 
 impl XFlareMailbox {
@@ -378,7 +470,39 @@ impl XFlareMailbox {
             (*p).miss_gpu.active_stolen_eids = [u16::MAX; 4];
             (*p).miss_gpu.active_stolen_page_off = [MISS_GPU_UNPINNED; 4];
             std::ptr::write_bytes(&mut (*p).tp_coop as *mut TpCoopDesc, 0, 1);
+            std::ptr::write_bytes(&mut (*p).sam_ctrl as *mut SamRecallDesc, 0, 1);
+            (*p).sam_ctrl.tau_b1 = 0.08;
+            (*p).sam_ctrl.tau_b2 = 0.14;
+            (*p).sam_ctrl.tau_b4 = 0.22;
         }
+        let sam_en: u32 = std::env::var("XFLARE_SAM_ENABLE")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(1);
+        let trunc_en: u32 = std::env::var("XFLARE_CAUSAL_TRUNC_ENABLE")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(1);
+        if let Ok(tau_str) = std::env::var("XFLARE_CAUSAL_TRUNC_TAU") {
+            let parts: Vec<f32> = tau_str
+                .split(',')
+                .filter_map(|x| x.trim().parse::<f32>().ok())
+                .collect();
+            unsafe {
+                let p = self as *const Self as *mut Self;
+                if parts.len() == 1 {
+                    (*p).sam_ctrl.tau_b1 = parts[0];
+                    (*p).sam_ctrl.tau_b2 = parts[0];
+                    (*p).sam_ctrl.tau_b4 = parts[0];
+                } else if parts.len() >= 3 {
+                    (*p).sam_ctrl.tau_b1 = parts[0];
+                    (*p).sam_ctrl.tau_b2 = parts[1];
+                    (*p).sam_ctrl.tau_b4 = parts[2];
+                }
+            }
+        }
+        self.sam_ctrl.enabled.store(sam_en, Ordering::Relaxed);
+        self.sam_ctrl.trunc_enabled.store(trunc_en, Ordering::Relaxed);
         let mut tp_flags = 0u32;
         if decode_cpu {
             tp_flags |= TP_COOP_FLAG_DECODE_CPU;
@@ -412,6 +536,10 @@ const _: () = {
     assert!(std::mem::size_of::<MissGpuDesc>() == 87_488);
     assert!(std::mem::offset_of!(XFlareMailbox, tp_coop) == LEGACY_MAILBOX_V10_BYTES);
     assert!(std::mem::size_of::<TpCoopDesc>() == 2_112);
-    assert!(std::mem::size_of::<XFlareMailbox>() == 6_521_472);
+    assert!(std::mem::size_of::<SamIngestEntry>() == 128);
+    assert!(std::mem::size_of::<SamSlotHint>() == 128);
+    assert!(std::mem::size_of::<SamRecallDesc>() == 303_232);
+    assert!(std::mem::offset_of!(XFlareMailbox, sam_ctrl) == 6_521_472);
+    assert!(std::mem::size_of::<XFlareMailbox>() == 6_824_704);
     assert!(std::mem::size_of::<XFlareMailbox>() <= MAILBOX_ALLOC_BYTES);
 };

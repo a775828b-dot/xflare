@@ -62,6 +62,10 @@ constexpr uint32_t MAILBOX_CMD_ELASTIC_INVALIDATE = 9u;
 constexpr uint32_t MAX_CPUSHARE_EXPERTS = 64u;
 constexpr uint32_t MAX_CPUSHARE_BATCH_ROWS = 16384u;
 constexpr uint32_t MAX_STAGE_RING_BUFS = 8u;
+constexpr uint32_t MAX_SAM_SLOTS = 64u;
+constexpr uint32_t MAX_SAM_INGEST_RING = 256u;
+constexpr uint32_t MAX_SAM_INLINE_TOKS = 22u;
+constexpr uint32_t MAX_SAM_PREFILL_TOKS = 65536u;
 constexpr uint64_t DEFAULT_TIMEOUT_NS = 50000000ULL;    // 50 ms decode timeout
 constexpr uint64_t PREFILL_TIMEOUT_NS = 4000000000ULL;  // 4 s per 256-tok prefill chunk guard
 
@@ -194,7 +198,9 @@ struct alignas(64) StageRingDescV9 {
     uint32_t total_tiles;
     uint32_t cpu_ready_tiles;
     uint32_t gpu_consumed_tiles;
-    uint32_t _pad[10];
+    uint64_t stream_seq_started;
+    uint64_t stream_seq_done;
+    uint32_t _pad[6];
 };
 
 struct alignas(64) MissGpuDesc {
@@ -242,6 +248,52 @@ struct alignas(64) TpCoopDesc {
     uint32_t hot_hits_ext[MAX_HOT_SLOTS_EXT];
 };
 
+struct alignas(64) SamIngestEntry {
+    uint64_t entry_seq;
+    int64_t generation;
+    int32_t slot;
+    uint32_t kind;
+    uint32_t count;
+    int32_t next_pending;
+    int32_t tokens[MAX_SAM_INLINE_TOKS];
+    uint32_t _pad[2];
+};
+
+struct alignas(64) SamSlotHint {
+    uint64_t seq1;
+    int64_t generation;
+    int32_t expected_pending;
+    int32_t lcs_len;
+    int32_t valid_k;
+    uint32_t source_tier;
+    int32_t recalled[16];
+    uint32_t _pad[6];
+    uint64_t seq2;
+};
+
+struct alignas(64) SamRecallDesc {
+    uint32_t enabled;
+    uint32_t trunc_enabled;
+    float tau_b1;
+    float tau_b2;
+    float tau_b4;
+    uint32_t _pad0;
+    uint64_t ingest_write_seq;
+    uint64_t ingest_read_seq;
+    uint64_t sam_hits;
+    uint64_t trunc_saved_tokens;
+    uint32_t _pad1[2];
+    uint64_t prefill_write_seq;
+    uint64_t prefill_read_seq;
+    int64_t prefill_generation;
+    int32_t prefill_slot;
+    uint32_t prefill_len;
+    uint32_t _pad2[8];
+    int32_t prefill_tokens[MAX_SAM_PREFILL_TOKS];
+    SamIngestEntry ingest_ring[MAX_SAM_INGEST_RING];
+    SamSlotHint hints[MAX_SAM_SLOTS];
+};
+
 struct alignas(64) XFlareMailbox {
     DoorbellLine door;
     DoneLine done;
@@ -267,6 +319,8 @@ struct alignas(64) XFlareMailbox {
     MissGpuDesc miss_gpu;
     // ABI v10.2 Multi-GPU TP cooperative control & extended hot-slot counters (strictly appended after miss_gpu!)
     TpCoopDesc tp_coop;
+    // ABI v10.3 Zero-Wait Host SAM + Strict Causal Draft Truncation control block (strictly appended after tp_coop!)
+    SamRecallDesc sam_ctrl;
 };
 
 static_assert(sizeof(DoorbellLine) == 64, "DoorbellLine must be 64B");
@@ -286,7 +340,11 @@ static_assert(offsetof(XFlareMailbox, elastic_ctrl) == 6421120u, "ABI v10 elasti
 static_assert(offsetof(XFlareMailbox, miss_gpu) == 6431872u, "ABI v10.1 miss_gpu offset");
 static_assert(offsetof(XFlareMailbox, tp_coop) == 6519360u, "ABI v10.2 tp_coop offset");
 static_assert(sizeof(TpCoopDesc) == 2112u, "TpCoopDesc must be 2112B");
-static_assert(sizeof(XFlareMailbox) == 6521472u, "XFlareMailbox ABI v10.2 size mismatch");
+static_assert(sizeof(SamIngestEntry) == 128u, "SamIngestEntry must be 128B");
+static_assert(sizeof(SamSlotHint) == 128u, "SamSlotHint must be 128B");
+static_assert(sizeof(SamRecallDesc) == 303232u, "SamRecallDesc must be 303232B");
+static_assert(offsetof(XFlareMailbox, sam_ctrl) == 6521472u, "ABI v10.3 sam_ctrl offset");
+static_assert(sizeof(XFlareMailbox) == 6824704u, "XFlareMailbox ABI v10.3 size mismatch");
 static_assert(sizeof(XFlareMailbox) <= 8 * 1024 * 1024, "XFlareMailbox must fit 8 MiB");
 
 __device__ __forceinline__ uint64_t read_globaltimer_ns() {
@@ -2477,6 +2535,79 @@ void hybrid_recall_ingest_prefill(
     );
 }
 
+__global__ void hybrid_recall_prefill_sam_mirror_header_kernel(
+    XFlareMailbox* __restrict__ mb,
+    const uint32_t* __restrict__ ring_meta,
+    const int32_t* __restrict__ row_slot_ids,
+    const int64_t* __restrict__ row_generations
+) {
+    if (threadIdx.x != 0 || mb == nullptr || !mailbox_is_ready(mb)) return;
+    if (ld_acq_sys_u32(&mb->sam_ctrl.enabled) == 0u) return;
+    const uint32_t n_live = min(ring_meta[2], MAX_SAM_PREFILL_TOKS);
+    mb->sam_ctrl.prefill_slot = row_slot_ids[0];
+    mb->sam_ctrl.prefill_generation = row_generations[0];
+    mb->sam_ctrl.prefill_len = n_live;
+}
+
+__global__ void hybrid_recall_prefill_sam_mirror_write_kernel(
+    XFlareMailbox* __restrict__ mb,
+    const uint32_t* __restrict__ ring_meta,
+    const int64_t* __restrict__ token_ids
+) {
+    if (mb == nullptr || !mailbox_is_ready(mb)) return;
+    if (ld_acq_sys_u32(&mb->sam_ctrl.enabled) == 0u) return;
+    const uint32_t n_live = min(ring_meta[2], MAX_SAM_PREFILL_TOKS);
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = tid; i < n_live; i += stride) {
+        mb->sam_ctrl.prefill_tokens[i] = static_cast<int32_t>(token_ids[i]);
+    }
+}
+
+__global__ void hybrid_recall_prefill_sam_mirror_commit_kernel(
+    XFlareMailbox* __restrict__ mb,
+    const uint32_t* __restrict__ ring_meta
+) {
+    if (threadIdx.x != 0 || mb == nullptr || !mailbox_is_ready(mb)) return;
+    if (ld_acq_sys_u32(&mb->sam_ctrl.enabled) == 0u) return;
+    if (ring_meta[2] == 0u) return;
+    __threadfence_system();
+    const uint64_t next_seq = mb->sam_ctrl.prefill_write_seq + 1ULL;
+    st_rel_sys_u64(&mb->sam_ctrl.prefill_write_seq, next_seq);
+}
+
+void hybrid_recall_ingest_prefill_sam(
+    torch::Tensor mailbox_u8,
+    torch::Tensor ring_tokens,
+    torch::Tensor ring_meta,
+    torch::Tensor ht_5gram,
+    torch::Tensor ht_3gram,
+    torch::Tensor slot_tail,
+    torch::Tensor slot_meta,
+    torch::Tensor token_ids,
+    torch::Tensor live_counts,
+    torch::Tensor row_slot_ids,
+    torch::Tensor row_generations
+) {
+    hybrid_recall_ingest_prefill(
+        ring_tokens, ring_meta, ht_5gram, ht_3gram, slot_tail, slot_meta,
+        token_ids, live_counts, row_slot_ids, row_generations
+    );
+    const int32_t max_tokens = static_cast<int32_t>(token_ids.numel());
+    if (max_tokens <= 0 || mailbox_u8.numel() < static_cast<int64_t>(sizeof(XFlareMailbox))) return;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    auto* mb = reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>());
+    const uint32_t* meta_ptr = reinterpret_cast<const uint32_t*>(ring_meta.data_ptr<int32_t>());
+    hybrid_recall_prefill_sam_mirror_header_kernel<<<1, 32, 0, stream>>>(
+        mb, meta_ptr, row_slot_ids.data_ptr<int32_t>(), row_generations.data_ptr<int64_t>()
+    );
+    const int grid = min((max_tokens + 255) / 256, 256);
+    hybrid_recall_prefill_sam_mirror_write_kernel<<<grid, 256, 0, stream>>>(
+        mb, meta_ptr, token_ids.data_ptr<int64_t>()
+    );
+    hybrid_recall_prefill_sam_mirror_commit_kernel<<<1, 32, 0, stream>>>(mb, meta_ptr);
+}
+
 // Multi-row packed prefill ingestion (TP2/TP4 `--packed-prefill`, zero allocations, `-1` inter-row sentinels):
 // Each row r in [first_r..last_r] maps deterministically to `base0 + query_start_loc[r] + r`,
 // reserving a `-1` sentinel at `row_base - 1` between distinct rows so cross-request n-grams never bridge.
@@ -2744,6 +2875,7 @@ void hybrid_recall_ingest_prefill_packed(
 //      exact one-hot `probabilities[b, d, r_tok] = 1.0` strictly from the first divergent position
 //      onward, and preserves the proposer's remaining tail whenever Recall never diverged!
 __global__ void hybrid_recall_propose_override_kernel(
+    XFlareMailbox* __restrict__ mb,
     const int32_t* __restrict__ ring_tokens,
     uint32_t* __restrict__ ring_meta,
     const uint32_t* __restrict__ ht_5gram,
@@ -2758,6 +2890,7 @@ __global__ void hybrid_recall_propose_override_kernel(
     bool* __restrict__ valid,           // [B, D]
     float* __restrict__ probabilities,  // [B, D, V_local] (probs OR unnormalized log-scores if deferred_norm)
     float* __restrict__ confidence,     // [B, D]
+    float* __restrict__ causal_conf,    // [B, D] or nullptr (strictly F_{i-1}-measurable confidence)
     const int32_t* __restrict__ vocab_offset_ptr, // nullptr -> 0; else 1-elem persistent device tensor
     float* __restrict__ tile_masses,    // [B, D, n_tiles] or nullptr
     float* __restrict__ norm_stats,     // [B, D, 4] or nullptr
@@ -2776,12 +2909,16 @@ __global__ void hybrid_recall_propose_override_kernel(
     __shared__ int32_t s_first_div;     // first draft position d in [d_start..d_start+graft_k) needing one-hot
     __shared__ int32_t s_recalled[16];
     __shared__ float s_conf;
+    __shared__ float s_causal_conf;
+    __shared__ bool s_is_causal_match;
 
     if (threadIdx.x == 0) {
         s_d_start = 0;
         s_graft_k = 0;
         s_first_div = 16;
         s_conf = 0.0f;
+        s_causal_conf = 0.0f;
+        s_is_causal_match = false;
         const uint32_t prefill_head = ring_meta[0];
         const int32_t slot = row_slot_ids[b];
         if (submitted[b] && slot >= 0 && slot < RECALL_MAX_SLOTS) {
@@ -2789,7 +2926,39 @@ __global__ void hybrid_recall_propose_override_kernel(
             const int32_t tail_len = (slot_meta[slot * 2 + 0] == gen)
                 ? static_cast<int32_t>(slot_meta[slot * 2 + 1]) : 0;
             const int32_t pending = static_cast<int32_t>(candidates[b * (D + 1)]);
-            if (tail_len >= 3 && tail_len <= RECALL_TAIL_LEN && pending >= 0 && pending < V_full) {
+            // Tier 0: Zero-Wait Seqlock read of Host Suffix Automaton hint (`0 us` wait, `TVD == 0.0`!)
+            int32_t sam_lcs = 0;
+            int32_t sam_valid_k = 0;
+            int32_t sam_toks[16];
+            if (mb != nullptr && mailbox_is_ready(mb) && slot < static_cast<int32_t>(MAX_SAM_SLOTS) &&
+                pending >= 0 && pending < V_full && ld_acq_sys_u32(&mb->sam_ctrl.enabled) != 0u) {
+                const SamSlotHint* hint = &mb->sam_ctrl.hints[slot];
+                const uint64_t s1 = ld_acq_sys_u64(&hint->seq1);
+                if (s1 != 0ULL && (s1 & 1ULL) == 0ULL) {
+                    const int64_t h_gen = *reinterpret_cast<const volatile int64_t*>(&hint->generation);
+                    const int32_t h_pend = *reinterpret_cast<const volatile int32_t*>(&hint->expected_pending);
+                    const int32_t h_lcs = *reinterpret_cast<const volatile int32_t*>(&hint->lcs_len);
+                    const int32_t h_k = *reinterpret_cast<const volatile int32_t*>(&hint->valid_k);
+                    const int32_t copy_k = min(max(h_k, 0), min(D, 15));
+                    for (int32_t j = 0; j < copy_k; ++j) {
+                        sam_toks[j] = *reinterpret_cast<const volatile int32_t*>(&hint->recalled[j]);
+                    }
+                    __threadfence_system();
+                    const uint64_t s2 = ld_acq_sys_u64(&hint->seq2);
+                    if (s1 == s2 && h_gen == gen && h_pend == pending && h_lcs >= 4 && copy_k >= 1) {
+                        int32_t ok_k = 0;
+                        for (int32_t j = 0; j < copy_k; ++j) {
+                            if (sam_toks[j] < 0 || sam_toks[j] >= V_full) break;
+                            ++ok_k;
+                        }
+                        if (ok_k >= ((h_lcs >= 6) ? 1 : 2)) {
+                            sam_lcs = h_lcs;
+                            sam_valid_k = ok_k;
+                        }
+                    }
+                }
+            }
+            if ((tail_len >= 3 || sam_valid_k > 0) && tail_len <= RECALL_TAIL_LEN && pending >= 0 && pending < V_full) {
                 const int32_t* tail = slot_tail + slot * RECALL_TAIL_LEN;
                 // Assemble contiguous local context window: [slot_tail[0..tail_len), pending, drafts[0..D)]
                 int32_t ctx[32];
@@ -2869,8 +3038,9 @@ __global__ void hybrid_recall_propose_override_kernel(
                     uint32_t chosen_ent = 0u;
                     int32_t chosen_lcs = 0;
                     bool is_recency_fallback = false;
+                    bool match_is_causal = false;
 
-                    // Tier 1: 8-way 5..16-gram exact LCS in `ht_5gram`
+                    // Tier 1: 8-way 5..16-gram exact LCS in `ht_5gram` (strictly F_{d_start-1}-measurable!)
                     if (end_idx >= 4) {
                         const uint32_t b5 = recall_hash5(
                             ctx[end_idx - 4], ctx[end_idx - 3], ctx[end_idx - 2], ctx[end_idx - 1], ctx[end_idx]
@@ -2903,6 +3073,37 @@ __global__ void hybrid_recall_propose_override_kernel(
                         if (best_ent != 0u) {
                             chosen_ent = best_ent;
                             chosen_lcs = best_lcs;
+                            match_is_causal = true;
+                        }
+                    }
+
+                    // Tier 0 Merge: Prefer Host SAM whenever SAM resolves a strictly deeper LCS (>16 tok!)
+                    // or when GPU `ht_5gram` missed (`chosen_ent == 0u`).
+                    if (d_start == 0 && sam_valid_k > 0 && sam_lcs > chosen_lcs) {
+                        const bool sam_causal = (sam_lcs >= 5) || (draft_conf < 0.65f);
+                        const bool sam_agrees0 = (sam_toks[0] == draft_tok);
+                        if (sam_causal || sam_agrees0) {
+                            for (int32_t j = 0; j < sam_valid_k; ++j) {
+                                s_recalled[j] = sam_toks[j];
+                            }
+                            int32_t first_div = sam_valid_k;
+                            for (int32_t j = 0; j < sam_valid_k; ++j) {
+                                if (j >= d_chain_ok || ctx[tail_len + 1 + j] != s_recalled[j]) {
+                                    first_div = j;
+                                    break;
+                                }
+                            }
+                            s_d_start = 0;
+                            s_graft_k = sam_valid_k;
+                            s_first_div = first_div;
+                            s_conf = (sam_lcs >= 6 || sam_agrees0) ? 0.98f : 0.92f;
+                            s_causal_conf = (sam_lcs >= 6) ? 0.98f : 0.92f;
+                            s_is_causal_match = sam_causal;
+                            atomicAdd(&ring_meta[3], 1u);
+                            if (mb != nullptr) {
+                                atomicAdd(reinterpret_cast<unsigned long long*>(&mb->sam_ctrl.sam_hits), 1ULL);
+                            }
+                            break;
                         }
                     }
 
@@ -2962,10 +3163,12 @@ __global__ void hybrid_recall_propose_override_kernel(
                         if (best_ent != 0u) {
                             chosen_ent = best_ent;
                             chosen_lcs = best_lcs;
+                            match_is_causal = false;
                         } else if (d_start == 0 && !uniq_conflict && uniq_ent != 0u &&
                                    ent_rem(uniq_ent) >= 3u && draft_conf < 0.65f) {
                             chosen_ent = uniq_ent;
                             chosen_lcs = uniq_lcs;
+                            match_is_causal = true;
                         } else if (d_start == 0 && rec_ent != 0u &&
                                    ent_rem(rec_ent) >= 3u && draft_conf < 0.48f) {
                             // Recall v3.5: when DSpark is genuinely uncertain (<0.48) on a multi-file 4-gram,
@@ -2978,6 +3181,7 @@ __global__ void hybrid_recall_propose_override_kernel(
                                 chosen_ent = rec_ent;
                                 chosen_lcs = rec_lcs;
                                 is_recency_fallback = true;
+                                match_is_causal = true;
                             }
                         }
                     }
@@ -3012,6 +3216,8 @@ __global__ void hybrid_recall_propose_override_kernel(
                                 s_graft_k = valid_k;
                                 s_first_div = first_div;
                                 s_conf = is_recency_fallback ? 0.86f : ((chosen_lcs >= 6 || agrees0) ? 0.98f : 0.92f);
+                                s_causal_conf = is_recency_fallback ? 0.86f : ((chosen_lcs >= 6) ? 0.98f : 0.92f);
+                                s_is_causal_match = match_is_causal;
                                 atomicAdd(&ring_meta[3], 1u);
                                 break;
                             }
@@ -3094,12 +3300,20 @@ __global__ void hybrid_recall_propose_override_kernel(
                 valid[b * D + d] = true;
             }
             confidence[b * D + d] = fmaxf(confidence[b * D + d], s_conf);
+            if (causal_conf != nullptr && (s_is_causal_match || d > d_start)) {
+                const float cc_boost = (d == d_start) ? s_causal_conf : s_conf;
+                causal_conf[b * D + d] = fmaxf(causal_conf[b * D + d], cc_boost);
+            }
         }
         // Only suppress remaining tail [graft_end..D) if Recall actually diverged from proposer!
-        // If Recall confirmed proposer's exact tokens with zero divergence, keep proposer's tail intact!
+        // Since d >= graft_end >= d_start + 1 > d_start, both the graft event and {first_div < graft_end}
+        // depend exclusively on tokens y_{< graft_end} \in F_{d-1} -> 100% F_{d-1}-measurable (TVD == 0.0)!
         if (first_div < graft_end) {
             for (int32_t d = graft_end; d < D; ++d) {
                 confidence[b * D + d] = 0.0f;
+                if (causal_conf != nullptr) {
+                    causal_conf[b * D + d] = 0.0f;
+                }
             }
         }
     }
@@ -3128,6 +3342,7 @@ void hybrid_recall_propose_override(
     const uint32_t num_dec_slots = derive_recall_num_dec_slots(ring_tokens, ring_meta);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_recall_propose_override_kernel<<<B, 512, 0, stream>>>(
+        nullptr,
         ring_tokens.data_ptr<int32_t>(),
         reinterpret_cast<uint32_t*>(ring_meta.data_ptr<int32_t>()),
         reinterpret_cast<const uint32_t*>(ht_5gram.data_ptr<int32_t>()),
@@ -3142,6 +3357,61 @@ void hybrid_recall_propose_override(
         valid.data_ptr<bool>(),
         probabilities.data_ptr<float>(),
         confidence.data_ptr<float>(),
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        B, D, V, V, 0, false, num_dec_slots
+    );
+}
+
+void hybrid_recall_propose_override_sam(
+    torch::Tensor mailbox_u8,
+    torch::Tensor ring_tokens,
+    torch::Tensor ring_meta,
+    torch::Tensor ht_5gram,
+    torch::Tensor ht_3gram,
+    torch::Tensor slot_tail,
+    torch::Tensor slot_meta,
+    torch::Tensor row_slot_ids,
+    torch::Tensor row_generations,
+    torch::Tensor submitted,
+    torch::Tensor candidates,
+    torch::Tensor drafts,
+    torch::Tensor valid,
+    torch::Tensor probabilities,
+    torch::Tensor confidence,
+    torch::Tensor causal_confidence
+) {
+    const int32_t B = static_cast<int32_t>(drafts.size(0));
+    const int32_t D = static_cast<int32_t>(drafts.size(1));
+    const int32_t V = static_cast<int32_t>(probabilities.size(2));
+    if (B <= 0 || D <= 0 || V <= 0) return;
+    XFlareMailbox* mb = (mailbox_u8.numel() >= static_cast<int64_t>(sizeof(XFlareMailbox)))
+        ? reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>())
+        : nullptr;
+    float* cc_ptr = (causal_confidence.numel() >= static_cast<int64_t>(B) * D)
+        ? causal_confidence.data_ptr<float>()
+        : nullptr;
+    const uint32_t num_dec_slots = derive_recall_num_dec_slots(ring_tokens, ring_meta);
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_recall_propose_override_kernel<<<B, 512, 0, stream>>>(
+        mb,
+        ring_tokens.data_ptr<int32_t>(),
+        reinterpret_cast<uint32_t*>(ring_meta.data_ptr<int32_t>()),
+        reinterpret_cast<const uint32_t*>(ht_5gram.data_ptr<int32_t>()),
+        reinterpret_cast<const uint32_t*>(ht_3gram.data_ptr<int32_t>()),
+        slot_tail.data_ptr<int32_t>(),
+        slot_meta.data_ptr<int64_t>(),
+        row_slot_ids.data_ptr<int32_t>(),
+        row_generations.data_ptr<int64_t>(),
+        submitted.data_ptr<bool>(),
+        candidates.data_ptr<int64_t>(),
+        drafts.data_ptr<int64_t>(),
+        valid.data_ptr<bool>(),
+        probabilities.data_ptr<float>(),
+        confidence.data_ptr<float>(),
+        cc_ptr,
         nullptr,
         nullptr,
         nullptr,
@@ -3182,6 +3452,7 @@ void hybrid_recall_propose_override_vp(
     const uint32_t num_dec_slots = derive_recall_num_dec_slots(ring_tokens, ring_meta);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_recall_propose_override_kernel<<<B, 512, 0, stream>>>(
+        nullptr,
         ring_tokens.data_ptr<int32_t>(),
         reinterpret_cast<uint32_t*>(ring_meta.data_ptr<int32_t>()),
         reinterpret_cast<const uint32_t*>(ht_5gram.data_ptr<int32_t>()),
@@ -3196,6 +3467,71 @@ void hybrid_recall_propose_override_vp(
         valid.data_ptr<bool>(),
         probabilities.data_ptr<float>(),
         confidence.data_ptr<float>(),
+        nullptr,
+        v_off_ptr,
+        tm_ptr,
+        ns_ptr,
+        B, D, V_local, V_full, n_tiles, deferred_norm, num_dec_slots
+    );
+}
+
+void hybrid_recall_propose_override_vp_sam(
+    torch::Tensor mailbox_u8,
+    torch::Tensor ring_tokens,
+    torch::Tensor ring_meta,
+    torch::Tensor ht_5gram,
+    torch::Tensor ht_3gram,
+    torch::Tensor slot_tail,
+    torch::Tensor slot_meta,
+    torch::Tensor row_slot_ids,
+    torch::Tensor row_generations,
+    torch::Tensor submitted,
+    torch::Tensor candidates,
+    torch::Tensor drafts,
+    torch::Tensor valid,
+    torch::Tensor probabilities,
+    torch::Tensor confidence,
+    torch::Tensor causal_confidence,
+    torch::Tensor vocab_offset,
+    torch::Tensor tile_masses,
+    torch::Tensor norm_stats,
+    int64_t full_vocab_size,
+    bool deferred_norm
+) {
+    const int32_t B = static_cast<int32_t>(drafts.size(0));
+    const int32_t D = static_cast<int32_t>(drafts.size(1));
+    const int32_t V_local = static_cast<int32_t>(probabilities.size(2));
+    const int32_t V_full = static_cast<int32_t>(full_vocab_size > 0 ? full_vocab_size : V_local);
+    if (B <= 0 || D <= 0 || V_local <= 0 || V_full <= 0) return;
+    XFlareMailbox* mb = (mailbox_u8.numel() >= static_cast<int64_t>(sizeof(XFlareMailbox)))
+        ? reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>())
+        : nullptr;
+    float* cc_ptr = (causal_confidence.numel() >= static_cast<int64_t>(B) * D)
+        ? causal_confidence.data_ptr<float>()
+        : nullptr;
+    const int32_t* v_off_ptr = (vocab_offset.numel() > 0) ? vocab_offset.data_ptr<int32_t>() : nullptr;
+    float* tm_ptr = (tile_masses.dim() >= 3 && tile_masses.numel() > 0) ? tile_masses.data_ptr<float>() : nullptr;
+    const int32_t n_tiles = (tm_ptr != nullptr) ? static_cast<int32_t>(tile_masses.size(2)) : 0;
+    float* ns_ptr = (norm_stats.dim() >= 3 && norm_stats.numel() > 0) ? norm_stats.data_ptr<float>() : nullptr;
+    const uint32_t num_dec_slots = derive_recall_num_dec_slots(ring_tokens, ring_meta);
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_recall_propose_override_kernel<<<B, 512, 0, stream>>>(
+        mb,
+        ring_tokens.data_ptr<int32_t>(),
+        reinterpret_cast<uint32_t*>(ring_meta.data_ptr<int32_t>()),
+        reinterpret_cast<const uint32_t*>(ht_5gram.data_ptr<int32_t>()),
+        reinterpret_cast<const uint32_t*>(ht_3gram.data_ptr<int32_t>()),
+        slot_tail.data_ptr<int32_t>(),
+        slot_meta.data_ptr<int64_t>(),
+        row_slot_ids.data_ptr<int32_t>(),
+        row_generations.data_ptr<int64_t>(),
+        submitted.data_ptr<bool>(),
+        candidates.data_ptr<int64_t>(),
+        drafts.data_ptr<int64_t>(),
+        valid.data_ptr<bool>(),
+        probabilities.data_ptr<float>(),
+        confidence.data_ptr<float>(),
+        cc_ptr,
         v_off_ptr,
         tm_ptr,
         ns_ptr,
@@ -3206,6 +3542,7 @@ void hybrid_recall_propose_override_vp(
 // Ingest accepted tokens after speculative verify/commit into per-slot contiguous decode sub-rings
 // [983040 + (slot&3)*16384 .. +16384) so B=4 concurrent requests NEVER interleave!
 __global__ void hybrid_recall_ingest_decode_kernel(
+    XFlareMailbox* __restrict__ mb,
     int32_t* __restrict__ ring_tokens,
     uint32_t* __restrict__ ring_meta,
     uint32_t* __restrict__ ht_5gram,
@@ -3223,6 +3560,7 @@ __global__ void hybrid_recall_ingest_decode_kernel(
 ) {
     if (threadIdx.x != 0) return;
     const uint32_t prefill_head = ring_meta[0];
+    const bool sam_ok = (mb != nullptr) && mailbox_is_ready(mb) && (ld_acq_sys_u32(&mb->sam_ctrl.enabled) != 0u);
     for (int32_t b = 0; b < B; ++b) {
         const int32_t cnt = emitted_count[b];
         const int32_t slot = row_slot_ids[b];
@@ -3245,11 +3583,16 @@ __global__ void hybrid_recall_ingest_decode_kernel(
             recall_meta_set_gentag(ring_meta, ds, gen_tag);
         }
 
+        int32_t sam_toks[MAX_SAM_INLINE_TOKS];
+        uint32_t sam_cnt = 0u;
         for (int32_t j = 0; j < n; ++j) {
             const int32_t tok = (j == 0)
                 ? static_cast<int32_t>(candidates[b * W])
                 : static_cast<int32_t>(emitted_ids[b * W + (j - 1)]);
             if (tok < 0) continue;
+            if (sam_cnt < MAX_SAM_INLINE_TOKS) {
+                sam_toks[sam_cnt++] = tok;
+            }
             if (cur_len < RECALL_TAIL_LEN) {
                 tail[cur_len++] = tok;
             } else {
@@ -3312,6 +3655,24 @@ __global__ void hybrid_recall_ingest_decode_kernel(
         recall_meta_set_dhead(ring_meta, ds, dhead);
         slot_meta[slot * 2 + 0] = gen;
         slot_meta[slot * 2 + 1] = static_cast<int64_t>(cur_len);
+
+        // Publish lock-free commit + `next_pending` (`emitted_ids[n - 1]`) to Host `xflare-sam` thread
+        if (sam_ok && slot < static_cast<int32_t>(MAX_SAM_SLOTS) && sam_cnt > 0u) {
+            const int32_t next_pending = static_cast<int32_t>(emitted_ids[b * W + (n - 1)]);
+            const uint64_t next_seq = mb->sam_ctrl.ingest_write_seq + 1ULL;
+            SamIngestEntry* ent = &mb->sam_ctrl.ingest_ring[(next_seq - 1ULL) & (MAX_SAM_INGEST_RING - 1u)];
+            ent->generation = gen;
+            ent->slot = slot;
+            ent->kind = 1u;
+            ent->count = sam_cnt;
+            ent->next_pending = next_pending;
+            for (uint32_t k = 0u; k < sam_cnt; ++k) {
+                ent->tokens[k] = sam_toks[k];
+            }
+            __threadfence_system();
+            st_rel_sys_u64(&ent->entry_seq, next_seq);
+            st_rel_sys_u64(&mb->sam_ctrl.ingest_write_seq, next_seq);
+        }
     }
 }
 
@@ -3334,6 +3695,7 @@ void hybrid_recall_ingest_decode(
     const uint32_t num_dec_slots = derive_recall_num_dec_slots(ring_tokens, ring_meta);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_recall_ingest_decode_kernel<<<1, 32, 0, stream>>>(
+        nullptr,
         ring_tokens.data_ptr<int32_t>(),
         reinterpret_cast<uint32_t*>(ring_meta.data_ptr<int32_t>()),
         reinterpret_cast<uint32_t*>(ht_5gram.data_ptr<int32_t>()),
@@ -3346,6 +3708,259 @@ void hybrid_recall_ingest_decode(
         emitted_ids.data_ptr<int64_t>(),
         emitted_count.data_ptr<int32_t>(),
         B, W, num_dec_slots
+    );
+}
+
+void hybrid_recall_ingest_decode_sam(
+    torch::Tensor mailbox_u8,
+    torch::Tensor ring_tokens,
+    torch::Tensor ring_meta,
+    torch::Tensor ht_5gram,
+    torch::Tensor ht_3gram,
+    torch::Tensor slot_tail,
+    torch::Tensor slot_meta,
+    torch::Tensor row_slot_ids,
+    torch::Tensor row_generations,
+    torch::Tensor candidates,
+    torch::Tensor emitted_ids,
+    torch::Tensor emitted_count
+) {
+    const int32_t B = static_cast<int32_t>(candidates.size(0));
+    const int32_t W = static_cast<int32_t>(candidates.size(1));
+    if (B <= 0 || W <= 0) return;
+    XFlareMailbox* mb = (mailbox_u8.numel() >= static_cast<int64_t>(sizeof(XFlareMailbox)))
+        ? reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>())
+        : nullptr;
+    const uint32_t num_dec_slots = derive_recall_num_dec_slots(ring_tokens, ring_meta);
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_recall_ingest_decode_kernel<<<1, 32, 0, stream>>>(
+        mb,
+        ring_tokens.data_ptr<int32_t>(),
+        reinterpret_cast<uint32_t*>(ring_meta.data_ptr<int32_t>()),
+        reinterpret_cast<uint32_t*>(ht_5gram.data_ptr<int32_t>()),
+        reinterpret_cast<uint32_t*>(ht_3gram.data_ptr<int32_t>()),
+        slot_tail.data_ptr<int32_t>(),
+        slot_meta.data_ptr<int64_t>(),
+        row_slot_ids.data_ptr<int32_t>(),
+        row_generations.data_ptr<int64_t>(),
+        candidates.data_ptr<int64_t>(),
+        emitted_ids.data_ptr<int64_t>(),
+        emitted_count.data_ptr<int32_t>(),
+        B, W, num_dec_slots
+    );
+}
+
+// Strict F_{i-1}-measurable monotone causal draft truncation (`W2.1`, `TVD == 0.0` at all T >= 0):
+// Admits position i using ONLY causal_conf[b, <= i] and stops at the first i >= 1 where cumulative
+// survival S_i = prod_{m=0}^i causal_conf[b, m] < tau_B (always admitting i=0 when prefix_limits[b] >= 2).
+__global__ void hybrid_causal_draft_truncate_kernel(
+    XFlareMailbox* __restrict__ mb,
+    const float* __restrict__ causal_conf, // [B, D]
+    const bool* __restrict__ submitted,    // [B]
+    const int32_t* __restrict__ prefix_limits, // [B]
+    int32_t* __restrict__ eff_prefix_limits,   // [B]
+    int32_t B,
+    int32_t D
+) {
+    if (threadIdx.x != 0) return;
+    const bool active_trunc = (mb != nullptr) && mailbox_is_ready(mb) && (ld_acq_sys_u32(&mb->sam_ctrl.trunc_enabled) != 0u);
+    int32_t n_sub = 0;
+    for (int32_t b = 0; b < B; ++b) {
+        if (submitted[b]) ++n_sub;
+    }
+    float tau = 0.0f;
+    if (active_trunc) {
+        tau = (n_sub <= 1) ? mb->sam_ctrl.tau_b1 : ((n_sub == 2) ? mb->sam_ctrl.tau_b2 : mb->sam_ctrl.tau_b4);
+    }
+    uint64_t saved_sum = 0ULL;
+    for (int32_t b = 0; b < B; ++b) {
+        const int32_t lim = prefix_limits[b];
+        if (!submitted[b] || !active_trunc || !(tau > 0.0f) || lim <= 2 || D <= 1) {
+            eff_prefix_limits[b] = lim;
+            continue;
+        }
+        const int32_t max_d = min(D, lim - 1);
+        float surv = fminf(fmaxf(causal_conf[b * D + 0], 0.0f), 1.0f);
+        int32_t keep_d = 1; // Always admit i=0 draft token when lim >= 2
+        for (int32_t i = 1; i < max_d; ++i) {
+            const float c = fminf(fmaxf(causal_conf[b * D + i], 0.0f), 1.0f);
+            surv *= c;
+            if (surv < tau) {
+                break;
+            }
+            keep_d = i + 1;
+        }
+        const int32_t eff_lim = keep_d + 1;
+        eff_prefix_limits[b] = eff_lim;
+        if (eff_lim < lim) {
+            saved_sum += static_cast<uint64_t>(lim - eff_lim);
+        }
+    }
+    if (saved_sum > 0ULL && mb != nullptr) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(&mb->sam_ctrl.trunc_saved_tokens), saved_sum);
+    }
+}
+
+void hybrid_causal_draft_truncate(
+    torch::Tensor mailbox_u8,
+    torch::Tensor causal_confidence,
+    torch::Tensor submitted,
+    torch::Tensor prefix_limits,
+    torch::Tensor eff_prefix_limits
+) {
+    const int32_t B = static_cast<int32_t>(causal_confidence.size(0));
+    const int32_t D = static_cast<int32_t>(causal_confidence.size(1));
+    if (B <= 0 || D <= 0) return;
+    XFlareMailbox* mb = (mailbox_u8.numel() >= static_cast<int64_t>(sizeof(XFlareMailbox)))
+        ? reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>())
+        : nullptr;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_causal_draft_truncate_kernel<<<1, 32, 0, stream>>>(
+        mb,
+        causal_confidence.data_ptr<float>(),
+        submitted.data_ptr<bool>(),
+        prefix_limits.data_ptr<int32_t>(),
+        eff_prefix_limits.data_ptr<int32_t>(),
+        B, D
+    );
+}
+
+// Fused Zero-Alias Confidence Publish + Strict F_{i-1}-Measurable Monotone Causal Truncation:
+// Eliminates Python `F.pad + unsqueeze + index_copy_ + masked_fill` view-aliasing in TorchInductor
+// `memory_planning=True` (preventing `pool0` reuse collisions with `source_valid`), publishes the
+// full untruncated depth-D causal confidence curve to `confidence_output[frame]` for Helios host
+// `lagged_budget`, masks `proposal_valid`, and writes freshly allocated `(conf_alloc_out, eff_prefix_limits)`.
+__global__ void hybrid_causal_draft_truncate_and_publish_kernel(
+    XFlareMailbox* __restrict__ mb,
+    const float* __restrict__ causal_conf,     // [B, D]
+    const bool* __restrict__ submitted,        // [B]
+    const int32_t* __restrict__ prefix_limits, // [B]
+    const void* __restrict__ frame_ptr,        // [1] int32 or int64
+    float* __restrict__ confidence_output,     // [num_frames, cap, out_d]
+    bool* __restrict__ proposal_valid,         // [B, D]
+    float* __restrict__ conf_alloc_out,        // [B, D] fresh output for `_allocate`
+    int32_t* __restrict__ eff_prefix_limits,   // [B] fresh output for `_allocate`
+    int32_t B,
+    int32_t D,
+    int32_t num_frames,
+    int32_t cap,
+    int32_t out_d,
+    int32_t frame_is_i64
+) {
+    if (threadIdx.x != 0) return;
+
+    auto clamp01 = [](float v) -> float {
+        return (v >= 0.0f) ? ((v <= 1.0f) ? v : 1.0f) : 0.0f;
+    };
+
+    // 1. Publish UNTRUNCATED F_{i-1}-measurable confidence to `confidence_output[frame]`
+    if (confidence_output != nullptr && num_frames > 0 && cap > 0 && out_d > 0) {
+        int64_t f_idx = 0;
+        if (frame_ptr != nullptr) {
+            f_idx = (frame_is_i64 != 0)
+                ? *reinterpret_cast<const int64_t*>(frame_ptr)
+                : static_cast<int64_t>(*reinterpret_cast<const int32_t*>(frame_ptr));
+            if (f_idx < 0) f_idx = 0;
+            if (f_idx >= num_frames) f_idx = num_frames - 1;
+        }
+        float* dst_frame = confidence_output + f_idx * static_cast<int64_t>(cap) * out_d;
+        for (int32_t r = 0; r < cap; ++r) {
+            const bool row_sub = (r < B) && submitted[r];
+            const int32_t orig_d_lim = row_sub ? (prefix_limits[r] - 1) : 0;
+            for (int32_t c = 0; c < out_d; ++c) {
+                float v = 0.0f;
+                if (row_sub && c < D && c < orig_d_lim) {
+                    v = clamp01(causal_conf[r * D + c]);
+                }
+                dst_frame[r * out_d + c] = v;
+            }
+        }
+    }
+
+    // 2. Compute strict F_{i-1}-measurable monotone stopping time `eff_prefix_limits[b]`
+    const bool active_trunc = (mb != nullptr) && mailbox_is_ready(mb) && (ld_acq_sys_u32(&mb->sam_ctrl.trunc_enabled) != 0u);
+    int32_t n_sub = 0;
+    for (int32_t b = 0; b < B; ++b) {
+        if (submitted[b]) ++n_sub;
+    }
+    float tau = 0.0f;
+    if (active_trunc) {
+        tau = (n_sub <= 1) ? mb->sam_ctrl.tau_b1 : ((n_sub == 2) ? mb->sam_ctrl.tau_b2 : mb->sam_ctrl.tau_b4);
+    }
+
+    uint64_t saved_sum = 0ULL;
+    for (int32_t b = 0; b < B; ++b) {
+        const int32_t lim = prefix_limits[b];
+        int32_t eff_lim = lim;
+        if (submitted[b] && active_trunc && (tau > 0.0f) && lim > 2 && D > 1) {
+            const int32_t max_d = min(D, lim - 1);
+            float surv = clamp01(causal_conf[b * D + 0]);
+            int32_t keep_d = 1; // Always admit i=0 draft token when lim >= 2
+            for (int32_t i = 1; i < max_d; ++i) {
+                const float c = clamp01(causal_conf[b * D + i]);
+                surv *= c;
+                if (surv < tau) {
+                    break;
+                }
+                keep_d = i + 1;
+            }
+            eff_lim = keep_d + 1;
+            if (eff_lim < lim) {
+                saved_sum += static_cast<uint64_t>(lim - eff_lim);
+            }
+        }
+        eff_prefix_limits[b] = eff_lim;
+
+        // 3. Mask `proposal_valid[b, d]` and populate disjoint `conf_alloc_out[b, d]` in [0, 1]
+        const bool row_sub = submitted[b];
+        const int32_t eff_d_lim = eff_lim - 1;
+        for (int32_t d = 0; d < D; ++d) {
+            const bool within_eff = (d < eff_d_lim);
+            proposal_valid[b * D + d] = proposal_valid[b * D + d] && within_eff;
+            conf_alloc_out[b * D + d] = (row_sub && within_eff)
+                ? clamp01(causal_conf[b * D + d])
+                : 0.0f;
+        }
+    }
+
+    if (saved_sum > 0ULL && mb != nullptr) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(&mb->sam_ctrl.trunc_saved_tokens), saved_sum);
+    }
+}
+
+void hybrid_causal_draft_truncate_and_publish(
+    torch::Tensor mailbox_u8,
+    torch::Tensor causal_confidence,
+    torch::Tensor submitted,
+    torch::Tensor prefix_limits,
+    torch::Tensor frame,
+    torch::Tensor confidence_output,
+    torch::Tensor proposal_valid,
+    torch::Tensor conf_alloc_out,
+    torch::Tensor eff_prefix_limits
+) {
+    const int32_t B = static_cast<int32_t>(causal_confidence.size(0));
+    const int32_t D = static_cast<int32_t>(causal_confidence.size(1));
+    if (B <= 0 || D <= 0) return;
+    XFlareMailbox* mb = (mailbox_u8.numel() >= static_cast<int64_t>(sizeof(XFlareMailbox)))
+        ? reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>())
+        : nullptr;
+    const int32_t num_frames = (confidence_output.dim() == 3) ? static_cast<int32_t>(confidence_output.size(0)) : 0;
+    const int32_t cap = (confidence_output.dim() == 3) ? static_cast<int32_t>(confidence_output.size(1)) : 0;
+    const int32_t out_d = (confidence_output.dim() == 3) ? static_cast<int32_t>(confidence_output.size(2)) : 0;
+    const int32_t frame_is_i64 = (frame.scalar_type() == torch::kInt64) ? 1 : 0;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_causal_draft_truncate_and_publish_kernel<<<1, 32, 0, stream>>>(
+        mb,
+        causal_confidence.data_ptr<float>(),
+        submitted.data_ptr<bool>(),
+        prefix_limits.data_ptr<int32_t>(),
+        (frame.numel() > 0) ? frame.data_ptr() : nullptr,
+        (num_frames > 0 && cap > 0 && out_d > 0) ? confidence_output.data_ptr<float>() : nullptr,
+        proposal_valid.data_ptr<bool>(),
+        conf_alloc_out.data_ptr<float>(),
+        eff_prefix_limits.data_ptr<int32_t>(),
+        B, D, num_frames, cap, out_d, frame_is_i64
     );
 }
 
@@ -4514,9 +5129,23 @@ __global__ void hybrid_stage_ring_prefetch_v9_kernel(
     uint32_t stream_all_tiles
 ) {
     if (threadIdx.x != 0) return;
-    if (!mailbox_is_ready(mb) || num_prefetch == 0u || stage_arena_ptr == nullptr) {
+    if (!mailbox_is_ready(mb) || (num_prefetch & 0xFFu) == 0u || stage_arena_ptr == nullptr) {
         dev_seq_state[1] = 0ULL;
         return;
+    }
+    // Wait for dedicated `xflare-stage-ring-r0` thread to finish any previous autonomous layer stream
+    // before resetting `stage_ring_v9` counters (`0 us` wait in steady state after all tiles consumed!).
+    if (stream_all_tiles != 0u) {
+        const uint64_t prev_started = mb->stage_ring_v9.stream_seq_started;
+        if (prev_started > 0ULL) {
+            const uint64_t t_w0 = read_globaltimer_ns();
+            while (ld_acq_sys_u64(&mb->stage_ring_v9.stream_seq_done) < prev_started) {
+                if ((read_globaltimer_ns() - t_w0) > PREFILL_TIMEOUT_NS) {
+                    st_rel_sys_u32(&mb->abort.abort_flag, 1u);
+                    break;
+                }
+            }
+        }
     }
     if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS) &&
         num_tiles > 0u && tile_eids_2d != nullptr &&
@@ -4532,11 +5161,14 @@ __global__ void hybrid_stage_ring_prefetch_v9_kernel(
     populate_stage_ring_desc_v9(
         mb, stage_arena_ptr, buf_stride, s1_off, g1_off, w2_off, s2_off, g2_off, num_bufs, expert_format
     );
+    const uint32_t req_stream_tiles = ((num_prefetch >> 8) > 0u)
+        ? min(num_prefetch >> 8, num_tiles)
+        : num_tiles;
     st_rel_sys_u32(&mb->stage_ring_v9.cpu_ready_tiles, 0u);
     st_rel_sys_u32(&mb->stage_ring_v9.gpu_consumed_tiles, 0u);
-    mb->stage_ring_v9.total_tiles = (stream_all_tiles != 0u) ? num_tiles : 0u;
+    mb->stage_ring_v9.total_tiles = (stream_all_tiles != 0u) ? req_stream_tiles : 0u;
 
-    const uint32_t np = min(num_prefetch, min(num_bufs, MAX_STAGE_RING_BUFS));
+    const uint32_t np = min(num_prefetch & 0xFFu, min(req_stream_tiles, min(num_bufs, MAX_STAGE_RING_BUFS)));
     const uint32_t ts = min(tile_size, 32u);
     uint32_t valid = 0u;
     for (uint32_t b = 0u; b < np; ++b) {
@@ -4555,6 +5187,9 @@ __global__ void hybrid_stage_ring_prefetch_v9_kernel(
     uint64_t next_seq = dev_seq_state[0] + 1ULL;
     dev_seq_state[0] = next_seq;
     dev_seq_state[1] = next_seq;
+    if (stream_all_tiles != 0u && req_stream_tiles > 0u) {
+        st_rel_sys_u64(&mb->stage_ring_v9.stream_seq_started, next_seq);
+    }
 
     mb->door.cmd = MAILBOX_CMD_STAGE_PREFETCH_RING;
     mb->door.layer_id = static_cast<uint32_t>(layer_id);
@@ -4880,9 +5515,9 @@ void hybrid_stage_ring_prefetch_v9(
 ) {
     const uint32_t n_tiles = (tile_eids_2d.dim() == 2) ? static_cast<uint32_t>(tile_eids_2d.size(0)) : 0u;
     const uint32_t tile_sz = (tile_eids_2d.dim() == 2) ? static_cast<uint32_t>(tile_eids_2d.size(1)) : 0u;
-    const uint32_t np = std::min<uint32_t>(
-        static_cast<uint32_t>(num_prefetch > 0 ? num_prefetch : 0), n_tiles
-    );
+    const uint32_t raw_np = static_cast<uint32_t>(num_prefetch > 0 ? num_prefetch : 0);
+    const uint32_t np_low = std::min<uint32_t>(raw_np & 0xFFu, n_tiles);
+    const uint32_t np_packed = (raw_np & ~0xFFu) | np_low;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_stage_ring_prefetch_v9_kernel<<<1, 32, 0, stream>>>(
         reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
@@ -4896,7 +5531,7 @@ void hybrid_stage_ring_prefetch_v9(
         static_cast<uint64_t>(s2_off),
         static_cast<uint64_t>(g2_off),
         static_cast<uint32_t>(num_bufs),
-        np,
+        np_packed,
         n_tiles,
         tile_sz,
         static_cast<uint32_t>(expert_format),
@@ -4923,9 +5558,9 @@ void hybrid_stage_ring_stream_start_v9(
 ) {
     const uint32_t n_tiles = (tile_eids_2d.dim() == 2) ? static_cast<uint32_t>(tile_eids_2d.size(0)) : 0u;
     const uint32_t tile_sz = (tile_eids_2d.dim() == 2) ? static_cast<uint32_t>(tile_eids_2d.size(1)) : 0u;
-    const uint32_t np = std::min<uint32_t>(
-        static_cast<uint32_t>(num_prefetch > 0 ? num_prefetch : 0), n_tiles
-    );
+    const uint32_t raw_np = static_cast<uint32_t>(num_prefetch > 0 ? num_prefetch : 0);
+    const uint32_t np_low = std::min<uint32_t>(raw_np & 0xFFu, n_tiles);
+    const uint32_t np_packed = (raw_np & ~0xFFu) | np_low;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     hybrid_stage_ring_prefetch_v9_kernel<<<1, 32, 0, stream>>>(
         reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>()),
@@ -4939,7 +5574,7 @@ void hybrid_stage_ring_stream_start_v9(
         static_cast<uint64_t>(s2_off),
         static_cast<uint64_t>(g2_off),
         static_cast<uint32_t>(num_bufs),
-        np,
+        np_packed,
         n_tiles,
         tile_sz,
         static_cast<uint32_t>(expert_format),
@@ -5578,9 +6213,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("hybrid_cpushare_start_mxfp8", &xflare::hybrid_cpushare_start_mxfp8, "XFlare v2.4 Compact Zipf MXFP8 Cooperative Prefill CPU-Share Start");
     m.def("hybrid_cpushare_collect_batch", &xflare::hybrid_cpushare_collect_batch, "XFlare v2.3 Cooperative Prefill CPU-Share Batch Scatter-Add");
     m.def("hybrid_recall_ingest_prefill", &xflare::hybrid_recall_ingest_prefill, "XFlare v2.3 GPU Context Recall Prefill Ingest");
+    m.def("hybrid_recall_ingest_prefill_sam", &xflare::hybrid_recall_ingest_prefill_sam, "XFlare v2.9 GPU Context Recall + Host SAM Prefill Mirror Ingest");
     m.def("hybrid_recall_ingest_prefill_packed", &xflare::hybrid_recall_ingest_prefill_packed, "XFlare v0.5.2 Multi-Row Packed Prefill GPU Context Recall Ingest");
     m.def("hybrid_recall_propose_override", &xflare::hybrid_recall_propose_override, "XFlare v2.3 Lossless GPU Context Recall Proposal Override");
+    m.def("hybrid_recall_propose_override_sam", &xflare::hybrid_recall_propose_override_sam, "XFlare v2.9 Lossless GPU Context Recall + Zero-Wait Seqlock Host SAM Override");
     m.def("hybrid_recall_propose_override_vp", &xflare::hybrid_recall_propose_override_vp, "XFlare v0.5.2 Vocabulary-Parallel (tile_masses + deferred_norm) GPU Context Recall Override");
+    m.def("hybrid_recall_propose_override_vp_sam", &xflare::hybrid_recall_propose_override_vp_sam, "XFlare v2.9 Vocabulary-Parallel GPU Context Recall + Host SAM Override");
     m.def("hybrid_recall_ingest_decode", &xflare::hybrid_recall_ingest_decode, "XFlare v2.3 GPU Context Recall Decode Ingest");
+    m.def("hybrid_recall_ingest_decode_sam", &xflare::hybrid_recall_ingest_decode_sam, "XFlare v2.9 GPU Context Recall + Host SAM Commit Ingest");
+    m.def("hybrid_causal_draft_truncate", &xflare::hybrid_causal_draft_truncate, "XFlare v2.9 Strict F_{i-1}-Measurable Lossless Causal Draft Truncation");
+    m.def("hybrid_causal_draft_truncate_and_publish", &xflare::hybrid_causal_draft_truncate_and_publish, "XFlare v2.9 Fused Zero-Alias Confidence Publish + Lossless Causal Draft Truncation");
     m.def("hybrid_fast_copy_requests", &xflare::hybrid_fast_copy_requests, "XFlare Round 5 Vectorized uint4 Engram Mailbox Copy (50.85 GB/s)");
 }

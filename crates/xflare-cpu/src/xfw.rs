@@ -80,10 +80,39 @@ impl Default for XfwHeaderV2Ext {
     }
 }
 
+pub const XFW_V2_ESCAPE_META_OFFSET: usize = 2848;
+
 const _: () = {
     assert!(std::mem::size_of::<XfwHeader>() <= XFW_V2_EXT_OFFSET);
-    assert!(XFW_V2_EXT_OFFSET + std::mem::size_of::<XfwHeaderV2Ext>() <= XFW_HEADER_BYTES);
+    assert!(XFW_V2_EXT_OFFSET + std::mem::size_of::<XfwHeaderV2Ext>() <= XFW_V2_ESCAPE_META_OFFSET);
+    assert!(XFW_V2_ESCAPE_META_OFFSET + 16 <= XFW_HEADER_BYTES);
 };
+
+#[inline]
+pub fn write_v2_escape_meta(page: &mut [u8; XFW_HEADER_BYTES], escape_file_off: u64, escape_byte_len: u64) {
+    page[XFW_V2_ESCAPE_META_OFFSET..XFW_V2_ESCAPE_META_OFFSET + 8]
+        .copy_from_slice(&escape_file_off.to_le_bytes());
+    page[XFW_V2_ESCAPE_META_OFFSET + 8..XFW_V2_ESCAPE_META_OFFSET + 16]
+        .copy_from_slice(&escape_byte_len.to_le_bytes());
+}
+
+#[inline]
+pub fn read_v2_escape_meta(page: &[u8]) -> (u64, u64) {
+    if page.len() < XFW_V2_ESCAPE_META_OFFSET + 16 {
+        return (0, 0);
+    }
+    let off = u64::from_le_bytes(
+        page[XFW_V2_ESCAPE_META_OFFSET..XFW_V2_ESCAPE_META_OFFSET + 8]
+            .try_into()
+            .unwrap_or([0; 8]),
+    );
+    let len = u64::from_le_bytes(
+        page[XFW_V2_ESCAPE_META_OFFSET + 8..XFW_V2_ESCAPE_META_OFFSET + 16]
+            .try_into()
+            .unwrap_or([0; 8]),
+    );
+    (off, len)
+}
 
 impl XfwHeader {
     pub fn to_page_bytes(&self) -> [u8; XFW_HEADER_BYTES] {
@@ -448,9 +477,32 @@ fn load_node_shard_xfw_tiered_with_reserve(
             format!("Shard {:?} has node_id={}, expected {}", path, hdr.node_id, expected_node),
         ));
     }
+    let (esc_file_off, esc_byte_len) = if hdr.version == XFW_VERSION_V2 {
+        read_v2_escape_meta(&page)
+    } else {
+        (0, 0)
+    };
+    let mut escape_static_vec: Vec<u8> = Vec::new();
+    if esc_byte_len > 0 {
+        use std::io::{Seek, SeekFrom};
+        escape_static_vec.resize(esc_byte_len as usize, 0);
+        f_hdr.seek(SeekFrom::Start(esc_file_off))?;
+        f_hdr.read_exact(&mut escape_static_vec)?;
+    }
     drop(f_hdr);
 
     let num_layers = hdr.num_layers as usize;
+    let has_s2b = ext_opt.as_ref().is_some_and(|ext| {
+        ext.layer_formats[..num_layers]
+            .iter()
+            .any(|&c| ExpertFormat::from_code(c) == ExpertFormat::Mxfp4Scale2b)
+    });
+    let escape_static = escape_static_vec.into_boxed_slice();
+    let escape_dyn = if has_s2b {
+        vec![0u8; crate::ESCAPE_DYN_CAP_BYTES].into_boxed_slice()
+    } else {
+        Vec::new().into_boxed_slice()
+    };
     let num_experts = hdr.num_experts as usize;
     let total_experts = num_layers * num_experts;
 
@@ -616,6 +668,10 @@ fn load_node_shard_xfw_tiered_with_reserve(
             layer_ram_base: layer_ram_base.into_boxed_slice(),
             layer_stride: layer_stride.into_boxed_slice(),
             layer_ram_slots: layer_ram_slots.into_boxed_slice(),
+            escape_static,
+            escape_dyn,
+            escape_dyn_cursor: AtomicUsize::new(0),
+            escape_dyn_dedup: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         return Ok((hdr, ext_opt, shard));
     }
@@ -806,6 +862,10 @@ fn load_node_shard_xfw_tiered_with_reserve(
         layer_ram_base: layer_ram_base.into_boxed_slice(),
         layer_stride: layer_stride.into_boxed_slice(),
         layer_ram_slots: layer_ram_slots.into_boxed_slice(),
+        escape_static,
+        escape_dyn,
+        escape_dyn_cursor: AtomicUsize::new(0),
+        escape_dyn_dedup: std::sync::Mutex::new(std::collections::HashMap::new()),
     };
     Ok((hdr, ext_opt, shard))
 }

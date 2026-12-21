@@ -36,7 +36,7 @@ RECALL_MAX_SLOTS = 64
 class RecallState:
     """Owns the 16.01 MiB persistent GPU Context Recall buffers (shared identically across TP ranks)."""
 
-    def __init__(self, device: torch.device) -> None:
+    def __init__(self, device: torch.device, mailbox_view: torch.Tensor | None = None) -> None:
         self.device = device
         self.ring_tokens = persistent_copy(torch.full((RECALL_RING_SIZE,), -1, dtype=torch.int32, device=device))
         # [0..3]: prefill_head, cur_base, n_live, hit_count; [4..7]: per-slot decode sub-ring cursors (B=4!)
@@ -46,6 +46,8 @@ class RecallState:
         self.slot_tail = persistent_copy(torch.full((RECALL_MAX_SLOTS, RECALL_TAIL_LEN), -1, dtype=torch.int32, device=device))
         self.slot_meta = persistent_copy(torch.full((RECALL_MAX_SLOTS, 2), -1, dtype=torch.int64, device=device))
         self._empty_f32 = persistent_copy(torch.zeros((1,), dtype=torch.float32, device=device))
+        self._empty_u8 = persistent_copy(torch.zeros((1,), dtype=torch.uint8, device=device))
+        self.mailbox_view = mailbox_view if mailbox_view is not None else self._empty_u8
         self._vocab_offsets: dict[int, torch.Tensor] = {}
         for t in (
             self.ring_tokens,
@@ -55,8 +57,13 @@ class RecallState:
             self.slot_tail,
             self.slot_meta,
             self._empty_f32,
+            self._empty_u8,
         ):
             record_numeric_tensor(t)
+
+    @property
+    def has_mailbox(self) -> bool:
+        return self.mailbox_view is not None and int(self.mailbox_view.numel()) > 1
 
     def vocab_offset_tensor(self, vocab_start: int) -> torch.Tensor:
         """Return a persistent 1-element int32 device binding for `vocab_start` (identical Dynamo guards across TP ranks)."""
@@ -118,9 +125,11 @@ def _apply_recall_override(
     probabilities: torch.Tensor,
     confidence: torch.Tensor,
     vocab_offset: torch.Tensor | None,
+    causal_confidence: torch.Tensor | None = None,
 ) -> None:
-    """Invoke full-vocab or vocabulary-parallel (`tile_masses` / `deferred_vocab_norm`) Recall override."""
+    """Invoke full-vocab or vocabulary-parallel (`tile_masses` / `deferred_vocab_norm`) Recall + Host SAM override."""
     is_vp = bool(getattr(source, "vocabulary_parallel", False)) or (vocab_offset is not None)
+    cc_arg = causal_confidence if causal_confidence is not None else r._empty_f32
     if is_vp:
         v_off = _resolve_vocab_offset(r, source, vocab_offset)
         assert v_off is not None
@@ -130,7 +139,55 @@ def _apply_recall_override(
         ns = getattr(proposal, "norm_stats", None)
         tm_arg = tm if (tm is not None and not deferred_norm) else r._empty_f32
         ns_arg = ns if (ns is not None and deferred_norm) else r._empty_f32
-        torch.ops.xflare.hybrid_recall_propose_override_vp(
+        if bool(getattr(r, "has_mailbox", False)):
+            torch.ops.xflare.hybrid_recall_propose_override_vp_sam(
+                r.mailbox_view,
+                r.ring_tokens,
+                r.ring_meta,
+                r.ht_5gram,
+                r.ht_3gram,
+                r.slot_tail,
+                r.slot_meta,
+                row_slot_ids,
+                row_generations,
+                submitted,
+                proposal.candidates,
+                proposal.drafts,
+                proposal.valid,
+                probabilities,
+                confidence,
+                cc_arg,
+                v_off,
+                tm_arg,
+                ns_arg,
+                full_vocab,
+                deferred_norm,
+            )
+        else:
+            torch.ops.xflare.hybrid_recall_propose_override_vp(
+                r.ring_tokens,
+                r.ring_meta,
+                r.ht_5gram,
+                r.ht_3gram,
+                r.slot_tail,
+                r.slot_meta,
+                row_slot_ids,
+                row_generations,
+                submitted,
+                proposal.candidates,
+                proposal.drafts,
+                proposal.valid,
+                probabilities,
+                confidence,
+                v_off,
+                tm_arg,
+                ns_arg,
+                full_vocab,
+                deferred_norm,
+            )
+    elif bool(getattr(r, "has_mailbox", False)):
+        torch.ops.xflare.hybrid_recall_propose_override_sam(
+            r.mailbox_view,
             r.ring_tokens,
             r.ring_meta,
             r.ht_5gram,
@@ -145,11 +202,7 @@ def _apply_recall_override(
             proposal.valid,
             probabilities,
             confidence,
-            v_off,
-            tm_arg,
-            ns_arg,
-            full_vocab,
-            deferred_norm,
+            cc_arg,
         )
     else:
         torch.ops.xflare.hybrid_recall_propose_override(
@@ -168,6 +221,8 @@ def _apply_recall_override(
             probabilities,
             confidence,
         )
+    if not bool(getattr(r, "has_mailbox", False)) and causal_confidence is not None:
+        causal_confidence.copy_(confidence)
 
 
 class RecallPrefillGeneration:
@@ -226,6 +281,20 @@ class RecallPrefillGeneration:
                 metadata.lengths,
                 inner.batch.inputs.row_slot_ids[:rows],
                 inner.batch.inputs.row_generations[:rows],
+            )
+        elif bool(getattr(r, "has_mailbox", False)):
+            torch.ops.xflare.hybrid_recall_ingest_prefill_sam(
+                r.mailbox_view,
+                r.ring_tokens,
+                r.ring_meta,
+                r.ht_5gram,
+                r.ht_3gram,
+                r.slot_tail,
+                r.slot_meta,
+                metadata.token_ids,
+                metadata.live_counts,
+                inner.batch.inputs.row_slot_ids[:1],
+                inner.batch.inputs.row_generations[:1],
             )
         else:
             # Ingest live prefill prompt tokens into 1M ring + 5-gram/4-gram HT + per-slot tail (~40 us for 64K!)
@@ -293,19 +362,35 @@ class RecallSingleStepRound:
         o = self.inner.owner
         batch = self.inner.batch
         r = self.recall
-        torch.ops.xflare.hybrid_recall_ingest_decode(
-            r.ring_tokens,
-            r.ring_meta,
-            r.ht_5gram,
-            r.ht_3gram,
-            r.slot_tail,
-            r.slot_meta,
-            o.inputs.row_slot_ids[:batch],
-            o.inputs.row_generations[:batch],
-            proposal.candidates,
-            committed.emitted_ids,
-            committed.emitted_count,
-        )
+        if bool(getattr(r, "has_mailbox", False)):
+            torch.ops.xflare.hybrid_recall_ingest_decode_sam(
+                r.mailbox_view,
+                r.ring_tokens,
+                r.ring_meta,
+                r.ht_5gram,
+                r.ht_3gram,
+                r.slot_tail,
+                r.slot_meta,
+                o.inputs.row_slot_ids[:batch],
+                o.inputs.row_generations[:batch],
+                proposal.candidates,
+                committed.emitted_ids,
+                committed.emitted_count,
+            )
+        else:
+            torch.ops.xflare.hybrid_recall_ingest_decode(
+                r.ring_tokens,
+                r.ring_meta,
+                r.ht_5gram,
+                r.ht_3gram,
+                r.slot_tail,
+                r.slot_meta,
+                o.inputs.row_slot_ids[:batch],
+                o.inputs.row_generations[:batch],
+                proposal.candidates,
+                committed.emitted_ids,
+                committed.emitted_count,
+            )
 
     def observe(self):
         return self.inner.observe()
@@ -379,19 +464,35 @@ class RecallParallelDraftRound:
             proposal=proposal,
         )
 
-        torch.ops.xflare.hybrid_recall_ingest_decode(
-            r.ring_tokens,
-            r.ring_meta,
-            r.ht_5gram,
-            r.ht_3gram,
-            r.slot_tail,
-            r.slot_meta,
-            o.inputs.row_slot_ids[:batch],
-            o.inputs.row_generations[:batch],
-            proposal.candidates,
-            committed.emitted_ids,
-            committed.emitted_count,
-        )
+        if bool(getattr(r, "has_mailbox", False)):
+            torch.ops.xflare.hybrid_recall_ingest_decode_sam(
+                r.mailbox_view,
+                r.ring_tokens,
+                r.ring_meta,
+                r.ht_5gram,
+                r.ht_3gram,
+                r.slot_tail,
+                r.slot_meta,
+                o.inputs.row_slot_ids[:batch],
+                o.inputs.row_generations[:batch],
+                proposal.candidates,
+                committed.emitted_ids,
+                committed.emitted_count,
+            )
+        else:
+            torch.ops.xflare.hybrid_recall_ingest_decode(
+                r.ring_tokens,
+                r.ring_meta,
+                r.ht_5gram,
+                r.ht_3gram,
+                r.slot_tail,
+                r.slot_meta,
+                o.inputs.row_slot_ids[:batch],
+                o.inputs.row_generations[:batch],
+                proposal.candidates,
+                committed.emitted_ids,
+                committed.emitted_count,
+            )
         return metadata, acceptance, committed
 
     def observe(self):
@@ -453,7 +554,13 @@ class _RecallAllocatorProxy:
         o = s.owner
         batch = s.batch
         r = self._recall
+        # CRITICAL: Never mutate `confidence` in-place! Upstream `packed_speculation.py`
+        # `_publish_confidence_eager` passes `confidence` as a `reinterpret_tensor` view of a
+        # temporary `(cap, out_d)` `F.pad` buffer; mutating `confidence` in-place or adding a
+        # second `F.pad + index_copy_` causes TorchInductor `memory_planning=True` to reuse
+        # `pool0 + 0` for `source_valid`, corrupting `source_valid` when `confidence[0, 0] == 1.0f`!
         conf_work = confidence.clone()
+        causal_conf = confidence.clone()
         _apply_recall_override(
             r,
             source=s,
@@ -464,13 +571,27 @@ class _RecallAllocatorProxy:
             probabilities=probabilities,
             confidence=conf_work,
             vocab_offset=self._vocab_offset,
+            causal_confidence=causal_conf,
         )
-        draft_positions = torch.arange(s.width - 1, device=slots.device)
-        within_limit = draft_positions[None, :] < (prefix_limits[:, None] - 1)
-        proposal.valid.logical_and_(within_limit)
-        conf_work = conf_work.masked_fill(~within_limit, 0.0)
-        conf_work = conf_work.masked_fill(~submitted[:, None], 0.0)
-        confidence.copy_(conf_work)
+        mb_arg = (
+            r.mailbox_view
+            if bool(getattr(r, "has_mailbox", False))
+            else getattr(r, "_empty_u8", r.ring_meta.view(torch.uint8)[:0])
+        )
+        pl_i32 = prefix_limits.to(torch.int32).contiguous()
+        conf_for_alloc = torch.empty_like(causal_conf)
+        eff_prefix_limits = torch.empty_like(pl_i32)
+        torch.ops.xflare.hybrid_causal_draft_truncate_and_publish(
+            mb_arg,
+            causal_conf,
+            submitted,
+            pl_i32,
+            o.frame,
+            inner.confidence_output,
+            proposal.valid,
+            conf_for_alloc,
+            eff_prefix_limits,
+        )
         if (
             not bool(getattr(s, "vocabulary_parallel", False))
             and self._vocab_offset is None
@@ -479,17 +600,14 @@ class _RecallAllocatorProxy:
             rem = (-probabilities.shape[-1]) % 256
             p_pad = torch.nn.functional.pad(probabilities, (0, rem)) if rem else probabilities
             proposal.tile_masses.copy_(p_pad.view(batch, s.width - 1, -1, 256).sum(-1))
-        out_d = inner.confidence_output.shape[2]
-        cap = inner.confidence_output.shape[1]
-        inner.confidence_output.index_copy_(
-            0,
-            o.frame.to(torch.int64),
-            torch.nn.functional.pad(
-                conf_work,
-                (0, out_d - conf_work.shape[1], 0, cap - batch),
-            ).unsqueeze(0),
+        return self._orig(
+            conf_for_alloc,
+            slots,
+            submitted,
+            source_valid,
+            eff_prefix_limits,
+            query_lengths,
         )
-        return self._orig(confidence, slots, submitted, source_valid, prefix_limits, query_lengths)
 
 
 class _RecallTargetProxy:
@@ -514,19 +632,35 @@ class _RecallTargetProxy:
         o = self._orig.owner
         batch = self._orig.batch
         r = self._recall
-        torch.ops.xflare.hybrid_recall_ingest_decode(
-            r.ring_tokens,
-            r.ring_meta,
-            r.ht_5gram,
-            r.ht_3gram,
-            r.slot_tail,
-            r.slot_meta,
-            o.inputs.row_slot_ids[:batch],
-            o.inputs.row_generations[:batch],
-            proposal.candidates,
-            committed.emitted_ids,
-            committed.emitted_count,
-        )
+        if bool(getattr(r, "has_mailbox", False)):
+            torch.ops.xflare.hybrid_recall_ingest_decode_sam(
+                r.mailbox_view,
+                r.ring_tokens,
+                r.ring_meta,
+                r.ht_5gram,
+                r.ht_3gram,
+                r.slot_tail,
+                r.slot_meta,
+                o.inputs.row_slot_ids[:batch],
+                o.inputs.row_generations[:batch],
+                proposal.candidates,
+                committed.emitted_ids,
+                committed.emitted_count,
+            )
+        else:
+            torch.ops.xflare.hybrid_recall_ingest_decode(
+                r.ring_tokens,
+                r.ring_meta,
+                r.ht_5gram,
+                r.ht_3gram,
+                r.slot_tail,
+                r.slot_meta,
+                o.inputs.row_slot_ids[:batch],
+                o.inputs.row_generations[:batch],
+                proposal.candidates,
+                committed.emitted_ids,
+                committed.emitted_count,
+            )
         self._box[0] = None
         self._box[1] = None
         return metadata, acceptance, committed

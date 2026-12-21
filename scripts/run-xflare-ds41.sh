@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch pure-Rust XFlare (`xflare-serve` v2.8) for DeepSeek-V4.1-Flash-1214 (v28) under WebUI / xtier-dev.scope.
+# Launch pure-Rust XFlare (`xflare-serve` v2.9 / v2.8) for DeepSeek-V4.1-Flash-1214 (v29 / v28) under WebUI / xtier-dev.scope.
 #
 # Environment variables (set by deploy/xflare_console_models.py or caller):
 #   PORT                     Listening port (default 39504, matching :8000 Usage Proxy backend)
@@ -20,8 +20,8 @@
 #   XFLARE_SWAP_GPU_GUARD_US v2.6 GPU-slow-leg guard threshold in us (default 170)
 #   XFLARE_ADAPTIVE_ALPHA    Optional Helios DSpark adaptive verification alpha (empty = Helios default 1.0)
 #   XFLARE_ENGRAM_CACHE_GIB  Host RAM Engram embedding cache in GiB (default 16)
-#   XFLARE_ENGRAM_WORKERS    Parallel Optane/NVMe Engram reader workers (default 0 = Helios auto)
-#   XFLARE_HOST_KV_GIB       Helios native DDR5 Host-RAM secondary KV offload pool in GiB (default 8, NUMA-0 safe)
+#   XFLARE_ENGRAM_WORKERS    Parallel Optane/NVMe Engram reader workers (default 4 = 4 io_uring rings/table)
+#   XFLARE_HOST_KV_GIB       Helios native DDR5 Host-RAM secondary KV offload pool in GiB (default 16, 0 Swap)
 #   XFLARE_ENV_ROOT          Toolchain/runtime root on nvme1 (default /data/fast/nvme1/xflare-env)
 
 set -euo pipefail
@@ -29,8 +29,20 @@ set -euo pipefail
 ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
 PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1214}"
-CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115}"
-POOL="${XFLARE_POOL:-/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1214/manifest.json}"
+if [[ -n "${XFLARE_CORE:-}" ]]; then
+  CORE="${XFLARE_CORE}"
+elif [[ -d "${ENV_ROOT}/cores/v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl" ]]; then
+  CORE="${ENV_ROOT}/cores/v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl"
+else
+  CORE="${ENV_ROOT}/cores/v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115"
+fi
+if [[ -n "${XFLARE_POOL:-}" ]]; then
+  POOL="${XFLARE_POOL}"
+elif [[ -f "/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1214-s2b/manifest.json" ]]; then
+  POOL="/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1214-s2b/manifest.json"
+else
+  POOL="/data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1214/manifest.json"
+fi
 SEED="${XFLARE_SEED_PROFILE:-${ENV_ROOT}/xflare-seed-1214-40l.json}"
 if [[ ! -f "${SEED}" && -f "${ENV_ROOT}/xflare-seed-40l.json" ]]; then
   SEED="${ENV_ROOT}/xflare-seed-40l.json"
@@ -40,7 +52,6 @@ LANES="${XFLARE_LANES_PER_NODE:-14}"
 export XFLARE_ELASTIC_SMT_LANES="${XFLARE_ELASTIC_SMT_LANES:-0}"
 export XFLARE_SMT_ROUTE_THRESH="${XFLARE_SMT_ROUTE_THRESH:-24}"
 export XFLARE_SMT_PARK_MS="${XFLARE_SMT_PARK_MS:-15}"
-export XFLARE_ENGRAM_PIN_BASE="${XFLARE_ENGRAM_PIN_BASE:-70}"
 PRESTASH_K="${XFLARE_PRESTASH_K:-6}"
 DYN_SWAPS="${XFLARE_DYN_SWAPS:-4}"
 export XFLARE_SWAP_BURST_MAX="${XFLARE_SWAP_BURST_MAX:-12}"
@@ -49,10 +60,15 @@ export XFLARE_SWAP_DOORKEEPER="${XFLARE_SWAP_DOORKEEPER:-1}"
 export XFLARE_SWAP_GPU_GUARD_US="${XFLARE_SWAP_GPU_GUARD_US:-170}"
 ADAPTIVE_ALPHA="${XFLARE_ADAPTIVE_ALPHA:-}"
 ENGRAM_GIB="${XFLARE_ENGRAM_CACHE_GIB:-16}"
-ENGRAM_WORKERS="${XFLARE_ENGRAM_WORKERS:-0}"
+ENGRAM_WORKERS="${XFLARE_ENGRAM_WORKERS:-4}"
+# Pin persistent Engram delivery threads strictly to idle SMT cores `[64+8k+6, 64+8k+7]`
+# (`70,71,78,79,86,87,94,95`) so neither TP1 (`70,71`) nor TP2/TP4 (`70..95`) ever collide
+# with `lanes=14` MoE workers (`[8k..8k+7] + [64+8k..64+8k+5]`).
+export XFLARE_ENGRAM_PIN_BASE="${XFLARE_ENGRAM_PIN_BASE:-70,71,78,79,86,87,94,95}"
+export XFLARE_EAGER_CPUSHARE="${XFLARE_EAGER_CPUSHARE:-1}"
 ENGRAM_SHARD0="${XFLARE_ENGRAM_SHARD0:-/data/fast/p5800x1/dsv41-1214-engram/model-00047-of-00048.safetensors}"
 ENGRAM_SHARD1="${XFLARE_ENGRAM_SHARD1:-/data/fast/p5800x2/dsv41-1214-engram/model-00048-of-00048.safetensors}"
-HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-8}"
+HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-16}"
 
 BIN="${ENV_ROOT}/target/release/xflare-serve"
 if [[ ! -x "${BIN}" ]]; then

@@ -168,6 +168,7 @@ def main() -> int:
     ap.add_argument("--mla-compute-mode", choices=("bf16", "auto"), default="bf16")
     ap.add_argument("--stage-prefill", action="store_true", help="Enable Phase 3 double-buffered GPU PCIe 5.0 H2D cold-expert streaming for T>=1024 prefill")
     ap.add_argument("--stage-tile-experts", type=int, default=32, help="Experts per double-buffered Stage-DMA tile (32=1.12 GiB arena; 16=0.56 GiB arena, saves 574 MiB VRAM)")
+    ap.add_argument("--stage-ring-bufs", type=int, default=2, help="Number of contiguous GPU Stage-DMA ring buffers (2=1.12 GiB double-buf, 3=1.68 GiB ring3 inter-layer prefetch)")
     ap.add_argument("--max-moe-chunk", type=int, default=16384, help="Max tokens per Stage-DMA MoE sub-chunk (16384 default; 8192 saves ~144-416 MiB scratch VRAM)")
     ap.add_argument("--no-stage-dma", action="store_true", help="Disable ABI v6 direct Hardware Copy Engine DMA (fallback to legacy Mapped-Host slab)")
     ap.add_argument("--layer-major-prefill", action="store_true", help="Enable Phase 3.6 Option C Layer-Major superblock prefill for T>lm_sub_chunk (4K..64K)")
@@ -275,6 +276,7 @@ def main() -> int:
         stage_prefill=args.stage_prefill,
         stage_dma=not args.no_stage_dma,
         stage_tile_experts=int(args.stage_tile_experts),
+        stage_ring_bufs=int(args.stage_ring_bufs),
         max_moe_chunk_tokens=int(args.max_moe_chunk),
         layer_major_prefill=args.layer_major_prefill,
         lm_sub_chunk=args.lm_sub_chunk,
@@ -372,6 +374,8 @@ def main() -> int:
                 elastic_hot_slots=eff_elas_export,
                 hot_slots=hot_slots,
                 cold_rank_order=cold_order_export,
+                cpushare_prefill=bool(args.cpushare_prefill),
+                stage_tile_experts=int(args.stage_tile_experts),
             )
         exp_s = round(time.monotonic() - t_exp, 2)
         export_info = {

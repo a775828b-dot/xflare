@@ -11,7 +11,7 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -19,9 +19,246 @@ use std::thread;
 use std::time::Instant;
 use xflare_cpu::xfw::{
     MAX_XFW_LAYERS, XFW_HEADER_BYTES, XFW_MAGIC, XFW_VERSION, XFW_VERSION_V2, XfwHeader,
-    XfwHeaderV2Ext, XfwPoolManifest, write_xfw_header, write_xfw_header_v2,
+    XfwHeaderV2Ext, XfwPoolManifest, write_v2_escape_meta, write_xfw_header, write_xfw_header_v2,
 };
-use xflare_cpu::{ExpertFormat, Nvfp4ExpertMeta};
+use xflare_cpu::{ExpertFormat, Nvfp4ExpertMeta, encode_ue8m0_s2b_vec};
+
+fn convert_from_xfw_pool_to_s2b(src_manifest_path: &Path, out_dirs: &[PathBuf]) -> io::Result<()> {
+    let t0 = Instant::now();
+    let manifest: XfwPoolManifest = serde_json::from_str(&fs::read_to_string(src_manifest_path)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    assert!(!out_dirs.is_empty(), "--out-dirs is required");
+    for d in out_dirs {
+        fs::create_dir_all(d)?;
+    }
+    let num_layers = manifest.num_layers;
+    let num_experts = manifest.num_experts;
+    let hidden = manifest.hidden;
+    let inter = manifest.inter;
+    let num_nodes = manifest.num_nodes;
+    let h_b32 = hidden / 32;
+    let i_b32 = inter / 32;
+    let s2b_gu_vec_b = ExpertFormat::mxfp4_s2b_scale_vec_bytes(h_b32);
+    let s2b_dn_vec_b = ExpertFormat::mxfp4_s2b_scale_vec_bytes(i_b32);
+    let gu_w_off_s2b = ExpertFormat::mxfp4_s2b_gu_scale_header_bytes(hidden);
+    let dn_w_off_s2b = ExpertFormat::mxfp4_s2b_dn_scale_header_bytes(inter);
+    let gu_rb_raw = ExpertFormat::Mxfp4Block32.gate_up_row_bytes(hidden);
+    let dn_rb_raw = ExpertFormat::Mxfp4Block32.down_row_bytes(inter);
+    let gu_rb_s2b = ExpertFormat::Mxfp4Scale2b.gate_up_row_bytes(hidden);
+    let dn_rb_s2b = ExpertFormat::Mxfp4Scale2b.down_row_bytes(inter);
+
+    let out_paths: Vec<String> = (0..num_nodes)
+        .map(|n| {
+            out_dirs[n % out_dirs.len()]
+                .join(format!("node{n}.xfw"))
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+
+    let total_saved = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let total_esc_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let max_stride_node0 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let mut handles = Vec::with_capacity(num_nodes);
+    for n in 0..num_nodes {
+        let src_p = PathBuf::from(&manifest.shard_files[n]);
+        let dst_p = PathBuf::from(&out_paths[n]);
+        let saved_ref = Arc::clone(&total_saved);
+        let esc_ref = Arc::clone(&total_esc_bytes);
+        let stride0_ref = Arc::clone(&max_stride_node0);
+
+        handles.push(thread::spawn(move || -> io::Result<()> {
+            let mut src_f = File::open(&src_p)?;
+            let mut hdr_page = [0u8; XFW_HEADER_BYTES];
+            src_f.read_exact(&mut hdr_page)?;
+            let (src_hdr, src_ext_opt) = XfwHeader::from_page_bytes(&hdr_page)?;
+            let (i_col_off, i_n, h_col_off, h_n) = if let Some(ref ex) = src_ext_opt {
+                (
+                    ex.inter_col_offset as usize,
+                    ex.inter_per_node as usize,
+                    ex.hidden_col_offset as usize,
+                    ex.hidden_per_node as usize,
+                )
+            } else {
+                let i_per = inter / num_nodes;
+                let h_per = hidden / num_nodes;
+                (n * i_per, i_per, n * h_per, h_per)
+            };
+
+            let gu_bytes_s2b = i_n * gu_rb_s2b;
+            let dn_bytes_s2b = h_n * dn_rb_s2b;
+            let stride_s2b = (gu_bytes_s2b + dn_bytes_s2b + 4095) & !4095;
+            if n == 0 {
+                stride0_ref.store(stride_s2b, std::sync::atomic::Ordering::Relaxed);
+            }
+
+            let mut dst_ext = XfwHeaderV2Ext {
+                act_up_cap: src_ext_opt.as_ref().map(|e| e.act_up_cap).unwrap_or(0.0),
+                inter_col_offset: i_col_off as u32,
+                inter_per_node: i_n as u32,
+                hidden_col_offset: h_col_off as u32,
+                hidden_per_node: h_n as u32,
+                ..Default::default()
+            };
+            let mut cur_off = XFW_HEADER_BYTES as u64;
+            for l in 0..num_layers {
+                dst_ext.layer_formats[l] = ExpertFormat::Mxfp4Scale2b.code();
+                dst_ext.layer_expert_stride[l] = stride_s2b as u32;
+                dst_ext.layer_gu_bytes[l] = gu_bytes_s2b as u32;
+                dst_ext.layer_dn_bytes[l] = dn_bytes_s2b as u32;
+                dst_ext.layer_file_offset[l] = cur_off;
+                cur_off += (num_experts * stride_s2b) as u64;
+            }
+            let total_payload_s2b = cur_off - (XFW_HEADER_BYTES as u64);
+            let dst_hdr = XfwHeader {
+                magic: XFW_MAGIC,
+                version: XFW_VERSION_V2,
+                num_layers: num_layers as u32,
+                num_experts: num_experts as u32,
+                hidden: hidden as u32,
+                inter: inter as u32,
+                num_nodes: num_nodes as u32,
+                node_id: n as u32,
+                act_kind: src_hdr.act_kind,
+                act_limit: src_hdr.act_limit,
+                expert_stride: stride_s2b as u64,
+                gu_bytes: gu_bytes_s2b as u64,
+                dn_bytes: dn_bytes_s2b as u64,
+                payload_offset: XFW_HEADER_BYTES as u64,
+                total_payload_bytes: total_payload_s2b,
+            };
+
+            let mut dst_f = File::create(&dst_p)?;
+            write_xfw_header_v2(&mut dst_f, &dst_hdr, &dst_ext)?;
+
+            let mut escape_sidecar: Vec<u8> = Vec::new();
+            let src_stride_default = src_hdr.expert_stride as usize;
+            let mut src_buf = vec![0u8; src_stride_default.max(4096)];
+            let mut dst_buf = vec![0u8; stride_s2b];
+
+            for l in 0..num_layers {
+                let (s_fmt, s_stride, s_l_off) = if let Some(ref ex) = src_ext_opt {
+                    (
+                        ExpertFormat::from_code(ex.layer_formats[l]),
+                        ex.layer_expert_stride[l] as usize,
+                        ex.layer_file_offset[l],
+                    )
+                } else {
+                    (
+                        ExpertFormat::Mxfp4Block32,
+                        src_stride_default,
+                        src_hdr.payload_offset + (l * num_experts * src_stride_default) as u64,
+                    )
+                };
+                assert_eq!(s_fmt, ExpertFormat::Mxfp4Block32, "convert_from_xfw_pool_to_s2b expects Mxfp4Block32 source");
+                if src_buf.len() < s_stride {
+                    src_buf.resize(s_stride, 0);
+                }
+                src_f.seek(SeekFrom::Start(s_l_off))?;
+
+                for _e in 0..num_experts {
+                    src_f.read_exact(&mut src_buf[..s_stride])?;
+                    dst_buf.fill(0);
+
+                    for r in 0..i_n {
+                        let sr = &src_buf[r * gu_rb_raw..(r + 1) * gu_rb_raw];
+                        let dr = &mut dst_buf[r * gu_rb_s2b..(r + 1) * gu_rb_s2b];
+                        encode_ue8m0_s2b_vec(&sr[..h_b32], &mut dr[..s2b_gu_vec_b], |esc| {
+                            let off = escape_sidecar.len() as u32;
+                            escape_sidecar.extend_from_slice(esc);
+                            off
+                        });
+                        encode_ue8m0_s2b_vec(&sr[h_b32..2 * h_b32], &mut dr[s2b_gu_vec_b..2 * s2b_gu_vec_b], |esc| {
+                            let off = escape_sidecar.len() as u32;
+                            escape_sidecar.extend_from_slice(esc);
+                            off
+                        });
+                        dr[gu_w_off_s2b..].copy_from_slice(&sr[2 * h_b32..]);
+                    }
+
+                    let src_dn_base = i_n * gu_rb_raw;
+                    let dst_dn_base = gu_bytes_s2b;
+                    for r in 0..h_n {
+                        let sr = &src_buf[src_dn_base + r * dn_rb_raw..src_dn_base + (r + 1) * dn_rb_raw];
+                        let dr = &mut dst_buf[dst_dn_base + r * dn_rb_s2b..dst_dn_base + (r + 1) * dn_rb_s2b];
+                        encode_ue8m0_s2b_vec(&sr[..i_b32], &mut dr[..s2b_dn_vec_b], |esc| {
+                            let off = escape_sidecar.len() as u32;
+                            escape_sidecar.extend_from_slice(esc);
+                            off
+                        });
+                        dr[dn_w_off_s2b..].copy_from_slice(&sr[i_b32..]);
+                    }
+
+                    dst_f.write_all(&dst_buf)?;
+                }
+            }
+
+            let esc_off = (cur_off + 4095) & !4095;
+            let esc_len = escape_sidecar.len() as u64;
+            if esc_len > 0 {
+                dst_f.seek(SeekFrom::Start(esc_off))?;
+                dst_f.write_all(&escape_sidecar)?;
+            }
+            let final_len = ((esc_off + esc_len) + 4095) & !4095;
+            dst_f.set_len(final_len)?;
+
+            let mut final_hdr_page = dst_hdr.to_page_bytes_v2(&dst_ext);
+            write_v2_escape_meta(&mut final_hdr_page, esc_off, esc_len);
+            dst_f.seek(SeekFrom::Start(0))?;
+            dst_f.write_all(&final_hdr_page)?;
+            dst_f.sync_data()?;
+
+            let saved = src_hdr.total_payload_bytes.saturating_sub(total_payload_s2b + esc_len);
+            saved_ref.fetch_add(saved, std::sync::atomic::Ordering::Relaxed);
+            esc_ref.fetch_add(esc_len, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap()?;
+    }
+
+    let out_manifest = XfwPoolManifest {
+        format: "XFW2".to_string(),
+        model_name: manifest.model_name.clone(),
+        source_checkpoint: manifest.source_checkpoint.clone(),
+        num_layers,
+        num_experts,
+        hidden,
+        inter,
+        num_nodes,
+        act_kind: manifest.act_kind.clone(),
+        act_limit: manifest.act_limit,
+        act_up_cap: manifest.act_up_cap,
+        expert_stride: max_stride_node0.load(std::sync::atomic::Ordering::Relaxed),
+        layer_formats: vec!["mxfp4_s2b".to_string(); num_layers],
+        inter_blocks_per_node: if manifest.inter_blocks_per_node.is_empty() {
+            vec![(inter / num_nodes) / 32; num_nodes]
+        } else {
+            manifest.inter_blocks_per_node.clone()
+        },
+        hidden_blocks_per_node: if manifest.hidden_blocks_per_node.is_empty() {
+            vec![(hidden / num_nodes) / 32; num_nodes]
+        } else {
+            manifest.hidden_blocks_per_node.clone()
+        },
+        shard_files: out_paths,
+    };
+    let manifest_json = serde_json::to_string_pretty(&out_manifest).unwrap();
+    for d in out_dirs {
+        fs::write(d.join("manifest.json"), &manifest_json)?;
+    }
+    println!(
+        "[xflare_pack] Converted XFW -> Mxfp4Scale2b (XFW2) in {:.2}s | RAM saved = {:.2} GiB | total escape sidecar = {:.2} MiB -> {:?}",
+        t0.elapsed().as_secs_f64(),
+        total_saved.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1u64 << 30) as f64,
+        total_esc_bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1u64 << 20) as f64,
+        out_dirs[0].join("manifest.json"),
+    );
+    Ok(())
+}
 
 #[derive(Deserialize)]
 struct SafetensorsIndex {
@@ -218,10 +455,14 @@ fn main() -> io::Result<()> {
     let mut hidden_blocks_arg: Option<String> = None;
     let mut w13_layout_arg: Option<String> = None;
     let mut force_v1 = false;
+    let mut from_xfw_pool: Option<PathBuf> = None;
+    let mut scale_2b = false;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--from-xfw-pool" => { i += 1; from_xfw_pool = Some(PathBuf::from(&args[i])); }
+            "--scale-2b" => { scale_2b = true; }
             "--model-dir" => { i += 1; model_dir = Some(PathBuf::from(&args[i])); }
             "--out-dirs" => { i += 1; out_dirs = args[i].split(',').map(PathBuf::from).collect(); }
             "--layer-offset" => { i += 1; layer_offset = args[i].parse().unwrap(); }
@@ -245,6 +486,11 @@ fn main() -> io::Result<()> {
             }
         }
         i += 1;
+    }
+
+    if let Some(ref src_manifest) = from_xfw_pool {
+        assert!(scale_2b, "--from-xfw-pool currently requires --scale-2b");
+        return convert_from_xfw_pool_to_s2b(src_manifest, &out_dirs);
     }
 
     let model_dir = model_dir.expect("--model-dir is required");
@@ -663,7 +909,7 @@ fn main() -> io::Result<()> {
                                 w2_w.resize(hidden * inter, 0);
                                 w2_s.resize(hidden * i_b32, 0);
                             }
-                            ExpertFormat::Mxfp4Block32 => {
+                            ExpertFormat::Mxfp4Block32 | ExpertFormat::Mxfp4Scale2b => {
                                 w13_w.resize((2 * inter) * (hidden / 2), 0);
                                 w13_s.resize((2 * inter) * h_b32, 0);
                                 w2_w.resize(hidden * (inter / 2), 0);
@@ -754,7 +1000,7 @@ fn main() -> io::Result<()> {
                                             dst_w[b * 64 + 32..b * 64 + 64].copy_from_slice(&src_u[b * 32..b * 32 + 32]);
                                         }
                                     }
-                                    ExpertFormat::Mxfp4Block32 => {
+                                    ExpertFormat::Mxfp4Block32 | ExpertFormat::Mxfp4Scale2b => {
                                         dst_row[0..h_b32].copy_from_slice(&w13_s[g_idx * h_b32..(g_idx + 1) * h_b32]);
                                         dst_row[h_b32..2 * h_b32].copy_from_slice(&w13_s[u_idx * h_b32..(u_idx + 1) * h_b32]);
                                         let dst_w = &mut dst_row[2 * h_b32..];
@@ -776,7 +1022,7 @@ fn main() -> io::Result<()> {
                         let gr = h_r0 + r;
                         let dst_row = &mut node_buf[dn_base + r * dn_rb..dn_base + (r + 1) * dn_rb];
                         match fmt {
-                            ExpertFormat::Mxfp4Block32 => {
+                            ExpertFormat::Mxfp4Block32 | ExpertFormat::Mxfp4Scale2b => {
                                 dst_row[0..i_b32].copy_from_slice(&w2_s[gr * i_b32..(gr + 1) * i_b32]);
                                 dst_row[i_b32..i_b32 + inter / 2]
                                     .copy_from_slice(&w2_w[gr * (inter / 2)..(gr + 1) * (inter / 2)]);
@@ -841,6 +1087,7 @@ fn main() -> io::Result<()> {
         .iter()
         .map(|s| match s.format() {
             ExpertFormat::Mxfp4Block32 => "mxfp4".to_string(),
+            ExpertFormat::Mxfp4Scale2b => "mxfp4_s2b".to_string(),
             ExpertFormat::Nvfp4Block16 => "nvfp4".to_string(),
             ExpertFormat::Mxfp8Block32 => "mxfp8".to_string(),
             ExpertFormat::Nvfp4B12xBlock16 => "b12x_nvfp4".to_string(),

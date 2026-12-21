@@ -26,9 +26,9 @@ PROXY = "http://127.0.0.1:8000"
 SERVED = "DeepSeek-V4.1-Flash-1214"
 MODEL_CARD_ID = "xflare_ds41_1214_uncensored"
 MODEL_CARD_CODE = "XFLARE-DS41-1214-U"
-DEFAULT_CORE = "v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115"
+DEFAULT_CORE = "v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl"
 RUNTIME_DIR = Path("/data/fast/workspaces/qwen-runtime")
-OUT = Path("/data/fast/workspaces/xflare/bench/results/v28-ds41-1214u-webui-proxy-e2e.json")
+OUT = Path("/data/fast/workspaces/xflare/bench/results/v29_lossless_20261221/v29-ds41-1214u-webui-proxy-e2e.json")
 
 
 def load_webui_cookie() -> dict[str, str]:
@@ -229,7 +229,7 @@ def main(cli_args: list[str] | None = None) -> int:
     # 2. Launch XFLARE-DS41-1214-U (v2.8 S=61 1M) via WebUI /xtier-switch -> :8000 Usage Proxy
     switch_form = {
         "model": MODEL_CARD_ID,
-        "hostkv": "8",
+        "hostkv": "16",
         "dynswaps": "4",
         "prestash": "6",
         "lanes": "14",

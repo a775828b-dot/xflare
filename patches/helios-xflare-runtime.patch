@@ -133,34 +133,176 @@ index db6dd86..674fe62 100644
                  }
                  let companion = &containers[&location.file];
                  if companion.format() != container::PAYLOAD_FORMAT {
+diff --git a/helios/src/engram.rs b/helios/src/engram.rs
+index a09d126..77b033e 100644
+--- a/helios/src/engram.rs
++++ b/helios/src/engram.rs
+@@ -2873,9 +2873,32 @@ impl Shared {
+         device: i32,
+         pin_cpu_base: Option<usize>,
+         prefetch: bool,
++    ) -> Result<Arc<Self>> {
++        Self::attach_readers_with_cpu_list(
++            prepared,
++            ranks,
++            max_tokens,
++            context,
++            device,
++            pin_cpu_base,
++            None,
++            prefetch,
++        )
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn attach_readers_with_cpu_list(
++        prepared: PreparedReaders,
++        ranks: usize,
++        max_tokens: usize,
++        context: usize,
++        device: i32,
++        pin_cpu_base: Option<usize>,
++        pin_cpu_list: Option<&[usize]>,
++        prefetch: bool,
+     ) -> Result<Arc<Self>> {
+         let prepared = prepared.materialize_deferred_caches()?;
+-        Self::with_readers(
++        Self::with_readers_and_cpu_list(
+             prepared.index,
+             prepared.readers,
+             ranks,
+@@ -2884,6 +2907,7 @@ impl Shared {
+             device,
+             prepared.stats,
+             pin_cpu_base,
++            pin_cpu_list,
+             prefetch,
+         )
+     }
+@@ -2936,6 +2960,24 @@ impl Shared {
+         stats: Arc<Stats>,
+         pin_cpu_base: Option<usize>,
+         prefetch: bool,
++    ) -> Result<Arc<Self>> {
++        Self::with_readers_and_cpu_list(
++            index, readers, ranks, max_tokens, context, device, stats, pin_cpu_base, None, prefetch,
++        )
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn with_readers_and_cpu_list(
++        index: Arc<Index>,
++        readers: Vec<reader::Reader>,
++        ranks: usize,
++        max_tokens: usize,
++        context: usize,
++        device: i32,
++        stats: Arc<Stats>,
++        pin_cpu_base: Option<usize>,
++        pin_cpu_list: Option<&[usize]>,
++        prefetch: bool,
+     ) -> Result<Arc<Self>> {
+         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
+             return Err("invalid embedding delivery geometry".into());
+@@ -2944,6 +2986,7 @@ impl Shared {
+         let stream = Stream::open(context, device)?;
+         let mut layers = Vec::new();
+         let mut next_pin_cpu = pin_cpu_base;
++        let mut pin_list_iter = pin_cpu_list.map(|s| s.iter().copied());
+         let min_layer = index.tables.iter().map(|t| t.layer).min().unwrap_or(0);
+         for (table, mut reader) in index.tables.iter().zip(readers) {
+             let priority_layer = table.layer;
+@@ -2997,10 +3040,14 @@ impl Shared {
+                         reader::Reader::resident(ram_weights.clone(), ram_scales.clone(), stats.clone())
+                             .with_gather_threads(gather_threads)
+                             .with_priority_layer(priority_layer, preemptible);
+-                    let pin_cpu = next_pin_cpu.map(|cpu| {
+-                        next_pin_cpu = Some(cpu + 1);
+-                        cpu
+-                    });
++                    let pin_cpu = if let Some(ref mut it) = pin_list_iter {
++                        it.next()
++                    } else {
++                        next_pin_cpu.map(|cpu| {
++                            next_pin_cpu = Some(cpu + 1);
++                            cpu
++                        })
++                    };
+                     let max_rows = max_tokens.saturating_mul(table.heads);
+                     let worker = thread::Builder::new()
+                         .name(format!("flare-{}-r{lane}", table.event))
+@@ -3028,10 +3075,14 @@ impl Shared {
+                 let all_buffers = staging.clone();
+                 let targets = host_targets.clone();
+                 let stop = cancelled.clone();
+-                let pin_cpu = next_pin_cpu.map(|cpu| {
+-                    next_pin_cpu = Some(cpu + 1);
+-                    cpu
+-                });
++                let pin_cpu = if let Some(ref mut it) = pin_list_iter {
++                    it.next()
++                } else {
++                    next_pin_cpu.map(|cpu| {
++                        next_pin_cpu = Some(cpu + 1);
++                        cpu
++                    })
++                };
+                 let max_rows = max_tokens.saturating_mul(table.heads);
+                 let decode_max_rows = 128usize.saturating_mul(table.heads).max(128);
+                 let worker = thread::Builder::new()
 diff --git a/helios/src/runtime_core/model.rs b/helios/src/runtime_core/model.rs
-index 4d1f4a2..4f5d51a 100644
+index 4d1f4a2..85ee2ed 100644
 --- a/helios/src/runtime_core/model.rs
 +++ b/helios/src/runtime_core/model.rs
-@@ -2072,7 +2072,12 @@ impl NativeModel {
+@@ -2072,20 +2072,48 @@ impl NativeModel {
                  // Reserve CPU 0 for OS IRQs and CPUs 1..=devices.len() as headroom for rank
                  // execution threads; each Engram worker receives a disjoint CPU slot when
                  // sufficient allowed CPUs are available.
 -                let mut next_engram_cpu = 1 + devices.len();
 +                let engram_pin_override = std::env::var("XFLARE_ENGRAM_PIN_BASE").ok();
-+                let mut next_engram_cpu: Option<usize> = match engram_pin_override.as_deref() {
++                let mut engram_pin_list: Option<Vec<usize>> = None;
++                let mut engram_pin_idx = 0usize;
++                let mut next_engram_cpu: Option<usize> = match engram_pin_override.as_deref().map(str::trim) {
 +                    Some("none") | Some("off") | Some("-1") => None,
++                    Some(v) if v.contains(',') => {
++                        let parsed: Vec<usize> = v
++                            .split(',')
++                            .filter_map(|s| s.trim().parse::<usize>().ok())
++                            .collect();
++                        if parsed.is_empty() {
++                            Some(1 + devices.len())
++                        } else {
++                            engram_pin_list = Some(parsed);
++                            Some(0)
++                        }
++                    }
 +                    Some(v) => v.parse::<usize>().ok().or(Some(1 + devices.len())),
 +                    None => Some(1 + devices.len()),
 +                };
                  for (ranks, tokens, prepared) in loaded_groups {
                      let first = ranks[0];
-                     let pin_cpu_base = next_engram_cpu;
-@@ -2082,10 +2087,12 @@ impl NativeModel {
+-                    let pin_cpu_base = next_engram_cpu;
+-                    let shared = crate::engram::Shared::attach_readers(
++                    let pin_slice = engram_pin_list.as_deref().map(|list| {
++                        let start = engram_pin_idx.min(list.len());
++                        &list[start..]
++                    });
++                    let pin_cpu_base = if pin_slice.is_some() { None } else { next_engram_cpu };
++                    let shared = crate::engram::Shared::attach_readers_with_cpu_list(
+                         prepared,
+                         ranks.len(),
                          tokens,
                          model.ranks[first].context as usize,
                          devices[first],
 -                        Some(pin_cpu_base),
 +                        pin_cpu_base,
++                        pin_slice,
                          embedding_table_prefetch,
                      )?;
 -                    next_engram_cpu += shared.worker_count();
-+                    if let Some(ref mut base) = next_engram_cpu {
++                    if engram_pin_list.is_some() {
++                        engram_pin_idx = engram_pin_idx.saturating_add(shared.worker_count());
++                    } else if let Some(ref mut base) = next_engram_cpu {
 +                        *base += shared.worker_count();
 +                    }
                      for (delivery_rank, local) in ranks.into_iter().enumerate() {

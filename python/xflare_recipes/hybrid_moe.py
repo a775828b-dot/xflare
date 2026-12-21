@@ -1348,7 +1348,7 @@ class PreparedHybridRoutedExperts:
 
     supports_shared_overlap: ClassVar[bool] = True
 
-    def start_stage_ring_prefetch(self) -> bool:
+    def start_stage_ring_prefetch(self, *, has_cpushare_chunks: bool = True) -> bool:
         """Pre-launch Layer 0's autonomous K-tile Stage-DMA ring before Step B Attention."""
         if (
             self.stage_ring_moes is None
@@ -1357,10 +1357,20 @@ class PreparedHybridRoutedExperts:
             or not self.is_first_stage_layer
             or self.is_pipelined_ffn
             or not self.tile_eids
-            or bool(getattr(self.runtime.config, "cpushare_prefill", False))
         ):
             return False
-        num_gpu_tiles = len(self.tile_eids)
+        full_num_tiles = len(self.tile_eids)
+        use_cpushare = (
+            has_cpushare_chunks
+            and bool(getattr(self.runtime.config, "cpushare_prefill", False))
+            and 2 <= self.moe_split <= 16
+            and full_num_tiles >= 4
+            and self.tokens == self.moe_split * self.moe_chunk_tokens
+            and self.tokens <= 65536
+        )
+        num_gpu_tiles = (full_num_tiles - 2) if use_cpushare else full_num_tiles
+        if num_gpu_tiles <= 0:
+            return False
         r_arena, r_stride, r_s1, r_g1, r_w2, r_s2, r_g2, r_nbufs = self.stage_ring_layout
         use_double_bank = (
             self.stage_ring_bank_arenas is not None
@@ -1376,6 +1386,8 @@ class PreparedHybridRoutedExperts:
         else:
             eff_ring_nbufs = r_nbufs
             cur_ring_arena = r_arena
+        np_base = min(eff_ring_nbufs, num_gpu_tiles)
+        np_arg = (np_base | (num_gpu_tiles << 8)) if num_gpu_tiles < full_num_tiles else np_base
         torch.ops.xflare.hybrid_stage_ring_stream_start_v9(
             self.mailbox_view,
             self.dev_seq_state,
@@ -1388,10 +1400,16 @@ class PreparedHybridRoutedExperts:
             r_s2,
             r_g2,
             eff_ring_nbufs,
-            min(eff_ring_nbufs, num_gpu_tiles),
+            np_arg,
             self.expert_format,
             self.layer,
         )
+        if bool(getattr(self.runtime.config, "cpushare_prefill", False)):
+            # Latch `mb->door` (~1.5 us async queue ack on `xflare-stage-ring-r0`) so subsequent
+            # `hybrid_cpushare_start*` doorbells can never overwrite `STAGE_PREFETCH_RING`!
+            torch.ops.xflare.hybrid_stage_wait(
+                self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS
+            )
         return True
 
     @property
@@ -1809,10 +1827,21 @@ class PreparedHybridRoutedExperts:
                 stage_out_tmp = None
 
             use_chunks = self.moe_split > 1 and out_chunks is not None and len(out_chunks) == self.moe_split
+            is_flat_contiguous = (
+                use_chunks
+                and all(
+                    int(out_chunks[p].data_ptr())
+                    == int(out_chunks[0].data_ptr())
+                    + p * self.moe_chunk_tokens * int(out_chunks[0].shape[1]) * out_chunks[0].element_size()
+                    for p in range(1, len(out_chunks))
+                )
+            )
+            cpushare_split_ok = (2 <= self.moe_split <= 4) or (
+                2 <= self.moe_split <= 16 and is_flat_contiguous
+            )
             use_cpushare_mxfp8 = (
                 bool(getattr(self.runtime.config, "cpushare_prefill", False))
-                and self.moe_split >= 2
-                and self.moe_split <= 4
+                and cpushare_split_ok
                 and use_chunks
                 and stage_out_tmp is not None
                 and num_tiles >= 4
@@ -1824,8 +1853,7 @@ class PreparedHybridRoutedExperts:
             use_cpushare_bf16 = (
                 not use_cpushare_mxfp8
                 and bool(getattr(self.runtime.config, "cpushare_prefill", False))
-                and self.moe_split >= 2
-                and self.moe_split <= 4
+                and cpushare_split_ok
                 and use_chunks
                 and stage_out_tmp is not None
                 and num_tiles >= 4
@@ -1872,8 +1900,6 @@ class PreparedHybridRoutedExperts:
                 self.stage_ring_moes is not None
                 and self.stage_ring_layout is not None
                 and self.tile_2d is not None
-                and not use_cpushare
-                and not use_cpushare_bf16
                 and num_gpu_tiles > 0
                 and (not self.is_pipelined_ffn or num_gpu_tiles <= len(self.stage_ring_moes))
             )
@@ -1932,6 +1958,13 @@ class PreparedHybridRoutedExperts:
                         ring_reuse_vram = False
                         ring_launch_next = True
                 if not ring_reuse_vram and self.is_first_stage_layer and not ring_prestarted:
+                    full_cur_tiles = int(self.tile_2d[0].shape[0])
+                    cur_np_base = min(eff_ring_nbufs, num_gpu_tiles)
+                    cur_np_arg = (
+                        (cur_np_base | (num_gpu_tiles << 8))
+                        if num_gpu_tiles < full_cur_tiles
+                        else cur_np_base
+                    )
                     torch.ops.xflare.hybrid_stage_ring_stream_start_v9(
                         self.mailbox_view,
                         self.dev_seq_state,
@@ -1944,10 +1977,14 @@ class PreparedHybridRoutedExperts:
                         r_s2,
                         r_g2,
                         eff_ring_nbufs,
-                        min(eff_ring_nbufs, num_gpu_tiles),
+                        cur_np_arg,
                         self.expert_format,
                         self.layer,
                     )
+                    if bool(getattr(self.runtime.config, "cpushare_prefill", False)):
+                        torch.ops.xflare.hybrid_stage_wait(
+                            self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS
+                        )
             elif num_gpu_tiles > 0:
                 if num_gpu_tiles > 1:
                     nxt0, hn0 = self.tile_eids[1], 1
@@ -2213,7 +2250,18 @@ class PreparedHybridRoutedExperts:
                     torch.ops.xflare.hybrid_stage_wait(self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS)
                 if ring_launch_next and self.next_layer_tile_2d is not None:
                     nxt_eids_2d, _ = self.next_layer_tile_2d
-                    nxt_n_tiles = int(nxt_eids_2d.shape[0])
+                    nxt_full_tiles = int(nxt_eids_2d.shape[0])
+                    nxt_gpu_tiles = (
+                        (nxt_full_tiles - 2)
+                        if (use_cpushare and nxt_full_tiles >= 4)
+                        else nxt_full_tiles
+                    )
+                    nxt_np_base = min(eff_ring_nbufs, nxt_gpu_tiles)
+                    nxt_np_arg = (
+                        (nxt_np_base | (nxt_gpu_tiles << 8))
+                        if nxt_gpu_tiles < nxt_full_tiles
+                        else nxt_np_base
+                    )
                     torch.ops.xflare.hybrid_stage_ring_stream_start_v9(
                         self.mailbox_view,
                         self.dev_seq_state,
@@ -2226,15 +2274,24 @@ class PreparedHybridRoutedExperts:
                         r_s2,
                         r_g2,
                         eff_ring_nbufs,
-                        min(eff_ring_nbufs, nxt_n_tiles),
+                        nxt_np_arg,
                         self.expert_format,
                         self.layer + 1,
                     )
+                    if bool(getattr(self.runtime.config, "cpushare_prefill", False)):
+                        # Critical when `use_cpushare=True`: prevent the immediately following
+                        # `hybrid_cpushare_collect_batch` kernel (`0.5 us` later) from overwriting
+                        # `mb->door` before the CPU mailbox thread latches `STAGE_PREFETCH_RING`!
+                        torch.ops.xflare.hybrid_stage_wait(
+                            self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS
+                        )
             if use_cpushare:
+                pair_k = 1 if self.moe_split <= 4 else ((self.moe_split + 3) // 4)
                 o0 = out_chunks[0]
-                o1 = out_chunks[1] if len(out_chunks) > 1 else o0
-                o2 = out_chunks[2] if len(out_chunks) > 2 else o0
-                o3 = out_chunks[3] if len(out_chunks) > 3 else o0
+                o1 = out_chunks[pair_k] if len(out_chunks) > pair_k else o0
+                o2 = out_chunks[2 * pair_k] if len(out_chunks) > 2 * pair_k else o0
+                o3 = out_chunks[3 * pair_k] if len(out_chunks) > 3 * pair_k else o0
+                collect_chunk_tokens = pair_k * self.moe_chunk_tokens
                 for bi in range(self.moe_split):
                     torch.ops.xflare.hybrid_cpushare_collect_batch(
                         self.mailbox_view,
@@ -2245,7 +2302,7 @@ class PreparedHybridRoutedExperts:
                         o3,
                         stage_out_tmp,
                         bi,
-                        self.moe_chunk_tokens,
+                        collect_chunk_tokens,
                         self.layer,
                         PREFILL_TIMEOUT_NS,
                     )

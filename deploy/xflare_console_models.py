@@ -1,7 +1,7 @@
 """Private WebUI console wiring for XFlare pure-Rust SM120 Hybrid MoE (zero modifications to /data/fast/workspaces/xtier).
 
 Registers XFlare's pure-Rust SM120 hybrid MoE launch card inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`):
-  - `XFLARE-DS41-1214-U` (`:39504`, `DeepSeek-V4.1-Flash-1214` Native Uncensored v2.8 · 1M, `order=29`; Core `v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115`, zero-copy dual-Optane `1214` Engram)
+  - `XFLARE-DS41-1214-U` (`:39504`, `DeepSeek-V4.1-Flash-1214` Native Uncensored v2.9 / v2.8 · 1M, `order=29`; default Core `v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl` + rollback `v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115`, `16 GiB` DDR5 Host-KV default, zero-copy dual-Optane `1214` Engram)
   - Note (2026-12-15): Production switched to `1214`; `1017` weights/Engram archived to FX700 (`/data/fast/ds41/models/DeepSeek-V4.1-Flash-1017*`) and `XFLARE-DS41` / `XFLARE-DS41-U` retired so WebUI keeps only one XFlare DS4.1 card (`XFLARE-DS41-1214-U`).
   - Note (2026-12-14): `XFLARE-GLM53` hidden from WebUI launchpad per user request (keep XTier `glm53`; code retained).
   - Note (2026-12-08): `Inkling-2-Small` archived to FX700 (`/data/fast/ds41/models/Inkling-2-Small*`); retired from both XTier & XFlare WebUI.
@@ -57,10 +57,15 @@ UNCENSORED_CORES = {
 }
 
 UNCENSORED_1214_CORES = {
+    "v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl": (
+        ENV_ROOT / "cores" / "v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl",
+        "61",
+        "1214 单会话 1M 无损提速旗舰（v2.9 · 0-ULP / TVD=0）· S=61 + ring2 16K (4178/4180 零 miss) + s2b Scale 压缩 (-11.1 GiB RAM) + 4-Ring 傲腾 Engram 隔离核 + 宿主 SAM & 因果停时 · 常驻 67.91 GiB · 2.72M 纯显存 KV (+28.6%) + 16G DDR5 KV (~16.95M 总池) · Tier 0–3 PASS",
+    ),
     "v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115": (
         ENV_ROOT / "cores" / "v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115",
         "61",
-        "1214 单会话 1M 旗舰（v2.8 · 上游 e6ec8eb+62f7115+b0e67f2）· S=61 · 常驻 68.43 GiB (-400 MiB) · 2.14M 纯显存 KV (+30.1%) + 8G DDR5 KV (~9.2M 总池) · 零拷贝共享双傲腾 1214 Engram · c=1 103.3 (峰 125.9) / c=2 150.5 / c=4 197.1 (wall 180.5) / 84K 预填 9,815–10,052 / 512K 10,918 tok/s · 53K NLL=1.2108 · 9/9 智力+工具 · 6/6 多模态 Recall · Tier 0–3 PASS",
+        "1214 单会话 1M 回滚档（v2.8 · 上游 e6ec8eb+62f7115+b0e67f2）· S=61 · 常驻 68.43 GiB (-400 MiB) · 2.14M 纯显存 KV (+30.1%) + 12G/8G DDR5 KV · 零拷贝共享双傲腾 1214 Engram · c=1 103.3 (峰 125.9) / c=2 150.5 / c=4 197.1 / 84K 预填 9,815–11,014 tok/s · Tier 0–3 PASS",
     ),
     "v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl": (
         ENV_ROOT / "cores" / "v27-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl",
@@ -133,9 +138,10 @@ def _build_xflare(
     if not core_dir.is_dir():
         raise ValueError(f"XFlare Core 不存在：{core_dir}")
 
-    pool_manifest = POOL_ROOT / pool_name / "manifest.json"
+    s2b_manifest = POOL_ROOT / f"{pool_name}-s2b" / "manifest.json"
+    pool_manifest = s2b_manifest if s2b_manifest.is_file() else (POOL_ROOT / pool_name / "manifest.json")
     if not pool_manifest.is_file():
-        raise ValueError(f"XFW1 四盘条带池不存在：{pool_manifest}")
+        raise ValueError(f"XFW 四盘条带池不存在：{pool_manifest}")
 
     seed_1214 = ENV_ROOT / "xflare-seed-1214-40l.json"
     seed_path = seed_1214 if (pool_name == POOL_1214 and seed_1214.is_file()) else (ENV_ROOT / "xflare-seed-40l.json")
@@ -152,7 +158,8 @@ def _build_xflare(
         "XFLARE_ELASTIC_SMT_LANES": str(o.get("smt_lanes", "0")),
         "XFLARE_SMT_ROUTE_THRESH": "24",
         "XFLARE_SMT_PARK_MS": "15",
-        "XFLARE_ENGRAM_PIN_BASE": "70",
+        "XFLARE_ENGRAM_PIN_BASE": "70,71,78,79,86,87,94,95",
+        "XFLARE_EAGER_CPUSHARE": "1",
         "XFLARE_PRIOR_MODEL": "v2",
         "XFLARE_PRESTASH_K": str(o.get("prestash", "6")),
         "XFLARE_DYN_SWAPS": dyn_swaps,
@@ -160,9 +167,9 @@ def _build_xflare(
         "XFLARE_SWAP_BURST_MAX_TOKENS": "12",
         "XFLARE_SWAP_DOORKEEPER": "1",
         "XFLARE_SWAP_GPU_GUARD_US": "170",
-        "XFLARE_HOST_KV_GIB": str(o.get("hostkv", "8")),
+        "XFLARE_HOST_KV_GIB": str(o.get("hostkv", "16")),
         "XFLARE_ENGRAM_CACHE_GIB": str(o.get("engram", "16")),
-        "XFLARE_ENGRAM_WORKERS": "0",
+        "XFLARE_ENGRAM_WORKERS": "4",
         "XFLARE_ENV_ROOT": str(ENV_ROOT),
     }
     if engram_shards is not None:
@@ -178,16 +185,17 @@ def _tags_xflare(o: dict, variant: str = "1017u") -> list[str]:
     core_key = o.get("core", "")
     is_v27 = variant == "1214u" or core_key.startswith("v27-") or (variant == "1017u" and not core_key)
     if variant == "1214u":
-        is_v28 = core_key.startswith("v28-") or not core_key
+        is_v29 = core_key.startswith("v29-") or not core_key
+        is_v28 = core_key.startswith("v28-")
         tags = [
-            "纯 Rust Helios v2.8 · 单会话 1M" if is_v28 else "纯 Rust Helios v2.7 · 单会话 1M",
-            "1214 外部权重叠加",
-            "S=61 单核热槽",
-            "Recall v3.5",
+            "纯 Rust Helios v2.9 · 单会话 1M" if is_v29 else ("纯 Rust Helios v2.8 · 单会话 1M" if is_v28 else "纯 Rust Helios v2.7 · 单会话 1M"),
+            "1214 外部权重叠加 + s2b 0-ULP 压缩",
+            "S=61 + ring2 16K 零 miss 跨层预填" if is_v29 else "S=61 单核热槽",
+            "Recall v3.6 + 宿主 SAM + 因果停时" if is_v29 else "Recall v3.5",
             "W-TinyLFU 抗噪换槽",
             "原生多模态视觉 Vision",
-            "2.14M 显存 KV (+30%)" if is_v28 else "1.646M 显存 KV",
-            "零拷贝共享双傲腾 1214 Engram",
+            "2.72M 显存 KV (+28.6%)" if is_v29 else ("2.14M 显存 KV (+30%)" if is_v28 else "1.646M 显存 KV"),
+            "4-Ring 双傲腾 1214 Engram",
         ]
     elif variant == "1017":
         tags = [
@@ -211,9 +219,13 @@ def _tags_xflare(o: dict, variant: str = "1017u") -> list[str]:
             "1.646M 显存 KV" if is_v27 else "1.53M 显存 KV",
             "双傲腾 1017 Engram",
         ]
-    hkv = o.get("hostkv", "8")
+    hkv = str(o.get("hostkv", "16"))
     if hkv != "0":
-        tags.append(f"+{hkv}G DDR5 KV (~9.2M)" if variant == "1214u" else f"+{hkv}G DDR5 KV (~8.7M)")
+        if variant == "1214u":
+            tot_map = {"16": "~16.95M", "12": "~13.4M", "8": "~9.8M"}
+            tags.append(f"+{hkv}G DDR5 KV ({tot_map.get(hkv, '~16.95M')})")
+        else:
+            tags.append(f"+{hkv}G DDR5 KV (~8.7M)")
     ds = o.get("dynswaps", "4")
     tags.append(f"动态热槽 v2 {ds}↔12/步(域切换突发)" if ds != "0" else "静态热槽")
     pk = o.get("prestash", "6")
@@ -244,12 +256,14 @@ def _common_options(core_map: dict, core_hint: str):
         {
             "key": "hostkv",
             "label": "DDR5 二级 KV 池",
-            "default": "8",
+            "default": "16",
             "choices": [
-                ["8", "8 GiB · ~7.1M 宿主 KV + 2.14M 显存 = ~9.2M 总池（Node-0 安全 · 推荐）"],
-                ["0", "关 · 仅使用显存 2.14M KV 池"],
+                ["16", "16 GiB · ~14.23M 宿主 KV + 2.72M 显存 = ~16.95M 总池（大池优先 · 末尾 4.3G 同路溢出 · 0 Swap · 推荐）"],
+                ["12", "12 GiB · ~10.7M 宿主 KV + 2.72M 显存 = ~13.4M 总池（Node-0 零跨节点溢出 · 0 Swap）"],
+                ["8", "8 GiB · ~7.1M 宿主 KV + 2.72M 显存 = ~9.8M 总池（保守占用档）"],
+                ["0", "关 · 仅使用显存 KV 池"],
             ],
-            "hint": "Helios 原生 PrefixCacheOffload 二级 KV 池；8 GiB 为本机 Node-0 48 GiB 精确标定值（零 kswapd0 抖动，MPOL_INTERLEAVE 0xFE 7 节点交织）。",
+            "hint": "Helios 原生 PrefixCacheOffload 二级 KV 池；s2b Scale 无损压缩后每 NUMA 节点专家分片降至 32.23 GiB，默认 16 GiB 提供 ~16.95M 超大总 KV 池（全机仍余 ~59.5 GiB 空闲内存，0 Swap）；12 GiB 为 Node-0 零跨节点溢出甜点档。",
         },
         {
             "key": "dynswaps",
@@ -321,24 +335,27 @@ def _make_card(
     engram_shards: tuple[str, str] | None = None,
 ) -> dict:
     if variant == "1214u":
-        arch = "40 层 · 384 专家 · 1214 单会话 1M · 纯 Rust Helios v2.8 (e6ec8eb+62f7115+b0e67f2 · S=61 · 原生 112 线程 + 物理核 8KiB L3 预取 + L3-Hot-First + Engram 隔离核 70/71) + Recall v3.5 + 原生 Vision + 零拷贝共享双傲腾 1214 Engram + 9.2M 分级 KV"
+        arch = "40 层 · 384 专家 · 1214 单会话 1M · 纯 Rust Helios v2.9 (0-ULP / TVD=0 · S=61 + ring2 16K 零 miss · s2b Scale 压缩 -11.1G · 原生 112 线程 + 4-Ring 双傲腾 Engram 隔离核) + Recall v3.6 宿主 SAM & 因果停时 + 原生 Vision + 16.95M 分级 KV (2.72M+16G)"
         core_hint = (
-            "DeepSeek-V4.1-Flash-1214 单会话 1M 旗舰（v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115）："
-            "基于 2026-12-19 上游主线（e6ec8eb + 62f7115 + b0e67f2），WO-scale 显存瘦身使纯显存 KV 由 1.65M 增至 2.14M (+30.1%)；"
-            "Tier 0–3 全量验收 PASS：53,235-tok 精确 NLL=1.2108 (agent 1.0917)、9/9 智力+3 路工具调用、c=1/2/4 & T=0.01 照抄 0 错、"
-            "64K/256K/512K NIAH 3/3 命中、10×240K Host-KV 卸载 PASS、6/6 多模态 Recall PASS、0 超时。"
+            "DeepSeek-V4.1-Flash-1214 单会话 1M 无损提速旗舰（默认 v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl，保留 v28 回滚档）："
+            "100% 数学无损（0-ULP / TVD=0.0），集成 Zen 4 ZMM 单源通道内 MXFP4 微核、1b/2b/raw UE8M0 Scale 压缩（s2b 四盘池省 11.13 GiB RAM）、"
+            "4-Ring 双傲腾 Engram 隔离核（70,71,78,79,86,87,94,95）、零等待宿主后缀自动机 SAM + 严格因果单调停时、ring2 16K 实时热槽对齐跨层预重排（4178/4180 = 100.0% 命中 @ 57.1 GB/s）；"
+            "常驻 67.91 GiB（-0.52 GiB vs v28）· 纯显存 2.72M KV (+28.6%) + 默认 16 GiB DDR5 二级 KV（~16.95M 总池，空闲内存 ~59.5 GiB，0 Swap）；"
+            "Tier 0–3 全量无损门禁 PASS：照抄 0/28 错、9/9 智力+3 路并行工具调用、64K/256K/512K NIAH 3/3 命中、6/6 多模态 Recall PASS。"
         )
         bench = {
             "kind": "agent",
-            "dec": "103.3 (峰 125.9) / 150.5 / 197.1",
-            "pre": "9815–10052 (84K) / 10918 (512K)",
+            "dec": "107.4 (峰 111.7) / 168.1 / 200.2 (SAM 177.1)",
+            "pre": "11234–11637 (64K) / 12391 (128K) / 11954 (256K) / 11476 (512K)",
             "title": (
-                "2026-12-20 XFlare v0.5.0 (v2.8) · DeepSeek-V4.1-Flash-1214 单会话 1M 上游同步全量 Tier 0–3 实测（零运行期 Python，零拷贝共享双傲腾 1214 Engram）："
-                "Core `v28-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl-up62f7115`（上游 e6ec8eb + 62f7115 + b0e67f2 · S=61 · 常驻 68.43 GiB [-400 MiB] · 2.14M 纯显存 KV [+30.1%] + 8 GiB DDR5 二级 KV ≈ 9.2M 总池 · 原生 112 线程 [14/NUMA] + 8 物理核 8KiB 预取 + L3-Hot-First + Recall v3.5 + 原生 Vision c=2）："
-                "冷启 29.5–31.6s，同运行时 A/B c=1 103.25 (峰 125.94, +1.5%) / c=2 150.48 (+0.6%) / c=4 197.11 (agg_wall 180.45, +4.8%)，"
-                "84K 冷预填 9,815–10,052 tok/s (+2.2% 首次破万)，256K/512K 冷预填 10,884 / 10,918 tok/s（NIAH 3/3 命中），"
-                "18K Code-Edit Recall accept=7.338 三位小数一致（179.6 net / 81.1 wall）；"
-                "53,235-tok P60 NLL=1.2108（agent 1.0917）、9/9 智力+3 路工具调用、照抄 c=1/2/4 & T=0.01 0/28 错、10×240K Host-KV host_hits=10、6/6 多模态 Recall PASS、Abuse 战后照抄 0/4 错、0 超时、HugePages=0。"
+                "2026-12-21 XFlare v0.6.0 (v2.9 终版) · DeepSeek-V4.1-Flash-1214 单会话 1M 全量无损（0-ULP / TVD=0.0）同口径实测："
+                "Core `v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl`（S=61 + ring2 16K 全调优 · 常驻 67.91 GiB · 2.72M 纯显存 KV [+28.6%] + 默认 16 GiB DDR5 二级 KV ≈ 16.95M 总池 · s2b Scale 无损压缩 · 4-Ring 傲腾 Engram 隔离核 · 宿主 SAM + 严格因果停时）："
+                "冷启 32.1–32.6s，4178/4180 (100.0%) 跨层预重排零 miss (57.1 GB/s)；"
+                "Decode c=1 均值 107.37 (峰 111.68, +3.2%) / c=2 168.05 (+23.8%) / c=4 200.22 (+3.8%) tok/s，"
+                "深后缀代码编辑 (10.8K) TTFT 2.97s (+7.1%)、净吞吐 177.05 tok/s (+18.9%)、端到端 wall 112.82 tok/s (+16.3%)，"
+                "冷预填 64K 11,234 tok/s (+19.9%)、真冷无重叠代码 82K/102K/133K 分别提速 +11.5% / +12.9% / +4.9%、热 Engram 128K 12,391 tok/s、"
+                "64K/256K/512K NIAH 11,637 / 11,954 (+9.8%) / 11,476 (+5.1%) tok/s（3/3 命中）；"
+                "照抄 c=1/2/4 & T=0.01 0/28 错、9/9 智力+3 路工具调用、6/6 多模态 Recall PASS、RSS 323.3 GiB、空闲 59.5 GiB、0 Swap、HugePages=0。"
             ),
         }
     elif variant == "1017":
@@ -753,7 +770,7 @@ def configure(models: dict) -> dict:
     if any(p.is_dir() for p, _, _ in UNCENSORED_1214_CORES.values()):
         models["xflare_ds41_1214_uncensored"] = _make_card(
             "xflare_ds41_1214_uncensored",
-            "XFlare v2.8 · DeepSeek V4.1 Flash 1214（单会话 1M · 2.14M KV · S=61）",
+            "XFlare v2.9 · DeepSeek V4.1 Flash 1214（单会话 1M · 2.72M+16G KV · S=61）",
             "XFLARE-DS41-1214-U",
             29,
             UNCENSORED_1214_CORES,

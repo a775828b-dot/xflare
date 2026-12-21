@@ -502,6 +502,7 @@ class XFlareTP1Config(BasePreparationConfig):
     stage_prefill: bool = False
     stage_dma: bool = True
     stage_tile_experts: int = 32
+    stage_ring_bufs: int = 2
     max_moe_chunk_tokens: int = 16384
     layer_major_prefill: bool = False
     lm_sub_chunk: int = SUB_CHUNK_TOKENS
@@ -717,14 +718,16 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         if (config.hot_slots > 0 and config.dynamic_hot_swap and config.host_mode == "mailbox")
         else 0
     )
-    # Only allocate an isolated persistent Stage-DMA + LM scratch arena when elastic hot slots
-    # actually alias it during decode (`eff_elastic_slots > 0`). When `eff_elastic_slots == 0`,
-    # keeping LayerMajor scratch inside Ignition's shared `graph_pool` saves ~1.76 GiB VRAM!
+    eff_stage_ring_bufs = max(2, min(8, int(config.stage_ring_bufs)))
+    # Allocate the contiguous Stage-DMA arena whenever elastic hot slots alias it (`eff_elastic_slots > 0`)
+    # OR multi-slot Stage-Ring (`eff_stage_ring_bufs >= 3`, e.g. `ring3` = 1.68 GiB = +0.56 GiB over 2-buf)
+    # is active. When `eff_elastic_slots == 0`, keep `lm_ws_bytes = 0` so Layer-Major scratch still shares
+    # Ignition's `graph_pool` (saving ~1.76 GiB VRAM and preserving ~1.47M VRAM KV tokens!).
     use_shared_arena = bool(
         config.host_mode == "mailbox"
         and config.stage_prefill
         and config.stage_dma
-        and eff_elastic_slots > 0
+        and (eff_elastic_slots > 0 or eff_stage_ring_bufs >= 3)
     )
     hybrid_cfg = HybridMoeConfig(
         num_layers=40,
@@ -741,10 +744,11 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         dynamic_hot_swap=config.dynamic_hot_swap,
         cpushare_prefill=config.cpushare_prefill,
         elastic_hot_slots=eff_elastic_slots,
+        stage_ring_bufs=eff_stage_ring_bufs,
     )
     hybrid_rt = HybridMoeRuntime(hybrid_cfg, device=device, core_storage=core_storage)
     recall_state = (
-        RecallState(device)
+        RecallState(device, mailbox_view=hybrid_rt.mailbox.device_view)
         if (config.context_recall and config.dspark and config.host_mode == "mailbox")
         else None
     )
@@ -792,7 +796,11 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
     shared_arena_bytes = 0
     if use_shared_arena:
         lm_ws_bytes = 0
-        if config.layer_major_prefill and config.prefill_chunk_size > lm_sub_chunk:
+        if (
+            eff_elastic_slots > 0
+            and config.layer_major_prefill
+            and config.prefill_chunk_size > lm_sub_chunk
+        ):
             eff_moe_chunk = min(config.prefill_chunk_size, int(config.max_moe_chunk_tokens))
             est_moe_ws = int(832 * 1024 * 1024 * eff_moe_chunk // 16384)
             lm_ws_bytes = LayerMajorPreparedDecoder.estimate_workspace_bytes(
@@ -905,6 +913,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             "stage_prefill": config.stage_prefill,
             "stage_dma": config.stage_dma,
             "stage_tile_experts": int(config.stage_tile_experts),
+            "stage_ring_bufs": eff_stage_ring_bufs,
             "max_moe_chunk_tokens": int(config.max_moe_chunk_tokens),
             "layer_major_prefill": config.layer_major_prefill,
             "lm_sub_chunk": lm_sub_chunk,
@@ -1285,6 +1294,8 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         if lm_arena_pool is not None:
             lm_arena_pool.materialize()
         pool.clear_for_preparation()
+        release_unused()
+        torch.cuda.empty_cache()
 
     if feature_pool is not None:
         feature_pool.release_backing()
@@ -1399,6 +1410,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         "sm_capability": list(cap),
         "hot_slots": config.hot_slots,
         "elastic_hot_slots": eff_elastic_slots,
+        "stage_ring_bufs": eff_stage_ring_bufs,
         "shared_arena_bytes": int(shared_arena_bytes),
         "weight_overlay": config.weight_overlay_path,
         "draft_tokens": config.draft_tokens,
@@ -1502,6 +1514,8 @@ def write_ds41_tp1_hot_init_manifest(
     elastic_hot_slots: int = 0,
     hot_slots: int | None = None,
     cold_rank_order: list[list[int]] | None = None,
+    cpushare_prefill: bool = False,
+    stage_tile_experts: int = 32,
 ) -> Path:
     """Write `xflare_hot_init.json` for DS4.1 TP1 with optional per-layer `cold_rank_order`."""
     return write_hot_init_manifest(
@@ -1512,4 +1526,6 @@ def write_ds41_tp1_hot_init_manifest(
         elastic_hot_slots=elastic_hot_slots,
         hot_slots=hot_slots,
         cold_rank_order=cold_rank_order,
+        cpushare_prefill=cpushare_prefill,
+        stage_tile_experts=stage_tile_experts,
     )

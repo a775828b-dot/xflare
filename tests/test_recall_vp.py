@@ -62,7 +62,13 @@ class _DummyRecallState:
             self.slot_meta,
         ) = make_raw_state(dev)
         self._empty_f32 = torch.zeros((1,), dtype=torch.float32, device=dev)
+        self._empty_u8 = torch.zeros((1,), dtype=torch.uint8, device=dev)
+        self.mailbox_view = self._empty_u8
         self._vocab_offsets: dict[int, torch.Tensor] = {}
+
+    @property
+    def has_mailbox(self) -> bool:
+        return self.mailbox_view is not None and int(self.mailbox_view.numel()) > 1
 
     def vocab_offset_tensor(self, vocab_start: int) -> torch.Tensor:
         key = int(vocab_start)
@@ -614,6 +620,167 @@ def test_real_upstream_vp_triton_kernels(dev: torch.device) -> None:
     print("[PASS] Test 5: REAL upstream `_selected_records` & `_selected_records_deferred` Triton kernels 0-ULP PASS!")
 
 
+from collections import namedtuple as _namedtuple
+
+_AotProposalNT = _namedtuple(
+    "_AotProposalNT", ["active", "candidates", "drafts", "valid", "confidence", "tile_masses", "norm_stats"]
+)
+_AotCommittedNT = _namedtuple("_AotCommittedNT", ["emitted_ids", "emitted_count"])
+
+
+class _AotMiniOwner:
+    def __init__(self, dev: torch.device, vocab: int, cap: int):
+        from ignition.preparation.persistent import persistent_copy
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        self.frame = persistent_copy(torch.zeros((1,), dtype=torch.int32, device=dev))
+        self.row_slot_ids = persistent_copy(torch.tensor([0, -1, -1, -1], dtype=torch.int32, device=dev))
+        self.row_generations = persistent_copy(torch.tensor([1, 0, 0, 0], dtype=torch.int64, device=dev))
+        self.query_lengths = persistent_copy(torch.tensor([8, 0, 0, 0], dtype=torch.int32, device=dev))
+        for t in (self.frame, self.row_slot_ids, self.row_generations, self.query_lengths):
+            record_numeric_tensor(t)
+        self.inputs = SimpleNamespace(
+            row_slot_ids=self.row_slot_ids,
+            row_generations=self.row_generations,
+            query_lengths=self.query_lengths,
+        )
+        self.requests = SimpleNamespace(vocab_size=vocab, capacity=cap)
+
+
+class _AotMiniSource:
+    def __init__(self, owner, dev: torch.device, batch: int, width: int, vocab: int):
+        self.owner = owner
+        self.dev = dev
+        self.batch = batch
+        self.width = width
+        self.vocabulary_parallel = False
+        self.deferred_vocab_norm = False
+        self.probability_shape = (batch, width - 1, vocab)
+
+    def propose(self, *, advance_rng: bool = False, probabilities: torch.Tensor):
+        del advance_rng
+        d = self.width - 1
+        probabilities.zero_()
+        probabilities[:, :, 7] = 1.0
+        cands = torch.full((self.batch, self.width), 7, dtype=torch.int64, device=self.dev)
+        cands[:, 0] = 105
+        drafts = cands[:, 1:].clone()
+        valid = torch.ones((self.batch, d), dtype=torch.bool, device=self.dev)
+        active = torch.ones((self.batch,), dtype=torch.bool, device=self.dev)
+        # 1.0f (0x3f800000): the exact bit-pattern that corrupted `source_valid` when pool0+0 aliased!
+        conf = torch.ones((self.batch, d), dtype=torch.float32, device=self.dev)
+        return _AotProposalNT(active, cands, drafts, valid, conf, None, None)
+
+
+class _AotMiniTarget:
+    def __init__(self, owner, dev: torch.device, batch: int, width: int):
+        self.owner = owner
+        self.dev = dev
+        self.batch = batch
+        self.width = width
+
+    def verify(self, admitted, *, probabilities, proposal):
+        del probabilities
+        cnt = torch.where(
+            admitted,
+            self.owner.query_lengths[: self.batch],
+            torch.zeros((self.batch,), dtype=torch.int32, device=self.dev),
+        )
+        emitted = torch.cat([proposal.drafts, torch.zeros((self.batch, 1), dtype=torch.int64, device=self.dev)], dim=1)
+        return None, None, _AotCommittedNT(emitted, cnt)
+
+
+class _AotMiniPackedRound:
+    def __init__(self, owner, dev: torch.device, batch: int = 1, depth: int = 7, vocab: int = 1024, cap: int = 4, out_d: int = 16):
+        from hyperflare_recipes.components.causal_prefix import PreparedCausalPrefixAllocation
+        from ignition.preparation.persistent import persistent_copy
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        width = depth + 1
+        self.dev = dev
+        self.batch = batch
+        self.depth = depth
+        self.cap = cap
+        self.out_d = out_d
+        self.source = _AotMiniSource(owner, dev, batch, width, vocab)
+        self.target = _AotMiniTarget(owner, dev, batch, width)
+        self.prefix_limits = persistent_copy(torch.tensor([width, 1, 1, 1], dtype=torch.int32, device=dev))
+        self.confidence_output = persistent_copy(torch.zeros((2, cap, out_d), dtype=torch.float32, device=dev))
+        self.admitted_out = persistent_copy(torch.zeros((batch,), dtype=torch.bool, device=dev))
+        for t in (self.prefix_limits, self.confidence_output, self.admitted_out):
+            record_numeric_tensor(t)
+        self.allocator = PreparedCausalPrefixAllocation(
+            torch.zeros((batch, depth), dtype=torch.float32, device=dev),
+            torch.zeros((batch,), dtype=torch.int64, device=dev),
+            torch.ones((batch,), dtype=torch.bool, device=dev),
+            torch.ones((batch,), dtype=torch.bool, device=dev),
+            torch.full((batch,), width, dtype=torch.int32, device=dev),
+            torch.zeros((batch,), dtype=torch.int32, device=dev),
+            torch.zeros((batch,), dtype=torch.bool, device=dev),
+            token_capacity=width,
+            request_capacity=cap,
+        ).functional()
+
+    def __call__(self):
+        b, d, cap, out_d, dev = self.batch, self.depth, self.cap, self.out_d, self.dev
+        o = self.source.owner
+        slots = o.inputs.row_slot_ids[:b].to(torch.int64)
+        submitted = o.inputs.row_slot_ids[:b] >= 0
+        probabilities = torch.empty(self.source.probability_shape, dtype=torch.float32, device=dev)
+        proposal = self.source.propose(advance_rng=False, probabilities=probabilities)
+        # Exact upstream `_publish_confidence_eager` `F.pad` view-alias pattern:
+        masked = proposal.confidence.masked_fill(~submitted[:, None], 0.0)
+        self.confidence_output.index_copy_(
+            0,
+            o.frame.to(torch.int64),
+            torch.nn.functional.pad(masked, (0, out_d - d, 0, cap - b)).unsqueeze(0),
+        )
+        confidence = masked
+        admitted = self.allocator(
+            confidence,
+            slots,
+            submitted,
+            proposal.active,
+            self.prefix_limits[:b],
+            o.inputs.query_lengths[:b],
+        )
+        _padded_after = torch.nn.functional.pad(confidence, (0, out_d - d))
+        self.admitted_out.copy_(admitted & (_padded_after[:, 0] >= 0.0))
+        self.target.verify(admitted, probabilities=probabilities, proposal=proposal)
+        return None
+
+
+def test_aot_forward_memory_planning_disjoint_allocate(dev: torch.device) -> None:
+    """Test 6: `aot_forward` + Inductor `memory_planning=True` keeps `_allocate` buffers disjoint at conf=1.0f."""
+    try:
+        from ignition.preparation.aot import aot_forward
+        from ignition.preparation.persistent import persistent_copy
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+        from xflare_recipes.recall import RecallState
+    except Exception as exc:
+        print(f"[SKIP] Test 6: ignition/hyperflare_recipes not installed ({exc})")
+        return
+
+    D = 7
+    WIDTH = D + 1
+    owner = _AotMiniOwner(dev, vocab=1024, cap=4)
+    mb = persistent_copy(torch.zeros((65536,), dtype=torch.uint8, device=dev))
+    record_numeric_tensor(mb)
+    rstate = RecallState(dev, mailbox_view=mb)
+    base_round = _AotMiniPackedRound(owner, dev)
+    wrapped = RecallPackedSpeculativeRound(base_round, rstate)
+
+    artifact = aot_forward(wrapped, options={"memory_planning": True, "memory_pool": "combined"})
+    owner.query_lengths.zero_()
+    base_round.admitted_out.zero_()
+    artifact(wrapped)
+    torch.cuda.synchronize()
+    assert bool(base_round.admitted_out[0].item()) is True, f"admitted_out={base_round.admitted_out.tolist()}"
+    assert owner.query_lengths.tolist() == [WIDTH, 0, 0, 0], f"query_lengths={owner.query_lengths.tolist()}"
+    assert torch.allclose(base_round.confidence_output[0, 0, :D], torch.ones((D,), device=dev))
+    print("[PASS] Test 6: `aot_forward(memory_planning=True)` `_lower_storage` + disjoint `_allocate` at conf=1.0f PASS!")
+
+
 def main() -> int:
     ensure_custom_ops_registered()
     dev = torch.device("cuda:0")
@@ -622,7 +789,8 @@ def main() -> int:
     test_packed_prefill_isolation_and_multichunk(dev)
     test_packed_round_proxy_and_compile(dev)
     test_real_upstream_vp_triton_kernels(dev)
-    print("\nALL 5 VOCABULARY-PARALLEL CONTEXT RECALL GPU TESTS PASSED!")
+    test_aot_forward_memory_planning_disjoint_allocate(dev)
+    print("\nALL 6 VOCABULARY-PARALLEL & AOT MEMORY-PLANNING RECALL GPU TESTS PASSED!")
     return 0
 
 

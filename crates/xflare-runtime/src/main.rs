@@ -498,6 +498,7 @@ struct HotInitManifestMeta {
     elastic_hot_slots: usize,
     stage_tile_experts: usize,
     effective_hot_slots: usize,
+    cpushare_prefill: bool,
     hot_eids: Option<Vec<Vec<u16>>>,
     cold_rank_order: Option<Vec<Vec<u16>>>,
 }
@@ -535,6 +536,10 @@ fn parse_hot_init_manifest_str(
         .map(|v| v as usize);
     let hot_eids = parse_u16_matrix(&val, "hot_eids");
     let cold_rank_order = parse_u16_matrix(&val, "cold_rank_order");
+    let cpushare_prefill = val
+        .get("cpushare_prefill")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let effective_hot_slots = if hot_slots_explicit {
         cli_hot_slots
@@ -560,6 +565,7 @@ fn parse_hot_init_manifest_str(
         elastic_hot_slots,
         stage_tile_experts,
         effective_hot_slots,
+        cpushare_prefill,
         hot_eids,
         cold_rank_order,
     })
@@ -749,6 +755,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut stage_tile_experts_meta: usize = 32;
                 let mut elastic_slots_meta: usize = 0;
                 let mut eff_hot_slots: usize = hot_slots;
+                let mut cpushare_prefill_meta: bool = false;
                 let hot_init_path = core_for_tier.join("xflare_hot_init.json");
                 if hot_init_path.is_file() {
                     if let Ok(txt) = std::fs::read_to_string(&hot_init_path) {
@@ -756,6 +763,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             elastic_slots_meta = meta.elastic_hot_slots;
                             stage_tile_experts_meta = meta.stage_tile_experts;
                             eff_hot_slots = meta.effective_hot_slots;
+                            cpushare_prefill_meta = meta.cpushare_prefill;
                             parsed_cold_rank_order = meta.cold_rank_order;
                             if let Some(parsed) = meta.hot_eids {
                                 if vram_exclusive {
@@ -892,6 +900,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     initial_hot_eids: parsed_hot_eids.clone(),
                                     cold_rank_order: parsed_cold_rank_order.clone(),
                                     stage_tile_experts: stage_tile_experts_meta,
+                                    cpushare_prefill: cpushare_prefill_meta,
                                 };
                                 let mb = unsafe { &*(addr as *const XFlareMailbox) };
                                 engine.serve_mailbox_loop_with_config(mb, &stop_flag, cfg);

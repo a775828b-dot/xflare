@@ -2107,11 +2107,44 @@ class LayerMajorPreparedDecoder:
                 else torch.empty(shape, dtype=dtype, device=device)
             )
 
-        # Round 5 Zero-Churn `embedding -> routed_flat` Aliasing (-640 MiB graph_pool!):
+        eager_tp1_disjoint = (
+            ws_u8 is None
+            and not torch.compiler.is_compiling()
+            and getattr(getattr(getattr(self, "weights", None), "shard", None), "world_size", 0) == 1
+        )
+        stage_tmp_bytes = (moe_chunk_t * 5120 * 2) if max_moe_ws > 0 else 0
+        moe_ws_pad = (max_moe_ws + 255) & ~255
+        step_c_bytes = moe_ws_pad + stage_tmp_bytes
+        max_wo_scratch_bytes = 0
+        if eager_tp1_disjoint:
+            for _sl in self.sub_layers[: self.decoder_start]:
+                _op = getattr(getattr(_sl, "attention", None), "output_projection", None)
+                _lay = getattr(_op, "scratch_layout", None)
+                if _lay is not None and len(_lay) == 1:
+                    _sh, _dt = _lay[0]
+                    _nb = torch.empty((), dtype=_dt).element_size()
+                    for _d in _sh:
+                        _nb *= int(_d)
+                    max_wo_scratch_bytes = max(max_wo_scratch_bytes, _nb)
+
+        # Round 5 Zero-Churn `embedding -> routed_flat` (+ Step A `engram_step_view`) Aliasing:
         # Write `embedding` directly into `routed_flat` ([T, 5120] BF16), broadcast into `res_all`,
-        # and then reuse `routed_flat` as `routed_chunks[0..n_moe_chunks-1]` across Layers 0..19
-        # (100% disjoint lifetimes -> zero separate 640 MiB embedding buffer and zero allocator hole!).
-        routed_flat = _carve((T, 5120), torch.bfloat16)
+        # and reuse `routed_flat` as `routed_chunks[0..n_moe_chunks-1]` across Layers 0..19.
+        # On eager TP1 (`prequant_stage_ok`), `routed_chunks` is 100% dead during Step A (`L1, L2`),
+        # so when `engram_bytes > max(step_c_bytes, max_wo_scratch_bytes)` we also host Step A's
+        # `engram_step_view` inside `routed_engram_slab` (shrinking `shared_work_buf` by ~180+ MiB!).
+        routed_flat_bytes = T * 5120 * 2
+        alias_engram_on_routed = bool(
+            eager_tp1_disjoint
+            and prequant_stage_ok
+            and engram_bytes > max(step_c_bytes, max_wo_scratch_bytes)
+        )
+        if alias_engram_on_routed:
+            routed_engram_slab = _carve((max(routed_flat_bytes, engram_bytes),), torch.uint8)
+            routed_flat = routed_engram_slab[:routed_flat_bytes].view(torch.bfloat16).view(T, 5120)
+        else:
+            routed_engram_slab = None
+            routed_flat = _carve((T, 5120), torch.bfloat16)
         self.embedding.output = routed_flat
         try:
             embedding = self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
@@ -2199,14 +2232,12 @@ class LayerMajorPreparedDecoder:
             [sm.token_ids >= 129280 for sm in sub_metas] if has_image_mask else [None] * M
         )
 
-        # When shared `lm_workspace_u8` is active (TP1 elastic arena) or eager single-GPU TP1
-        # (`world_size == 1`, not compiled with Inductor), pre-allocate `shared_work_buf`
-        # (max(768 MiB engram, 792 MiB moe_ws)) and `moe_stage_tmp` (160 MiB) ONCE before the
-        # 20-layer loop so eager `CUDACachingAllocator` aliases Step A Engram & Step C MoE
-        # into one block instead of holding separate 768 MiB + 792 MiB blocks simultaneously.
-        # When `ws_u8 is None` on TP2/TP4 (`world_size > 1`, Inductor `pool0`), scope Engram
-        # and MoE scratch tightly inside Step A / Step C so Inductor overlaps them with Step B.
-        if ws_u8 is not None or (not torch.compiler.is_compiling() and getattr(getattr(getattr(self, "weights", None), "shard", None), "world_size", 0) == 1):
+        # When `ws_u8` (fixed elastic arena) is provided, carve from `ws_u8`. On eager TP1
+        # (`ws_u8 is None`, `world_size == 1`), pre-allocate ONE unified `shared_work_buf`
+        # before the 20-layer loop so persistent `selections[m]` outputs never fragment `TransientPool`,
+        # while Step B (`wo_scratch`, 96 MiB) and Step C (`moe_shared_scratch` + `moe_stage_tmp`)
+        # disjointly share that single slab (plus Step A `engram_step_view` when not hosted on `routed_engram_slab`).
+        if ws_u8 is not None:
             shared_work_buf = _carve((work_bytes,), torch.uint8) if work_bytes > 0 else None
             engram_step_view = (
                 shared_work_buf[:engram_bytes].view(torch.bfloat16).view(T, engram_cols)
@@ -2223,13 +2254,55 @@ class LayerMajorPreparedDecoder:
                 if max_moe_ws > 0
                 else None
             )
+        elif eager_tp1_disjoint:
+            combined_bc_bytes = max(
+                0 if alias_engram_on_routed else engram_bytes,
+                step_c_bytes,
+                max_wo_scratch_bytes,
+            )
+            shared_work_buf = _carve((combined_bc_bytes,), torch.uint8) if combined_bc_bytes > 0 else None
+            if alias_engram_on_routed and routed_engram_slab is not None:
+                engram_step_view = (
+                    routed_engram_slab[:engram_bytes].view(torch.bfloat16).view(T, engram_cols)
+                    if engram_bytes > 0
+                    else None
+                )
+            else:
+                engram_step_view = (
+                    shared_work_buf[:engram_bytes].view(torch.bfloat16).view(T, engram_cols)
+                    if engram_bytes > 0 and shared_work_buf is not None
+                    else None
+                )
+            moe_shared_scratch = (
+                shared_work_buf[:max_moe_ws]
+                if max_moe_ws > 0 and shared_work_buf is not None
+                else None
+            )
+            moe_stage_tmp = (
+                shared_work_buf[moe_ws_pad : moe_ws_pad + stage_tmp_bytes]
+                .view(torch.bfloat16)
+                .view(moe_chunk_t, 5120)
+                if stage_tmp_bytes > 0 and shared_work_buf is not None
+                else None
+            )
         else:
             shared_work_buf = None
             engram_step_view = None
             moe_shared_scratch = None
             moe_stage_tmp = None
 
-        layer0_ring_prestarted = False
+        def _get_step_engram_buf() -> torch.Tensor:
+            if engram_step_view is not None:
+                return engram_step_view
+            return torch.empty((T, engram_cols), dtype=torch.bfloat16, device=device)
+
+        def _get_step_moe_scratch() -> torch.Tensor | None:
+            if moe_shared_scratch is not None:
+                return moe_shared_scratch
+            if max_moe_ws <= 0:
+                return None
+            return torch.empty((max_moe_ws,), dtype=torch.uint8, device=device)
+
         cr_attn_layers = getattr(self, "cr_attn_layers", None)
         cr_mlp_layers = getattr(self, "cr_mlp_layers", None)
         use_concurrent_ar = (
@@ -2249,11 +2322,18 @@ class LayerMajorPreparedDecoder:
         for index in range(self.decoder_start):
             sub_layer = self.sub_layers[index]
 
-            # Overlap Layer 0's initial K-tile Stage-DMA ring prefetch behind Layer 0 Step B Attention!
-            if index == 0 and self.full_experts:
-                start_fn = getattr(self.full_experts[0], "start_stage_ring_prefetch", None)
+            # Overlap first routed stage layer's (e.g. L0 or L2 on DS4.1) initial K-tile Stage-DMA
+            # ring prefetch behind its Step B Attention!
+            cur_ring_prestarted = False
+            if index < len(self.full_experts) and getattr(self.full_experts[index], "is_first_stage_layer", False):
+                start_fn = getattr(self.full_experts[index], "start_stage_ring_prefetch", None)
                 if callable(start_fn):
-                    layer0_ring_prestarted = bool(start_fn())
+                    has_cs_chunks = bool(
+                        (use_row_shard or prequant_stage_ok)
+                        and len(routed_chunks) >= 2
+                        and (moe_stage_tmp is not None or max_moe_ws > 0)
+                    )
+                    cur_ring_prestarted = bool(start_fn(has_cpushare_chunks=has_cs_chunks))
 
             # Engram layers (L1, L2) mix into `res_all` before Step B -> flush deferred Step D first.
             if deferred_mlp_layer is not None and index in self.full_engram_lookups:
@@ -2265,11 +2345,7 @@ class LayerMajorPreparedDecoder:
                 # Step A (Row-Sharded Engram): lookup [T, 6144//W] -> AllToAll + st-row proj + st-row mix (4x faster!)
                 if index in self.full_engram_lookups:
                     lookup = self.full_engram_lookups[index]
-                    step_engram_buf = (
-                        engram_step_view
-                        if engram_step_view is not None
-                        else torch.empty((T, engram_cols), dtype=torch.bfloat16, device=device)
-                    )
+                    step_engram_buf = _get_step_engram_buf()
                     lookup.output = step_engram_buf
                     try:
                         engram_full = lookup(res_all, metadata.live_counts[:1])
@@ -2316,11 +2392,7 @@ class LayerMajorPreparedDecoder:
                 )
 
                 # Step C: Layer-Major Routed MoE on pre-quantized `a_fp8_all`, accumulating onto `shared`!
-                step_moe_scratch = (
-                    moe_shared_scratch
-                    if moe_shared_scratch is not None
-                    else (torch.empty((max_moe_ws,), dtype=torch.uint8, device=device) if max_moe_ws > 0 else None)
-                )
+                step_moe_scratch = _get_step_moe_scratch()
                 step_stage_tmp = (
                     moe_stage_tmp
                     if moe_stage_tmp is not None
@@ -2337,7 +2409,7 @@ class LayerMajorPreparedDecoder:
                     shared_scratch_buf=step_moe_scratch,
                     stage_tmp_buf=step_stage_tmp,
                     elastic_invalidated=elastic_invalidated,
-                    ring_prestarted=(index == 0 and layer0_ring_prestarted),
+                    ring_prestarted=cur_ring_prestarted,
                 )
                 del step_moe_scratch, step_stage_tmp
 
@@ -2360,11 +2432,7 @@ class LayerMajorPreparedDecoder:
             # Supports both TP1 (`engram_full` [T, 6144]) and TP2/TP4 (`[T, 6144//W]` with AllGather or AllReduce).
             if index in self.full_engram_lookups:
                 lookup = self.full_engram_lookups[index]
-                step_engram_buf = (
-                    engram_step_view
-                    if engram_step_view is not None
-                    else torch.empty((T, engram_cols), dtype=torch.bfloat16, device=device)
-                )
+                step_engram_buf = _get_step_engram_buf()
                 lookup.output = step_engram_buf
                 try:
                     engram_full = lookup(res_all, metadata.live_counts[:1])
@@ -2512,11 +2580,7 @@ class LayerMajorPreparedDecoder:
                         pending_attn = None
 
                 # Step C: LAYER-MAJOR Routed MoE directly on pre-quantized `a_fp8_all`, accumulating onto `shared`!
-                step_moe_scratch = (
-                    moe_shared_scratch
-                    if moe_shared_scratch is not None
-                    else (torch.empty((max_moe_ws,), dtype=torch.uint8, device=device) if max_moe_ws > 0 else None)
-                )
+                step_moe_scratch = _get_step_moe_scratch()
                 step_stage_tmp = (
                     moe_stage_tmp
                     if moe_stage_tmp is not None
@@ -2533,7 +2597,7 @@ class LayerMajorPreparedDecoder:
                     shared_scratch_buf=step_moe_scratch,
                     stage_tmp_buf=step_stage_tmp,
                     elastic_invalidated=elastic_invalidated,
-                    ring_prestarted=(index == 0 and layer0_ring_prestarted),
+                    ring_prestarted=cur_ring_prestarted,
                 )
                 del step_moe_scratch, step_stage_tmp
                 # Defer Step D into Layer `index+1` Step B (or L20 Boundary for Layer 19)!
@@ -2541,16 +2605,41 @@ class LayerMajorPreparedDecoder:
             elif prequant_stage_ok:
                 # Step B (Zero-Copy + Eliminated `norm_all`): Attention + direct-write `ffn_hc` +
                 # L2-hot MXFP8 quant -> `a_fp8_all` + L2-hot `shared` -> `routed_chunks`!
+                # Also disjointly reuse idle `shared_work_buf` for `output_projection.scratch`
+                # (`wo_scratch`, 96 MiB at B=2048) during Step B -> -96 MiB peak graph_pool!
+                attn_mix_m = torch.empty((B, 4), dtype=torch.float32, device=device)
+                attn_op = getattr(getattr(sub_layer, "attention", None), "output_projection", None)
+                attn_op_lay = getattr(attn_op, "scratch_layout", None)
+                bind_wo_view = None
+                if (
+                    eager_tp1_disjoint
+                    and shared_work_buf is not None
+                    and attn_op is not None
+                    and getattr(attn_op, "scratch", None) is None
+                    and attn_op_lay is not None
+                    and len(attn_op_lay) == 1
+                ):
+                    _w_sh, _w_dt = attn_op_lay[0]
+                    _w_nb = torch.empty((), dtype=_w_dt).element_size()
+                    for _d in _w_sh:
+                        _w_nb *= int(_d)
+                    if _w_nb <= int(shared_work_buf.numel()):
+                        bind_wo_view = shared_work_buf[:_w_nb].view(_w_dt).view(_w_sh)
                 for m in range(M):
                     s0, s1 = m * B, (m + 1) * B
                     sm = sub_metas[m]
-                    attn_mix_m = torch.empty((B, 4), dtype=torch.float32, device=device)
                     res_m, post_m, comb_m, norm_attn_m = sub_layer.attention_hc(
                         res_all[s0:s1], pre_mix=pre_mix_all[s0:s1], pre_out=attn_mix_m
                     )
-                    attended_m, _, selections[m] = sub_layer.attention(
-                        norm_attn_m, sm, selections[m], indices=sub_indices[m]
-                    )
+                    if bind_wo_view is not None:
+                        attn_op.scratch = bind_wo_view
+                    try:
+                        attended_m, _, selections[m] = sub_layer.attention(
+                            norm_attn_m, sm, selections[m], indices=sub_indices[m]
+                        )
+                    finally:
+                        if bind_wo_view is not None:
+                            attn_op.scratch = None
                     attn_out_m = sub_layer.attention_reduce(attended_m)
                     _run_mhc_into(
                         sub_layer.ffn_hc,
@@ -2585,15 +2674,12 @@ class LayerMajorPreparedDecoder:
                         rem = moe_chunk_t - c_off
                         torch.ops.xflare.inplace_copy(routed_chunks[c_idx][c_off:], shared_m[:rem])
                         torch.ops.xflare.inplace_copy(routed_chunks[c_idx + 1][: B - rem], shared_m[rem:])
-                    del attn_mix_m, res_m, post_m, comb_m, norm_attn_m, attended_m, attn_out_m
+                    del res_m, post_m, comb_m, norm_attn_m, attended_m, attn_out_m
                     del router_logits_m, route_m, shared_m
+                del attn_mix_m, bind_wo_view
 
                 # Step C: LAYER-MAJOR Routed MoE directly on pre-quantized `a_fp8_all`, accumulating onto `shared`!
-                step_moe_scratch = (
-                    moe_shared_scratch
-                    if moe_shared_scratch is not None
-                    else (torch.empty((max_moe_ws,), dtype=torch.uint8, device=device) if max_moe_ws > 0 else None)
-                )
+                step_moe_scratch = _get_step_moe_scratch()
                 step_stage_tmp = (
                     moe_stage_tmp
                     if moe_stage_tmp is not None
@@ -2610,7 +2696,7 @@ class LayerMajorPreparedDecoder:
                     shared_scratch_buf=step_moe_scratch,
                     stage_tmp_buf=step_stage_tmp,
                     elastic_invalidated=elastic_invalidated,
-                    ring_prestarted=(index == 0 and layer0_ring_prestarted),
+                    ring_prestarted=cur_ring_prestarted,
                 )
                 del step_moe_scratch, step_stage_tmp
 
@@ -2658,11 +2744,7 @@ class LayerMajorPreparedDecoder:
                     del attn_mix_m, res_m, post_m, comb_m, norm_attn_m, attended_m, attn_out_m
                     del router_logits_m, route_m
 
-                step_moe_scratch = (
-                    moe_shared_scratch
-                    if moe_shared_scratch is not None
-                    else (torch.empty((max_moe_ws,), dtype=torch.uint8, device=device) if max_moe_ws > 0 else None)
-                )
+                step_moe_scratch = _get_step_moe_scratch()
                 step_stage_tmp = (
                     moe_stage_tmp
                     if moe_stage_tmp is not None
@@ -2676,7 +2758,7 @@ class LayerMajorPreparedDecoder:
                     shared_scratch_buf=step_moe_scratch,
                     stage_tmp_buf=step_stage_tmp,
                     elastic_invalidated=elastic_invalidated,
-                    ring_prestarted=(index == 0 and layer0_ring_prestarted),
+                    ring_prestarted=cur_ring_prestarted,
                 )
                 del step_moe_scratch, step_stage_tmp
 
@@ -2704,7 +2786,7 @@ class LayerMajorPreparedDecoder:
 
             pre_mix_all, next_mix_all = next_mix_all, pre_mix_all
 
-        del shared_work_buf, engram_step_view, moe_shared_scratch, moe_stage_tmp
+        routed_engram_slab = shared_work_buf = engram_step_view = moe_shared_scratch = moe_stage_tmp = None
         del a_fp8_all, a_sc_all, ffn_norm_tmp
         del norm_all, ids_all, weights_all, next_mix_all
         del selections
