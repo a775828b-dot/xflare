@@ -67,6 +67,32 @@ def compute_stage_slab_bytes(hidden_size: int, intermediate_size: int, tile_expe
     return (off + b_s2 + 4095) & ~4095
 
 
+def _out_chunks_flat_contiguous(
+    out_chunks: list[torch.Tensor],
+    moe_chunk_tokens: int,
+    *,
+    out_chunks_contiguous: bool | None = None,
+) -> bool:
+    """Return whether `out_chunks` form one contiguous flat buffer without crashing TorchDynamo.
+
+    PyTorch 2.14.1+ TorchDynamo cannot trace `int(tensor.data_ptr())` (or raw storage
+    pointer checks) inside `aot_compile(..., fullgraph=True)`. Callers that know chunk
+    layout statically should pass `out_chunks_contiguous`; during compilation without an
+    explicit hint we fail closed to `False` so `2 <= moe_split <= 4` stays usable while
+    `5..16` requires explicit opt-in.
+    """
+    if out_chunks_contiguous is not None:
+        return bool(out_chunks_contiguous)
+    if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        return False
+    return all(
+        int(out_chunks[p].data_ptr())
+        == int(out_chunks[0].data_ptr())
+        + p * moe_chunk_tokens * int(out_chunks[0].shape[1]) * out_chunks[0].element_size()
+        for p in range(1, len(out_chunks))
+    )
+
+
 @dataclass(frozen=True)
 class HybridMoeConfig:
     num_layers: int
@@ -1434,6 +1460,7 @@ class PreparedHybridRoutedExperts:
         a_scales: torch.Tensor | None = None,
         out_buf: torch.Tensor | None = None,
         out_chunks: list[torch.Tensor] | None = None,
+        out_chunks_contiguous: bool | None = None,
         accumulate_into_chunks: bool = False,
         shared_scratch_buf: torch.Tensor | None = None,
         stage_tmp_buf: torch.Tensor | None = None,
@@ -1827,20 +1854,21 @@ class PreparedHybridRoutedExperts:
                 stage_out_tmp = None
 
             use_chunks = self.moe_split > 1 and out_chunks is not None and len(out_chunks) == self.moe_split
+            cpushare_enabled = bool(getattr(self.runtime.config, "cpushare_prefill", False))
             is_flat_contiguous = (
-                use_chunks
-                and all(
-                    int(out_chunks[p].data_ptr())
-                    == int(out_chunks[0].data_ptr())
-                    + p * self.moe_chunk_tokens * int(out_chunks[0].shape[1]) * out_chunks[0].element_size()
-                    for p in range(1, len(out_chunks))
+                cpushare_enabled
+                and use_chunks
+                and _out_chunks_flat_contiguous(
+                    out_chunks,
+                    self.moe_chunk_tokens,
+                    out_chunks_contiguous=out_chunks_contiguous,
                 )
             )
-            cpushare_split_ok = (2 <= self.moe_split <= 4) or (
-                2 <= self.moe_split <= 16 and is_flat_contiguous
+            cpushare_split_ok = cpushare_enabled and (
+                (2 <= self.moe_split <= 4) or (2 <= self.moe_split <= 16 and is_flat_contiguous)
             )
             use_cpushare_mxfp8 = (
-                bool(getattr(self.runtime.config, "cpushare_prefill", False))
+                cpushare_enabled
                 and cpushare_split_ok
                 and use_chunks
                 and stage_out_tmp is not None
@@ -1852,7 +1880,7 @@ class PreparedHybridRoutedExperts:
             )
             use_cpushare_bf16 = (
                 not use_cpushare_mxfp8
-                and bool(getattr(self.runtime.config, "cpushare_prefill", False))
+                and cpushare_enabled
                 and cpushare_split_ok
                 and use_chunks
                 and stage_out_tmp is not None

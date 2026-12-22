@@ -369,6 +369,7 @@ class PreparedMoe:
                 normalized, scratch.router.ids, scratch.router.weights,
                 router_logits=scratch.router.selected_logits,
                 out_chunks=out_chunks,
+                out_chunks_contiguous=True,
                 shared_scratch_buf=shared_scratch_buf,
                 stage_tmp_buf=stage_tmp_buf,
                 shared_into_chunks_fn=lambda: self.shared.run_into(
@@ -380,7 +381,8 @@ class PreparedMoe:
             chunk = normalized.shape[0] // moe_split
             out_chunks = [scratch.down[i * chunk : (i + 1) * chunk] for i in range(moe_split)]
             self.routed(normalized, scratch.router.ids, scratch.router.weights,
-                        router_logits=scratch.router.selected_logits, out_chunks=out_chunks)
+                        router_logits=scratch.router.selected_logits, out_chunks=out_chunks,
+                        out_chunks_contiguous=True)
             return scratch.down[:normalized.shape[0]] + self.shared(normalized)
         # The hybrid (CPU-engine) routed experts take their routes explicitly.
         if getattr(self.routed, "supports_shared_overlap", False):
