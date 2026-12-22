@@ -1305,3 +1305,91 @@ def test_export_ds41_tp_sets_b12x_mhc_pdl_before_xflare_import():
         "B12X_MHC_PDL must be set before importing xflare_recipes so b12x MHC _codegen_snapshot() "
         "matches between parent and spawned compile workers"
     )
+
+
+def _load_out_chunks_flat_contiguous(torch_mod):
+    try:
+        from xflare_recipes.hybrid_moe import _out_chunks_flat_contiguous
+
+        return _out_chunks_flat_contiguous
+    except ModuleNotFoundError:
+        import ast
+
+        src = (ROOT / "python" / "xflare_recipes" / "hybrid_moe.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        fn_node = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_out_chunks_flat_contiguous"
+        )
+        ns = {"torch": torch_mod}
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "hybrid_moe.py", "exec"), ns)
+        return ns["_out_chunks_flat_contiguous"]
+
+
+def test_out_chunks_flat_contiguous_dynamo_safe(monkeypatch: pytest.MonkeyPatch):
+    torch = pytest.importorskip("torch")
+    helper = _load_out_chunks_flat_contiguous(torch)
+
+    flat = torch.zeros((8, 16), dtype=torch.bfloat16)
+    chunks_contig = [flat[:4], flat[4:]]
+    chunks_split = [
+        torch.zeros((4, 16), dtype=torch.bfloat16),
+        torch.zeros((4, 16), dtype=torch.bfloat16),
+    ]
+
+    # 1. Eager fallback (out_chunks_contiguous=None)
+    assert helper(chunks_contig, 4, out_chunks_contiguous=None) is True
+    assert helper(chunks_split, 4, out_chunks_contiguous=None) is False
+
+    # 2. During TorchDynamo tracing: explicit overrides win; omitted hint fails closed without data_ptr()
+    class _NoDataPtr:
+        shape = (4, 16)
+
+        def data_ptr(self):
+            raise AssertionError("data_ptr() must not be called while compiling")
+
+        def element_size(self):
+            return 2
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert helper([_NoDataPtr(), _NoDataPtr()], 4, out_chunks_contiguous=True) is True
+    assert helper([_NoDataPtr(), _NoDataPtr()], 4, out_chunks_contiguous=False) is False
+    assert helper([_NoDataPtr(), _NoDataPtr()], 4, out_chunks_contiguous=None) is False
+    monkeypatch.undo()
+
+    # 3. Call-site plumbing assertions (layer_major.py and glm_moe_dsa/decoder.py)
+    lm_src = (ROOT / "python" / "xflare_recipes" / "layer_major.py").read_text(encoding="utf-8")
+    assert lm_src.count("out_chunks_contiguous=prequant_stage_ok") == 4
+    glm_src = (ROOT / "python" / "xflare_recipes" / "glm_moe_dsa" / "decoder.py").read_text(encoding="utf-8")
+    assert glm_src.count("out_chunks_contiguous=True") == 2
+
+    # 4. Real fullgraph aot_compile check when available (PyTorch 2.14.1+ DataPtrVariable regression)
+    def _exec(f):
+        return f()
+
+    probe = torch.compile(_exec, fullgraph=True, dynamic=False)
+    if not hasattr(probe, "aot_compile"):
+        pytest.skip("torch.compile(...).aot_compile unavailable in this PyTorch version")
+
+    for enabled in (False, True):
+        for flag in (None, False, True):
+            for make_contig in (False, True):
+                def _forward():
+                    if make_contig:
+                        buf = torch.zeros((8, 16), dtype=torch.bfloat16)
+                        chunks = [buf[:4], buf[4:]]
+                    else:
+                        chunks = [
+                            torch.zeros((4, 16), dtype=torch.bfloat16),
+                            torch.zeros((4, 16), dtype=torch.bfloat16),
+                        ]
+                    is_flat = enabled and helper(chunks, 4, out_chunks_contiguous=flag)
+                    return chunks[0] + (1.0 if is_flat else 0.0)
+
+                compiled = torch.compile(_exec, fullgraph=True, dynamic=False).aot_compile(
+                    ((_forward,), {})
+                )
+                out = compiled(_forward)
+                expected = 1.0 if (enabled and flag is True) else 0.0
+                assert out.flatten()[0].item() == expected
