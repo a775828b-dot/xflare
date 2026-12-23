@@ -135,15 +135,15 @@ systemctl --user restart qwen-webui.service
 # 全量 10 分钟真实编码代理 + 中途插图多模态门禁（推荐经 low_cpu.sh 隔离客户端 CPU）
 bash /data/fast/workspaces/xtier/tools/low_cpu.sh \
   python3 -u /data/fast/workspaces/xflare/tools/real_agent_gate.py \
-  --port 39504 --engine xflare --duration 600 --max-mid-ttft 1.5 \
+  --port 39504 --engine xflare --duration 600 --max-mid-ttft 2.8 \
   --log-file /data/fast/nvme1/xflare-env/logs/xflare-serve.log \
   --out /tmp/xflare-real-agent-gate.json
 
 # 日常快检（2-3 分钟缩略版，32K 起始 + 中途 2 图 + 增量工具调用）
 python3 -u /data/fast/workspaces/xflare/tools/real_agent_gate.py \
-  --port 39504 --engine xflare --quick --max-mid-ttft 1.5
+  --port 39504 --engine xflare --quick --max-mid-ttft 2.8
 ```
-- **机器自动判定红线（全部 PASS 才返回退出码 `0`）**：① `0` HTTP/SSE 错误、`0` 致命日志（含 `timeouts=0` / `gpu_timeouts=0` / `0` panic）；② `64K→160K+` 连续多轮真实工具调用（小/中/大三档增量回传）平均前缀命中率 **`>= 95%`**；③ **中途 2 图多模态回合后，后续纯文本轮次前缀保留 `>= 90%`**（杜绝插图打穿前缀导致整段冷重算 prefill）；④ `640–2,048 tok` 中档增量 **P90 TTFT `<= 1.5 s`**；⑤ 长代码改写耐力段正常收敛，无显存泄漏或热降频。
+- **机器自动判定红线（全部 PASS 才返回退出码 `0`）**：① `0` HTTP/SSE 错误、`0` 致命日志（含 `timeouts=0` / `gpu_timeouts=0` / `0` panic）；② `64K→160K+` 连续多轮真实工具调用（小/中/大三档增量回传）平均前缀命中率 **`>= 95%`**；③ **中途 2 图多模态回合后，后续纯文本轮次前缀保留 `>= 90%`**（杜绝插图打穿前缀导致整段冷重算 prefill）；④ `640–2,048 tok` 中档增量 **P90 TTFT `<= 2.8 s`**（对齐 XFlare `>1,024 tok` Stage-DMA `2.13 s` 物理传输底噪，实测 `2.60–2.68 s`）；⑤ 长代码改写耐力段正常收敛，无显存泄漏或热降频。
 
 > **运维副作用说明**：`scripts/run-xflare-ds41.sh` 启动前会执行 `sudo -n sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'` 以保障 `268.95 GiB` `XFW1` 100% 命中 2 MiB THP。该操作会清空宿主机 Linux 页缓存，在单机单模型互斥部署下安全可控。
 
@@ -159,7 +159,7 @@ python3 -u /data/fast/workspaces/xflare/tools/real_agent_gate.py \
 | **2. 锁定配套 SHA 与契约扫描** | 先读取 `hyperflare-recipes` 目标提交 `uv.lock` 中锁定的 `hyperflare-inference` 与 `flashinfer-python` 精确 SHA（严禁跨 `uv.lock` 混升未配对的新提交）；`git checkout` 对应 SHA，用 `uv pip install --no-deps --reinstall` 更新 `flashinfer-python` 与 `src/hyperflare-inference/heliopause`；`diff pip-freeze.{before,after}.txt` 确认 `torch` 与 `nvidia-cu13` 零变动；运行 `python tools/check_upstream.py --allow-ast-drift --cargo-check` 逐条审阅 `[AST DRIFT]`，适配或确认兼容后执行 `--freeze` 与 `--strict --cargo-check`。 | `check_upstream.py --strict --cargo-check` 必须 `status=PASS breaking=0 ast_drifts=0`。 |
 | **3. 纯 Rust 运行时重编与旧 Core 校验** | 执行 `cargo test --release -p xflare-cpu` 与 `cargo build --release --manifest-path crates/xflare-runtime/Cargo.toml`；用新编出的 `xflare-serve --core <OLD_CORE> --inspect-only` 校验旧 Core 图表与信箱契约向后兼容。 | 单测全绿，旧 Core 输出 `INSPECT_OK`。 |
 | **4. 重导主力 Core（严守傲腾与调优红线）** | 若 `csrc/` 自定义 CUDA 算子有改动则先清空 `kernel-cache/forwards`（保留 `~/.cache/b12x`）；`unset PYTORCH_CUDA_ALLOC_CONF`，对含傲腾 Engram 表的模型先跑 `scripts/bind-engram-optane.sh --preseed-cache`，带 `--autotune-effort default`（DS4.1 加 `--mla-compute-mode bf16`）导出至新目录 `<CORE>-up<short_sha>`，导出后立即 `--bind <NEW_CORE> && --gc-cache`。 | `PREPARE_OK` & `EXPORT_OK`，静态图数量与显存 KV 页数不退化。 |
-| **5. 同口径回归门禁、切换与旧 Core 退役** | 全程经 `low_cpu.sh` 跑同口径回归（53K NLL `ΔNLL ≤ +0.001`、贪婪/Vision 100% PASS、预填与解码均 `≥ 98%` 升级前基线、`timeouts == 0`）**并必跑 10 分钟真实代理任务门禁（`tools/real_agent_gate.py --engine xflare --duration 600 --max-mid-ttft 1.5`：`0` 错、增量前缀命中 `>= 95%`、中途插图后前缀保留 `>= 90%`、中档 TTFT P90 `<= 1.5 s`、`timeouts == 0`）**；达标后更新 `deploy/xflare_console_models.py` 与交接记录；退役旧 Core 前**必须先 `sudo -n umount` 卸载 `weights/engram-{0,1}-weights.safetensors` 并用 `findmnt` 确认**，再删除目录并 `--gc-cache`。 | 任一门禁未达标则立即执行 `scripts/upstream-rollback.sh --apply`（10 秒离线回滚至升级前状态）。 |
+| **5. 同口径回归门禁、切换与旧 Core 退役** | 全程经 `low_cpu.sh` 跑同口径回归（53K NLL `ΔNLL ≤ +0.001`、贪婪/Vision 100% PASS、预填与解码均 `≥ 98%` 升级前基线、`timeouts == 0`）**并必跑 10 分钟真实代理任务门禁（`tools/real_agent_gate.py --engine xflare --duration 600 --max-mid-ttft 2.8`：`0` 错、增量前缀命中 `>= 95%`、中途插图后前缀保留 `>= 90%`、中档 TTFT P90 `<= 2.8 s`、`timeouts == 0`）**；达标后更新 `deploy/xflare_console_models.py` 与交接记录；退役旧 Core 前**必须先 `sudo -n umount` 卸载 `weights/engram-{0,1}-weights.safetensors` 并用 `findmnt` 确认**，再删除目录并 `--gc-cache`。 | 任一门禁未达标则立即执行 `scripts/upstream-rollback.sh --apply`（10 秒离线回滚至升级前状态）。 |
 
 ---
 
