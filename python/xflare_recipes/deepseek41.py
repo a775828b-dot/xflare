@@ -502,10 +502,12 @@ class XFlareTP1Config(BasePreparationConfig):
     stage_prefill: bool = False
     stage_dma: bool = True
     stage_tile_experts: int = 32
+    stage_min_tokens: int = 2048
     stage_ring_bufs: int = 2
     max_moe_chunk_tokens: int = 16384
     layer_major_prefill: bool = False
     lm_sub_chunk: int = SUB_CHUNK_TOKENS
+    extra_mid_buckets: tuple[int, ...] = ()
     dynamic_hot_swap: bool = False
     cpushare_prefill: bool = False
     context_recall: bool = False
@@ -595,8 +597,13 @@ class XFlareTP1Config(BasePreparationConfig):
                 )
             if self.prefill_chunk_size >= 65536:
                 # Compact graph ladder with 24576 midpoint (cuts 18K..24K prefill padding by 25% vs 32768 while
-                # sharing the Layer-Major scratch pool cleanly).
-                ladder = (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 24576, 32768, 65536, 98304, 131072)
+                # sharing the Layer-Major scratch pool cleanly), plus optional mid buckets (e.g. 1536).
+                base_ladder = {128, 256, 512, 1024, 2048, 4096, 8192, 16384, 24576, 32768, 65536, 98304, 131072}
+                for eb in self.extra_mid_buckets:
+                    b = int(eb)
+                    if b >= 128 and b % 128 == 0 and b <= self.prefill_chunk_size:
+                        base_ladder.add(b)
+                ladder = tuple(sorted(base_ladder))
                 caps = [
                     c
                     for c in ladder
@@ -606,6 +613,13 @@ class XFlareTP1Config(BasePreparationConfig):
                     caps.append(self.prefill_chunk_size)
                 return tuple(caps)
         caps = prefill_capacities(self.prefill_chunk_size)
+        if self.extra_mid_buckets:
+            s = set(caps)
+            for eb in self.extra_mid_buckets:
+                b = int(eb)
+                if b >= 128 and b % 128 == 0 and b <= self.prefill_chunk_size:
+                    s.add(b)
+            caps = tuple(sorted(s))
         if self.layer_major_prefill:
             sub_c = int(self.lm_sub_chunk)
             caps = tuple(c for c in caps if c <= sub_c or c % sub_c == 0)
@@ -729,6 +743,16 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         and config.stage_dma
         and (eff_elastic_slots > 0 or eff_stage_ring_bufs >= 3)
     )
+    if config.layer_major_prefill and config.stage_prefill:
+        lm_min_cap = min(
+            (c for c in config.prefill_capacities if c > int(config.lm_sub_chunk) and c % int(config.lm_sub_chunk) == 0),
+            default=int(config.lm_sub_chunk) * 2,
+        )
+        if int(config.stage_min_tokens) > lm_min_cap:
+            raise ValueError(
+                f"stage_min_tokens ({config.stage_min_tokens}) exceeds smallest Layer-Major capacity "
+                f"({lm_min_cap}); refusing to downgrade large-chunk Layer-Major Stage-DMA prefill"
+            )
     hybrid_cfg = HybridMoeConfig(
         num_layers=40,
         num_experts=384,
@@ -740,6 +764,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         stage_prefill=config.stage_prefill,
         stage_dma=config.stage_dma,
         stage_tile_experts=int(config.stage_tile_experts),
+        stage_min_tokens=int(config.stage_min_tokens),
         max_moe_chunk_tokens=int(config.max_moe_chunk_tokens),
         dynamic_hot_swap=config.dynamic_hot_swap,
         cpushare_prefill=config.cpushare_prefill,

@@ -18,9 +18,10 @@
 //!   NEVER touches CUDA APIs during Layers `0..L-2` (`0.0 us` added to `gpu_inter_layer` and `gpu_inter_step`!).
 
 use crate::mailbox::{
-    CpuShareDesc, ElasticCtrlLine, LayerHotDesc, LayerHotDescV9, LayerTileDesc, StageBufDesc,
-    StageBufDescV9, StageRingDescV9, XFlareMailbox, MAX_CPUSHARE_BATCH_ROWS, MAX_CPUSHARE_EXPERTS,
-    MAX_HOT_LAYERS, MAX_HOT_SLOTS_EXT, MAX_STAGE_RING_BUFS,
+    BatchPrefillDesc, CpuShareDesc, ElasticCtrlLine, LayerHotDesc, LayerHotDescV9, LayerTileDesc,
+    StageBufDesc, StageBufDescV9, StageRingDescV9, XFlareMailbox, MAX_BATCH_PREFILL_TOKENS,
+    MAX_BATCH_PREFILL_TOPK, MAX_CPUSHARE_BATCH_ROWS, MAX_CPUSHARE_EXPERTS, MAX_HOT_LAYERS,
+    MAX_HOT_SLOTS_EXT, MAX_STAGE_RING_BUFS,
 };
 use crate::stage::{StageSlabLayout, STAGE_TILE_EXPERTS};
 use crate::{CpuRoute, ExpertFormat, MoeGeometry};
@@ -5620,6 +5621,345 @@ impl Drop for CpuShareEngine {
             let _ = (self.cu_stream_destroy)(self.h2d_stream);
             let _ = (self.cu_mem_host_unregister)(self.raw_ptr as *mut c_void);
             libc::munmap(self.raw_ptr as *mut c_void, self.raw_len);
+        }
+    }
+}
+
+/// ABI v10.4 Single-Shot Batched Medium Prefill (`256 < T < stage_min_tokens`) DMA Engine.
+///
+/// Eliminates the `256`-token chunk loop in `hybrid_moe_chunked_cpu` (which forced DDR5 to
+/// re-read the same ~230+ cold experts `2x..4x` per layer!) by DMA-ing all `T` BF16 activations
+/// + GPU-filtered `miss_ids` + `weights` once per layer via Hardware Copy Engine (`~0.18-0.35 ms`),
+/// executing expert-partitioned CPU waves with single DDR5 weight pass (`1.00x`), and DMA-ing the
+/// BF16 result back to a transient GPU buffer (`0 B` persistent GPU VRAM).
+///
+/// Strictly follows XFlare SM120 Blackwell driver invariants:
+/// - Eagerly initialized at boot on the unified Helios native `CUcontext` (never mid-graph!).
+/// - Non-blocking `cuStreamQuery` polling only (never `cuStreamSynchronize`!).
+pub struct BatchPrefillDma {
+    hidden: usize,
+    max_tokens: usize,
+    _lib: *mut c_void,
+    _ctx: *mut c_void,
+    d2h_stream: *mut c_void,
+    h2d_stream: *mut c_void,
+    cu_stream_destroy: CuStreamDestroy,
+    cu_stream_query: CuStreamQuery,
+    cu_memcpy_dtoh_async: CuMemcpyDtoHAsync,
+    cu_memcpy_htod_async: CuMemcpyHtoDAsync,
+    cu_mem_host_unregister: CuMemHostUnregister,
+    // Pinned MPOL_INTERLEAVE mmap holding `[x_host | out_host | miss_ids_host | weights_host]`
+    raw_ptr: *mut u8,
+    raw_len: usize,
+    x_host: *mut u16,
+    out_host: *mut u16,
+    miss_ids_host: *mut i32,
+    weights_host: *mut f32,
+    // Unpinned MPOL_INTERLEAVE mmap holding `[max_tokens, hidden]` FP32 accumulator
+    out_f32_ptr: *mut f32,
+    out_f32_len: usize,
+    // Telemetry
+    pub total_layers: u64,
+    pub total_tokens: u64,
+    pub total_routes: u64,
+    pub total_waves: u64,
+    pub total_d2h_ns: u64,
+    pub total_compute_ns: u64,
+    pub total_h2d_ns: u64,
+}
+
+unsafe impl Send for BatchPrefillDma {}
+
+impl BatchPrefillDma {
+    pub fn init(
+        geom: MoeGeometry,
+        max_tokens_hint: usize,
+        explicit_ctx: usize,
+        dev_ptr_hint: u64,
+    ) -> Result<Self, String> {
+        let hidden = geom.hidden;
+        let max_tokens = std::env::var("XFLARE_BATCH_PREFILL_MAX_TOKENS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(max_tokens_hint)
+            .clamp(512, MAX_BATCH_PREFILL_TOKENS);
+        let align4k = |v: usize| (v + 4095) & !4095;
+        let x_bytes = max_tokens * hidden * std::mem::size_of::<u16>();
+        let out_bytes = max_tokens * hidden * std::mem::size_of::<u16>();
+        let ids_bytes = max_tokens * MAX_BATCH_PREFILL_TOPK * std::mem::size_of::<i32>();
+        let w_bytes = max_tokens * MAX_BATCH_PREFILL_TOPK * std::mem::size_of::<f32>();
+        let off_out = align4k(x_bytes);
+        let off_ids = align4k(off_out + out_bytes);
+        let off_w = align4k(off_ids + ids_bytes);
+        let raw_len = (off_w + w_bytes + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
+        let f32_bytes = max_tokens * hidden * std::mem::size_of::<f32>();
+        let out_f32_len = (f32_bytes + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
+
+        unsafe {
+            let lib = libc::dlopen(b"libcuda.so.1\0".as_ptr() as *const i8, libc::RTLD_LAZY);
+            if lib.is_null() {
+                return Err("dlopen(libcuda.so.1) failed".into());
+            }
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    let p = libc::dlsym(lib, concat!($name, "\0").as_ptr() as *const i8);
+                    if p.is_null() {
+                        return Err(format!("dlsym({}) failed", $name));
+                    }
+                    std::mem::transmute::<*mut c_void, $ty>(p)
+                }};
+            }
+            let cu_ctx_set_current = sym!("cuCtxSetCurrent", CuCtxSetCurrent);
+            let cu_stream_create = sym!("cuStreamCreate", CuStreamCreate);
+            let cu_stream_destroy = sym!("cuStreamDestroy_v2", CuStreamDestroy);
+            let cu_stream_query = sym!("cuStreamQuery", CuStreamQuery);
+            let cu_memcpy_dtoh_async = sym!("cuMemcpyDtoHAsync_v2", CuMemcpyDtoHAsync);
+            let cu_memcpy_htod_async = sym!("cuMemcpyHtoDAsync_v2", CuMemcpyHtoDAsync);
+            let cu_mem_host_register = sym!("cuMemHostRegister_v2", CuMemHostRegister);
+            let cu_mem_host_unregister = sym!("cuMemHostUnregister", CuMemHostUnregister);
+
+            let (ctx, native_ctx) = resolve_cuda_ctx(lib, explicit_ctx, dev_ptr_hint)?;
+            let rc = cu_ctx_set_current(ctx);
+            if rc != CUDA_SUCCESS {
+                return Err(format!("cuCtxSetCurrent failed: rc={rc}"));
+            }
+            let mut d2h_stream: *mut c_void = std::ptr::null_mut();
+            let mut h2d_stream: *mut c_void = std::ptr::null_mut();
+            if cu_stream_create(&mut d2h_stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS
+                || cu_stream_create(&mut h2d_stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS
+            {
+                if !d2h_stream.is_null() {
+                    let _ = cu_stream_destroy(d2h_stream);
+                }
+                if !h2d_stream.is_null() {
+                    let _ = cu_stream_destroy(h2d_stream);
+                }
+                return Err("cuStreamCreate for BatchPrefillDma failed".into());
+            }
+
+            let alloc_interleaved = |len: usize| -> Result<*mut u8, String> {
+                let raw = libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                if raw == libc::MAP_FAILED {
+                    return Err(format!("mmap({len}) failed"));
+                }
+                let n_nodes = std::fs::read_dir("/sys/devices/system/node")
+                    .ok()
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok())
+                            .filter(|e| {
+                                e.file_name().to_str().is_some_and(|s| {
+                                    s.starts_with("node")
+                                        && s[4..].chars().all(|c| c.is_ascii_digit())
+                                })
+                            })
+                            .count()
+                    })
+                    .unwrap_or(1);
+                let affinity_topo = crate::NumaTopology::detect();
+                let nodemask: libc::c_ulong =
+                    default_cpushare_nodemask(n_nodes, &affinity_topo.phys_node_ids);
+                let _ = libc::syscall(
+                    SYS_MBIND,
+                    raw,
+                    len,
+                    MPOL_INTERLEAVE,
+                    &nodemask as *const libc::c_ulong,
+                    64usize,
+                    0u32,
+                );
+                libc::madvise(raw, len, libc::MADV_HUGEPAGE);
+                if libc::madvise(raw, len, 23) != 0 {
+                    let p = raw as *mut u8;
+                    for off in (0..len).step_by(4096) {
+                        std::ptr::write_volatile(p.add(off), 0);
+                    }
+                }
+                Ok(raw as *mut u8)
+            };
+
+            let raw = match alloc_interleaved(raw_len) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = cu_stream_destroy(d2h_stream);
+                    let _ = cu_stream_destroy(h2d_stream);
+                    return Err(e);
+                }
+            };
+            let rc = cu_mem_host_register(raw as *mut c_void, raw_len, CU_MEMHOSTREGISTER_PORTABLE);
+            if rc != CUDA_SUCCESS {
+                libc::munmap(raw as *mut c_void, raw_len);
+                let _ = cu_stream_destroy(d2h_stream);
+                let _ = cu_stream_destroy(h2d_stream);
+                return Err(format!("cuMemHostRegister({raw_len}) failed: rc={rc}"));
+            }
+            let out_f32_raw = match alloc_interleaved(out_f32_len) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = cu_mem_host_unregister(raw as *mut c_void);
+                    libc::munmap(raw as *mut c_void, raw_len);
+                    let _ = cu_stream_destroy(d2h_stream);
+                    let _ = cu_stream_destroy(h2d_stream);
+                    return Err(e);
+                }
+            };
+
+            eprintln!(
+                "[xflare-batch-prefill] Activated ABI v10.4 Single-Shot Batched CPU Prefill DMA (ctx={}, max_tokens={}, {:.1} MiB pinned + {:.1} MiB FP32 accum, 0 B GPU VRAM)",
+                if native_ctx { "helios-native" } else { "primary-fallback" },
+                max_tokens,
+                raw_len as f64 / (1024.0 * 1024.0),
+                out_f32_len as f64 / (1024.0 * 1024.0),
+            );
+            Ok(Self {
+                hidden,
+                max_tokens,
+                _lib: lib,
+                _ctx: ctx,
+                d2h_stream,
+                h2d_stream,
+                cu_stream_destroy,
+                cu_stream_query,
+                cu_memcpy_dtoh_async,
+                cu_memcpy_htod_async,
+                cu_mem_host_unregister,
+                raw_ptr: raw,
+                raw_len,
+                x_host: raw as *mut u16,
+                out_host: raw.add(off_out) as *mut u16,
+                miss_ids_host: raw.add(off_ids) as *mut i32,
+                weights_host: raw.add(off_w) as *mut f32,
+                out_f32_ptr: out_f32_raw as *mut f32,
+                out_f32_len,
+                total_layers: 0,
+                total_tokens: 0,
+                total_routes: 0,
+                total_waves: 0,
+                total_d2h_ns: 0,
+                total_compute_ns: 0,
+                total_h2d_ns: 0,
+            })
+        }
+    }
+
+    #[inline(always)]
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
+    /// Fetch `[num_tokens, hidden]` BF16 activations, `[num_tokens, top_k]` filtered `miss_ids`,
+    /// and `[num_tokens, top_k]` routing weights from GPU VRAM over Hardware Copy Engine.
+    pub fn fetch_layer(&mut self, desc: &BatchPrefillDesc) -> bool {
+        let n_tok = desc.num_tokens as usize;
+        let top_k = desc.top_k as usize;
+        let h = desc.hidden_size as usize;
+        if n_tok == 0
+            || n_tok > self.max_tokens
+            || top_k == 0
+            || top_k > MAX_BATCH_PREFILL_TOPK
+            || h != self.hidden
+            || desc.x_gpu_ptr == 0
+            || desc.miss_ids_gpu_ptr == 0
+            || desc.weights_gpu_ptr == 0
+            || desc.out_gpu_ptr == 0
+        {
+            return false;
+        }
+        let x_bytes = n_tok * h * std::mem::size_of::<u16>();
+        let ids_bytes = n_tok * top_k * std::mem::size_of::<i32>();
+        let w_bytes = n_tok * top_k * std::mem::size_of::<f32>();
+        let t0 = std::time::Instant::now();
+        let ok = unsafe {
+            let rc1 = (self.cu_memcpy_dtoh_async)(
+                self.x_host as *mut c_void,
+                desc.x_gpu_ptr,
+                x_bytes,
+                self.d2h_stream,
+            );
+            let rc2 = (self.cu_memcpy_dtoh_async)(
+                self.miss_ids_host as *mut c_void,
+                desc.miss_ids_gpu_ptr,
+                ids_bytes,
+                self.d2h_stream,
+            );
+            let rc3 = (self.cu_memcpy_dtoh_async)(
+                self.weights_host as *mut c_void,
+                desc.weights_gpu_ptr,
+                w_bytes,
+                self.d2h_stream,
+            );
+            if rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS {
+                while (self.cu_stream_query)(self.d2h_stream) != CUDA_SUCCESS {
+                    std::hint::spin_loop();
+                }
+                true
+            } else {
+                false
+            }
+        };
+        self.total_d2h_ns += t0.elapsed().as_nanos() as u64;
+        ok
+    }
+
+    /// Borrow all host buffers for CPU expert-wave execution without aliasing.
+    pub fn host_slices_mut(
+        &mut self,
+        n_tok: usize,
+        top_k: usize,
+    ) -> (&[u16], &[i32], &[f32], &mut [f32], &mut [u16]) {
+        let nh = n_tok * self.hidden;
+        let nr = n_tok * top_k;
+        unsafe {
+            (
+                std::slice::from_raw_parts(self.x_host, nh),
+                std::slice::from_raw_parts(self.miss_ids_host, nr),
+                std::slice::from_raw_parts(self.weights_host, nr),
+                std::slice::from_raw_parts_mut(self.out_f32_ptr, nh),
+                std::slice::from_raw_parts_mut(self.out_host, nh),
+            )
+        }
+    }
+
+    /// Push `[num_tokens, hidden]` BF16 CPU-miss output back to transient GPU buffer via H2D DMA.
+    pub fn push_output(&mut self, desc: &BatchPrefillDesc) -> bool {
+        let n_tok = desc.num_tokens as usize;
+        let bytes = n_tok * self.hidden * std::mem::size_of::<u16>();
+        let t0 = std::time::Instant::now();
+        let ok = unsafe {
+            let rc = (self.cu_memcpy_htod_async)(
+                desc.out_gpu_ptr,
+                self.out_host as *const c_void,
+                bytes,
+                self.h2d_stream,
+            );
+            if rc == CUDA_SUCCESS {
+                while (self.cu_stream_query)(self.h2d_stream) != CUDA_SUCCESS {
+                    std::hint::spin_loop();
+                }
+                true
+            } else {
+                false
+            }
+        };
+        self.total_h2d_ns += t0.elapsed().as_nanos() as u64;
+        ok
+    }
+}
+
+impl Drop for BatchPrefillDma {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.cu_stream_destroy)(self.d2h_stream);
+            let _ = (self.cu_stream_destroy)(self.h2d_stream);
+            let _ = (self.cu_mem_host_unregister)(self.raw_ptr as *mut c_void);
+            libc::munmap(self.raw_ptr as *mut c_void, self.raw_len);
+            libc::munmap(self.out_f32_ptr as *mut c_void, self.out_f32_len);
         }
     }
 }

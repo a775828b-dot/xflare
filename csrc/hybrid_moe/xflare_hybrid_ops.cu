@@ -59,6 +59,9 @@ constexpr uint32_t MAILBOX_CMD_CPUSHARE_START = 6u;
 constexpr uint32_t MAILBOX_CMD_CPUSHARE_COLLECT = 7u;
 constexpr uint32_t MAILBOX_CMD_STAGE_PREFETCH_RING = 8u;
 constexpr uint32_t MAILBOX_CMD_ELASTIC_INVALIDATE = 9u;
+constexpr uint32_t MAILBOX_CMD_BATCH_PREFILL = 10u;
+constexpr uint32_t MAX_BATCH_PREFILL_TOKENS = 4096u;
+constexpr uint32_t MAX_BATCH_PREFILL_TOPK = 16u;
 constexpr uint32_t MAX_CPUSHARE_EXPERTS = 64u;
 constexpr uint32_t MAX_CPUSHARE_BATCH_ROWS = 16384u;
 constexpr uint32_t MAX_STAGE_RING_BUFS = 8u;
@@ -294,6 +297,20 @@ struct alignas(64) SamRecallDesc {
     SamSlotHint hints[MAX_SAM_SLOTS];
 };
 
+struct alignas(64) BatchPrefillDesc {
+    uint64_t x_gpu_ptr;
+    uint64_t miss_ids_gpu_ptr;
+    uint64_t weights_gpu_ptr;
+    uint64_t out_gpu_ptr;
+    uint32_t num_tokens;
+    uint32_t top_k;
+    uint32_t hidden_size;
+    uint32_t layer_id;
+    uint32_t flags;
+    uint32_t has_miss;
+    uint32_t _pad[18];
+};
+
 struct alignas(64) XFlareMailbox {
     DoorbellLine door;
     DoneLine done;
@@ -321,6 +338,8 @@ struct alignas(64) XFlareMailbox {
     TpCoopDesc tp_coop;
     // ABI v10.3 Zero-Wait Host SAM + Strict Causal Draft Truncation control block (strictly appended after tp_coop!)
     SamRecallDesc sam_ctrl;
+    // ABI v10.4 Single-Shot Batched Medium Prefill DMA descriptor (strictly appended after sam_ctrl!)
+    BatchPrefillDesc batch_prefill;
 };
 
 static_assert(sizeof(DoorbellLine) == 64, "DoorbellLine must be 64B");
@@ -344,7 +363,9 @@ static_assert(sizeof(SamIngestEntry) == 128u, "SamIngestEntry must be 128B");
 static_assert(sizeof(SamSlotHint) == 128u, "SamSlotHint must be 128B");
 static_assert(sizeof(SamRecallDesc) == 303232u, "SamRecallDesc must be 303232B");
 static_assert(offsetof(XFlareMailbox, sam_ctrl) == 6521472u, "ABI v10.3 sam_ctrl offset");
-static_assert(sizeof(XFlareMailbox) == 6824704u, "XFlareMailbox ABI v10.3 size mismatch");
+static_assert(sizeof(BatchPrefillDesc) == 128u, "BatchPrefillDesc must be 128B");
+static_assert(offsetof(XFlareMailbox, batch_prefill) == 6824704u, "ABI v10.4 batch_prefill offset");
+static_assert(sizeof(XFlareMailbox) == 6824832u, "XFlareMailbox ABI v10.4 size mismatch");
 static_assert(sizeof(XFlareMailbox) <= 8 * 1024 * 1024, "XFlareMailbox must fit 8 MiB");
 
 __device__ __forceinline__ uint64_t read_globaltimer_ns() {
@@ -6179,6 +6200,256 @@ void hybrid_miss_gpu_load_b12x_nvfp4(
     );
 }
 
+// ABI v10.4 Single-Shot Batched Medium Prefill (`256 < T < stage_min_tokens`):
+//   1. `split_kernel` (multi-CTA): L2-coherent `__ldcg(&hot_slot_map[eid])` splits routes into
+//      `local_ids/local_weights` (GPU hot) + `miss_ids` (CPU cold), avoiding any CPU/GPU map race.
+//   2. `ring_kernel` (1 CTA): publishes GPU pointers into `mb->batch_prefill` and rings doorbell
+//      BEFORE GPU `self.hot` starts so CPU Hardware Copy Engine D2H + AVX-512 compute overlaps 100%
+//      with GPU hot experts + shared expert!
+//   3. `wait_kernel` + `add_kernel` (256 CTAs): waits with hardware `%globaltimer` guard, then fuses
+//      `out_bf16 += __ldcg(cpu_out_tmp)` in vectorized `uint4` (`bfloat162`).
+__global__ void hybrid_moe_batch_prefill_split_kernel(
+    XFlareMailbox* __restrict__ mb,
+    const int32_t* __restrict__ route_ids,
+    const float* __restrict__ route_weights,
+    const int32_t* __restrict__ hot_slot_map,
+    int32_t* __restrict__ local_ids,
+    float* __restrict__ local_weights,
+    int32_t* __restrict__ miss_ids,
+    int32_t total_r,
+    int32_t E,
+    int32_t hot_slots
+) {
+    __shared__ uint32_t s_block_miss;
+    if (threadIdx.x == 0) s_block_miss = 0u;
+    __syncthreads();
+
+    uint32_t my_miss = 0u;
+    const int32_t stride = static_cast<int32_t>(gridDim.x) * static_cast<int32_t>(blockDim.x);
+    for (int32_t idx = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);
+         idx < total_r;
+         idx += stride) {
+        const int32_t eid = route_ids[idx];
+        const float wt = route_weights[idx];
+        if (eid >= 0 && eid < E && wt != 0.0f) {
+            const int32_t slot = (hot_slots > 0) ? __ldcg(&hot_slot_map[eid]) : -1;
+            if (slot >= 0) {
+                local_ids[idx] = slot;
+                local_weights[idx] = wt;
+                miss_ids[idx] = -1;
+            } else {
+                local_ids[idx] = -1;
+                local_weights[idx] = 0.0f;
+                miss_ids[idx] = eid;
+                my_miss = 1u;
+            }
+        } else {
+            local_ids[idx] = -1;
+            local_weights[idx] = 0.0f;
+            miss_ids[idx] = -1;
+        }
+    }
+    if (my_miss != 0u) {
+        atomicOr(&s_block_miss, 1u);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && s_block_miss != 0u) {
+        st_rel_sys_u32(&mb->batch_prefill.has_miss, 1u);
+    }
+}
+
+__global__ void hybrid_moe_batch_prefill_ring_kernel(
+    XFlareMailbox* __restrict__ mb,
+    uint64_t* __restrict__ dev_seq_state,
+    const void* __restrict__ x_gpu_ptr,
+    const void* __restrict__ miss_ids_gpu_ptr,
+    const void* __restrict__ weights_gpu_ptr,
+    void* __restrict__ out_gpu_ptr,
+    int32_t layer_id,
+    int32_t T,
+    int32_t K,
+    int32_t H
+) {
+    if (threadIdx.x != 0) return;
+    const uint32_t hm = ld_acq_sys_u32(&mb->batch_prefill.has_miss);
+    st_rel_sys_u32(&mb->batch_prefill.has_miss, 0u);
+    if (hm == 0u || !decode_cpu_enabled(mb) || mb->abort.magic != MAILBOX_MAGIC) {
+        dev_seq_state[1] = 0ULL;
+        return;
+    }
+    mb->batch_prefill.x_gpu_ptr = reinterpret_cast<uint64_t>(x_gpu_ptr);
+    mb->batch_prefill.miss_ids_gpu_ptr = reinterpret_cast<uint64_t>(miss_ids_gpu_ptr);
+    mb->batch_prefill.weights_gpu_ptr = reinterpret_cast<uint64_t>(weights_gpu_ptr);
+    mb->batch_prefill.out_gpu_ptr = reinterpret_cast<uint64_t>(out_gpu_ptr);
+    mb->batch_prefill.num_tokens = static_cast<uint32_t>(T);
+    mb->batch_prefill.top_k = static_cast<uint32_t>(K);
+    mb->batch_prefill.hidden_size = static_cast<uint32_t>(H);
+    mb->batch_prefill.layer_id = static_cast<uint32_t>(layer_id);
+    mb->batch_prefill.flags = 0u;
+
+    const uint64_t next_seq = dev_seq_state[0] + 1ULL;
+    dev_seq_state[0] = next_seq;
+    dev_seq_state[1] = next_seq;
+
+    mb->door.cmd = MAILBOX_CMD_BATCH_PREFILL;
+    mb->door.layer_id = static_cast<uint32_t>(layer_id);
+    mb->door.num_tokens = static_cast<uint32_t>(T);
+    mb->door.num_routes = 0u;
+    mb->door.hidden_size = static_cast<uint32_t>(H);
+    mb->door.flags = 0u;
+
+    __threadfence_system();
+    st_rel_sys_u64(&mb->door.doorbell_seq, next_seq);
+}
+
+__global__ void hybrid_moe_batch_prefill_wait_kernel(
+    XFlareMailbox* __restrict__ mb,
+    uint64_t* __restrict__ dev_seq_state,
+    uint64_t timeout_ns
+) {
+    if (threadIdx.x != 0) return;
+    const uint64_t target = dev_seq_state[1];
+    if (target == 0ULL) return;
+
+    const uint64_t t_start = read_globaltimer_ns();
+    int ok = 1;
+    while (ld_acq_sys_u64(&mb->done.done_seq) < target) {
+        if ((read_globaltimer_ns() - t_start) > timeout_ns) {
+            st_rel_sys_u32(&mb->abort.abort_flag, 1u);
+            st_rel_sys_u32(&mb->done.status, 1u);
+            ok = -1;
+            break;
+        }
+    }
+    if (ok == 1) {
+        __threadfence_system();
+        if (ld_acq_sys_u32(&mb->done.status) != 0u) {
+            ok = -1;
+        }
+    }
+    if (ok != 1) {
+        dev_seq_state[1] = 0ULL;
+    }
+}
+
+__global__ void hybrid_moe_batch_prefill_add_kernel(
+    const uint64_t* __restrict__ dev_seq_state,
+    __nv_bfloat16* __restrict__ out_bf16,
+    const __nv_bfloat16* __restrict__ cpu_out_bf16,
+    int32_t total_vec4
+) {
+    if (dev_seq_state[1] == 0ULL) return;
+    uint4* dst4 = reinterpret_cast<uint4*>(out_bf16);
+    const uint4* src4 = reinterpret_cast<const uint4*>(cpu_out_bf16);
+    const int32_t stride = static_cast<int32_t>(gridDim.x) * static_cast<int32_t>(blockDim.x);
+    for (int32_t i = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);
+         i < total_vec4;
+         i += stride) {
+        const uint4 a = dst4[i];
+        const uint4 b = __ldcg(&src4[i]);
+        auto add2 = [](uint32_t x, uint32_t y) -> uint32_t {
+            const float2 fx = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x));
+            const float2 fy = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&y));
+            const __nv_bfloat162 res2 = __float22bfloat162_rn(make_float2(fx.x + fy.x, fx.y + fy.y));
+            return *reinterpret_cast<const uint32_t*>(&res2);
+        };
+        uint4 res;
+        res.x = add2(a.x, b.x);
+        res.y = add2(a.y, b.y);
+        res.z = add2(a.z, b.z);
+        res.w = add2(a.w, b.w);
+        dst4[i] = res;
+    }
+}
+
+void hybrid_moe_batch_prefill_dispatch(
+    torch::Tensor mailbox_u8,
+    torch::Tensor dev_seq_state,
+    torch::Tensor x_bf16,
+    torch::Tensor route_ids,
+    torch::Tensor route_weights,
+    torch::Tensor hot_slot_map,
+    torch::Tensor local_ids,
+    torch::Tensor local_weights,
+    torch::Tensor miss_ids,
+    torch::Tensor cpu_out_tmp,
+    int64_t layer_id,
+    int64_t hot_slots
+) {
+    TORCH_CHECK(
+        x_bf16.is_contiguous() && route_ids.is_contiguous() && route_weights.is_contiguous() &&
+        local_ids.is_contiguous() && local_weights.is_contiguous() &&
+        miss_ids.is_contiguous() && cpu_out_tmp.is_contiguous(),
+        "xflare hybrid_moe_batch_prefill_dispatch: all tensors must be contiguous"
+    );
+    const int32_t T = static_cast<int32_t>(x_bf16.size(0));
+    const int32_t H = static_cast<int32_t>(x_bf16.size(1));
+    const int32_t K = static_cast<int32_t>(route_ids.size(1));
+    const int32_t E = static_cast<int32_t>(hot_slot_map.size(0));
+    const int32_t total_r = T * K;
+    const int32_t blocks = std::min<int32_t>(256, std::max<int32_t>(1, (total_r + 255) / 256));
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    auto* mb = reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>());
+    hybrid_moe_batch_prefill_split_kernel<<<blocks, 256, 0, stream>>>(
+        mb,
+        route_ids.data_ptr<int32_t>(),
+        route_weights.data_ptr<float>(),
+        hot_slot_map.data_ptr<int32_t>(),
+        local_ids.data_ptr<int32_t>(),
+        local_weights.data_ptr<float>(),
+        miss_ids.data_ptr<int32_t>(),
+        total_r,
+        E,
+        static_cast<int32_t>(hot_slots)
+    );
+    hybrid_moe_batch_prefill_ring_kernel<<<1, 32, 0, stream>>>(
+        mb,
+        reinterpret_cast<uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
+        x_bf16.data_ptr(),
+        miss_ids.data_ptr(),
+        route_weights.data_ptr(),
+        cpu_out_tmp.data_ptr(),
+        static_cast<int32_t>(layer_id),
+        T,
+        K,
+        H
+    );
+}
+
+void hybrid_moe_batch_prefill_combine(
+    torch::Tensor mailbox_u8,
+    torch::Tensor dev_seq_state,
+    torch::Tensor out_bf16,
+    torch::Tensor cpu_out_tmp,
+    torch::Tensor x_keepalive,
+    torch::Tensor miss_ids_keepalive,
+    torch::Tensor weights_keepalive,
+    int64_t timeout_ns
+) {
+    // Keepalive inputs guarantee Ignition/Inductor static TransientPool memory planning keeps
+    // `x_bf16`, `miss_ids`, `route_weights`, and `cpu_out_tmp` un-aliased until CPU DMA finishes.
+    (void)x_keepalive;
+    (void)miss_ids_keepalive;
+    (void)weights_keepalive;
+    const int32_t T = static_cast<int32_t>(out_bf16.size(0));
+    const int32_t H = static_cast<int32_t>(out_bf16.size(1));
+    const int32_t total_vec4 = (T * H) / 8;
+    const int32_t blocks = std::min<int32_t>(256, std::max<int32_t>(1, (total_vec4 + 255) / 256));
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    auto* mb = reinterpret_cast<XFlareMailbox*>(mailbox_u8.data_ptr<uint8_t>());
+    hybrid_moe_batch_prefill_wait_kernel<<<1, 32, 0, stream>>>(
+        mb,
+        reinterpret_cast<uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
+        static_cast<uint64_t>(timeout_ns)
+    );
+    hybrid_moe_batch_prefill_add_kernel<<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const uint64_t*>(dev_seq_state.data_ptr<int64_t>()),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(cpu_out_tmp.data_ptr()),
+        total_vec4
+    );
+}
+
 } // namespace xflare
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -6196,6 +6467,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("hybrid_moe_combine", &xflare::hybrid_moe_combine, "XFlare SM120 Hybrid MoE Timeout-Guarded Combine (T<=256)");
     m.def("hybrid_moe_chunked_cpu", &xflare::hybrid_moe_chunked_cpu, "XFlare SM120 Hybrid MoE Chunked Prefill CPU Misses (T>256)");
     m.def("hybrid_moe_chunked_cpu_v9", &xflare::hybrid_moe_chunked_cpu_v9, "XFlare SM120 Hybrid MoE Chunked Prefill CPU Misses v9 (4096 Routes/Chunk)");
+    m.def("hybrid_moe_batch_prefill_dispatch", &xflare::hybrid_moe_batch_prefill_dispatch, "XFlare ABI v10.4 Single-Shot Batched Medium Prefill Dispatch (256<T<=4096)");
+    m.def("hybrid_moe_batch_prefill_combine", &xflare::hybrid_moe_batch_prefill_combine, "XFlare ABI v10.4 Single-Shot Batched Medium Prefill Combine (256<T<=4096)");
     m.def("hybrid_stage_request", &xflare::hybrid_stage_request, "XFlare Phase 3 Async CPU Stage Tile Request");
     m.def("hybrid_stage_dma_request", &xflare::hybrid_stage_dma_request, "XFlare Phase 3.6 Direct Hardware Copy Engine Stage DMA Request");
     m.def("hybrid_stage_dma_request_v9", &xflare::hybrid_stage_dma_request_v9, "XFlare ABI v9 Multi-Format 6-Plane Stage DMA Request");

@@ -381,9 +381,13 @@ struct ExpertGroup {
     m: u8,
     is_l3_hot: u8,
     row_base: u16, // offset in intermediate buffer `mid[row_base..row_base+m]`
-    tokens: [u8; MAX_GROUP_M],
+    tokens: [u16; MAX_GROUP_M],
     weights: [f32; MAX_GROUP_M],
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<ExpertGroup>() == 128);
+};
 
 /// Precomputed BF16 lookup table for MXFP4: `MXFP4_BF16_LUT[ue8m0_scale][e2m1_nibble]`.
 /// Each scale entry is 32 bytes (16 x u16 BF16), fitting in half a ZMM register for single-source `vpermb`!
@@ -1650,6 +1654,8 @@ struct SharedExec {
     x_bf16_ext: AtomicU64,
     active_tok_mask: [AtomicU64; 4],
     skip_inactive_zero: AtomicBool,
+    all_tokens_active: AtomicBool,
+    phase_b_zero_f32: AtomicBool,
     use_static_partition: AtomicBool,
     phase_a_lane_q: [[AtomicU32; MAX_LANES_PER_NODE + 1]; MAX_NODES],
     phase_b_lane_r: [[AtomicU32; MAX_LANES_PER_NODE + 1]; MAX_NODES],
@@ -2276,6 +2282,94 @@ unsafe fn run_gate_up_tile<const M: usize, const SCALE_2B: bool>(
                 }
                 r += 2;
             }
+        } else {
+            // Wide-M (5..=12): L1D-unpacked 4x6 AVX-512 vdpbf16ps GEMM (0 register spills, 1.0x MXFP4/s2b
+            // unpack amortized across all M tokens, vectorized 4-way ClampedSwiGLU + BF16 store).
+            const K_TILE: usize = 32; // 32 * 4 * 64B = 8 KiB gate + 8 KiB up = 16 KiB <= 32 KiB L1D
+            let mut wg_tile = std::mem::MaybeUninit::<[__m512bh; 4 * K_TILE]>::uninit();
+            let mut wu_tile = std::mem::MaybeUninit::<[__m512bh; 4 * K_TILE]>::uninit();
+            let wg_ptr = wg_tile.as_mut_ptr() as *mut __m512bh;
+            let wu_ptr = wu_tile.as_mut_ptr() as *mut __m512bh;
+
+            while r + 4 <= r1 {
+                let row0 = base_ptr.add(r * row_bytes);
+                let row1 = row0.add(row_bytes);
+                let row2 = row1.add(row_bytes);
+                let row3 = row2.add(row_bytes);
+                let (sg0, su0, sg1, su1, sg2, su2, sg3, su3) = if SCALE_2B {
+                    decode_ue8m0_s2b_vec_avx512(row0, n_blocks, shard, sg_s[0].as_mut_ptr());
+                    decode_ue8m0_s2b_vec_avx512(row0.add(s2b_vec_b), n_blocks, shard, su_s[0].as_mut_ptr());
+                    decode_ue8m0_s2b_vec_avx512(row1, n_blocks, shard, sg_s[1].as_mut_ptr());
+                    decode_ue8m0_s2b_vec_avx512(row1.add(s2b_vec_b), n_blocks, shard, su_s[1].as_mut_ptr());
+                    decode_ue8m0_s2b_vec_avx512(row2, n_blocks, shard, sg_s[2].as_mut_ptr());
+                    decode_ue8m0_s2b_vec_avx512(row2.add(s2b_vec_b), n_blocks, shard, su_s[2].as_mut_ptr());
+                    decode_ue8m0_s2b_vec_avx512(row3, n_blocks, shard, sg_s[3].as_mut_ptr());
+                    decode_ue8m0_s2b_vec_avx512(row3.add(s2b_vec_b), n_blocks, shard, su_s[3].as_mut_ptr());
+                    (
+                        sg_s[0].as_ptr(),
+                        su_s[0].as_ptr(),
+                        sg_s[1].as_ptr(),
+                        su_s[1].as_ptr(),
+                        sg_s[2].as_ptr(),
+                        su_s[2].as_ptr(),
+                        sg_s[3].as_ptr(),
+                        su_s[3].as_ptr(),
+                    )
+                } else {
+                    (
+                        row0,
+                        row0.add(n_blocks),
+                        row1,
+                        row1.add(n_blocks),
+                        row2,
+                        row2.add(n_blocks),
+                        row3,
+                        row3.add(n_blocks),
+                    )
+                };
+                let w0 = row0.add(gu_hdr_b);
+                let w1 = row1.add(gu_hdr_b);
+                let w2 = row2.add(gu_hdr_b);
+                let w3 = row3.add(gu_hdr_b);
+
+                let mut g_sums = [[0.0f32; 4]; M];
+                let mut u_sums = [[0.0f32; 4]; M];
+
+                let mut b0 = 0usize;
+                while b0 < n_blocks {
+                    let k_len = (n_blocks - b0).min(K_TILE);
+                    for k in 0..k_len {
+                        let b = b0 + k;
+                        let c = b * 32;
+                        let wp0 = w0.add(c);
+                        let wp1 = w1.add(c);
+                        let wp2 = w2.add(c);
+                        let wp3 = w3.add(c);
+                        let gd = wg_ptr.add(k * 4);
+                        let ud = wu_ptr.add(k * 4);
+                        *gd = unpack_mxfp4_32_vbmi(wp0, *sg0.add(b), shift_tbl, sel_tbl, mask1e);
+                        *ud = unpack_mxfp4_32_vbmi(wp0.add(16), *su0.add(b), shift_tbl, sel_tbl, mask1e);
+                        *gd.add(1) = unpack_mxfp4_32_vbmi(wp1, *sg1.add(b), shift_tbl, sel_tbl, mask1e);
+                        *ud.add(1) = unpack_mxfp4_32_vbmi(wp1.add(16), *su1.add(b), shift_tbl, sel_tbl, mask1e);
+                        *gd.add(2) = unpack_mxfp4_32_vbmi(wp2, *sg2.add(b), shift_tbl, sel_tbl, mask1e);
+                        *ud.add(2) = unpack_mxfp4_32_vbmi(wp2.add(16), *su2.add(b), shift_tbl, sel_tbl, mask1e);
+                        *gd.add(3) = unpack_mxfp4_32_vbmi(wp3, *sg3.add(b), shift_tbl, sel_tbl, mask1e);
+                        *ud.add(3) = unpack_mxfp4_32_vbmi(wp3.add(16), *su3.add(b), shift_tbl, sel_tbl, mask1e);
+                    }
+                    accum_4x_k_tile_all::<M>(wg_ptr, &xs, b0 * 32, k_len, &mut g_sums);
+                    accum_4x_k_tile_all::<M>(wu_ptr, &xs, b0 * 32, k_len, &mut u_sums);
+                    b0 += k_len;
+                }
+
+                let col0 = node_col_off + r;
+                for t in 0..M {
+                    let gv = _mm_loadu_ps(g_sums[t].as_ptr());
+                    let uv = _mm_loadu_ps(u_sums[t].as_ptr());
+                    let row_off = (grp.row_base as usize + t) * i_total + col0;
+                    apply_gated_act4_store_bf16(act, gv, uv, exec.mid_bf16.add(row_off));
+                }
+                r += 4;
+            }
         }
 
         while r < r1 {
@@ -2323,8 +2417,81 @@ unsafe fn run_gate_up_tile<const M: usize, const SCALE_2B: bool>(
     }
 }
 
+/// L1D-unpacked `4 x TM` AVX-512 `vdpbf16ps` micro-kernel (`TM <= 6` -> `<= 24` ZMM accumulators,
+/// 0 register spills, 2.4 FMAs per load). Accumulates 4 output rows x `TM` tokens across `k_len`
+/// pre-unpacked 32-element BF16 weight blocks stored contiguously as `[k][4]` in L1D cache.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+unsafe fn accum_4x_k_tile<const TM: usize>(
+    w_tile: *const __m512bh,
+    xs_ptr: *const *const u16,
+    c_base: usize,
+    k_len: usize,
+    sums_out: *mut [f32; 4],
+) {
+    unsafe {
+        let mut a0 = [_mm512_setzero_ps(); TM];
+        let mut a1 = [_mm512_setzero_ps(); TM];
+        let mut a2 = [_mm512_setzero_ps(); TM];
+        let mut a3 = [_mm512_setzero_ps(); TM];
+
+        let mut k = 0usize;
+        while k < k_len {
+            let wp = w_tile.add(k * 4);
+            let w0 = *wp;
+            let w1 = *wp.add(1);
+            let w2 = *wp.add(2);
+            let w3 = *wp.add(3);
+            let c = c_base + k * 32;
+            for t in 0..TM {
+                let xb = std::mem::transmute::<__m512i, __m512bh>(
+                    _mm512_loadu_si512((*xs_ptr.add(t)).add(c) as *const __m512i),
+                );
+                a0[t] = _mm512_dpbf16_ps(a0[t], w0, xb);
+                a1[t] = _mm512_dpbf16_ps(a1[t], w1, xb);
+                a2[t] = _mm512_dpbf16_ps(a2[t], w2, xb);
+                a3[t] = _mm512_dpbf16_ps(a3[t], w3, xb);
+            }
+            k += 1;
+        }
+        for t in 0..TM {
+            let v = hsum4_ps(a0[t], a1[t], a2[t], a3[t]);
+            let dst = (*sums_out.add(t)).as_mut_ptr();
+            let prev = _mm_loadu_ps(dst);
+            _mm_storeu_ps(dst, _mm_add_ps(prev, v));
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+unsafe fn accum_4x_k_tile_all<const M: usize>(
+    w_tile: *const __m512bh,
+    xs: &[*const u16; M],
+    c_base: usize,
+    k_len: usize,
+    sums_out: &mut [[f32; 4]; M],
+) {
+    unsafe {
+        let mut m0 = 0usize;
+        while m0 + 6 <= M {
+            accum_4x_k_tile::<6>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0));
+            m0 += 6;
+        }
+        match M - m0 {
+            0 => {}
+            1 => accum_4x_k_tile::<1>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0)),
+            2 => accum_4x_k_tile::<2>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0)),
+            3 => accum_4x_k_tile::<3>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0)),
+            4 => accum_4x_k_tile::<4>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0)),
+            5 => accum_4x_k_tile::<5>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0)),
+            _ => unreachable!(),
+        }
+    }
+}
+
 /// Phase B kernel: Down projection using 4-instruction AVX-512 VBMI unpack + `_mm512_dpbf16_ps`
-/// (`R=4` up to `M<=4`, `R=2` for `M=5..8`, 0 register spills).
+/// (`R=4` up to `M<=4`, L1D-unpacked `4x6` GEMM for `M>=5`, 0 register spills).
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
 unsafe fn run_down_tile<const M: usize, const SCALE_2B: bool>(
@@ -2423,44 +2590,58 @@ unsafe fn run_down_tile<const M: usize, const SCALE_2B: bool>(
                 }
                 r += 4;
             }
-        } else if M <= 8 {
-            while r + 2 <= r1 {
+        } else {
+            // Wide-M (5..=12): L1D-unpacked 4x6 AVX-512 vdpbf16ps Down GEMM (0 register spills,
+            // 1.0x MXFP4/s2b unpack across all M tokens, vectorized 4-wide `_mm_fmadd_ps` store).
+            const K_TILE: usize = 36; // 36 * 4 * 64B = 9 KiB <= 32 KiB L1D (exact 2 tiles for inter=2304!)
+            let mut wd_tile = std::mem::MaybeUninit::<[__m512bh; 4 * K_TILE]>::uninit();
+            let wd_ptr = wd_tile.as_mut_ptr() as *mut __m512bh;
+
+            while r + 4 <= r1 {
                 let r_p0 = base_ptr.add(r * row_bytes);
                 let r_p1 = r_p0.add(row_bytes);
-                let (row0, row1) = if SCALE_2B {
+                let r_p2 = r_p1.add(row_bytes);
+                let r_p3 = r_p2.add(row_bytes);
+                let (row0, row1, row2, row3) = if SCALE_2B {
                     decode_ue8m0_s2b_vec_avx512(r_p0, n_blocks, shard, sd_s[0].as_mut_ptr());
                     decode_ue8m0_s2b_vec_avx512(r_p1, n_blocks, shard, sd_s[1].as_mut_ptr());
-                    (sd_s[0].as_ptr(), sd_s[1].as_ptr())
+                    decode_ue8m0_s2b_vec_avx512(r_p2, n_blocks, shard, sd_s[2].as_mut_ptr());
+                    decode_ue8m0_s2b_vec_avx512(r_p3, n_blocks, shard, sd_s[3].as_mut_ptr());
+                    (sd_s[0].as_ptr(), sd_s[1].as_ptr(), sd_s[2].as_ptr(), sd_s[3].as_ptr())
                 } else {
-                    (r_p0, r_p1)
+                    (r_p0, r_p1, r_p2, r_p3)
                 };
                 let w0 = r_p0.add(dn_hdr_b);
                 let w1 = r_p1.add(dn_hdr_b);
+                let w2 = r_p2.add(dn_hdr_b);
+                let w3 = r_p3.add(dn_hdr_b);
 
-                let mut a0 = [_mm512_setzero_ps(); M];
-                let mut a1 = [_mm512_setzero_ps(); M];
-
-                for b in 0..n_blocks {
-                    let c = b * 32;
-                    let wd0 = unpack_mxfp4_32_vbmi(w0.add(b * 16), *row0.add(b), shift_tbl, sel_tbl, mask1e);
-                    let wd1 = unpack_mxfp4_32_vbmi(w1.add(b * 16), *row1.add(b), shift_tbl, sel_tbl, mask1e);
-                    for t in 0..M {
-                        let mb = std::mem::transmute::<__m512i, __m512bh>(
-                            _mm512_loadu_si512(mids[t].add(c) as *const __m512i),
-                        );
-                        a0[t] = _mm512_dpbf16_ps(a0[t], wd0, mb);
-                        a1[t] = _mm512_dpbf16_ps(a1[t], wd1, mb);
+                let mut d_sums = [[0.0f32; 4]; M];
+                let mut b0 = 0usize;
+                while b0 < n_blocks {
+                    let k_len = (n_blocks - b0).min(K_TILE);
+                    for k in 0..k_len {
+                        let b = b0 + k;
+                        let off = b * 16;
+                        let dst = wd_ptr.add(k * 4);
+                        *dst = unpack_mxfp4_32_vbmi(w0.add(off), *row0.add(b), shift_tbl, sel_tbl, mask1e);
+                        *dst.add(1) = unpack_mxfp4_32_vbmi(w1.add(off), *row1.add(b), shift_tbl, sel_tbl, mask1e);
+                        *dst.add(2) = unpack_mxfp4_32_vbmi(w2.add(off), *row2.add(b), shift_tbl, sel_tbl, mask1e);
+                        *dst.add(3) = unpack_mxfp4_32_vbmi(w3.add(off), *row3.add(b), shift_tbl, sel_tbl, mask1e);
                     }
+                    accum_4x_k_tile_all::<M>(wd_ptr, &mids, b0 * 32, k_len, &mut d_sums);
+                    b0 += k_len;
                 }
 
                 let out_col = out_col_base + (r - r0);
                 for t in 0..M {
-                    let wt = grp.weights[t];
+                    let wt = _mm_set1_ps(grp.weights[t]);
+                    let sums = _mm_loadu_ps(d_sums[t].as_ptr());
                     let base_out = out_ptr.add((grp.tokens[t] as usize) * out_stride + out_col);
-                    *base_out += _mm512_reduce_add_ps(a0[t]) * wt;
-                    *base_out.add(1) += _mm512_reduce_add_ps(a1[t]) * wt;
+                    let prev = _mm_loadu_ps(base_out);
+                    _mm_storeu_ps(base_out, _mm_fmadd_ps(sums, wt, prev));
                 }
-                r += 2;
+                r += 4;
             }
         }
 
@@ -3912,12 +4093,67 @@ fn run_worker_job(
                 }
                 return;
             }
-            if !out_bf16_ptr.is_null() {
+            let all_active = exec.all_tokens_active.load(Ordering::Relaxed);
+            let zero_f32 = exec.phase_b_zero_f32.load(Ordering::Relaxed);
+            // ABI v10.4 Batch Prefill L2-private Phase B accumulator (`n_tok > 64 && all_active`):
+            // Accumulates all `n_groups` experts into a core-private NUMA-local `[n_tok, width]` buffer
+            // (`<= 128 KiB` at `T=2048, width=16` -> 100% resident in Zen 4 1 MiB private L2!), eliminating
+            // cross-NUMA xGMI RMW & TLB thrashing on 40 MiB interleaved `out_f32`!
+            if all_active && width <= 16 && n_tok > L1_MAX_TOK {
+                thread_local! {
+                    static BATCH_PHASE_B_BUF: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                let need = n_tok * width;
+                BATCH_PHASE_B_BUF.with(|cell| {
+                    let mut buf = cell.borrow_mut();
+                    if buf.len() < need {
+                        buf.resize(need, 0.0);
+                    }
+                    let lp = buf.as_mut_ptr();
+                    unsafe {
+                        ptr::write_bytes(lp, 0, need);
+                        for g in 0..n_groups {
+                            let grp = &exec.groups[g];
+                            let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
+                            dispatch_down(exec, node, grp, r0, r1, lp, width, 0, use_nta);
+                        }
+                        if zero_f32 {
+                            if !out_ptr.is_null() {
+                                for t in 0..n_tok {
+                                    ptr::copy_nonoverlapping(lp.add(t * width), out_ptr.add(t * h + out_col), width);
+                                }
+                            }
+                            if !out_bf16_ptr.is_null() {
+                                for t in 0..n_tok {
+                                    pack_f32_to_bf16_avx512(
+                                        lp.add(t * width),
+                                        out_bf16_ptr.add(t * h + out_col),
+                                        width,
+                                    );
+                                }
+                            }
+                        } else if !out_ptr.is_null() {
+                            for t in 0..n_tok {
+                                let dst = out_ptr.add(t * h + out_col);
+                                let src = lp.add(t * width);
+                                for c in 0..width {
+                                    *dst.add(c) += *src.add(c);
+                                }
+                                if !out_bf16_ptr.is_null() {
+                                    pack_f32_to_bf16_avx512(dst, out_bf16_ptr.add(t * h + out_col), width);
+                                }
+                            }
+                        }
+                    }
+                });
+                return;
+            }
+            if zero_f32 {
                 unsafe {
                     for t in 0..n_tok {
-                        if tok_active(t) {
+                        if all_active || tok_active(t) {
                             ptr::write_bytes(out_ptr.add(t * h + out_col), 0, width);
-                        } else if !skip_inactive_zero {
+                        } else if !out_bf16_ptr.is_null() && !skip_inactive_zero {
                             // Zero inactive token directly in BF16 output for legacy Cores without `flags & 2`.
                             ptr::write_bytes(out_bf16_ptr.add(t * h + out_col), 0, width);
                         }
@@ -3934,7 +4170,7 @@ fn run_worker_job(
             if !out_bf16_ptr.is_null() {
                 unsafe {
                     for t in 0..n_tok {
-                        if tok_active(t) {
+                        if all_active || tok_active(t) {
                             pack_f32_to_bf16_avx512(
                                 out_ptr.add(t * h + out_col),
                                 out_bf16_ptr.add(t * h + out_col),
@@ -3955,9 +4191,23 @@ fn run_worker_job(
                 run_phase_b_slice(r, rend);
                 r = rend;
             }
+        } else if exec.all_tokens_active.load(Ordering::Relaxed) && n_tok > 64 && (h_n % 4) == 0 {
+            // Static balanced 4-row-aligned contiguous column bands tiled into 16-column L2 slices:
+            // eliminates atomic contention and limits tail imbalance to <= 1 quad (4 cols) across 14 lanes!
+            let quads = h_n / 4;
+            let q0 = (lane * quads) / lanes_usize;
+            let q1 = ((lane + 1) * quads) / lanes_usize;
+            let mut r = q0 * 4;
+            let band_end = if lane + 1 == lanes_usize { h_n } else { q1 * 4 };
+            while r < band_end {
+                let rend = (r + 16).min(band_end);
+                run_phase_b_slice(r, rend);
+                r = rend;
+            }
         } else {
+            let min_chunk = if n_tok > 64 && (h_n % 16) == 0 { 16 } else { 4 };
             while let Some((r0, r1)) =
-                claim_guided(&exec.node_phase_b_next[node].0, h_n, 32, 4, lanes_usize)
+                claim_guided(&exec.node_phase_b_next[node].0, h_n, 32, min_chunk, lanes_usize)
             {
                 let mut r = r0;
                 while r < r1 {
@@ -5085,6 +5335,8 @@ impl HostExpertEngine {
             x_bf16_ext: AtomicU64::new(0),
             active_tok_mask: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             skip_inactive_zero: AtomicBool::new(false),
+            all_tokens_active: AtomicBool::new(false),
+            phase_b_zero_f32: AtomicBool::new(false),
             use_static_partition: AtomicBool::new(false),
             phase_a_lane_q: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
             phase_b_lane_r: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
@@ -5975,7 +6227,7 @@ impl HostExpertEngine {
                 let g = &mut groups_mut[slot as usize];
                 if g.expert_id == r.expert_id && (g.m as usize) < MAX_GROUP_M {
                     let idx = g.m as usize;
-                    g.tokens[idx] = r.token_id;
+                    g.tokens[idx] = r.token_id as u16;
                     g.weights[idx] = r.weight;
                     g.m += 1;
                     g.is_l3_hot |= r.flags & 1;
@@ -5985,7 +6237,7 @@ impl HostExpertEngine {
                     for g2 in groups_mut[..n_groups].iter_mut() {
                         if g2.expert_id == r.expert_id && (g2.m as usize) < MAX_GROUP_M {
                             let idx = g2.m as usize;
-                            g2.tokens[idx] = r.token_id;
+                            g2.tokens[idx] = r.token_id as u16;
                             g2.weights[idx] = r.weight;
                             g2.m += 1;
                             g2.is_l3_hot |= r.flags & 1;
@@ -6002,8 +6254,8 @@ impl HostExpertEngine {
                     is_l3_hot: r.flags & 1,
                     row_base: 0,
                     tokens: {
-                        let mut a = [0u8; MAX_GROUP_M];
-                        a[0] = r.token_id;
+                        let mut a = [0u16; MAX_GROUP_M];
+                        a[0] = r.token_id as u16;
                         a
                     },
                     weights: {
@@ -6155,6 +6407,8 @@ impl HostExpertEngine {
                 self.exec.node_phase_b_next[n].0.store(0, Ordering::Relaxed);
             }
         }
+        self.exec.all_tokens_active.store(false, Ordering::Relaxed);
+        self.exec.phase_b_zero_f32.store(!out_bf16_opt.is_null(), Ordering::Relaxed);
         for w in 0..4 {
             self.exec.active_tok_mask[w].store(active_tok_mask[w], Ordering::Relaxed);
         }
@@ -6213,6 +6467,260 @@ impl HostExpertEngine {
 
     pub fn num_nodes(&self) -> usize {
         self.exec.num_nodes
+    }
+
+    /// ABI v10.4 Single-Shot Batched Medium Prefill (`256 < T <= MAX_BATCH_PREFILL_TOKENS`).
+    ///
+    /// Groups all `num_tokens * top_k` GPU-filtered cold routes by `expert_id` in `O(E + R)` and
+    /// executes **expert-partitioned waves** (`<= MAX_ROUTES` routes per wave) across all NUMA nodes:
+    /// - Each cold expert's DDR5 weights are read **1.00x** (eliminating the `2x..4x` redundant DDR5
+    ///   weight reads of the `256`-token chunk loop!).
+    /// - Multi-group experts (`M > 12`) disable NTA (`is_l3_hot = 1`) so consecutive `M=12` chunks
+    ///   reuse weights directly out of L2/L3 cache.
+    /// - Accumulates all waves in FP32 (`out_f32`, parallel-zeroed on Wave 0) and performs a single
+    ///   parallel AVX-512 BF16 rounding pass into `out_bf16` on the final wave (0-ULP / TVD=0!).
+    ///
+    /// Returns `(total_routes, num_waves)`.
+    pub fn forward_bf16_batch_prefill(
+        &mut self,
+        layer_id: usize,
+        num_tokens: usize,
+        top_k: usize,
+        x_bf16: &[u16],
+        miss_ids: &[i32],
+        weights: &[f32],
+        out_f32: &mut [f32],
+        out_bf16: &mut [u16],
+    ) -> (usize, usize) {
+        let h = self.exec.geom.hidden;
+        let num_e = self.exec.geom.num_experts;
+        if num_tokens == 0 || top_k == 0 || num_e == 0 {
+            return (0, 0);
+        }
+        debug_assert!(num_tokens <= mailbox::MAX_BATCH_PREFILL_TOKENS);
+        debug_assert!(x_bf16.len() >= num_tokens * h);
+        debug_assert!(out_f32.len() >= num_tokens * h);
+        debug_assert!(out_bf16.len() >= num_tokens * h);
+        let nr = (num_tokens * top_k).min(miss_ids.len()).min(weights.len());
+
+        // 1. O(E + R) counting bucket over local expert IDs [0..num_e)
+        let mut counts = vec![0usize; num_e];
+        let mut total_routes = 0usize;
+        for idx in 0..nr {
+            let eid = miss_ids[idx];
+            let w = weights[idx];
+            if eid >= 0 && (eid as usize) < num_e && w != 0.0 {
+                counts[eid as usize] += 1;
+                total_routes += 1;
+            }
+        }
+        if total_routes == 0 {
+            out_bf16[..num_tokens * h].fill(0);
+            return (0, 0);
+        }
+
+        let mut offsets = vec![0usize; num_e + 1];
+        for e in 0..num_e {
+            offsets[e + 1] = offsets[e] + counts[e];
+        }
+        let mut cursors = offsets[..num_e].to_vec();
+        let mut sorted_toks = vec![0u16; total_routes];
+        let mut sorted_wts = vec![0.0f32; total_routes];
+        for idx in 0..nr {
+            let eid = miss_ids[idx];
+            let w = weights[idx];
+            if eid >= 0 && (eid as usize) < num_e && w != 0.0 {
+                let e = eid as usize;
+                let pos = cursors[e];
+                cursors[e] = pos + 1;
+                sorted_toks[pos] = (idx / top_k) as u16;
+                sorted_wts[pos] = w;
+            }
+        }
+
+        // 2. Partition experts into waves with `<= MAX_ROUTES` routes and `<= MAX_ROUTES` groups each.
+        //    When a cold NVMe tier is active, also cap per-wave non-resident experts to fit RAM slots.
+        let cold_wave_cap: usize = match (self.cold_tier.as_ref(), self.tier_plan.as_ref()) {
+            (Some(ct), Some(plan)) => ct
+                .count_available_ram_slots(layer_id, &[0u64; cold_tier::EXPERT_PIN_MASK_WORDS], plan)
+                .max(1),
+            _ => usize::MAX,
+        };
+        let layer_base = layer_id * num_e;
+
+        // Each wave holds `(global_eid, start_in_sorted, end_in_sorted, total_cnt_for_expert)` slices.
+        struct WaveSlice {
+            global_eid: u16,
+            start: usize,
+            end: usize,
+            multi_group: bool,
+        }
+        let mut waves: Vec<Vec<WaveSlice>> = Vec::new();
+        let mut cur_wave: Vec<WaveSlice> = Vec::new();
+        let mut cur_routes = 0usize;
+        let mut cur_groups = 0usize;
+        let mut cur_cold_nonres = 0usize;
+
+        for e in 0..num_e {
+            let cnt = counts[e];
+            if cnt == 0 {
+                continue;
+            }
+            let global_eid = (layer_base + e) as u16;
+            let non_res = self.cold_tier.is_some()
+                && !self.exec.shards[0].is_ram_resident(global_eid as usize);
+            let mut s = offsets[e];
+            let e_end = offsets[e + 1];
+            let multi_group = cnt > MAX_GROUP_M;
+            while s < e_end {
+                let rem = e_end - s;
+                let take = rem.min(MAX_ROUTES);
+                let n_g = (take + MAX_GROUP_M - 1) / MAX_GROUP_M;
+                let need_flush = !cur_wave.is_empty()
+                    && (cur_routes + take > MAX_ROUTES
+                        || cur_groups + n_g > MAX_ROUTES
+                        || (non_res && cur_cold_nonres + 1 > cold_wave_cap));
+                if need_flush {
+                    waves.push(std::mem::take(&mut cur_wave));
+                    cur_routes = 0;
+                    cur_groups = 0;
+                    cur_cold_nonres = 0;
+                }
+                cur_wave.push(WaveSlice {
+                    global_eid,
+                    start: s,
+                    end: s + take,
+                    multi_group,
+                });
+                cur_routes += take;
+                cur_groups += n_g;
+                if non_res {
+                    cur_cold_nonres += 1;
+                }
+                s += take;
+            }
+        }
+        if !cur_wave.is_empty() {
+            waves.push(cur_wave);
+        }
+
+        // 3. Execute waves in sequence: Wave 0 zeroes `out_f32` in parallel, last wave packs `out_bf16` in parallel.
+        let num_waves = waves.len();
+        self.exec.x_bf16_ext.store(x_bf16.as_ptr() as u64, Ordering::Relaxed);
+        self.exec.all_tokens_active.store(true, Ordering::Relaxed);
+        self.exec.skip_inactive_zero.store(true, Ordering::Relaxed);
+        self.exec.out_f32.store(out_f32.as_mut_ptr() as u64, Ordering::Relaxed);
+
+        let active_base = self
+            .exec
+            .active_lanes_per_node
+            .load(Ordering::Relaxed)
+            .clamp(1, self.exec.max_lanes_per_node.min(MAX_LANES_PER_NODE));
+        let mut wave_global_eids: Vec<u16> = Vec::new();
+
+        for (w_idx, wave) in waves.iter().enumerate() {
+            if self.cold_tier.is_some() {
+                wave_global_eids.clear();
+                for ws in wave {
+                    if !self.exec.shards[0].is_ram_resident(ws.global_eid as usize) {
+                        wave_global_eids.push(ws.global_eid);
+                    }
+                }
+                if !wave_global_eids.is_empty() {
+                    self.ensure_global_experts_resident(&wave_global_eids);
+                }
+            }
+
+            let groups_mut = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.exec.groups.as_ptr() as *mut ExpertGroup,
+                    MAX_ROUTES,
+                )
+            };
+            let mut n_groups = 0usize;
+            let mut row_cursor = 0usize;
+            for ws in wave {
+                let mut pos = ws.start;
+                while pos < ws.end {
+                    let m = (ws.end - pos).min(MAX_GROUP_M);
+                    let mut toks = [0u16; MAX_GROUP_M];
+                    let mut wts = [0.0f32; MAX_GROUP_M];
+                    for j in 0..m {
+                        toks[j] = sorted_toks[pos + j];
+                        wts[j] = sorted_wts[pos + j];
+                    }
+                    groups_mut[n_groups] = ExpertGroup {
+                        expert_id: ws.global_eid,
+                        m: m as u8,
+                        // Disable NTA when an expert spans >=2 consecutive M=12 groups so L2/L3 retains weights!
+                        is_l3_hot: if ws.multi_group { 1 } else { 0 },
+                        row_base: row_cursor as u16,
+                        tokens: toks,
+                        weights: wts,
+                    };
+                    n_groups += 1;
+                    row_cursor += m;
+                    pos += m;
+                }
+            }
+
+            let lanes = if self.exec.max_lanes_per_node > active_base
+                && row_cursor >= self.exec.smt_route_thresh
+            {
+                self.exec.max_lanes_per_node
+            } else {
+                active_base
+            };
+            self.exec.use_static_partition.store(false, Ordering::Relaxed);
+            for n in 0..self.exec.num_nodes {
+                self.exec.node_phase_a_next[n].0.store(0, Ordering::Relaxed);
+                self.exec.node_phase_b_next[n].0.store(0, Ordering::Relaxed);
+            }
+            self.exec.num_tokens_active.store(num_tokens as u32, Ordering::Relaxed);
+            self.exec.num_groups.store(n_groups as u32, Ordering::Relaxed);
+            self.exec.phase_b_zero_f32.store(w_idx == 0, Ordering::Relaxed);
+            let out_bf16_ptr = if w_idx + 1 == num_waves {
+                out_bf16.as_mut_ptr()
+            } else {
+                ptr::null_mut()
+            };
+            self.exec.out_bf16.store(out_bf16_ptr as u64, Ordering::Relaxed);
+
+            self.seq += 1;
+            let seq = self.seq;
+            self.exec.publish_job_ex(seq, lanes, TaskKind::MoeForward, false);
+            if lanes > self.exec.lanes_per_node {
+                self.exec.smt_wake_calls.fetch_add(1, Ordering::Relaxed);
+                self.exec.smt_job_seq.0.swap(
+                    pack_job(seq, lanes, TaskKind::MoeForward, false),
+                    Ordering::SeqCst,
+                );
+                if self.exec.smt_parked.0.load(Ordering::SeqCst) > 0 {
+                    self.exec.smt_futex.0.fetch_add(1, Ordering::SeqCst);
+                    futex_wake_all(&self.exec.smt_futex);
+                }
+            }
+            run_worker_job(
+                &self.exec,
+                0,
+                self.exec.lanes_per_node - 1,
+                seq,
+                lanes,
+                TaskKind::MoeForward as u32,
+                false,
+                &mut self.blackhole,
+            );
+            for n in 0..self.exec.num_nodes {
+                while self.exec.node_done_seq[n].0.load(Ordering::Acquire) < seq {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
+        self.exec.all_tokens_active.store(false, Ordering::Relaxed);
+        self.exec.phase_b_zero_f32.store(false, Ordering::Relaxed);
+        self.exec.skip_inactive_zero.store(false, Ordering::Relaxed);
+        (total_routes, num_waves)
     }
 
 
@@ -6508,6 +7016,8 @@ impl HostExpertEngine {
         let mut stage_dma_failed = false;
         let mut cpushare: Option<swap::CpuShareEngine> = None;
         let mut cpushare_failed = false;
+        let mut batch_prefill_dma: Option<swap::BatchPrefillDma> = None;
+        let mut batch_prefill_failed = false;
         let mut peer_stage_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
         let peer_stop = Arc::new(AtomicBool::new(false));
         enum R0StageDmaJob {
@@ -7010,6 +7520,24 @@ impl HostExpertEngine {
                     }
                 }
             }
+            if cfg.tp_world <= 1
+                && std::env::var("XFLARE_BATCH_PREFILL_DMA")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true)
+            {
+                match swap::BatchPrefillDma::init(
+                    self.exec.geom,
+                    mailbox::MAX_BATCH_PREFILL_TOKENS,
+                    cfg.cuda_context,
+                    0,
+                ) {
+                    Ok(eng) => batch_prefill_dma = Some(eng),
+                    Err(e) => {
+                        eprintln!("[xflare-batch-prefill] WARNING: eager init failed ({e})");
+                        batch_prefill_failed = true;
+                    }
+                }
+            }
         }
         let _miss_gpu_pinner = if cfg.cuda_context != 0 {
             if let Some((pinner, layer_meta)) = MissGpuPinner::try_init(
@@ -7126,31 +7654,7 @@ impl HostExpertEngine {
                     if layer_id == first_routed_layer && slab_id == 0 {
                         // Ensure any in-flight inter-step tile-map DMA has 100% landed before 16K prefill reads tiles
                         swapper.try_flush_pending(true, None);
-            self.complete_cold_lookahead_if_any();
-            if let Some(ref ct) = self.cold_tier {
-                let mb_read = ct.total_bytes_read as f64 / (1024.0 * 1024.0);
-                let avg_wait_us = if ct.total_fetches > 0 {
-                    (ct.total_io_wait_ns as f64) / (ct.total_fetches as f64 * 1000.0)
-                } else {
-                    0.0
-                };
-                let avg_sub_us = if ct.total_fetches > 0 {
-                    (ct.total_io_submit_ns as f64) / (ct.total_fetches as f64 * 1000.0)
-                } else {
-                    0.0
-                };
-                eprintln!(
-                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_sub={:.1}us avg_wait={:.1}us overlap_calls={} lookahead={}",
-                    ct.direct_io_enabled,
-                    ct.total_fetches,
-                    ct.total_evictions,
-                    mb_read,
-                    avg_sub_us,
-                    avg_wait_us,
-                    ct.decode_overlap_calls,
-                    ct.lookahead_prefetches,
-                );
-            }
+                        self.complete_cold_lookahead_if_any();
                     }
                     let layout = self.exec.stage_layout;
                     if cfg.stage_slab_addr != 0 && cfg.stage_slab_nbytes >= layout.total_bytes {
@@ -7347,31 +7851,7 @@ impl HostExpertEngine {
                         } else {
                             swapper.try_flush_pending(true, None);
                         }
-            self.complete_cold_lookahead_if_any();
-            if let Some(ref ct) = self.cold_tier {
-                let mb_read = ct.total_bytes_read as f64 / (1024.0 * 1024.0);
-                let avg_wait_us = if ct.total_fetches > 0 {
-                    (ct.total_io_wait_ns as f64) / (ct.total_fetches as f64 * 1000.0)
-                } else {
-                    0.0
-                };
-                let avg_sub_us = if ct.total_fetches > 0 {
-                    (ct.total_io_submit_ns as f64) / (ct.total_fetches as f64 * 1000.0)
-                } else {
-                    0.0
-                };
-                eprintln!(
-                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_sub={:.1}us avg_wait={:.1}us overlap_calls={} lookahead={}",
-                    ct.direct_io_enabled,
-                    ct.total_fetches,
-                    ct.total_evictions,
-                    mb_read,
-                    avg_sub_us,
-                    avg_wait_us,
-                    ct.decode_overlap_calls,
-                    ct.lookahead_prefetches,
-                );
-            }
+                        self.complete_cold_lookahead_if_any();
                     }
                     if stage_dma.is_none() && r0_ring_tx.is_none() && !stage_dma_failed {
                         let hint_ptr = if use_stage_ring_v9 {
@@ -7530,31 +8010,7 @@ impl HostExpertEngine {
                     if layer_id < first_routed_layer { first_routed_layer = layer_id; }
                     if layer_id == first_routed_layer {
                         swapper.try_flush_pending(true, None);
-            self.complete_cold_lookahead_if_any();
-            if let Some(ref ct) = self.cold_tier {
-                let mb_read = ct.total_bytes_read as f64 / (1024.0 * 1024.0);
-                let avg_wait_us = if ct.total_fetches > 0 {
-                    (ct.total_io_wait_ns as f64) / (ct.total_fetches as f64 * 1000.0)
-                } else {
-                    0.0
-                };
-                let avg_sub_us = if ct.total_fetches > 0 {
-                    (ct.total_io_submit_ns as f64) / (ct.total_fetches as f64 * 1000.0)
-                } else {
-                    0.0
-                };
-                eprintln!(
-                    "[xflare-cold-tier SUMMARY] O_DIRECT={} fetches={} evictions={} read={:.1}MiB avg_sub={:.1}us avg_wait={:.1}us overlap_calls={} lookahead={}",
-                    ct.direct_io_enabled,
-                    ct.total_fetches,
-                    ct.total_evictions,
-                    mb_read,
-                    avg_sub_us,
-                    avg_wait_us,
-                    ct.decode_overlap_calls,
-                    ct.lookahead_prefetches,
-                );
-            }
+                        self.complete_cold_lookahead_if_any();
                     }
                     let req_tok = mb.cpushare.num_tokens as usize;
                     // CRITICAL: Never invoke `cuMemHostRegister` / `cuMemHostUnregister` lazily while a
@@ -7604,6 +8060,61 @@ impl HostExpertEngine {
                     };
                     mb.done.status.store(if ok { 0 } else { 2 }, Ordering::Relaxed);
                     mb.done.done_seq.store(seq, Ordering::Release);
+                }
+                mailbox::MAILBOX_CMD_BATCH_PREFILL => {
+                    if layer_id < first_routed_layer {
+                        first_routed_layer = layer_id;
+                    }
+                    if layer_id == first_routed_layer {
+                        swapper.try_flush_pending(true, None);
+                        self.complete_cold_lookahead_if_any();
+                    }
+                    let desc = mb.batch_prefill;
+                    let req_tok = desc.num_tokens as usize;
+                    let req_k = desc.top_k as usize;
+                    let bp_layer = (desc.layer_id as usize).min(num_layers - 1);
+                    if batch_prefill_dma.is_none() && !batch_prefill_failed {
+                        eprintln!(
+                            "[xflare-batch-prefill] WARNING: BatchPrefillDma unavailable (req_tok={req_tok}); ensure eager boot init succeeded"
+                        );
+                        batch_prefill_failed = true;
+                    }
+                    let ok = if let Some(ref mut bp) = batch_prefill_dma {
+                        if req_tok > bp.max_tokens() {
+                            eprintln!(
+                                "[xflare-batch-prefill] WARNING: req_tok={req_tok} exceeds max_tokens={} (set XFLARE_BATCH_PREFILL_MAX_TOKENS={req_tok})",
+                                bp.max_tokens()
+                            );
+                            false
+                        } else if bp.fetch_layer(&desc) {
+                            let tc0 = std::time::Instant::now();
+                            let (x_s, ids_s, w_s, out_f32_s, out_bf16_s) =
+                                bp.host_slices_mut(req_tok, req_k);
+                            let (n_routes, n_waves) = self.forward_bf16_batch_prefill(
+                                bp_layer,
+                                req_tok,
+                                req_k,
+                                x_s,
+                                ids_s,
+                                w_s,
+                                out_f32_s,
+                                out_bf16_s,
+                            );
+                            bp.total_compute_ns += tc0.elapsed().as_nanos() as u64;
+                            bp.total_layers += 1;
+                            bp.total_tokens += req_tok as u64;
+                            bp.total_routes += n_routes as u64;
+                            bp.total_waves += n_waves as u64;
+                            bp.push_output(&desc)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    mb.done.status.store(if ok { 0 } else { 2 }, Ordering::Relaxed);
+                    mb.done.done_seq.store(seq, Ordering::Release);
+                    total_calls += 1;
                 }
                 mailbox::MAILBOX_CMD_MOE_FORWARD => {
                     if layer_id < first_routed_layer { first_routed_layer = layer_id; }
@@ -8064,6 +8575,21 @@ impl HostExpertEngine {
                         100.0 * (cs.slices_overlapped as f64) / tot_sl,
                         cs.slices_overlapped,
                         cs.slices_overlapped + cs.slices_at_collect,
+                    );
+                }
+            }
+            if let Some(ref bp) = batch_prefill_dma {
+                if bp.total_layers > 0 {
+                    let nl = bp.total_layers as f64;
+                    eprintln!(
+                        "[xflare-batch-prefill SUMMARY] layers={} avg_tok={:.0} avg_routes={:.0} avg_waves={:.2} | avg_d2h={:.2}ms avg_compute={:.2}ms avg_h2d={:.2}ms",
+                        bp.total_layers,
+                        bp.total_tokens as f64 / nl,
+                        bp.total_routes as f64 / nl,
+                        bp.total_waves as f64 / nl,
+                        bp.total_d2h_ns as f64 / (nl * 1e6),
+                        bp.total_compute_ns as f64 / (nl * 1e6),
+                        bp.total_h2d_ns as f64 / (nl * 1e6),
                     );
                 }
             }
@@ -8560,7 +9086,8 @@ mod p64_tests {
         assert_eq!(std::mem::offset_of!(mailbox::XFlareMailbox, routes_ext), 6_377_984);
         assert_eq!(std::mem::offset_of!(mailbox::XFlareMailbox, miss_gpu), 6_431_872);
         assert_eq!(std::mem::offset_of!(mailbox::XFlareMailbox, sam_ctrl), 6_521_472);
-        assert_eq!(mailbox::XFlareMailbox::byte_size(), 6_824_704);
+        assert_eq!(std::mem::offset_of!(mailbox::XFlareMailbox, batch_prefill), 6_824_704);
+        assert_eq!(mailbox::XFlareMailbox::byte_size(), 6_824_832);
         assert!(mailbox::XFlareMailbox::byte_size() <= mailbox::MAILBOX_ALLOC_BYTES);
 
         let geom = MoeGeometry {
@@ -10096,6 +10623,140 @@ mod p64_tests {
                     out_s2b[i]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn batch_prefill_expert_waves_match_scalar_ref_across_multi_wave_and_multi_group() {
+        // Exercises T = 512, 1024, 1536, 2048 with top_k = 4 across 8 experts (up to 8,192 routes ->
+        // 2 expert waves, >256 tokens testing u16 token_id, and M > 12 multi-group experts!).
+        let geom = MoeGeometry {
+            hidden: 512,
+            inter: 256,
+            num_experts: 8,
+            act: GatedAct::ClampedSwiGlu { limit: 7.0 },
+        };
+        let mut state: u64 = 0xDEAD_BEEF_CAFE_1234;
+        let mut next_u32 = || -> u32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 32) as u32
+        };
+
+        let layer_fmts = [ExpertFormat::Mxfp4Block32, ExpertFormat::Mxfp4Block32];
+        let mut eng = HostExpertEngine::new_synthetic_with_formats(
+            geom,
+            &layer_fmts,
+            geom.num_experts,
+            2,
+            false,
+            false,
+        )
+        .unwrap();
+
+        for &n_tok in &[512usize, 1024, 1536, 2048] {
+            let top_k = 4usize;
+            let layer_id = if n_tok >= 1536 { 1 } else { 0 };
+            let mut x_bf16 = vec![0u16; n_tok * geom.hidden];
+            for v in x_bf16.iter_mut() {
+                let f = ((next_u32() % 200) as f32 - 100.0) * 0.005;
+                *v = (f.to_bits() >> 16) as u16;
+            }
+            let mut miss_ids = vec![-1i32; n_tok * top_k];
+            let mut weights = vec![0.0f32; n_tok * top_k];
+            for t in 0..n_tok {
+                // Leave every 17th token completely hot (0 misses) to verify zeroing of untouched rows!
+                if t % 17 == 0 {
+                    continue;
+                }
+                for k in 0..top_k {
+                    let eid = ((t * 3 + k * 2) % geom.num_experts) as i32;
+                    // Mask out expert 0 as "hot" (-1)
+                    if eid == 0 {
+                        miss_ids[t * top_k + k] = -1;
+                        weights[t * top_k + k] = 0.0;
+                    } else {
+                        miss_ids[t * top_k + k] = eid;
+                        weights[t * top_k + k] = 0.15 + 0.05 * (k as f32);
+                    }
+                }
+            }
+
+            // Fill outputs with sentinel garbage before call to verify parallel zeroing
+            let mut out_f32 = vec![999.0f32; n_tok * geom.hidden];
+            let mut out_bf16 = vec![0x7F80u16; n_tok * geom.hidden];
+            let (tot_r, n_waves) = eng.forward_bf16_batch_prefill(
+                layer_id,
+                n_tok,
+                top_k,
+                &x_bf16,
+                &miss_ids,
+                &weights,
+                &mut out_f32,
+                &mut out_bf16,
+            );
+            assert!(tot_r > 0);
+            if n_tok == 2048 {
+                assert!(n_waves >= 2, "expected >=2 expert waves at T=2048 (tot_r={tot_r}), got {n_waves}");
+            }
+
+            // Reference check against chunked `forward_bf16` (128 tokens at a time)
+            let mut ref_f32 = vec![0.0f32; n_tok * geom.hidden];
+            for t0 in (0..n_tok).step_by(128) {
+                let ct = (n_tok - t0).min(128);
+                let mut rts = Vec::new();
+                for dt in 0..ct {
+                    let t = t0 + dt;
+                    for k in 0..top_k {
+                        let eid = miss_ids[t * top_k + k];
+                        let w = weights[t * top_k + k];
+                        if eid >= 0 && w != 0.0 {
+                            rts.push(CpuRoute {
+                                expert_id: (layer_id * geom.num_experts + eid as usize) as u16,
+                                token_id: dt as u8,
+                                flags: 0,
+                                weight: w,
+                            });
+                        }
+                    }
+                }
+                if !rts.is_empty() {
+                    eng.forward_bf16(
+                        ct,
+                        &x_bf16[t0 * geom.hidden..(t0 + ct) * geom.hidden],
+                        &rts,
+                        &mut ref_f32[t0 * geom.hidden..(t0 + ct) * geom.hidden],
+                    );
+                }
+            }
+
+            // Verify FP32 relative L2 matches chunked reference (< 1e-5 across expert-order FP32
+            // reassociation) and BF16 packing matches `f32_to_bf16(out_f32)` bit-for-bit (0-ULP)!
+            let mut err_sq = 0.0f64;
+            let mut ref_sq = 0.0f64;
+            for i in 0..(n_tok * geom.hidden) {
+                let d = (out_f32[i] - ref_f32[i]) as f64;
+                err_sq += d * d;
+                ref_sq += (ref_f32[i] as f64) * (ref_f32[i] as f64);
+                let expected_bf16 = f32_to_bf16(out_f32[i]);
+                assert_eq!(
+                    out_bf16[i], expected_bf16,
+                    "T={n_tok} layer={layer_id} idx={i}: AVX-512 BF16 pack mismatch: {:04x} vs {:04x} (f32={})",
+                    out_bf16[i], expected_bf16, out_f32[i]
+                );
+                if (i / geom.hidden) % 17 == 0 {
+                    assert_eq!(out_bf16[i], 0, "untouched hot-only token must be exact 0 BF16");
+                }
+            }
+            let rel_l2 = (err_sq / ref_sq.max(1e-30)).sqrt();
+            assert!(
+                ref_sq.sqrt() > 1.0,
+                "T={n_tok} layer={layer_id}: ref norm unexpectedly tiny: {}",
+                ref_sq.sqrt()
+            );
+            assert!(
+                rel_l2 < 1e-5,
+                "T={n_tok} layer={layer_id}: FP32 rel_l2={rel_l2:.3e} >= 1e-5"
+            );
         }
     }
 }

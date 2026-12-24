@@ -49,6 +49,7 @@ ensure_custom_ops_registered()
 # 256 tokens x 5120 BF16 input/output + 1536 CpuRoutes -> 4x fewer cold prefill reads!).
 DEFAULT_MAILBOX_BYTES = 8 * 1024 * 1024
 MAX_SINGLE_SHOT_TOKENS = 256
+MAX_BATCH_PREFILL_TOKENS = 4096
 STAGE_TILE_EXPERTS = 32
 STAGE_PREFILL_MIN_TOKENS = 2048
 DECODE_TIMEOUT_NS = 500_000_000     # 500 ms hardware %globaltimer guard (absorbs rare NVMe/OS stalls)
@@ -2411,6 +2412,59 @@ class PreparedHybridRoutedExperts:
             torch.ops.xflare.hybrid_elastic_invalidate_sync(
                 self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS
             )
+        use_batch_prefill_dma = (
+            self.host_mode == "mailbox"
+            and MAX_SINGLE_SHOT_TOKENS < self.tokens <= MAX_BATCH_PREFILL_TOKENS
+            and source.dtype == torch.bfloat16
+            and os.environ.get("XFLARE_BATCH_PREFILL_DMA", "1") != "0"
+        )
+        if use_batch_prefill_dma:
+            # ABI v10.4 Single-Shot Batched Medium Prefill (`256 < T < stage_min_tokens`):
+            # 1. Split hot vs cold on GPU (L2-coherent `__ldcg`) & ring CPU DMA doorbell BEFORE `self.hot`!
+            # 2. Execute GPU `self.hot` + `shared_fn()` IN PARALLEL with CPU D2H + 1.00x DDR5 expert waves + H2D!
+            # 3. Wait with hardware `%globaltimer` guard & fuse `out += __ldcg(cpu_out_tmp)` across 256 CTAs.
+            src_c = source.contiguous()
+            ids_i32 = ids.to(torch.int32).contiguous()
+            w_f32 = weights.to(torch.float32).contiguous()
+            local_ids = torch.empty_like(ids_i32)
+            local_weights = torch.empty_like(w_f32)
+            miss_ids = torch.empty_like(ids_i32)
+            cpu_out_tmp = torch.empty_like(src_c)
+            torch.ops.xflare.hybrid_moe_batch_prefill_dispatch(
+                self.mailbox_view,
+                self.dev_seq_state,
+                src_c,
+                ids_i32,
+                w_f32,
+                self.hot_slot_map,
+                local_ids,
+                local_weights,
+                miss_ids,
+                cpu_out_tmp,
+                self.layer,
+                self.hot_slots,
+            )
+            out = self.hot(
+                src_c,
+                local_ids,
+                local_weights,
+                prequant_a_values=prequant_a_values,
+                prequant_a_scales=prequant_a_scales,
+                a_scales=a_scales,
+            )
+            shared_out = shared_fn() if shared_fn is not None else None
+            torch.ops.xflare.hybrid_moe_batch_prefill_combine(
+                self.mailbox_view,
+                self.dev_seq_state,
+                out,
+                cpu_out_tmp,
+                src_c,
+                miss_ids,
+                w_f32,
+                PREFILL_TIMEOUT_NS,
+            )
+            return out + shared_out if shared_out is not None else out
+
         if self.host_mode == "mailbox" and (self.hot_tensors is not None or self.hot_tensors_v9 is not None):
             # L2-coherent `__ldcg` remap so dynamic hot-slot swaps stay 100% consistent during chunked prefill too
             ids_i32 = ids.to(torch.int32)
@@ -3893,6 +3947,45 @@ class PreparedHybridSiTUExperts:
             return out_bf16
 
         # 3. Medium Prefill (`256 < T < stage_min_tokens`) or `host_mode == "stub"`
+        if (
+            self.host_mode == "mailbox"
+            and MAX_SINGLE_SHOT_TOKENS < self.tokens <= MAX_BATCH_PREFILL_TOKENS
+            and source.dtype == torch.bfloat16
+            and os.environ.get("XFLARE_BATCH_PREFILL_DMA", "1") != "0"
+        ):
+            src_c = source.contiguous()
+            ids_c = ids_i32.contiguous()
+            w_c = w_f32.contiguous()
+            local_ids = torch.empty_like(ids_c)
+            local_weights = torch.empty_like(w_c)
+            miss_ids = torch.empty_like(ids_c)
+            cpu_out_tmp = torch.empty_like(src_c)
+            torch.ops.xflare.hybrid_moe_batch_prefill_dispatch(
+                self.mailbox_view,
+                self.dev_seq_state,
+                src_c,
+                ids_c,
+                w_c,
+                self.hot_slot_map,
+                local_ids,
+                local_weights,
+                miss_ids,
+                cpu_out_tmp,
+                self.layer,
+                self.total_hot_slots,
+            )
+            out = self._run_hot_split(src_c, local_ids, local_weights)
+            torch.ops.xflare.hybrid_moe_batch_prefill_combine(
+                self.mailbox_view,
+                self.dev_seq_state,
+                out,
+                cpu_out_tmp,
+                src_c,
+                miss_ids,
+                w_c,
+                PREFILL_TIMEOUT_NS,
+            )
+            return out
         local_ids = torch.empty_like(ids_i32)
         local_weights = torch.empty_like(w_f32)
         if self.host_mode == "mailbox":

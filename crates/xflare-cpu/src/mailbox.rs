@@ -53,6 +53,9 @@ pub const MAILBOX_CMD_CPUSHARE_START: u32 = 6;
 pub const MAILBOX_CMD_CPUSHARE_COLLECT: u32 = 7;
 pub const MAILBOX_CMD_STAGE_PREFETCH_RING: u32 = 8;
 pub const MAILBOX_CMD_ELASTIC_INVALIDATE: u32 = 9;
+pub const MAILBOX_CMD_BATCH_PREFILL: u32 = 10;
+pub const MAX_BATCH_PREFILL_TOKENS: usize = 4096;
+pub const MAX_BATCH_PREFILL_TOPK: usize = 16;
 pub const MAX_CPUSHARE_EXPERTS: usize = 64;
 pub const MAX_CPUSHARE_BATCH_ROWS: usize = 16384;
 pub const MAX_STAGE_RING_BUFS: usize = 8;
@@ -398,6 +401,25 @@ pub struct SamRecallDesc {
     pub hints: [SamSlotHint; MAX_SAM_SLOTS],
 }
 
+/// ABI v10.4 Single-Shot Batched Medium Prefill (`256 < T < stage_min_tokens`) DMA descriptor.
+/// Strictly appended after `sam_ctrl` inside the fixed 8 MiB `xflare_mailbox` allocation
+/// (100% backward compatible with all ABI v10.0..v10.3 Cores!).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct BatchPrefillDesc {
+    pub x_gpu_ptr: u64,
+    pub miss_ids_gpu_ptr: u64,
+    pub weights_gpu_ptr: u64,
+    pub out_gpu_ptr: u64,
+    pub num_tokens: u32,
+    pub top_k: u32,
+    pub hidden_size: u32,
+    pub layer_id: u32,
+    pub flags: u32,
+    pub has_miss: u32,
+    pub _pad: [u32; 18],
+}
+
 #[repr(C, align(64))]
 pub struct XFlareMailbox {
     pub door: DoorbellLine,
@@ -430,6 +452,8 @@ pub struct XFlareMailbox {
     pub tp_coop: TpCoopDesc,
     // ABI v10.3 Zero-Wait Host SAM + Strict Causal Draft Truncation control block (strictly appended after `tp_coop`!)
     pub sam_ctrl: SamRecallDesc,
+    // ABI v10.4 Single-Shot Batched Medium Prefill DMA descriptor (strictly appended after `sam_ctrl`!)
+    pub batch_prefill: BatchPrefillDesc,
 }
 
 impl XFlareMailbox {
@@ -471,6 +495,7 @@ impl XFlareMailbox {
             (*p).miss_gpu.active_stolen_page_off = [MISS_GPU_UNPINNED; 4];
             std::ptr::write_bytes(&mut (*p).tp_coop as *mut TpCoopDesc, 0, 1);
             std::ptr::write_bytes(&mut (*p).sam_ctrl as *mut SamRecallDesc, 0, 1);
+            std::ptr::write_bytes(&mut (*p).batch_prefill as *mut BatchPrefillDesc, 0, 1);
             (*p).sam_ctrl.tau_b1 = 0.08;
             (*p).sam_ctrl.tau_b2 = 0.14;
             (*p).sam_ctrl.tau_b4 = 0.22;
@@ -540,6 +565,8 @@ const _: () = {
     assert!(std::mem::size_of::<SamSlotHint>() == 128);
     assert!(std::mem::size_of::<SamRecallDesc>() == 303_232);
     assert!(std::mem::offset_of!(XFlareMailbox, sam_ctrl) == 6_521_472);
-    assert!(std::mem::size_of::<XFlareMailbox>() == 6_824_704);
+    assert!(std::mem::size_of::<BatchPrefillDesc>() == 128);
+    assert!(std::mem::offset_of!(XFlareMailbox, batch_prefill) == 6_824_704);
+    assert!(std::mem::size_of::<XFlareMailbox>() == 6_824_832);
     assert!(std::mem::size_of::<XFlareMailbox>() <= MAILBOX_ALLOC_BYTES);
 };

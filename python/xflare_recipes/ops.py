@@ -298,6 +298,96 @@ def ensure_custom_ops_registered() -> None:
         return None
 
     @torch.library.custom_op(
+        "xflare::hybrid_moe_batch_prefill_dispatch",
+        mutates_args=("mailbox_u8", "dev_seq_state", "local_ids", "local_weights", "miss_ids", "cpu_out_tmp"),
+    )
+    def _hybrid_moe_batch_prefill_dispatch(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        x_bf16: torch.Tensor,
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        miss_ids: torch.Tensor,
+        cpu_out_tmp: torch.Tensor,
+        layer_id: int,
+        hot_slots: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_moe_batch_prefill_dispatch(
+            mailbox_u8,
+            dev_seq_state,
+            x_bf16.contiguous(),
+            route_ids.contiguous(),
+            route_weights.contiguous(),
+            hot_slot_map,
+            local_ids,
+            local_weights,
+            miss_ids,
+            cpu_out_tmp,
+            int(layer_id),
+            int(hot_slots),
+        )
+
+    @_hybrid_moe_batch_prefill_dispatch.register_fake
+    def _hybrid_moe_batch_prefill_dispatch_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        x_bf16: torch.Tensor,
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        miss_ids: torch.Tensor,
+        cpu_out_tmp: torch.Tensor,
+        layer_id: int,
+        hot_slots: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_moe_batch_prefill_combine",
+        mutates_args=("mailbox_u8", "dev_seq_state", "out_bf16"),
+    )
+    def _hybrid_moe_batch_prefill_combine(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        out_bf16: torch.Tensor,
+        cpu_out_tmp: torch.Tensor,
+        x_keepalive: torch.Tensor,
+        miss_ids_keepalive: torch.Tensor,
+        weights_keepalive: torch.Tensor,
+        timeout_ns: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_moe_batch_prefill_combine(
+            mailbox_u8,
+            dev_seq_state,
+            out_bf16,
+            cpu_out_tmp,
+            x_keepalive,
+            miss_ids_keepalive,
+            weights_keepalive,
+            int(timeout_ns),
+        )
+
+    @_hybrid_moe_batch_prefill_combine.register_fake
+    def _hybrid_moe_batch_prefill_combine_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        out_bf16: torch.Tensor,
+        cpu_out_tmp: torch.Tensor,
+        x_keepalive: torch.Tensor,
+        miss_ids_keepalive: torch.Tensor,
+        weights_keepalive: torch.Tensor,
+        timeout_ns: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
         "xflare::hybrid_stage_request",
         mutates_args=("mailbox_u8", "dev_seq_state"),
     )
