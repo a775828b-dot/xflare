@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch pure-Rust XFlare (`xflare-serve` v2.9 / v2.8) for DeepSeek-V4.1-Flash-1214 (v29 / v28) under WebUI / xtier-dev.scope.
+# Launch pure-Rust XFlare (`xflare-serve` v2.9b / v2.9 / v2.8) for DeepSeek-V4.1-Flash-1214 (v29b / v29 / v28) under WebUI / xtier-dev.scope.
 #
 # Environment variables (set by deploy/xflare_console_models.py or caller):
 #   PORT                     Listening port (default 39504, matching :8000 Usage Proxy backend)
@@ -31,6 +31,8 @@ PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1214}"
 if [[ -n "${XFLARE_CORE:-}" ]]; then
   CORE="${XFLARE_CORE}"
+elif [[ -d "${ENV_ROOT}/cores/v29b-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl" ]]; then
+  CORE="${ENV_ROOT}/cores/v29b-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl"
 elif [[ -d "${ENV_ROOT}/cores/v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl" ]]; then
   CORE="${ENV_ROOT}/cores/v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl"
 else
