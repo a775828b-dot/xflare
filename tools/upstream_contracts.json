@@ -1,6 +1,6 @@
 {
-  "hyperflare_inference_commit": "e6ec8ebc0601c218cd01148a430903c5cbec4835",
-  "hyperflare_recipes_commit": "62f71150dd919afb8bdc3291df4fd0da568c26d7",
+  "hyperflare_inference_commit": "73a95ac8c240535f869a648079dcdf17b6620189",
+  "hyperflare_recipes_commit": "2bbdfb347d726d26f37083049ef38ed71ca7cbae",
   "symbols": {
     "hyperflare_recipes.recipes.deepseek41.bootstrap:_CONTEXT": {
       "resolved_symbol": "_CONTEXT",
@@ -45,32 +45,38 @@
         {
           "name": "cache_format",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "'deepseek_v41'"
         },
         {
           "name": "compact_prefill",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "True"
         },
         {
           "name": "side_stream",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "runtime",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "coordinator",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "examples",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
       "ast_sha256_16": null,
@@ -96,50 +102,59 @@
         {
           "name": "draft_vocabulary_runtime",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "kv_runtime",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "engram_gather_runtime",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "examples",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "row_shard_prefill",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "row_shard_attention",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "dfly2",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "policy",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
-          "name": "push_v2_peer_ptrs",
+          "name": "dcp_context",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
-      "ast_sha256_16": "bc40758c5ad64597",
+      "ast_sha256_16": "3a488788c0c63b8c",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -208,12 +223,14 @@
         {
           "name": "vision",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "draft_override",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
       "ast_sha256_16": "e5f1bffc8dcf5b0b",
@@ -256,70 +273,83 @@
         {
           "name": "progress",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "prefixes",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "dspark",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "expert_scale_compression",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "engram_full_projection",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "tiered_packer",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "share_expert_slabs",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "lcm_shards",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "trellismx_source",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "<builtins.object>"
         },
         {
           "name": "host_allocator",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "policy",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "row_shard_attention",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "peers",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
-      "ast_sha256_16": "b4032f7fbf7d4af9",
+      "ast_sha256_16": "6caf60d753a2213b",
       "required_attrs": [
         "_selected_names",
         "load_layer",
@@ -338,7 +368,8 @@
           {
             "name": "draft",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           }
         ],
         "load_experts": [
@@ -355,17 +386,20 @@
           {
             "name": "scale_compression",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "<builtins.ellipsis>"
           },
           {
             "name": "layer",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "draft",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           }
         ],
         "load_tensor": [
@@ -377,17 +411,20 @@
           {
             "name": "dtype",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "extent",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "temporary",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           }
         ],
         "load_linear": [
@@ -399,27 +436,99 @@
           {
             "name": "rows",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "columns",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "temporary",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
+          }
+        ],
+        "load_mxfp4_experts": [
+          {
+            "name": "prefixes",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "hidden_size",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "intermediate_size",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "scale_scratch",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "intermediate_range",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "swiglu_limit",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "scale_compression",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "projection_names",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "('up_proj', 'gate_proj', 'down_proj')"
+          },
+          {
+            "name": "scale_name",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "'weight_scale'"
+          },
+          {
+            "name": "shared_columns",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "weight_pack",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
           }
         ]
       },
       "attr_asts": {
         "_selected_names": "2aeb804a6dbfc574",
-        "load_layer": "20ebd1b1be0059a1",
+        "load_layer": "275313736fd1d97d",
         "load_experts": "63a6e39ea87d544e",
         "load_tensor": "67deeca41d4e32eb",
-        "load_linear": "d354322f777924ab"
-      }
+        "load_linear": "d354322f777924ab",
+        "load_mxfp4_experts": "fc17cd419319038e"
+      },
+      "critical_defaults": [
+        "expert_scale_compression",
+        "weight_pack"
+      ]
     },
     "hyperflare_recipes.recipes.deepseek41.weights:DSparkWeights": {
       "resolved_symbol": "DSparkWeights",
@@ -464,12 +573,14 @@
         {
           "name": "confidence_head",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "draft_head",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
       "ast_sha256_16": "b205e92b178467e4",
@@ -486,22 +597,26 @@
           {
             "name": "confidence",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           },
           {
             "name": "vocabulary_parallel_sampling",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           },
           {
             "name": "markov_head_quantization",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "park_markov_embedding",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           }
         ]
       },
@@ -597,180 +712,227 @@
         {
           "name": "boundary",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "replay_start",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "window_staging",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "mla_compute_mode",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "'auto'"
         },
         {
           "name": "window_metadata",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "examples",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "pipelined_ffn",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "pipelined_attn_hc",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "defer_mlp_b",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "defer_engram_reduce",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "pipelined_attn",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "row_shard_dma",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "row_shard_roce",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "row_shard_attn",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "shard_rows",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "replicated_attention",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "rank_row_splits",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "rank_row_offsets",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "runtime_weights",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "reserve_sms",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "kv_runtime",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "engram_min_gather_chunks",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "1"
         },
         {
           "name": "incoming_post",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "dfly_target_layer",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "shard_attention_scratch",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "window_target",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "steering",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "policy",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "engram_gather_runtime",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "pace_mlp_b",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "encoder_only",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
-        },
-        {
-          "name": "push_v2_peer_ptrs",
-          "kind": "KEYWORD_ONLY",
-          "has_default": true
-        },
-        {
-          "name": "prev_full_layer_mega",
-          "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "next_is_engram",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "ffn_overlaps_roce",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "prev_persistent_fused",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "defer_persistent_link",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "dcp_context",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "dcp_gather_slot",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "0"
         }
       ],
-      "ast_sha256_16": "2da3c301ab0eb930",
+      "ast_sha256_16": "5f61f0e30eabaff7",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -905,42 +1067,50 @@
           {
             "name": "experts",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "384"
           },
           {
             "name": "top_k",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "6"
           },
           {
             "name": "candidate_tokens",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "engram_chunk_rows",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "0"
           },
           {
             "name": "share_engram_residual",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           },
           {
             "name": "engram_full_projection",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           },
           {
             "name": "split_pools",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "deferred_pools",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "()"
           }
         ]
       },
@@ -977,7 +1147,8 @@
         {
           "name": "window",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "128"
         }
       ],
       "ast_sha256_16": "7e1a8ed31ca34161",
@@ -1011,7 +1182,7 @@
           "has_default": false
         }
       ],
-      "ast_sha256_16": "d00b8b0d5c234756",
+      "ast_sha256_16": "b70d2dd5bd4d0740",
       "required_attrs": [
         "load",
         "validate_shard"
@@ -1060,22 +1231,26 @@
         {
           "name": "progress",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "vision",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "True"
         },
         {
           "name": "attention_codec",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "expert_scale_compression",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
       "ast_sha256_16": "72ae93b59b92008e",
@@ -1117,9 +1292,15 @@
           "name": "shard",
           "kind": "KEYWORD_ONLY",
           "has_default": false
+        },
+        {
+          "name": "scale_compression",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
-      "ast_sha256_16": "65c3c7680760f471",
+      "ast_sha256_16": "9a20cfeca7680915",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -1213,32 +1394,38 @@
         {
           "name": "examples",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "vision_state",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "vocabulary_parallel",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "compact_logits",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "sample",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "True"
         },
         {
           "name": "row_shard_prefill",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "kwargs",
@@ -1294,82 +1481,98 @@
         {
           "name": "workspace",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "router_plan",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "a4_prefill",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "a4_prefill_terms",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "routing",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "router",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "route_output",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "activation_mode",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "a_scales",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "reserve_sms",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "0"
         },
         {
           "name": "exact_reserve_sms",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "skip_zero_scatter",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "async_csf_decode",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "moe_asym_csf",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "prequant_mxfp8",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "weight_pack",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
       "ast_sha256_16": "f26e86db75478afc",
@@ -1381,87 +1584,104 @@
           {
             "name": "source",
             "kind": "POSITIONAL_OR_KEYWORD",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "ids",
             "kind": "POSITIONAL_OR_KEYWORD",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "weights",
             "kind": "POSITIONAL_OR_KEYWORD",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "router_logits",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "selected_logits",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "image_mask",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "num_valid_tokens",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "prequant_a_values",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "prequant_a_scales",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "a_scales",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "output",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "skip_zero_scatter",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           },
           {
             "name": "pre_phase2_stream",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "0"
           },
           {
             "name": "pre_phase2_event_slot",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "0"
           },
           {
             "name": "scale_storage",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "skip_w1_csf_decode",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           },
           {
             "name": "return_scale_storage",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           }
         ]
       },
@@ -1488,9 +1708,27 @@
           "name": "top_k",
           "kind": "KEYWORD_ONLY",
           "has_default": false
+        },
+        {
+          "name": "session",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "workspace",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "name",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
-      "ast_sha256_16": "a02c2c1f4f3b8b2d",
+      "ast_sha256_16": "e46e40178629be35",
       "required_attrs": [
         "__call__"
       ],
@@ -1514,7 +1752,7 @@
         ]
       },
       "attr_asts": {
-        "__call__": "cf855a4697037df8"
+        "__call__": "e43c8a677257c83e"
       }
     },
     "hyperflare_recipes.components.weights:DirectWeightLoader": {
@@ -1535,20 +1773,23 @@
         {
           "name": "prefixes",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "progress",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "progress_label",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "'Load weights'"
         }
       ],
-      "ast_sha256_16": "46d762949d57be81",
+      "ast_sha256_16": "742b26910b539b37",
       "required_attrs": [
         "_selected_names",
         "load_tensor",
@@ -1565,17 +1806,20 @@
           {
             "name": "dtype",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "extent",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "temporary",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           }
         ],
         "load_linear": [
@@ -1587,17 +1831,20 @@
           {
             "name": "rows",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "columns",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "temporary",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           }
         ]
       },
@@ -1686,35 +1933,41 @@
         {
           "name": "cache_format",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "'deepseek_v41'"
         },
         {
           "name": "compact_prefill",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "side_stream",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "runtime",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "coordinator",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "examples",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
-      "ast_sha256_16": "eb917f95883419e0",
+      "ast_sha256_16": "d103ac2377d9e9a2",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -1828,15 +2081,29 @@
         {
           "name": "rotary_positions",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "mixed_prompt_row",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "mixed_decode_width",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "steering_scale",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
-      "ast_sha256_16": "5790111cfff6c946",
+      "ast_sha256_16": "e3016885d83e8aa9",
       "required_attrs": [
         "allocate"
       ],
@@ -1865,27 +2132,37 @@
           {
             "name": "samples",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "buffers",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "max_query_tokens",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "mixed_decode_width",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
           },
           {
             "name": "steering",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           }
         ]
       },
       "attr_asts": {
-        "allocate": "7deabf219e9c09de"
+        "allocate": "49b9993fb71cd272"
       }
     },
     "hyperflare_recipes.components.paged_generation:PreparedGeneration": {
@@ -1946,20 +2223,23 @@
         {
           "name": "context_factory",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "sample",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "True"
         },
         {
           "name": "absorb_context",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
-      "ast_sha256_16": "eff4552bc0268557",
+      "ast_sha256_16": "4726e2f098dca405",
       "required_attrs": [
         "__call__",
         "observe"
@@ -2004,7 +2284,8 @@
           {
             "name": "alignment",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "1"
           }
         ],
         "padded_partition": [
@@ -2016,7 +2297,8 @@
           {
             "name": "alignment",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "1"
           }
         ]
       },
@@ -2074,15 +2356,17 @@
         {
           "name": "low_priority",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "high_priority",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         }
       ],
-      "ast_sha256_16": "96b78ef4535a8107",
+      "ast_sha256_16": "aeaf16d21b79da44",
       "required_attrs": [
         "_require_open"
       ],
@@ -2090,7 +2374,7 @@
         "_require_open": []
       },
       "attr_asts": {
-        "_require_open": "6dbb069fd5eaed51"
+        "_require_open": "4a7d3c79d0fa270f"
       }
     },
     "ignition.preparation.core_storage:CoreStorage": {
@@ -2101,30 +2385,41 @@
         {
           "name": "rank",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "0"
         },
         {
           "name": "world",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "1"
         },
         {
           "name": "device",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "0"
         },
         {
           "name": "local_ranks",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "device_window",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "worker_sm_count",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "0"
         }
       ],
-      "ast_sha256_16": "66008794b7b1a815",
+      "ast_sha256_16": "392a94155a3bf4fc",
       "required_attrs": [
         "transient",
         "host_allocate",
@@ -2135,7 +2430,8 @@
           {
             "name": "allow_pinned",
             "kind": "KEYWORD_ONLY",
-            "has_default": true
+            "has_default": true,
+            "default_repr": "False"
           }
         ],
         "host_allocate": [
@@ -2171,45 +2467,59 @@
         {
           "name": "parameters",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "<dataclasses._HAS_DEFAULT_FACTORY_CLASS>"
         },
         {
           "name": "context",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "262144"
         },
         {
           "name": "snapshot_budget_bytes",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "4294967296"
         },
         {
           "name": "headroom_bytes",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "4294967296"
         },
         {
           "name": "retain_graphs",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "kernel_cache",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "tuning_replica",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "preparation_capabilities",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "compile_gpus",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
-      "ast_sha256_16": "dd4851625aeb226a",
+      "ast_sha256_16": "1b2fdf779cbe6a8e",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2252,80 +2562,101 @@
         {
           "name": "collective",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "coordinator",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "compile_decoder",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "True"
         },
         {
           "name": "materialize",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "progress",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "label",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "'Prepare serving graphs'"
         },
         {
           "name": "cache_root",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "retain_graphs",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "warmup_storage",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "capture_names",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "before_run",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "report_catalog",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "True"
         },
         {
           "name": "retain_forwards",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "compile_options",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "cycle_compiled_warmup",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "compile_kinds",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "('prefill', 'terminal_prefill', 'scored_prefill', 'decode', 'resume', 'speculative', 'mixed', 'vision')"
         }
       ],
-      "ast_sha256_16": "36ddc370caa70019",
+      "ast_sha256_16": "0f3e54c792b72353",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2343,10 +2674,11 @@
         {
           "name": "timeout",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "<datetime.timedelta>"
         }
       ],
-      "ast_sha256_16": "eb81b51a7b0382ce",
+      "ast_sha256_16": "fba587713e04323f",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2374,50 +2706,59 @@
         {
           "name": "inputs",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "()"
         },
         {
           "name": "sampling_mode",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "'general'"
         },
         {
           "name": "speculation_enabled",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "prefill_capacity",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "0"
         },
         {
           "name": "packed_token_capacity",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "0"
         },
         {
           "name": "draft_tokens",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "confidence_width",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "0"
         },
         {
           "name": "output_bindings",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "()"
         },
         {
           "name": "grammar_delivery",
           "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         }
       ],
-      "ast_sha256_16": "926209277e58bbc4",
+      "ast_sha256_16": "7082202bbadd9d65",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2456,35 +2797,47 @@
         {
           "name": "eos_token_ids",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "()"
         },
         {
           "name": "image_spec",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "video_spec",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "preprocessor",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "prompt_encoder",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "<PromptEncoder.PROMPT_JINJA: 0>"
         },
         {
           "name": "overlay",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "encode_only",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         }
       ],
-      "ast_sha256_16": "c72011521ec9da73",
+      "ast_sha256_16": "f430e38f08b3c863",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2512,62 +2865,74 @@
         {
           "name": "close_resources",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "()"
         },
         {
           "name": "graph_resources",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "()"
         },
         {
           "name": "core_data",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "forwards",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "embedding_catalog",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "rebuild_weights",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "benchmark_state",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "benchmark_pool",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "benchmark_requests",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "benchmark_rounds",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "benchmark_prefills",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "benchmark_observers",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "kwargs",
@@ -2575,7 +2940,7 @@
           "has_default": false
         }
       ],
-      "ast_sha256_16": "ea6a6a7346776030",
+      "ast_sha256_16": "531cca075647f40e",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2593,12 +2958,14 @@
         {
           "name": "alignment",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "256"
         },
         {
           "name": "preserve_host",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         }
       ],
       "ast_sha256_16": "f1615c88685f4594",
@@ -2624,17 +2991,20 @@
         {
           "name": "layers",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "('layers',)"
         },
         {
           "name": "tuned",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "()"
         },
         {
           "name": "aliases",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "()"
         }
       ],
       "ast_sha256_16": "2f5d1dd2e6be5efc",
@@ -2655,7 +3025,8 @@
         {
           "name": "tuned",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "()"
         }
       ],
       "ast_sha256_16": "1cbd9f66036d0c66",
@@ -2707,65 +3078,83 @@
         {
           "name": "search_limits",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "namespace",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "forward_namespace",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "race_budget",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "coordinator",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "headroom_bytes",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "0"
         },
         {
           "name": "benchmark_storage",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "compile_workers",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "compile_gpus",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "tuning_replica",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "autotune_effort",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "'default'"
         },
         {
           "name": "native_dense_activations",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "lock_gpu_clocks",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         }
       ],
-      "ast_sha256_16": "374fe9cdeeccf2a0",
+      "ast_sha256_16": "65e07d1a33d70286",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2778,75 +3167,89 @@
         {
           "name": "device",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "autotune",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "True"
         },
         {
           "name": "cache_dir",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "namespace",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "compile_workers",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "rounds",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "15"
         },
         {
           "name": "samples",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "2"
         },
         {
           "name": "cache_only",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "False"
         },
         {
           "name": "race_batch",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "32"
         },
         {
           "name": "race_budget",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "cache_policy",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "'cold'"
         },
         {
           "name": "collective_barrier",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "None"
         },
         {
           "name": "prime",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "True"
         },
         {
           "name": "reclaim_programs",
           "kind": "KEYWORD_ONLY",
-          "has_default": true
+          "has_default": true,
+          "default_repr": "True"
         }
       ],
-      "ast_sha256_16": "80a7892cfe4d7663",
+      "ast_sha256_16": "9ed38584dec2f33e",
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
@@ -2866,6 +3269,65 @@
       "required_attrs": [],
       "attr_signatures": {},
       "attr_asts": {}
+    },
+    "b12x.moe.fused_moe.planning:prepare_weights": {
+      "resolved_symbol": "prepare_weights",
+      "kind": "api",
+      "type": "function",
+      "signature": [
+        {
+          "name": "plan",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "weights",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "device",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "staging",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "scale_scratch",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "w4a8_weight_pack",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "'standard'"
+        },
+        {
+          "name": "allocate",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "88c4922bee6ce854",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {},
+      "required_params": [
+        "plan",
+        "weights"
+      ],
+      "critical_defaults": [
+        "w4a8_weight_pack",
+        "weight_pack"
+      ]
     }
   },
   "rust_helios_tokens": {

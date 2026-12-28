@@ -584,6 +584,7 @@ def xflare_ds41_tp_prepare_rank(
             if hasattr(pol, "decode"):
                 dec_updates: dict[str, Any] = {}
                 for _attr in (
+                    "persistent_decode",
                     "use_cute_megakernel",
                     "cute_megakernel_full_layer",
                     "cute_megakernel_draft",

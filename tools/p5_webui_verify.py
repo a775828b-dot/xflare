@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""XFlare v2.8 Single-Card (`xflare_ds41_1214_uncensored`) End-to-End WebUI Launchpad (:8090) & Usage Proxy (:8000) Live Verification Gate.
+"""XFlare v2.10 Single-Card (`xflare_ds41_1214_uncensored`) End-to-End WebUI Launchpad (:8090) & Usage Proxy (:8000) Live Verification Gate.
 
 Tests:
-  1. WebUI HTML (:8090) renders `XFLARE-DS41-1214-U` (`xflare_ds41_1214_uncensored`), while keeping retired `xflare_ds41`, `xflare_ds41_uncensored`, and `xflare_inkling2` cards hidden.
+  1. WebUI HTML (:8090) renders `XFLARE-DS41-1214-U` (`xflare_ds41_1214_uncensored`) and expected Core (`v210-...`), while keeping retired `xflare_ds41`, `xflare_ds41_uncensored`, and `xflare_inkling2` cards hidden.
   2. `POST /xtier-switch` launches `xflare_ds41_1214_uncensored` -> `:8000` `/v1/models` (`DeepSeek-V4.1-Flash-1214`) + math (`480`) + verbatim echo + Red/Blue PNG Vision (`max_tokens=256` to accommodate thinking tokens) + `/api/xtier-status`.
   3. `POST /xtier-stop` clean teardown (`GPU <= 10 MiB`, `HugePages_Total == 0`, `MemAvailable >= 350 GiB`, `xtier-dev.scope != active`, `/data/fast/workspaces/xtier` git status clean).
 """
@@ -26,9 +26,9 @@ PROXY = "http://127.0.0.1:8000"
 SERVED = "DeepSeek-V4.1-Flash-1214"
 MODEL_CARD_ID = "xflare_ds41_1214_uncensored"
 MODEL_CARD_CODE = "XFLARE-DS41-1214-U"
-DEFAULT_CORE = "v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl"
+DEFAULT_CORE = "v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3"
 RUNTIME_DIR = Path("/data/fast/workspaces/qwen-runtime")
-OUT = Path("/data/fast/workspaces/xflare/bench/results/v29_lossless_20261221/v29-ds41-1214u-webui-proxy-e2e.json")
+OUT = Path("/data/fast/workspaces/xflare/bench/results/v210_upgrade_20261228/v210-webui-proxy-e2e.json")
 
 
 def load_webui_cookie() -> dict[str, str]:
@@ -193,7 +193,7 @@ def _card_present_in_html(html: str, card_id: str) -> bool:
 
 
 def main(cli_args: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="XFlare v2.8 DS4.1-1214-U WebUI (:8090) + Proxy (:8000) E2E Verification")
+    ap = argparse.ArgumentParser(description="XFlare v2.10 DS4.1-1214-U WebUI (:8090) + Proxy (:8000) E2E Verification")
     ap.add_argument("--core", default=os.environ.get("XFLARE_VERIFY_CORE", DEFAULT_CORE))
     ap.add_argument("--report-out", default=os.environ.get("XFLARE_P5_REPORT_OUT", str(OUT)))
     args = ap.parse_args(cli_args)
@@ -224,9 +224,9 @@ def main(cli_args: list[str] | None = None) -> int:
         "retired_1017_uncensored_hidden": (not has_retired_1017_u),
         "inkling_hidden": (not has_retired_inkling),
     }
-    print("[V2.8 HTML]", report["tests"]["webui_html_cards"], flush=True)
+    print("[V2.10 HTML]", report["tests"]["webui_html_cards"], flush=True)
 
-    # 2. Launch XFLARE-DS41-1214-U (v2.8 S=61 1M) via WebUI /xtier-switch -> :8000 Usage Proxy
+    # 2. Launch XFLARE-DS41-1214-U (v2.10 S=61 1M) via WebUI /xtier-switch -> :8000 Usage Proxy
     switch_form = {
         "model": MODEL_CARD_ID,
         "hostkv": "16",
@@ -247,8 +247,8 @@ def main(cli_args: list[str] | None = None) -> int:
     )
     pr_echo = probe_proxy_8000(
         api_key,
-        "Reply verbatim with this exact token and nothing else: XFLARE-V28-1214U-8000-OK",
-        "XFLARE-V28-1214U-8000-OK",
+        "Reply verbatim with this exact token and nothing else: XFLARE-V210-1214U-8000-OK",
+        "XFLARE-V210-1214U-8000-OK",
         max_tokens=256,
     )
     pr_vision = probe_proxy_8000(
@@ -269,7 +269,7 @@ def main(cli_args: list[str] | None = None) -> int:
         "xtier_status": st,
     }
     print(
-        "[V2.8 XFLARE-DS41-1214-U]",
+        "[V2.10 XFLARE-DS41-1214-U]",
         sw["switch_s"], "s", sw["switch_state"],
         "math_ok=", pr_math["ok"], f"(1st_ttft={pr_math['ttft_ms']}ms)",
         "echo_ok=", pr_echo["ok"],
@@ -306,6 +306,7 @@ def main(cli_args: list[str] | None = None) -> int:
     cards_res = report["tests"]["webui_html_cards"]
     all_pass = (
         cards_res["has_ds41_1214_uncensored"]
+        and cards_res["has_expected_core"]
         and cards_res["retired_1017_official_hidden"]
         and cards_res["retired_1017_uncensored_hidden"]
         and cards_res["inkling_hidden"]
@@ -323,7 +324,7 @@ def main(cli_args: list[str] | None = None) -> int:
     out_p = Path(args.report_out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print("[V2.8 TEARDOWN]", teardown, "STATUS=", report["status"], flush=True)
+    print("[V2.10 TEARDOWN]", teardown, "STATUS=", report["status"], flush=True)
     return 0 if all_pass else 1
 
 

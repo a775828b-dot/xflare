@@ -34,19 +34,20 @@ CARGO_TARGET_DIR=target cargo build --release --manifest-path crates/xflare-runt
 ### 2. DeepSeek-V4.1-Flash（`TP1` / `TP2` / `TP4`，复用单份 `XFW1` 专家池）
 导出前请先 `unset PYTORCH_CUDA_ALLOC_CONF`：
 ```bash
-# TP1（单卡 72 GB，DeepSeek-V4.1-Flash-1214 v29：S=61 + 2.72M 显存 KV + 1M 单会话 + Vision + Recall v3.6）
+# TP1（单卡 72 GB，DeepSeek-V4.1-Flash-1214 v2.10 / v0.7.0：S=61 + ABI v10.4 512–2K 批预填 DMA + 2.71M 显存 KV + 1M 单会话 + Vision + Recall v3.6）
 python tools/t06a_sm120_tp1_spike.py \
   --mode full --model /path/to/DeepSeek-V4.1-Flash-1214 \
   --weight-overlay /path/to/wo_b_overlay.safetensors \
   --hot-slots 61 --hot-profile /path/to/xflare-seed-1214-40l.json --host-mode mailbox \
   --context 1048576 --graph-budget 32 --prefill-chunk 65536 --lm-sub-chunk 2048 --stage-tile-experts 32 \
+  --stage-min-tokens 4096 --extra-mid-buckets 1536 --stage-ring-bufs 2 \
   --max-moe-chunk 16384 --kv-pages 128 --max-active 4 \
   --dspark --draft-tokens 7 --mtp-only --autotune-effort default --mla-compute-mode bf16 \
   --headroom-mib 512 --draft-head-quant nvfp4 --markov-head-quant nvfp4 \
   --native-dense --stage-prefill --layer-major-prefill \
   --dynamic-hot-swap --context-recall --vision --image-concurrency 2 \
   --snapshot-budget-mib 256 --reserve-mib 512 \
-  --export-dir /path/to/cores/v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl
+  --export-dir /path/to/cores/v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3
 
 # TP2（2 卡 72 GB，S=114 + 64K Layer-Major ring2 + 10.84M 显存 KV + c=12 + Vision）
 python tools/export_ds41_tp.py \
@@ -101,7 +102,7 @@ XFLARE_STAGE_SLABS=128 ./target/release/xflare-serve \
 
 | 形态 | 配置（热槽 / 纯显存 KV + ZKV1） | `64K` 冷预填 | `128K` 冷预填 | `512K` 冷预填 | `1M` 冷预填 | 单流 `c=1` | 中高并发聚合（重叠 `D_ov`） | 精度 / 稳定性 |
 |---|---|---:|---:|---:|---:|---:|---|---|
-| **`TP1`**（1 卡双 CPU `v0.6.0`） | `S=61` · **`2.72M`** + `16G` DDR5 | **`11,219–11,911`** | **`11,859–12,015`** | **`11,420–11,464`** | **`10,717–10,942`** | **`107.4–141.0`**（SAM **`177.1`**） | `c=2` **`152–178`** · `c=3` **`169–184`** · `c=4` **`184–200`** | 24/24 格 PASS · 照抄 `0/28` · 9/9 智力+工具 · 6/6 多模态 · `0` 超时 |
+| **`TP1`**（1 卡双 CPU `v0.7.0` / `v2.10`） | `S=61` · **`2.71M`** (`2.75M` 纯显存) + `16G` DDR5 · `512–2K` 批预填 (`946–1,233`) | **`11,705`** (`v0.6.0` `11.2–11.9K`) | **`11,732`** (`v0.6.0` `11.9–12.0K`) | **`11,294`** (NIAH) | **`10,717–10,942`** | **`97.9–124.9`**（SAM **`177.1`**） | `c=2` **`159.7`** · `c=4` **`207.9–218.9`** | `53K NLL 1.20967` · 照抄 `0/28` · 9/9 智力+工具 · 6/6 多模态 · 3/3 NIAH · 10 分钟 Agent Gate `63/63` PASS · `0` 超时 |
 | **`TP2`**（2 卡 Row-Shard `v0.5.0`） | `S=114` · **`12.61M`** + `200G` ZKV1 | **`21,188–21,430`**（NIAH **`21,931`**） | **`20,022–20,361`** | **`20,709–20,890`** | **`19,027–19,103`** | **`178.5–197.8`**（1024t `184.3`） | `c=4` **`340–397`** · `c=6` **`409–551`** · `c=12` **`697–766`**（`1M×12 D_wall 558.6`, `+91%`） | 20/20 格 PASS · `120s` 并发压测 `0` 错 · `miss=0` |
 | **`TP4` 20M 档**（4 卡 `64K LM`） | `S=186` · `20.53M` + `400G` ZKV1 | **`21,391–23,622`** | **`22,316–23,527`** | **`21,132–21,393`** | **`18,742–19,108`** | **`288.6–327.5`** | `c=6` **`833–937`** · `c=12` **`1,066–1,253`** · `c=24` **`1,549–1,641`**（`1M×24 2,711.1`） | 20/20 格 PASS · `hit=100%` · `0` 错 |
 | **`TP4` 12M 高预填档**（4 卡 Row-Shard `v0.5.0`） | `Enc256/Dec216` · **`11.72M`** (`1.75G`预留) + `400G` ZKV1 | **`31,866–33,002`** | **`29,847–30,768`** | **`30,205–30,428`** | **`26,596–26,880`** | **`294.2–330.0`**（1024t `326.1`） | `c=6` **`905–946`** · `c=12` **`1,222–1,364`** · `c=24` **`1,772–2,027`**（`8K–512K`） | 19/19 格 PASS · `120s` 并发压测 `69/69` `0` 错 |

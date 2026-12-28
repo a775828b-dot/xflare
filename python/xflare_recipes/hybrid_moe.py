@@ -3380,7 +3380,16 @@ class PreparedHybridSiTUExperts:
       with Phase-A attention-overlapped batch prefetch + SM120 `FastTileSiTUExperts`.
     """
 
-    def __init__(self, layer_experts: HybridLayerExperts, *, tokens: int, top_k: int) -> None:
+    def __init__(
+        self,
+        layer_experts: HybridLayerExperts,
+        *,
+        tokens: int,
+        top_k: int,
+        session: Any = None,
+        workspace: Any = None,
+        name: str | None = None,
+    ) -> None:
         from hyperflare_recipes.components.situ_experts import PreparedSiTUExperts
 
         self.layer = layer_experts.layer

@@ -776,6 +776,7 @@ dependencies = [
  "futures-util",
  "gif",
  "httpdate",
+ "hyper-util",
  "image-webp",
  "io-uring",
  "libc",
@@ -795,6 +796,9 @@ dependencies = [
  "tinymp4",
  "tokenizers",
  "tokio",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
  "turbojpeg",
  "twox-hash",
  "windows-sys 0.61.2",
@@ -2635,7 +2639,7 @@ dependencies = [
 [[package]]
 name = "tinymp4"
 version = "0.1.0"
-source = "git+https://github.com/lukealonso/tinymp4?rev=a77ab295924aefb59361648ec69a16fc243d2941#a77ab295924aefb59361648ec69a16fc243d2941"
+source = "git+https://github.com/lukealonso/tinymp4?rev=6dbff307077e8b5d7dc09078ab6a5c6670c0adbc#6dbff307077e8b5d7dc09078ab6a5c6670c0adbc"
 dependencies = [
  "libloading",
  "thiserror 2.0.21",
@@ -2777,6 +2781,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "bytes",
  "h2",
@@ -3280,7 +3285,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xflare-cpu"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "libc",
  "serde",
@@ -3289,7 +3294,7 @@ dependencies = [
 
 [[package]]
 name = "xflare-runtime"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flare-helios",
  "libc",

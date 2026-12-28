@@ -2293,27 +2293,47 @@ def install_fast_ngram_copy_hook() -> None:
 def _xflare_side_stream_require_open(self: Any) -> None:
     """Guard `side_streams.Task._require_open` against unbacked SymInt `self.handle` in Ignition AOT workers.
 
-    `ignition.preparation.aot.aot_forward` patches `unbacked_sources` to match `.*handle`, turning
-    `Task.handle` into an unbacked SymInt during TorchDynamo tracing inside spawned compile workers
-    (where `_TASKS` is also empty). Skip the `_TASKS` dict membership check strictly while
-    `torch.compiler.is_compiling()` is True, preserving full eager/runtime validation.
+    Matches upstream `hyperflare-recipes` #568 (`Task._require_open`): always enforce `_closed`,
+    and skip the `_TASKS` membership and `self.run is None` checks while compiling or when
+    `self.handle` is a `torch.SymInt`, preserving full eager/runtime validation.
     """
     from hyperflare_recipes.components import side_streams as _ss
 
-    if getattr(self, "_closed", False) or self.run is None:
+    if getattr(self, "_closed", False):
         raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
-    if not torch.compiler.is_compiling() and self.handle not in _ss._TASKS:
-        raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
+    if not torch.compiler.is_compiling() and not isinstance(self.handle, torch.SymInt):
+        if self.handle not in _ss._TASKS or self.run is None:
+            raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
+
+
+def _upstream_require_open_has_symint_guard(fn: Any) -> bool:
+    """Return True if upstream `Task._require_open` natively guards `torch.SymInt` + `is_compiling` (#568)."""
+    if fn is None or fn is _xflare_side_stream_require_open:
+        return False
+    try:
+        import inspect
+        src = inspect.getsource(fn)
+    except Exception:
+        return False
+    return "SymInt" in src and "is_compiling" in src
 
 
 def _install_side_stream_compile_guard() -> None:
-    """Idempotently guard `side_streams.Task._require_open` inside both rank and spawned AOT compile workers."""
+    """Idempotently guard `side_streams.Task._require_open` inside both rank and spawned AOT compile workers.
+
+    When upstream `hyperflare-recipes` already ships the native #568 `SymInt` + `is_compiling`
+    guard, leave upstream's implementation intact instead of overwriting it.
+    """
     try:
         from hyperflare_recipes.components import side_streams as _ss
 
         task_cls = getattr(_ss, "Task", None)
-        if task_cls is not None and getattr(task_cls, "_require_open", None) is not _xflare_side_stream_require_open:
-            task_cls._require_open = _xflare_side_stream_require_open
+        if task_cls is None:
+            return
+        orig = getattr(task_cls, "_require_open", None)
+        if orig is _xflare_side_stream_require_open or _upstream_require_open_has_symint_guard(orig):
+            return
+        task_cls._require_open = _xflare_side_stream_require_open
     except Exception:
         pass
 

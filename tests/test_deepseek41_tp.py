@@ -771,6 +771,7 @@ def test_tp_policy_sanitization_and_unique_stage_request_names():
 
     tp_src = inspect.getsource(tp_mod)
     assert "staged_compile=False" in tp_src
+    assert '"persistent_decode"' in tp_src
     assert '"use_cute_megakernel"' in tp_src
     assert '"prune_wide_p64"' in tp_src
 
@@ -779,27 +780,35 @@ def test_tp_policy_sanitization_and_unique_stage_request_names():
     assert "mg_uid = len(self.runtime._shared_miss_gpu_moe)" in hm_src
 
 
-def test_side_stream_compile_guard_installed():
-    """Verify hybrid_moe/ops installs the Ignition AOT SymInt guard on side_streams.Task._require_open
-    while preserving eager closed-task rejection."""
-    pytest.importorskip("torch")
+def test_side_stream_compile_guard_installed(monkeypatch: pytest.MonkeyPatch):
+    """Verify hybrid_moe/ops preserves upstream #568 native SymInt guard (or installs XFlare's
+    matching shim on older upstreams) while preserving eager closed-task rejection."""
+    torch = pytest.importorskip("torch")
     pytest.importorskip("hyperflare_recipes")
     import xflare_recipes.hybrid_moe as hm_mod
     import xflare_recipes.ops as ops_mod
     from hyperflare_recipes.components import side_streams
 
-    assert side_streams.Task._require_open is ops_mod._xflare_side_stream_require_open
+    fn = side_streams.Task._require_open
+    assert (
+        fn is ops_mod._xflare_side_stream_require_open
+        or ops_mod._upstream_require_open_has_symint_guard(fn)
+    )
     assert hm_mod._xflare_side_stream_require_open is ops_mod._xflare_side_stream_require_open
     t = side_streams.Task.__new__(side_streams.Task)
     t.handle = 999_999_991
     t.purpose = "unit-test"
     t.run = lambda ins, outs: None
     t._closed = False
-    try:
+    with pytest.raises(RuntimeError, match="is closed"):
         t._require_open()
-        raise AssertionError("unregistered task must fail eagerly")
-    except RuntimeError:
-        pass
+    # During compilation (including `run is None` in AOT worker unpickling), open task must pass
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    t.run = None
+    t._require_open()
+    t._closed = True
+    with pytest.raises(RuntimeError, match="is closed"):
+        t._require_open()
 
 
 def test_weighted_knapsack_guarded_while_loop_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -1051,7 +1060,8 @@ def test_ops_import_installs_both_aot_compile_guards_and_thread_safe_randn(monke
     with pytest.raises(RuntimeError, match="is closed"):
         unregistered._require_open()
     compiling_flag["active"] = True
-    unregistered._require_open()  # must not raise when compiling!
+    unregistered.run = None
+    unregistered._require_open()  # must not raise when compiling even if run is None (#568)!
     unregistered._closed = True
     with pytest.raises(RuntimeError, match="is closed"):
         unregistered._require_open()  # closed task still fails even during compile!
@@ -1273,17 +1283,21 @@ def test_safe_remove_core_dir_redline4_and_scripts_and_webui_verify(tmp_path: Pa
                 txt = fp.read_text(encoding="utf-8", errors="ignore")
                 assert not lan_ip_re.search(txt), f"Found hardcoded LAN IP in {fp}"
 
-    # Verify updated v2.9 / v2.8 / 1214 (v29 + v28 rollback) headers, 16 GiB Host-KV default, and p5_webui_verify.py contract
+    # Verify updated v2.10 / v2.9b / v2.9 / 1214 (v210 + v29b & v29 rollback) headers, 16 GiB Host-KV default, tags, and p5_webui_verify.py contract
     console_hdr = "\n".join((ROOT / "deploy" / "xflare_console_models.py").read_text(encoding="utf-8").splitlines()[:10])
     ds41_sh_txt = (ROOT / "scripts" / "run-xflare-ds41.sh").read_text(encoding="utf-8")
     ds41_sh_hdr = "\n".join(ds41_sh_txt.splitlines()[:10])
-    assert "v2.8" in console_hdr and "v29-ds41-1214u" in console_hdr and "v28-ds41-1214u" in console_hdr
-    assert "v2.8" in ds41_sh_hdr and "1214" in ds41_sh_hdr
+    assert "v2.10" in console_hdr and "v210-ds41-1214u" in console_hdr and "v29b-ds41-1214u" in console_hdr and "v29-ds41-1214u" in console_hdr
+    assert "v2.10" in ds41_sh_hdr and "1214" in ds41_sh_hdr
     assert 'HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-16}"' in ds41_sh_txt
 
     sys.path.insert(0, str(ROOT / "deploy"))
     import xflare_console_models as xcm
-    assert next(iter(xcm.UNCENSORED_1214_CORES)) == "v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl"
+    expected_v210 = "v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3"
+    assert next(iter(xcm.UNCENSORED_1214_CORES)) == expected_v210
+    v210_tags = xcm._tags_xflare({"core": expected_v210}, variant="1214u")
+    assert any("v2.10" in t for t in v210_tags) and any("2.71M" in t for t in v210_tags)
+    assert not any("v2.7" in t or "1.646M" in t for t in v210_tags)
     hostkv_opt = next(opt for opt in xcm._common_options(xcm.UNCENSORED_1214_CORES, "hint") if opt["key"] == "hostkv")
     assert hostkv_opt["default"] == "16"
     assert [c[0] for c in hostkv_opt["choices"]] == ["16", "12", "8", "0"]
@@ -1292,7 +1306,9 @@ def test_safe_remove_core_dir_redline4_and_scripts_and_webui_verify(tmp_path: Pa
     assert p5.SERVED == "DeepSeek-V4.1-Flash-1214"
     assert p5.MODEL_CARD_ID == "xflare_ds41_1214_uncensored"
     assert p5.MODEL_CARD_CODE == "XFLARE-DS41-1214-U"
-    assert p5.DEFAULT_CORE == "v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl"
+    assert p5.DEFAULT_CORE == expected_v210
+    p5_src = (ROOT / "tools" / "p5_webui_verify.py").read_text(encoding="utf-8")
+    assert 'cards_res["has_expected_core"]' in p5_src
     import inspect
     assert inspect.signature(p5.probe_proxy_8000).parameters["max_tokens"].default == 256
 

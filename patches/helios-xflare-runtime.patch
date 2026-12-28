@@ -134,10 +134,10 @@ index db6dd86..674fe62 100644
                  let companion = &containers[&location.file];
                  if companion.format() != container::PAYLOAD_FORMAT {
 diff --git a/helios/src/engram.rs b/helios/src/engram.rs
-index a09d126..77b033e 100644
+index 4b22030..d7e19c6 100644
 --- a/helios/src/engram.rs
 +++ b/helios/src/engram.rs
-@@ -2873,9 +2873,32 @@ impl Shared {
+@@ -2949,9 +2949,32 @@ impl Shared {
          device: i32,
          pin_cpu_base: Option<usize>,
          prefetch: bool,
@@ -171,7 +171,7 @@ index a09d126..77b033e 100644
              prepared.index,
              prepared.readers,
              ranks,
-@@ -2884,6 +2907,7 @@ impl Shared {
+@@ -2960,6 +2983,7 @@ impl Shared {
              device,
              prepared.stats,
              pin_cpu_base,
@@ -179,7 +179,7 @@ index a09d126..77b033e 100644
              prefetch,
          )
      }
-@@ -2936,6 +2960,24 @@ impl Shared {
+@@ -3014,6 +3038,24 @@ impl Shared {
          stats: Arc<Stats>,
          pin_cpu_base: Option<usize>,
          prefetch: bool,
@@ -204,7 +204,7 @@ index a09d126..77b033e 100644
      ) -> Result<Arc<Self>> {
          if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
              return Err("invalid embedding delivery geometry".into());
-@@ -2944,6 +2986,7 @@ impl Shared {
+@@ -3022,6 +3064,7 @@ impl Shared {
          let stream = Stream::open(context, device)?;
          let mut layers = Vec::new();
          let mut next_pin_cpu = pin_cpu_base;
@@ -212,7 +212,7 @@ index a09d126..77b033e 100644
          let min_layer = index.tables.iter().map(|t| t.layer).min().unwrap_or(0);
          for (table, mut reader) in index.tables.iter().zip(readers) {
              let priority_layer = table.layer;
-@@ -2997,10 +3040,14 @@ impl Shared {
+@@ -3075,10 +3118,14 @@ impl Shared {
                          reader::Reader::resident(ram_weights.clone(), ram_scales.clone(), stats.clone())
                              .with_gather_threads(gather_threads)
                              .with_priority_layer(priority_layer, preemptible);
@@ -231,7 +231,7 @@ index a09d126..77b033e 100644
                      let max_rows = max_tokens.saturating_mul(table.heads);
                      let worker = thread::Builder::new()
                          .name(format!("flare-{}-r{lane}", table.event))
-@@ -3028,10 +3075,14 @@ impl Shared {
+@@ -3106,10 +3153,14 @@ impl Shared {
                  let all_buffers = staging.clone();
                  let targets = host_targets.clone();
                  let stop = cancelled.clone();
@@ -251,10 +251,10 @@ index a09d126..77b033e 100644
                  let decode_max_rows = 128usize.saturating_mul(table.heads).max(128);
                  let worker = thread::Builder::new()
 diff --git a/helios/src/runtime_core/model.rs b/helios/src/runtime_core/model.rs
-index 4d1f4a2..85ee2ed 100644
+index e0c93be..3502089 100644
 --- a/helios/src/runtime_core/model.rs
 +++ b/helios/src/runtime_core/model.rs
-@@ -2072,20 +2072,48 @@ impl NativeModel {
+@@ -2451,20 +2451,48 @@ impl NativeModel {
                  // Reserve CPU 0 for OS IRQs and CPUs 1..=devices.len() as headroom for rank
                  // execution threads; each Engram worker receives a disjoint CPU slot when
                  // sufficient allowed CPUs are available.
@@ -309,10 +309,10 @@ index 4d1f4a2..85ee2ed 100644
                          bindings.push((local, shared.clone(), delivery_rank));
                      }
 diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
-index df679bb..5030c0b 100644
+index 9e4e557..6b489a1 100644
 --- a/helios/src/scheduler.rs
 +++ b/helios/src/scheduler.rs
-@@ -926,6 +926,7 @@ pub struct RequestScheduler {
+@@ -997,6 +997,7 @@ pub struct RequestScheduler {
      prefix_topology_epoch: u64,
      cached_shared_pages: std::cell::Cell<(u64, usize)>,
      retired: Vec<RetiredRequest>,
@@ -320,7 +320,7 @@ index df679bb..5030c0b 100644
      submissions: BTreeMap<Fence, Submission>,
      completed: Fence,
      submitted: Fence,
-@@ -1049,6 +1050,7 @@ impl RequestScheduler {
+@@ -1120,6 +1121,7 @@ impl RequestScheduler {
              prefix_topology_epoch: 0,
              cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
              retired: Vec::new(),
@@ -328,7 +328,7 @@ index df679bb..5030c0b 100644
              submissions: BTreeMap::new(),
              completed: Fence(0),
              submitted: Fence(0),
-@@ -2632,6 +2634,7 @@ impl RequestScheduler {
+@@ -3164,6 +3166,7 @@ impl RequestScheduler {
                  .is_some_and(|diff| diff.rgb_buf_owner.is_some())
              || !self.cache.pending_retirement().is_empty()
              || !self.retired.is_empty()
@@ -336,7 +336,7 @@ index df679bb..5030c0b 100644
              || !self.tickets.is_empty()
              || self.cache.has_pins()
      }
-@@ -3857,7 +3860,8 @@ impl RequestScheduler {
+@@ -4637,7 +4640,8 @@ impl RequestScheduler {
                      && self.slots.iter().filter(|slot| slot.request.is_some()).count() == 1
                      && self.tickets.is_empty()
                      && self.submissions.is_empty()
@@ -346,7 +346,7 @@ index df679bb..5030c0b 100644
                  if quiescent {
                      return Err(crate::Error::admission(
                          crate::AdmissionError::Context,
-@@ -4751,6 +4755,7 @@ impl RequestScheduler {
+@@ -5531,6 +5535,7 @@ impl RequestScheduler {
          let mut generated = Vec::new();
          let mut boundaries = Vec::new();
          let mut captures = Vec::new();
@@ -354,7 +354,7 @@ index df679bb..5030c0b 100644
          let mut window_snapshots = Vec::new();
          for (row, lane) in step.lanes.iter().enumerate() {
              let kind = step.lane_kind(row);
-@@ -4939,6 +4944,15 @@ impl RequestScheduler {
+@@ -5719,6 +5724,15 @@ impl RequestScheduler {
                  if !finished && request.consumed_tokens < request.prompt_tokens as u64 {
                      request.phase = request.prompt_phase();
                  }
@@ -370,7 +370,7 @@ index df679bb..5030c0b 100644
                  if !request.deferred_prefill
                      && let Some(capture) = request.checkpoint_capture
                      && capture.fence == fence
-@@ -4971,6 +4985,7 @@ impl RequestScheduler {
+@@ -5751,6 +5765,7 @@ impl RequestScheduler {
                  request.scheduled_consumed = request.consumed_tokens.saturating_add(pending);
              }
          }
@@ -378,7 +378,7 @@ index df679bb..5030c0b 100644
          self.advance_retirement(fence)?;
          for snapshot in window_snapshots {
              self.release_snapshot(snapshot);
-@@ -5192,6 +5207,15 @@ impl RequestScheduler {
+@@ -5982,6 +5997,15 @@ impl RequestScheduler {
              }
          }
          self.retired = waiting;
@@ -395,7 +395,7 @@ index df679bb..5030c0b 100644
          Ok(())
      }
 diff --git a/helios/src/scheduler/diffusion.rs b/helios/src/scheduler/diffusion.rs
-index 59cc015..70374be 100644
+index 9b0b8a6..dd9acca 100644
 --- a/helios/src/scheduler/diffusion.rs
 +++ b/helios/src/scheduler/diffusion.rs
 @@ -907,6 +907,7 @@ impl RequestScheduler {
@@ -407,10 +407,10 @@ index 59cc015..70374be 100644
              completed: Fence(0),
              submitted: Fence(0),
 diff --git a/helios/src/scheduler/tests.rs b/helios/src/scheduler/tests.rs
-index b2cb5cd..f4cd9d0 100644
+index b26e290..3daa670 100644
 --- a/helios/src/scheduler/tests.rs
 +++ b/helios/src/scheduler/tests.rs
-@@ -4611,6 +4611,51 @@ fn image_slots_are_independent_and_retire_after_the_last_gpu_use() {
+@@ -4633,6 +4633,51 @@ fn image_slots_are_independent_and_retire_after_the_last_gpu_use() {
      }
  }
  
