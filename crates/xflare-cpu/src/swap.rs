@@ -26,7 +26,7 @@ use crate::mailbox::{
 use crate::stage::{StageSlabLayout, STAGE_TILE_EXPERTS};
 use crate::{CpuRoute, ExpertFormat, MoeGeometry};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Lockstep pure-Host-RAM mirror of every layer's GPU `tile_eids_2d` table (global expert IDs).
@@ -43,6 +43,28 @@ const CU_STREAM_NON_BLOCKING: u32 = 1;
 const CU_EVENT_DISABLE_TIMING: u32 = 2;
 const CU_MEMHOSTREGISTER_PORTABLE: u32 = 1;
 const CU_POINTER_ATTRIBUTE_CONTEXT: u32 = 1;
+const CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1: i32 = 115;
+
+#[inline]
+fn probe_stream_mem_ops_v1_attr(
+    cu_ctx_get_dev: Option<CuCtxGetDevice>,
+    cu_dev_get_attr: Option<CuDeviceGetAttribute>,
+) -> bool {
+    let (Some(get_dev), Some(get_attr)) = (cu_ctx_get_dev, cu_dev_get_attr) else {
+        return false;
+    };
+    unsafe {
+        let mut dev: i32 = 0;
+        let mut attr_val: i32 = 0;
+        get_dev(&mut dev) == CUDA_SUCCESS
+            && get_attr(
+                &mut attr_val,
+                CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1,
+                dev,
+            ) == CUDA_SUCCESS
+            && attr_val != 0
+    }
+}
 const MPOL_INTERLEAVE: i32 = 3;
 const SYS_MBIND: libc::c_long = 237;
 pub const MAX_SWAPS_PER_STEP: usize = 48;
@@ -293,6 +315,9 @@ type CuEventCreate = unsafe extern "C" fn(*mut *mut c_void, u32) -> i32;
 type CuEventDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
 type CuEventRecord = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 type CuEventQuery = unsafe extern "C" fn(*mut c_void) -> i32;
+type CuCtxGetDevice = unsafe extern "C" fn(*mut i32) -> i32;
+type CuDeviceGetAttribute = unsafe extern "C" fn(*mut i32, i32, i32) -> i32;
+type CuStreamWriteValue32 = unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32;
 type CuMemcpyHtoDAsync = unsafe extern "C" fn(u64, *const c_void, usize, *mut c_void) -> i32;
 type CuMemcpyDtoHAsync = unsafe extern "C" fn(*mut c_void, u64, usize, *mut c_void) -> i32;
 type CuMemHostRegister = unsafe extern "C" fn(*mut c_void, usize, u32) -> i32;
@@ -349,6 +374,8 @@ struct CudaDriver {
     cu_stream_destroy: CuStreamDestroy,
     cu_stream_synchronize: CuStreamSynchronize,
     cu_stream_query: CuStreamQuery,
+    cu_stream_write_value32: Option<CuStreamWriteValue32>,
+    disable_stream_write_val: AtomicBool,
     cu_memcpy_htod_async: CuMemcpyHtoDAsync,
     cu_memcpy_dtoh_async: CuMemcpyDtoHAsync,
     cu_mem_host_unregister: CuMemHostUnregister,
@@ -387,6 +414,9 @@ impl CudaDriver {
             let cu_stream_synchronize = sym!("cuStreamSynchronize", CuStreamSynchronize);
             let cu_stream_query = sym!("cuStreamQuery", CuStreamQuery);
             let cu_memcpy_htod_async = sym!("cuMemcpyHtoDAsync_v2", CuMemcpyHtoDAsync);
+            let p_ctx_dev = libc::dlsym(lib, b"cuCtxGetDevice\0".as_ptr() as *const i8);
+            let p_dev_attr = libc::dlsym(lib, b"cuDeviceGetAttribute\0".as_ptr() as *const i8);
+            let p_wv = libc::dlsym(lib, b"cuStreamWriteValue32_v2\0".as_ptr() as *const i8);
             let cu_memcpy_dtoh_async = sym!("cuMemcpyDtoHAsync_v2", CuMemcpyDtoHAsync);
             let cu_mem_host_register = sym!("cuMemHostRegister_v2", CuMemHostRegister);
             let cu_mem_host_unregister = sym!("cuMemHostUnregister", CuMemHostUnregister);
@@ -397,6 +427,28 @@ impl CudaDriver {
             if rc != CUDA_SUCCESS {
                 return Err(format!("cuCtxSetCurrent failed: rc={rc}"));
             }
+            let stream_mem_ops_env = std::env::var("XFLARE_STREAM_MEM_OPS")
+                .ok()
+                .map(|s| s.trim() != "0" && !s.trim().eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            let cu_ctx_get_dev_opt: Option<CuCtxGetDevice> = if p_ctx_dev.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute(p_ctx_dev))
+            };
+            let cu_dev_get_attr_opt: Option<CuDeviceGetAttribute> = if p_dev_attr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute(p_dev_attr))
+            };
+            let can_use_stream_mem_ops = stream_mem_ops_env
+                && !p_wv.is_null()
+                && probe_stream_mem_ops_v1_attr(cu_ctx_get_dev_opt, cu_dev_get_attr_opt);
+            let cu_stream_write_value32 = if can_use_stream_mem_ops {
+                Some(std::mem::transmute::<*mut c_void, CuStreamWriteValue32>(p_wv))
+            } else {
+                None
+            };
             let mut stream: *mut c_void = std::ptr::null_mut();
             let rc = cu_stream_create(&mut stream, CU_STREAM_NON_BLOCKING);
             if rc != CUDA_SUCCESS || stream.is_null() {
@@ -470,6 +522,8 @@ impl CudaDriver {
                 cu_stream_destroy,
                 cu_stream_synchronize,
                 cu_stream_query,
+                cu_stream_write_value32,
+                disable_stream_write_val: AtomicBool::new(false),
                 cu_memcpy_htod_async,
                 cu_memcpy_dtoh_async,
                 cu_mem_host_unregister,
@@ -543,12 +597,25 @@ impl CudaDriver {
             return false;
         }
         unsafe {
+            let dst = dev_ptr + (elem_idx as u64) * 4;
+            if let Some(wv) = self.cu_stream_write_value32 {
+                if !self.disable_stream_write_val.load(Ordering::Relaxed) {
+                    let rc = wv(self.stream, dst, val as u32, 0);
+                    if rc == CUDA_SUCCESS {
+                        return true;
+                    }
+                    if !self.disable_stream_write_val.swap(true, Ordering::AcqRel) {
+                        eprintln!(
+                            "[xflare-swap] WARNING: cuStreamWriteValue32_v2 returned rc={rc}; falling back to cuMemcpyHtoDAsync_v2"
+                        );
+                    }
+                }
+            }
             let (slot_idx, is_dyn) = select_scalar_staging_slot(val, &self.dyn_scalar_cursor);
             let src_ptr = self.const_scalars.add(slot_idx);
             if is_dyn {
                 std::ptr::write_volatile(src_ptr, val);
             }
-            let dst = dev_ptr + (elem_idx as u64) * 4;
             (self.cu_memcpy_htod_async)(dst, src_ptr as *const c_void, 4, self.stream) == CUDA_SUCCESS
         }
     }
@@ -745,6 +812,7 @@ struct SwapItem {
     spare: Option<(u16, u16)>,
     spare_ram_slot: u16,
     d2h_slab_idx: u16,
+    prerepacked_slab: u16,
 }
 
 
@@ -816,6 +884,7 @@ pub struct DynamicHotSwapper {
     dma_queue: Vec<SwapItem>,
     /// Stage 3 -> Stage 4 queue (`vram_exclusive` only): `new_eid -> slot` landed; reclaim `new_eid`'s RAM slot!
     reclaim_queue: Vec<SwapItem>,
+    h2d_bank_toggle: usize,
     pub total_swaps: u64,
     pub total_hot_hits: u64,
     pub total_cold_misses: u64,
@@ -873,7 +942,7 @@ impl DynamicHotSwapper {
         let gpu_guard_us = std::env::var("XFLARE_SWAP_GPU_GUARD_US")
             .ok().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0f32).clamp(0.0, 500.0);
         let budget_us = std::env::var("XFLARE_SWAP_BUDGET_US")
-            .ok().and_then(|s| s.parse().ok()).unwrap_or(3200u64).clamp(500, 10000);
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(3200u64).clamp(100, 10000);
         let eff_max_swaps = max_swaps_per_step.min(MAX_SWAPS_PER_STEP);
         let burst_max_swaps = std::env::var("XFLARE_SWAP_BURST_MAX")
             .ok()
@@ -987,6 +1056,7 @@ impl DynamicHotSwapper {
             repack_ns: 0,
             dma_enq_ns: 0,
             pub_ns: 0,
+            h2d_bank_toggle: 0,
         }
     }
 
@@ -2093,6 +2163,7 @@ impl DynamicHotSwapper {
                 }
             }
         }
+        let t_step_swaps = std::time::Instant::now();
         let drv_slabs = self.driver.as_ref().unwrap().num_slabs;
         let d2h_base = drv_slabs / 2;
         let max_h2d_slabs = if self.vram_exclusive { d2h_base } else { drv_slabs };
@@ -2109,6 +2180,8 @@ impl DynamicHotSwapper {
         }
 
         // --- STAGE 3: Publish weights whose H2D DMA landed on previous step (`~3 us`, ZERO sync!) ---
+        // Defer host `shared_tiles` RwLock updates until AFTER Stage 2b H2D DMA is enqueued on CE0!
+        let mut deferred_tile_updates: Vec<(usize, u16, u16, u16, u16, u16)> = Vec::new();
         if !self.dma_queue.is_empty() {
             let t_p = std::time::Instant::now();
             let items: Vec<SwapItem> = self.dma_queue.drain(..).collect();
@@ -2152,20 +2225,7 @@ impl DynamicHotSwapper {
                                     st.cold_loc[item.new_eid] = (u16::MAX, u16::MAX);
                                     st.spare_locs.push((sp_t, sp_p));
                                     let g_old = (item.layer * self.num_experts + item.old_eid) as u16;
-                                    if let Ok(mut guard) = self.shared_tiles.write() {
-                                        if let Some(lt) = guard.get_mut(item.layer) {
-                                            if let Some(tile) = lt.get_mut(ct as usize) {
-                                                if (cp as usize) < STAGE_TILE_EXPERTS {
-                                                    tile[cp as usize] = g_old;
-                                                }
-                                            }
-                                            if let Some(sp_tile) = lt.get_mut(sp_t as usize) {
-                                                if (sp_p as usize) < STAGE_TILE_EXPERTS {
-                                                    sp_tile[sp_p as usize] = u16::MAX;
-                                                }
-                                            }
-                                        }
-                                    }
+                                    deferred_tile_updates.push((item.layer, ct, cp, sp_t, sp_p, g_old));
                                 }
                             }
                         }
@@ -2288,6 +2348,7 @@ impl DynamicHotSwapper {
                         spare: None,
                         spare_ram_slot: u16::MAX,
                         d2h_slab_idx: 0,
+                        prerepacked_slab: u16::MAX,
                     });
                 }
             }
@@ -2306,17 +2367,44 @@ impl DynamicHotSwapper {
         };
         let budget = std::time::Duration::from_micros(eff_budget_us);
 
-        // --- STAGE 2b: Repack + Enqueue async H2D DMA for slots evicted (`-1`) or empty elastic slots ---
+        // --- STAGE 2b: Enqueue pre-repacked async H2D DMA FIRST (zero CE0 head-of-line delay!) ---
         if !self.evicted_queue.is_empty() {
-            let items: Vec<SwapItem> = self.evicted_queue.drain(..).collect();
+            let bank_cap = step_h2d_cap;
+            let mut items: Vec<SwapItem> = self.evicted_queue.drain(..).collect();
+            items.sort_by_key(|it| !(it.prerepacked_slab < 0x8000 && (it.prerepacked_slab as usize) < bank_cap));
             let mut slot_idx = 0usize;
-            for (i, item) in items.iter().copied().enumerate() {
-                if doorbell_seq.load(Ordering::Acquire) != last_seq || t_win.elapsed() >= budget || slot_idx >= step_h2d_cap {
+            let mut est_ce0_cursor_us = 0u64;
+            let ce0_cap: usize = std::env::var("XFLARE_SWAP_CE0_CAP")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(4usize)
+                .clamp(1, bank_cap.max(1));
+            for (i, mut item) in items.iter().copied().enumerate() {
+                let raw_tag = item.prerepacked_slab;
+                let already_packed = raw_tag < 0x8000 && (raw_tag as usize) < bank_cap;
+                let assigned_slab = if already_packed {
+                    Some(raw_tag as usize)
+                } else if raw_tag != u16::MAX && ((raw_tag & 0x7FFF) as usize) < bank_cap {
+                    Some((raw_tag & 0x7FFF) as usize)
+                } else {
+                    None
+                };
+                let now_us = t_step_swaps.elapsed().as_micros() as u64;
+                let est_enq_us = if already_packed { now_us + 6 } else { now_us + 142 };
+                let proj_ce0_end_us = est_enq_us.max(est_ce0_cursor_us) + 335;
+                let ce0_spill = !did_fast_fill
+                    && !self.burst_active
+                    && (slot_idx >= ce0_cap || (slot_idx >= 1 && proj_ce0_end_us > eff_budget_us.min(1600)));
+                if doorbell_seq.load(Ordering::Acquire) != last_seq
+                    || t_win.elapsed() >= budget
+                    || slot_idx >= bank_cap
+                    || ce0_spill
+                {
                     if doorbell_seq.load(Ordering::Acquire) != last_seq {
                         self.total_aborts += 1;
                     }
                     self.evicted_queue.extend_from_slice(&items[i..]);
-                    return;
+                    break;
                 }
                 let st_l = &self.layers[item.layer];
                 let (target_desc, local_slot) = if item.is_elastic {
@@ -2331,30 +2419,37 @@ impl DynamicHotSwapper {
                         flag.store(1, Ordering::Release);
                     }
                 }
-                let slab_ptr = self.driver.as_ref().unwrap().slab_ptr(slot_idx);
-                let t_r = std::time::Instant::now();
-                let global_eid = item.layer * self.num_experts + item.new_eid;
-                repack_rank_expert(0, global_eid, slab_ptr);
-                if !self.peers.is_empty() {
-                    for peer in &self.peers {
-                        if let Some(ref pdrv) = peer.driver {
-                            repack_rank_expert(peer.rank_id, global_eid, pdrv.slab_ptr(slot_idx));
+                let eff_slab = if already_packed {
+                    raw_tag as usize
+                } else {
+                    let s_idx = assigned_slab.unwrap_or(slot_idx);
+                    let slab_ptr = self.driver.as_ref().unwrap().slab_ptr(s_idx);
+                    let t_r = std::time::Instant::now();
+                    let global_eid = item.layer * self.num_experts + item.new_eid;
+                    repack_rank_expert(0, global_eid, slab_ptr);
+                    if !self.peers.is_empty() {
+                        for peer in &self.peers {
+                            if let Some(ref pdrv) = peer.driver {
+                                repack_rank_expert(peer.rank_id, global_eid, pdrv.slab_ptr(s_idx));
+                            }
                         }
                     }
-                }
-                self.repack_ns += t_r.elapsed().as_nanos() as u64;
+                    self.repack_ns += t_r.elapsed().as_nanos() as u64;
+                    s_idx
+                };
+                item.prerepacked_slab = u16::MAX;
 
                 let t_d = std::time::Instant::now();
                 let drv0 = self.driver.as_ref().unwrap();
                 if !self.peers.is_empty() {
                     drv0.bind_ctx();
                 }
-                let mut ok = drv0.enqueue_expert_dma(&target_desc, local_slot, self.slice_geom, slot_idx);
+                let mut ok = drv0.enqueue_expert_dma(&target_desc, local_slot, self.slice_geom, eff_slab);
                 if ok && !self.peers.is_empty() {
                     for peer in &self.peers {
                         if let (Some(pdrv), Some((pdesc, _))) = (&peer.driver, &peer.layers[item.layer]) {
                             pdrv.bind_ctx();
-                            if !pdrv.enqueue_expert_dma(pdesc, local_slot, self.slice_geom, slot_idx) {
+                            if !pdrv.enqueue_expert_dma(pdesc, local_slot, self.slice_geom, eff_slab) {
                                 ok = false;
                                 break;
                             }
@@ -2364,10 +2459,35 @@ impl DynamicHotSwapper {
                 }
                 self.dma_enq_ns += t_d.elapsed().as_nanos() as u64;
                 if ok {
+                    let post_enq_us = t_step_swaps.elapsed().as_micros() as u64;
+                    est_ce0_cursor_us = post_enq_us.max(est_ce0_cursor_us) + 335;
                     self.dma_queue.push(item);
                     slot_idx += 1;
                 }
             }
+        }
+
+        // Flush deferred Stage 3 host `shared_tiles` bookkeeping AFTER Stage 2b H2D DMA is already running on CE0!
+        if !deferred_tile_updates.is_empty() {
+            if let Ok(mut guard) = self.shared_tiles.write() {
+                for (layer, ct, cp, sp_t, sp_p, g_old) in deferred_tile_updates {
+                    if let Some(lt) = guard.get_mut(layer) {
+                        if let Some(tile) = lt.get_mut(ct as usize) {
+                            if (cp as usize) < STAGE_TILE_EXPERTS {
+                                tile[cp as usize] = g_old;
+                            }
+                        }
+                        if let Some(sp_tile) = lt.get_mut(sp_t as usize) {
+                            if (sp_p as usize) < STAGE_TILE_EXPERTS {
+                                sp_tile[sp_p as usize] = u16::MAX;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !self.evicted_queue.is_empty() && doorbell_seq.load(Ordering::Acquire) != last_seq {
+            return;
         }
 
         // --- STAGE 2a (`vram_exclusive` base slots only): Scatter completed D2H `old_eid` into `spare_ram_slot` & evict `old_eid -> -1` ---
@@ -2588,6 +2708,7 @@ impl DynamicHotSwapper {
                             spare: None,
                             spare_ram_slot: u16::MAX,
                             d2h_slab_idx: 0,
+                            prerepacked_slab: u16::MAX,
                         });
                     }
                 } else if self.vram_exclusive {
@@ -2607,6 +2728,7 @@ impl DynamicHotSwapper {
                             spare: None,
                             spare_ram_slot,
                             d2h_slab_idx: d2h_idx,
+                            prerepacked_slab: u16::MAX,
                         });
                         d2h_idx += 1;
                     } else {
@@ -2674,6 +2796,7 @@ impl DynamicHotSwapper {
                             spare,
                             spare_ram_slot: u16::MAX,
                             d2h_slab_idx: 0,
+                            prerepacked_slab: u16::MAX,
                         });
                     } else if let Some(sp) = spare {
                         st.spare_locs.push(sp);
@@ -2682,6 +2805,36 @@ impl DynamicHotSwapper {
             }
         }
         self.evict_ns += t_e.elapsed().as_nanos() as u64;
+
+        // Dual-bank (`0..7` / `8..15`) step-tail pre-repack overlapped behind in-flight CE0 DMA so the
+        // next step's STAGE 2b launches H2D DMA immediately with ~0 us CPU repack head-of-line delay!
+        if !self.evicted_queue.is_empty()
+            && !self.vram_exclusive
+            && self.peers.is_empty()
+            && max_h2d_slabs >= 16
+        {
+            let bank_size = 8usize;
+            let pre_bank = (self.h2d_bank_toggle & 1) * bank_size;
+            self.h2d_bank_toggle = self.h2d_bank_toggle.wrapping_add(1);
+            for (k, item) in self.evicted_queue.iter_mut().enumerate().take(bank_size) {
+                item.prerepacked_slab = ((pre_bank + k) as u16) | 0x8000u16;
+            }
+            let prerepack_budget_us = eff_budget_us.min(1250);
+            for (k, item) in self.evicted_queue.iter_mut().enumerate().take(bank_size) {
+                if doorbell_seq.load(Ordering::Acquire) != last_seq
+                    || (t_step_swaps.elapsed().as_micros() as u64) + 145 > prerepack_budget_us
+                {
+                    break;
+                }
+                let s_idx = pre_bank + k;
+                let slab_ptr = self.driver.as_ref().unwrap().slab_ptr(s_idx);
+                let t_r = std::time::Instant::now();
+                let global_eid = item.layer * self.num_experts + item.new_eid;
+                repack_rank_expert(0, global_eid, slab_ptr);
+                self.repack_ns += t_r.elapsed().as_nanos() as u64;
+                item.prerepacked_slab = s_idx as u16;
+            }
+        }
     }
 }
 
@@ -2797,7 +2950,39 @@ impl StageSlabIndex {
     /// Find an already-cached slab from `layer_id` (not in `excluded_slabs`) whose live expert IDs
     /// differ in at most `MAX_PATCH_DIFF_SLOTS` slots from `cur_ids`.
     /// Guards against cannibalizing full tiles when serving tiny spare tiles (`valid_slots < 8`).
+    /// Return an already-cached slab of `layer_id` whose stored slots match EVERY active
+    /// (`!= u16::MAX`) slot of `cur_ids` in-place, without mutating `cached_ids[s]`!
     #[inline]
+    fn find_superset(
+        &self,
+        layer_id: usize,
+        cur_ids: &[u16; STAGE_TILE_EXPERTS],
+    ) -> Option<usize> {
+        if layer_id >= self.layer_slabs.len() {
+            return None;
+        }
+        'slab_loop: for &s in &self.layer_slabs[layer_id] {
+            if s >= self.num_slabs || !self.cached_valid[s] {
+                continue;
+            }
+            let old = &self.cached_ids[s];
+            let mut any_active = false;
+            for i in 0..STAGE_TILE_EXPERTS {
+                let c = cur_ids[i];
+                if c != u16::MAX {
+                    if old[i] != c {
+                        continue 'slab_loop;
+                    }
+                    any_active = true;
+                }
+            }
+            if any_active {
+                return Some(s);
+            }
+        }
+        None
+    }
+
     fn find_patchable(
         &self,
         layer_id: usize,
@@ -2889,17 +3074,40 @@ impl StageSlabIndex {
         excluded_slabs: &[usize],
         protected_tiles: &[[u16; STAGE_TILE_EXPERTS]],
     ) -> Option<usize> {
-        if self.num_slabs == 0 {
+        self.pick_repack_slab_range(next_evict, 0, self.num_slabs, excluded_slabs, protected_tiles, None)
+    }
+
+    #[inline]
+    fn pick_repack_slab_range(
+        &self,
+        next_evict: &mut usize,
+        lo: usize,
+        hi: usize,
+        excluded_slabs: &[usize],
+        protected_tiles: &[[u16; STAGE_TILE_EXPERTS]],
+        pin_layers: Option<(usize, usize)>,
+    ) -> Option<usize> {
+        let hi = hi.min(self.num_slabs);
+        if hi <= lo {
             return None;
         }
-        for _ in 0..self.num_slabs {
-            let cand = *next_evict % self.num_slabs;
+        let span = hi - lo;
+        for _ in 0..span {
+            let cand = lo + (*next_evict % span);
             *next_evict = next_evict.wrapping_add(1);
             if excluded_slabs.contains(&cand) {
                 continue;
             }
-            if self.cached_valid[cand] && protected_tiles.iter().any(|t| *t == self.cached_ids[cand]) {
-                continue;
+            if self.cached_valid[cand] {
+                if let Some((pl0, pl1)) = pin_layers {
+                    let sl = self.slab_layer[cand];
+                    if sl >= pl0 && sl <= pl1 {
+                        continue;
+                    }
+                }
+                if protected_tiles.iter().any(|t| *t == self.cached_ids[cand]) {
+                    continue;
+                }
             }
             return Some(cand);
         }
@@ -3256,6 +3464,11 @@ impl StageDmaEngine {
     #[inline(always)]
     fn find_cached_slab(&self, ids: &[u16; STAGE_TILE_EXPERTS]) -> Option<usize> {
         self.cache.find_cached(ids)
+    }
+
+    #[inline(always)]
+    fn find_superset_slab(&self, layer_id: usize, ids: &[u16; STAGE_TILE_EXPERTS]) -> Option<usize> {
+        self.cache.find_superset(layer_id, ids)
     }
 
     #[inline(always)]
@@ -3630,7 +3843,10 @@ impl StageDmaEngine {
         };
         let patch_excl = self.cache.build_excluded_slabs(&[], upcoming_slice);
 
-        let src_slab = if let Some(hit) = self.find_cached_slab(cur_ids) {
+        let src_slab = if let Some(hit) = self
+            .find_cached_slab(cur_ids)
+            .or_else(|| self.find_superset_slab(layer_id, cur_ids))
+        {
             self.lookahead_hits += 1;
             hit
         } else if let Some((ps, diff_mask)) = self.find_patchable_slab(layer_id, cur_ids, valid_slots, &patch_excl) {
@@ -3860,6 +4076,61 @@ impl StageDmaEngine {
             .pick_repack_slab(&mut self.next_evict, excluded_slabs, protected_tiles)
     }
 
+    #[inline(always)]
+    fn pick_repack_slab_for_layer(
+        &mut self,
+        layer_id: usize,
+        num_layers: usize,
+        excluded_slabs: &[usize],
+        protected_tiles: &[[u16; STAGE_TILE_EXPERTS]],
+    ) -> Option<usize> {
+        if self.num_slabs >= 34 && num_layers >= 4 {
+            let mid_layer = num_layers / 2;
+            let z0_end = if self.num_slabs >= 36 { 16usize } else { 15usize };
+            if layer_id >= mid_layer {
+                let pin_span = if self.num_slabs >= 41 {
+                    8usize
+                } else if self.num_slabs >= 40 {
+                    7usize
+                } else {
+                    6usize
+                };
+                let pin_hi = (mid_layer + pin_span - 1).min(num_layers.saturating_sub(1));
+                self.cache
+                    .pick_repack_slab_range(
+                        &mut self.next_evict,
+                        z0_end,
+                        self.num_slabs,
+                        excluded_slabs,
+                        protected_tiles,
+                        Some((mid_layer, pin_hi)),
+                    )
+                    .or_else(|| {
+                        self.cache.pick_repack_slab_range(
+                            &mut self.next_evict,
+                            z0_end,
+                            self.num_slabs,
+                            excluded_slabs,
+                            protected_tiles,
+                            None,
+                        )
+                    })
+            } else {
+                self.cache.pick_repack_slab_range(
+                    &mut self.next_evict,
+                    0,
+                    z0_end,
+                    excluded_slabs,
+                    protected_tiles,
+                    None,
+                )
+            }
+        } else {
+            self.cache
+                .pick_repack_slab(&mut self.next_evict, excluded_slabs, protected_tiles)
+        }
+    }
+
     /// Phase-A Attention-Overlapped Multi-Tile Ring Prefetch + Autonomous Full-Layer Streaming Stage-DMA:
     /// 1. Pipelines CPU repack + Hardware Copy Engine `cuMemcpyHtoDAsync` of `prefetch_tiles[0..K_pref)`
     ///    into GPU VRAM `ring_desc[0..K_pref)` (`5` NVFP4 tiles or `3` MXFP8 tiles) and publishes `cpu_ready_tiles = K_pref`.
@@ -3903,8 +4174,13 @@ impl StageDmaEngine {
         let req_total = ring_desc.total_tiles as usize;
         let mut cur_layer_tiles = Vec::with_capacity(16);
         if req_total > n_pref {
-            // Fetch `cur_layer_tiles` ONCE from pure Host RAM mirror (0 ns, zero D2H graph deadlock!).
-            self.fetch_layer_tiles(layer_id, layer_tiles, num_experts, &mut cur_layer_tiles);
+            if prefetch_tiles.len() > n_pref {
+                // Dynamic multi-tile adaptive_topk split carries ALL `k_gpu` dynamic tiles in `prefetch_tiles`!
+                cur_layer_tiles.extend_from_slice(prefetch_tiles);
+            } else {
+                // Fetch `cur_layer_tiles` ONCE from pure Host RAM mirror (0 ns, zero D2H graph deadlock!).
+                self.fetch_layer_tiles(layer_id, layer_tiles, num_experts, &mut cur_layer_tiles);
+            }
         }
 
         if let Some(prev) = self.last_ready_at {
@@ -3976,7 +4252,10 @@ impl StageDmaEngine {
                 .cache
                 .build_excluded_slabs(&used_slabs_batch[..used_slabs_cnt], &upcoming_pref);
 
-            let src_slab = if let Some(hit) = self.find_cached_slab(cur_ids) {
+            let src_slab = if let Some(hit) = self
+                .find_cached_slab(cur_ids)
+                .or_else(|| self.find_superset_slab(layer_id, cur_ids))
+            {
                 self.lookahead_hits += 1;
                 if !used_slabs_batch[..used_slabs_cnt].contains(&hit) {
                     in_flight_slabs += 1;
@@ -4010,8 +4289,12 @@ impl StageDmaEngine {
                     in_flight_slabs = 0;
                     used_slabs_cnt = 0;
                 }
-                let mut s_opt =
-                    self.pick_repack_slab(&used_slabs_batch[..used_slabs_cnt], &upcoming_pref);
+                let mut s_opt = self.pick_repack_slab_for_layer(
+                    layer_id,
+                    num_layers,
+                    &used_slabs_batch[..used_slabs_cnt],
+                    &upcoming_pref,
+                );
                 if s_opt.is_none() && in_flight_slabs > 0 {
                     while unsafe { (self.cu_stream_query)(self.stream) } != CUDA_SUCCESS {
                         poll_publish_pref!(b);
@@ -4020,10 +4303,15 @@ impl StageDmaEngine {
                     poll_publish_pref!(b);
                     in_flight_slabs = 0;
                     used_slabs_cnt = 0;
-                    s_opt = self.pick_repack_slab(&[], &upcoming_pref);
+                    s_opt = self.pick_repack_slab_for_layer(layer_id, num_layers, &[], &upcoming_pref);
                 }
                 let Some(s) = s_opt.or_else(|| {
-                    self.pick_repack_slab(&used_slabs_batch[..used_slabs_cnt], &[])
+                    self.pick_repack_slab_for_layer(
+                        layer_id,
+                        num_layers,
+                        &used_slabs_batch[..used_slabs_cnt],
+                        &[],
+                    )
                 }) else {
                     return false;
                 };
@@ -4329,7 +4617,10 @@ impl StageDmaEngine {
                 .build_excluded_slabs(&stream_in_flight[..max_bufs], upcoming_stream);
             let overlapped_window = ring_desc.load_gpu_consumed() < need_consumed
                 || stream_recorded[..max_bufs].iter().any(|&r| r);
-            let src_slab = if let Some(hit) = self.find_cached_slab(cur_ids) {
+            let src_slab = if let Some(hit) = self
+                .find_cached_slab(cur_ids)
+                .or_else(|| self.find_superset_slab(layer_id, cur_ids))
+            {
                 self.lookahead_hits += 1;
                 hit
             } else if let Some((ps, diff_mask)) = self.find_patchable_slab(
@@ -6524,5 +6815,58 @@ mod tests {
         sw_rev.configure_tp_peers(2, &[peer]);
         assert!(sw_rev.swaps_blocked_by_tp_vram_exclusive());
         assert!(sw_rev.effective_elastic_desc(Some(dummy_plane)).is_none());
+    }
+
+    #[test]
+    fn test_p2_p3_superset_slab_and_model_agnostic_zone_split() {
+        let mut idx = StageSlabIndex::new(40);
+        let mut full = [u16::MAX; STAGE_TILE_EXPERTS];
+        for i in 0..STAGE_TILE_EXPERTS {
+            full[i] = (100 + i) as u16;
+        }
+        idx.commit_for_layer(3, 5, full);
+
+        let mut sub = [u16::MAX; STAGE_TILE_EXPERTS];
+        sub[0] = 100;
+        sub[7] = 107;
+        sub[15] = 115;
+        assert_eq!(idx.find_superset(3, &sub), Some(5));
+        assert_eq!(idx.find_superset(4, &sub), None);
+        sub[7] = 999;
+        assert_eq!(idx.find_superset(3, &sub), None);
+        let empty = [u16::MAX; STAGE_TILE_EXPERTS];
+        assert_eq!(idx.find_superset(3, &empty), None);
+        assert_eq!(idx.find_cached(&full), Some(5));
+
+        let mut next_evict = 0usize;
+        for _ in 0..8 {
+            let s = idx
+                .pick_repack_slab_range(&mut next_evict, 16, 32, &[], &[], None)
+                .expect("zone 16..32");
+            assert!((16..32).contains(&s), "picked {s} outside [16, 32)");
+        }
+    }
+
+    #[test]
+    fn test_p2_stream_write_value32_attr115_fallback_gate() {
+        let sw = test_swapper(4);
+        assert!(sw.driver.is_none());
+        assert!(!probe_stream_mem_ops_v1_attr(None, None));
+        unsafe extern "C" fn mock_get_dev(dev: *mut i32) -> i32 {
+            unsafe { *dev = 0; }
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn mock_attr_zero(pi: *mut i32, attr: i32, _dev: i32) -> i32 {
+            assert_eq!(attr, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1);
+            unsafe { *pi = 0; }
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn mock_attr_one(pi: *mut i32, attr: i32, _dev: i32) -> i32 {
+            assert_eq!(attr, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1);
+            unsafe { *pi = 1; }
+            CUDA_SUCCESS
+        }
+        assert!(!probe_stream_mem_ops_v1_attr(Some(mock_get_dev), Some(mock_attr_zero)));
+        assert!(probe_stream_mem_ops_v1_attr(Some(mock_get_dev), Some(mock_attr_one)));
     }
 }

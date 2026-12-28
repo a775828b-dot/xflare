@@ -54,8 +54,7 @@ def load_hybrid_ops() -> Any:
         extra_cuda_cflags=[
             "-O3",
             "--use_fast_math",
-            "-gencode=arch=compute_120,code=sm_120",
-            "-gencode=arch=compute_120,code=compute_120",
+            "-gencode=arch=compute_120a,code=sm_120a",
         ],
         verbose=False,
     )
@@ -2244,7 +2243,409 @@ def ensure_custom_ops_registered() -> None:
     def _xflare_inplace_copy_fake(dst: torch.Tensor, src: torch.Tensor) -> None:
         return None
 
+    @torch.library.custom_op(
+        "xflare::op2a_filter_norm_probs",
+        mutates_args=("valid_u8", "out_probs_f32"),
+    )
+    def _op2a_filter_norm_probs(
+        scores_f32: torch.Tensor,
+        valid_u8: torch.Tensor,
+        top_k_i32: torch.Tensor,
+        top_p_f32: torch.Tensor,
+        params_f32: torch.Tensor,
+        slots_i32: Optional[torch.Tensor],
+        capacity: int,
+        param_stride: int,
+        cur_width: int,
+        out_probs_f32: torch.Tensor,
+    ) -> None:
+        load_hybrid_ops().op2a_filter_norm_probs(
+            scores_f32, valid_u8, top_k_i32, top_p_f32, params_f32, slots_i32,
+            int(capacity), int(param_stride), int(cur_width), out_probs_f32,
+        )
+
+    @_op2a_filter_norm_probs.register_fake
+    def _op2a_filter_norm_probs_fake(
+        scores_f32: torch.Tensor,
+        valid_u8: torch.Tensor,
+        top_k_i32: torch.Tensor,
+        top_p_f32: torch.Tensor,
+        params_f32: torch.Tensor,
+        slots_i32: Optional[torch.Tensor],
+        capacity: int,
+        param_stride: int,
+        cur_width: int,
+        out_probs_f32: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::op2b_stochastic_verify",
+        mutates_args=(
+            "out_tokens_i64", "out_proposed_i32", "out_accepted_i32",
+            "out_offered_i32", "out_valid_u8", "out_rng_inc_i64", "out_survival_f32",
+        ),
+    )
+    def _op2b_stochastic_verify(
+        draft_probs_f32: torch.Tensor,
+        draft_ids_i64: torch.Tensor,
+        draft_valid_u8: torch.Tensor,
+        target_probs_f32: torch.Tensor,
+        target_valid_u8: torch.Tensor,
+        slots_i32: torch.Tensor,
+        generations_i64: torch.Tensor,
+        live_rows_i32: torch.Tensor,
+        state_gen_i64: torch.Tensor,
+        state_status_i32: torch.Tensor,
+        state_seed_u64: torch.Tensor,
+        rng_gen_i64: torch.Tensor,
+        rng_offset_i64: torch.Tensor,
+        token_limits_i32: Optional[torch.Tensor],
+        out_tokens_i64: torch.Tensor,
+        out_proposed_i32: torch.Tensor,
+        out_accepted_i32: torch.Tensor,
+        out_offered_i32: torch.Tensor,
+        out_valid_u8: torch.Tensor,
+        out_rng_inc_i64: torch.Tensor,
+        out_survival_f32: torch.Tensor,
+        capacity: int,
+        draw_reservation: int,
+        draft_k: int,
+        survival_cols: int,
+    ) -> None:
+        load_hybrid_ops().op2b_stochastic_verify(
+            draft_probs_f32, draft_ids_i64, draft_valid_u8, target_probs_f32, target_valid_u8,
+            slots_i32, generations_i64, live_rows_i32, state_gen_i64, state_status_i32,
+            state_seed_u64, rng_gen_i64, rng_offset_i64, token_limits_i32,
+            out_tokens_i64, out_proposed_i32, out_accepted_i32, out_offered_i32,
+            out_valid_u8, out_rng_inc_i64, out_survival_f32,
+            int(capacity), int(draw_reservation), int(draft_k), int(survival_cols),
+        )
+
+    @_op2b_stochastic_verify.register_fake
+    def _op2b_stochastic_verify_fake(
+        draft_probs_f32: torch.Tensor,
+        draft_ids_i64: torch.Tensor,
+        draft_valid_u8: torch.Tensor,
+        target_probs_f32: torch.Tensor,
+        target_valid_u8: torch.Tensor,
+        slots_i32: torch.Tensor,
+        generations_i64: torch.Tensor,
+        live_rows_i32: torch.Tensor,
+        state_gen_i64: torch.Tensor,
+        state_status_i32: torch.Tensor,
+        state_seed_u64: torch.Tensor,
+        rng_gen_i64: torch.Tensor,
+        rng_offset_i64: torch.Tensor,
+        token_limits_i32: Optional[torch.Tensor],
+        out_tokens_i64: torch.Tensor,
+        out_proposed_i32: torch.Tensor,
+        out_accepted_i32: torch.Tensor,
+        out_offered_i32: torch.Tensor,
+        out_valid_u8: torch.Tensor,
+        out_rng_inc_i64: torch.Tensor,
+        out_survival_f32: torch.Tensor,
+        capacity: int,
+        draw_reservation: int,
+        draft_k: int,
+        survival_cols: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::op2c_draft_score_select_sample",
+        mutates_args=(
+            "local_cands_i64", "block_max_f32", "maximum_f32", "valid_u8",
+            "packed_topk_i32", "packed_topp_f32", "sampled_i64",
+        ),
+    )
+    def _op2c_draft_score_select_sample(
+        logits: torch.Tensor,
+        logit_stride: int,
+        bias: Optional[torch.Tensor],
+        bias_stride: int,
+        histogram_i32: torch.Tensor,
+        hist_stride: int,
+        prefix_ids_i64: torch.Tensor,
+        candidate_stride: int,
+        prefix_len: int,
+        slots_i32: torch.Tensor,
+        generations_i64: torch.Tensor,
+        live_rows_i32: torch.Tensor,
+        state_gen_i64: torch.Tensor,
+        state_status_i32: torch.Tensor,
+        state_topk_i32: torch.Tensor,
+        params_f32: torch.Tensor,
+        grammar_mask_i32: torch.Tensor,
+        mask_stride: int,
+        grammar_en_i32: torch.Tensor,
+        seed_i64: torch.Tensor,
+        offset_i64: torch.Tensor,
+        local_cands_i64: torch.Tensor,
+        block_max_f32: torch.Tensor,
+        maximum_f32: torch.Tensor,
+        valid_u8: torch.Tensor,
+        packed_topk_i32: torch.Tensor,
+        packed_topp_f32: torch.Tensor,
+        probs_f32: Optional[torch.Tensor],
+        sampled_i64: torch.Tensor,
+        support_ids_i64: Optional[torch.Tensor],
+        support_probs_f32: Optional[torch.Tensor],
+        write_dense: bool,
+        B: int,
+        V: int,
+        capacity: int,
+    ) -> None:
+        load_hybrid_ops().op2c_draft_score_select_sample(
+            logits, int(logit_stride), bias, int(bias_stride),
+            histogram_i32, int(hist_stride), prefix_ids_i64, int(candidate_stride),
+            int(prefix_len), slots_i32, generations_i64, live_rows_i32,
+            state_gen_i64, state_status_i32, state_topk_i32, params_f32,
+            grammar_mask_i32, int(mask_stride), grammar_en_i32, seed_i64, offset_i64,
+            local_cands_i64, block_max_f32, maximum_f32, valid_u8,
+            packed_topk_i32, packed_topp_f32, probs_f32, sampled_i64,
+            support_ids_i64, support_probs_f32, bool(write_dense),
+            int(B), int(V), int(capacity),
+        )
+
+    @_op2c_draft_score_select_sample.register_fake
+    def _op2c_draft_score_select_sample_fake(
+        logits: torch.Tensor,
+        logit_stride: int,
+        bias: Optional[torch.Tensor],
+        bias_stride: int,
+        histogram_i32: torch.Tensor,
+        hist_stride: int,
+        prefix_ids_i64: torch.Tensor,
+        candidate_stride: int,
+        prefix_len: int,
+        slots_i32: torch.Tensor,
+        generations_i64: torch.Tensor,
+        live_rows_i32: torch.Tensor,
+        state_gen_i64: torch.Tensor,
+        state_status_i32: torch.Tensor,
+        state_topk_i32: torch.Tensor,
+        params_f32: torch.Tensor,
+        grammar_mask_i32: torch.Tensor,
+        mask_stride: int,
+        grammar_en_i32: torch.Tensor,
+        seed_i64: torch.Tensor,
+        offset_i64: torch.Tensor,
+        local_cands_i64: torch.Tensor,
+        block_max_f32: torch.Tensor,
+        maximum_f32: torch.Tensor,
+        valid_u8: torch.Tensor,
+        packed_topk_i32: torch.Tensor,
+        packed_topp_f32: torch.Tensor,
+        probs_f32: Optional[torch.Tensor],
+        sampled_i64: torch.Tensor,
+        support_ids_i64: Optional[torch.Tensor],
+        support_probs_f32: Optional[torch.Tensor],
+        write_dense: bool,
+        B: int,
+        V: int,
+        capacity: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::recall_v4_ingest_prefill",
+        mutates_args=("sam_ws", "mailbox_u8"),
+    )
+    def recall_v4_ingest_prefill(
+        sam_ws: torch.Tensor,
+        mailbox_u8: torch.Tensor,
+        token_ids_i64: torch.Tensor,
+        live_counts_i32: torch.Tensor,
+        row_slots_i32: torch.Tensor,
+        row_gens_i64: torch.Tensor,
+    ) -> None:
+        load_hybrid_ops().recall_v4_ingest_prefill(
+            sam_ws, mailbox_u8, token_ids_i64, live_counts_i32, row_slots_i32, row_gens_i64
+        )
+
+    @recall_v4_ingest_prefill.register_fake
+    def _recall_v4_ingest_prefill_fake(
+        sam_ws: torch.Tensor,
+        mailbox_u8: torch.Tensor,
+        token_ids_i64: torch.Tensor,
+        live_counts_i32: torch.Tensor,
+        row_slots_i32: torch.Tensor,
+        row_gens_i64: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::recall_v4_ingest_prefill_packed",
+        mutates_args=("sam_ws", "mailbox_u8"),
+    )
+    def recall_v4_ingest_prefill_packed(
+        sam_ws: torch.Tensor,
+        mailbox_u8: torch.Tensor,
+        token_ids_i64: torch.Tensor,
+        query_start_loc_i32: torch.Tensor,
+        lengths_i32: torch.Tensor,
+        row_slots_i32: torch.Tensor,
+        row_gens_i64: torch.Tensor,
+    ) -> None:
+        load_hybrid_ops().recall_v4_ingest_prefill_packed(
+            sam_ws, mailbox_u8, token_ids_i64, query_start_loc_i32, lengths_i32, row_slots_i32, row_gens_i64
+        )
+
+    @recall_v4_ingest_prefill_packed.register_fake
+    def _recall_v4_ingest_prefill_packed_fake(
+        sam_ws: torch.Tensor,
+        mailbox_u8: torch.Tensor,
+        token_ids_i64: torch.Tensor,
+        query_start_loc_i32: torch.Tensor,
+        lengths_i32: torch.Tensor,
+        row_slots_i32: torch.Tensor,
+        row_gens_i64: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::recall_v4_ingest_decode",
+        mutates_args=("sam_ws", "mailbox_u8"),
+    )
+    def recall_v4_ingest_decode(
+        sam_ws: torch.Tensor,
+        mailbox_u8: torch.Tensor,
+        row_slots_i32: torch.Tensor,
+        row_gens_i64: torch.Tensor,
+        candidates_i64: torch.Tensor,
+        emitted_ids_i64: torch.Tensor,
+        emitted_count_i32: torch.Tensor,
+    ) -> None:
+        load_hybrid_ops().recall_v4_ingest_decode(
+            sam_ws, mailbox_u8, row_slots_i32, row_gens_i64, candidates_i64, emitted_ids_i64, emitted_count_i32
+        )
+
+    @recall_v4_ingest_decode.register_fake
+    def _recall_v4_ingest_decode_fake(
+        sam_ws: torch.Tensor,
+        mailbox_u8: torch.Tensor,
+        row_slots_i32: torch.Tensor,
+        row_gens_i64: torch.Tensor,
+        candidates_i64: torch.Tensor,
+        emitted_ids_i64: torch.Tensor,
+        emitted_count_i32: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::recall_v4_propose_and_gate",
+        mutates_args=(
+            "sam_ws",
+            "mailbox_u8",
+            "candidates_i64",
+            "drafts_i64",
+            "valid_u8",
+            "probabilities_f32",
+            "cal_conf_out_f32",
+            "selected_m_out_i32",
+            "conf_frame_out_f32",
+        ),
+    )
+    def recall_v4_propose_and_gate(
+        sam_ws: torch.Tensor,
+        mailbox_u8: torch.Tensor,
+        row_slots_i32: torch.Tensor,
+        row_gens_i64: torch.Tensor,
+        submitted_u8: torch.Tensor,
+        prefix_limits_i32: torch.Tensor,
+        candidates_i64: torch.Tensor,
+        drafts_i64: torch.Tensor,
+        valid_u8: torch.Tensor,
+        probabilities_f32: torch.Tensor,
+        raw_conf_f32: torch.Tensor,
+        cal_conf_out_f32: torch.Tensor,
+        selected_m_out_i32: torch.Tensor,
+        frame_idx: torch.Tensor,
+        conf_frame_out_f32: torch.Tensor,
+    ) -> None:
+        load_hybrid_ops().recall_v4_propose_and_gate(
+            sam_ws,
+            mailbox_u8,
+            row_slots_i32,
+            row_gens_i64,
+            submitted_u8,
+            prefix_limits_i32,
+            candidates_i64,
+            drafts_i64,
+            valid_u8,
+            probabilities_f32,
+            raw_conf_f32,
+            cal_conf_out_f32,
+            selected_m_out_i32,
+            frame_idx,
+            conf_frame_out_f32,
+        )
+
+    @recall_v4_propose_and_gate.register_fake
+    def _recall_v4_propose_and_gate_fake(
+        sam_ws: torch.Tensor,
+        mailbox_u8: torch.Tensor,
+        row_slots_i32: torch.Tensor,
+        row_gens_i64: torch.Tensor,
+        submitted_u8: torch.Tensor,
+        prefix_limits_i32: torch.Tensor,
+        candidates_i64: torch.Tensor,
+        drafts_i64: torch.Tensor,
+        valid_u8: torch.Tensor,
+        probabilities_f32: torch.Tensor,
+        raw_conf_f32: torch.Tensor,
+        cal_conf_out_f32: torch.Tensor,
+        selected_m_out_i32: torch.Tensor,
+        frame_idx: torch.Tensor,
+        conf_frame_out_f32: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::recall_v4_apply_ngram_prior_step",
+        mutates_args=("draft_logits",),
+    )
+    def recall_v4_apply_ngram_prior_step(
+        sam_ws: torch.Tensor,
+        mailbox_u8: torch.Tensor,
+        pending_tokens_i64: torch.Tensor,
+        candidates_i64: torch.Tensor,
+        prefix_offset: int,
+        slots_i32: torch.Tensor,
+        draft_logits: torch.Tensor,
+        prior_scale: float,
+    ) -> None:
+        load_hybrid_ops().recall_v4_apply_ngram_prior_step(
+            sam_ws,
+            mailbox_u8,
+            pending_tokens_i64,
+            candidates_i64,
+            int(prefix_offset),
+            slots_i32,
+            draft_logits,
+            float(prior_scale),
+        )
+
+    @recall_v4_apply_ngram_prior_step.register_fake
+    def _recall_v4_apply_ngram_prior_step_fake(
+        sam_ws: torch.Tensor,
+        mailbox_u8: torch.Tensor,
+        pending_tokens_i64: torch.Tensor,
+        candidates_i64: torch.Tensor,
+        prefix_offset: int,
+        slots_i32: torch.Tensor,
+        draft_logits: torch.Tensor,
+        prior_scale: float,
+    ) -> None:
+        return None
+
     _OPS_REGISTERED = True
+    try:
+        from xflare_recipes.op2_hooks import install_op2_ingraph_hooks
+        install_op2_ingraph_hooks(ensure_custom_ops_registered)
+    except Exception:
+        pass
 
 
 class _FastCopyRequestsLauncher:
@@ -2375,3 +2776,8 @@ def _install_b12x_sm110_split_lagged_fix() -> None:
 # spawned Ignition AOT `compile_worker` unpickling any XFlare or Recall graph gets them automatically!
 _install_b12x_sm110_split_lagged_fix()
 _install_side_stream_compile_guard()
+try:
+    from xflare_recipes.op2_hooks import install_op2_ingraph_hooks as _install_op2_hooks
+    _install_op2_hooks(ensure_custom_ops_registered)
+except Exception:
+    pass

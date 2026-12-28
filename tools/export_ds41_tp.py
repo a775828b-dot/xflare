@@ -41,6 +41,7 @@ os.environ.setdefault("B12X_MHC_PDL", "1")
 os.environ.setdefault("B12X_SM120_DSMEM_SPLIT", "1")
 os.environ.setdefault("B12X_TC_GEMV_DSMEM_SPLIT", "1")
 os.environ.setdefault("XFLARE_B12X_RACE_BATCH", "2")
+os.environ.setdefault("B12X_DYNAMIC_DETERMINISTIC_OUTPUT", "1")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
@@ -53,18 +54,22 @@ from xflare_recipes.deepseek41_tp import (
 )
 
 
-def _ensure_flare_config(config_path: Path, cache_root: Path) -> Path:
-    """Create a self-contained Ignition `config.toml` storing cached cores under `cache_root`."""
-    if not config_path.is_file():
+def _ensure_flare_config(
+    config_path: Path,
+    cache_root: Path,
+    *,
+    kernel_cache_dir: str | None = None,
+    core_cache_dir: str | None = None,
+    staging_dir: str | None = None,
+) -> tuple[Path, Path]:
+    """Create or update a self-contained Ignition `config.toml` honoring explicit 4-disk split dirs."""
+    has_explicit = any(x is not None for x in (kernel_cache_dir, core_cache_dir, staging_dir))
+    core_cache = Path(core_cache_dir).resolve() if core_cache_dir else (cache_root / "cores")
+    staging = Path(staging_dir).resolve() if staging_dir else (cache_root / "export_staging")
+    kernel_cache = Path(kernel_cache_dir).resolve() if kernel_cache_dir else (cache_root / "kernels")
+    hub_cache = cache_root / "hub"
+    if has_explicit or not config_path.is_file():
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        core_cache = cache_root / "cores"
-        staging = cache_root / "export_staging"
-        hub_cache = Path("/data/hyperflare/cache/huggingface/hub")
-        if not hub_cache.is_dir():
-            hub_cache = cache_root / "hub"
-        kernel_cache = Path("/data/hyperflare/cache/kernels")
-        if not kernel_cache.is_dir():
-            kernel_cache = cache_root / "kernels"
         for d in (core_cache, staging, hub_cache, kernel_cache):
             d.mkdir(parents=True, exist_ok=True)
         config_path.write_text(
@@ -75,7 +80,7 @@ def _ensure_flare_config(config_path: Path, cache_root: Path) -> Path:
             f'export_staging = "{staging}"\n',
             encoding="utf-8",
         )
-    return config_path
+    return config_path, core_cache
 
 
 def main(cli_args: list[str] | None = None) -> int:
@@ -110,6 +115,9 @@ def main(cli_args: list[str] | None = None) -> int:
     ap.add_argument("--image-concurrency", type=int, default=2, help="Vision image concurrency (0 = omit vision)")
     ap.add_argument("--headroom-mib", type=int, default=None, help="Optional per-GPU headroom override in MiB")
     ap.add_argument("--config", default=None, help="Optional Ignition config.toml path")
+    ap.add_argument("--kernel-cache-dir", default=None, help="Ignition compiled kernel-cache directory (recommended on 9100 PRO cold1)")
+    ap.add_argument("--core-cache-dir", default=None, help="Ignition content-addressed core-cache directory (recommended on 9100 PRO cold3)")
+    ap.add_argument("--staging-dir", default=None, help="Temporary export staging directory (recommended on 9100 PRO cold4)")
     ap.add_argument("--repo-id", default=None, help="Optional repo-id namespace to isolate Core cache entry")
     ap.add_argument("--autotune-effort", choices=("off", "default", "audit"), default="default")
     ap.add_argument("--compile-workers", type=int, default=None)
@@ -121,6 +129,8 @@ def main(cli_args: list[str] | None = None) -> int:
                     help="Attach lossless vocabulary-parallel GPU Context Recall v3.5 (default: on)")
     ap.add_argument("--no-context-recall", dest="context_recall", action="store_false",
                     help="Disable GPU Context Recall v3.5 for A/B baselines")
+    ap.add_argument("--recall-tier", choices=("auto", "v3", "v4"), default="auto",
+                    help="Context Recall tier: auto (resolves to v3 on TP>1 or c>=2), v3, or v4 (Fail-Closed on TP>1)")
     ap.add_argument("--dry-run", action="store_true", default=False)
     args = ap.parse_args(cli_args)
 
@@ -167,7 +177,14 @@ def main(cli_args: list[str] | None = None) -> int:
     os.environ["XFLARE_DS41_TP_STAGE_LAYER_END"] = str(args.stage_layer_end)
     os.environ["XFLARE_DS41_TP_MAX_MOE_CHUNK"] = str(args.max_moe_chunk)
     os.environ["XFLARE_DS41_TP_DYN_SWAP"] = "0" if args.no_dyn_swap else "1"
+    from xflare_recipes.recall import resolve_recall_tier
+    resolved_recall_tier = (
+        resolve_recall_tier(args.recall_tier, world_size=ws, max_active=max_conc)
+        if args.context_recall
+        else "v3"
+    )
     os.environ["XFLARE_DS41_TP_CONTEXT_RECALL"] = "1" if args.context_recall else "0"
+    os.environ["XFLARE_DS41_TP_RECALL_TIER"] = resolved_recall_tier
     os.environ["XFLARE_DS41_TP_LAYER_MAJOR_PREFILL"] = "1" if args.layer_major_prefill else "0"
     os.environ["XFLARE_DS41_TP_LM_SUB_CHUNK"] = str(args.lm_sub_chunk)
     if args.hot_profile:
@@ -185,9 +202,12 @@ def main(cli_args: list[str] | None = None) -> int:
 
     out_path = Path(args.output).resolve()
     cache_root = out_path.parent / "_ignition_cache"
-    cfg_path = _ensure_flare_config(
+    cfg_path, core_cache_root = _ensure_flare_config(
         Path(args.config).resolve() if args.config else (cache_root / "flare_config.toml"),
         cache_root,
+        kernel_cache_dir=args.kernel_cache_dir,
+        core_cache_dir=args.core_cache_dir,
+        staging_dir=args.staging_dir,
     )
     repo_id = args.repo_id or f"xflare/{out_path.name}"
     logical_gpus = ",".join(str(i) for i in range(ws))
@@ -270,15 +290,16 @@ def main(cli_args: list[str] | None = None) -> int:
         max_moe_chunk_tokens=args.max_moe_chunk,
         dynamic_hot_swap=not args.no_dyn_swap,
         context_recall=bool(args.context_recall),
+        recall_tier=resolved_recall_tier,
         layer_major_prefill=bool(args.layer_major_prefill),
         lm_sub_chunk=int(args.lm_sub_chunk),
         stage_ring_bufs=stage_ring_bufs,
     )
 
-    # Track newly created core directory under `cache_root`
-    models_root = cache_root / "cores" / "models" / repo_id.replace("/", "--")
+    # Track newly created core directory under `core_cache_root`
+    models_root = core_cache_root / "models" / repo_id.replace("/", "--")
     before = set(models_root.iterdir()) if models_root.is_dir() else set()
-    all_before = set(cache_root.rglob("manifest.json")) if cache_root.is_dir() else set()
+    all_before = set(core_cache_root.rglob("manifest.json")) if core_cache_root.is_dir() else set()
 
     from hyperflare_recipes.cli import main as ignition_cli_main
 
@@ -293,21 +314,21 @@ def main(cli_args: list[str] | None = None) -> int:
         new_entries = sorted(set(models_root.iterdir()) - before, key=lambda p: p.stat().st_mtime)
         if new_entries:
             target_core = new_entries[-1]
-    if target_core is None and cache_root.is_dir():
-        all_after = set(cache_root.rglob("manifest.json")) - all_before
+    if target_core is None and core_cache_root.is_dir():
+        all_after = set(core_cache_root.rglob("manifest.json")) - all_before
         if all_after:
             target_core = sorted(all_after, key=lambda p: p.stat().st_mtime)[-1].parent
         else:
             # Also check `.safetensors` or `core.manifest`
-            cands = sorted(cache_root.rglob("*.manifest"), key=lambda p: p.stat().st_mtime)
+            cands = sorted(core_cache_root.rglob("*.manifest"), key=lambda p: p.stat().st_mtime)
             if cands:
                 target_core = cands[-1].parent
-    if target_core is None:
-        # Fallback: find newest directory containing `envelope` or `rank-0` under cache_root
+    if target_core is None and core_cache_root.is_dir():
+        # Fallback: find newest directory containing `envelope` or `rank-0` under core_cache_root
         cands = sorted(
             (
                 p.parent
-                for p in cache_root.rglob("*")
+                for p in core_cache_root.rglob("*")
                 if p.is_file()
                 and (
                     (p.name == "model.safetensors" and (p.parent / "deployments").is_dir())
@@ -319,7 +340,7 @@ def main(cli_args: list[str] | None = None) -> int:
         if cands:
             target_core = cands[-1]
     if target_core is None:
-        print(f"[export_ds41_tp] WARNING: could not auto-locate cached core under {cache_root}; please inspect cache_root", file=sys.stderr)
+        print(f"[export_ds41_tp] WARNING: could not auto-locate cached core under {core_cache_root}; please inspect core_cache_root", file=sys.stderr)
         return 0
 
     meta_path = write_ds41_tp_hot_init_manifest(
@@ -329,6 +350,7 @@ def main(cli_args: list[str] | None = None) -> int:
         stage_tile_experts=0 if args.no_stage_prefill else args.stage_tile_experts,
         devices=phys_devices,
         context_recall=bool(args.context_recall),
+        recall_tier=resolved_recall_tier,
         layer_major_prefill=bool(args.layer_major_prefill),
         lm_sub_chunk=int(args.lm_sub_chunk),
         cold_rank_order=info.get("cold_rank_order"),

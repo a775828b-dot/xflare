@@ -24,6 +24,8 @@
 #include <torch/extension.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "op2_vocab_sampling.cuh"
+#include "recall_v4_gpu_sam.cuh"
 
 namespace xflare {
 
@@ -5169,7 +5171,7 @@ __global__ void hybrid_stage_ring_prefetch_v9_kernel(
         }
     }
     if (layer_id >= 0 && layer_id < static_cast<int32_t>(MAX_HOT_LAYERS) &&
-        num_tiles > 0u && tile_eids_2d != nullptr &&
+        num_tiles >= 6u && tile_eids_2d != nullptr &&
         mb->layer_tiles[layer_id].initialized == 0u &&
         mb->layer_tiles[layer_id].tile_eids_ptr == 0ULL) {
         mb->layer_tiles[layer_id].tile_eids_ptr = reinterpret_cast<uint64_t>(tile_eids_2d);
@@ -5190,9 +5192,12 @@ __global__ void hybrid_stage_ring_prefetch_v9_kernel(
     mb->stage_ring_v9.total_tiles = (stream_all_tiles != 0u) ? req_stream_tiles : 0u;
 
     const uint32_t np = min(num_prefetch & 0xFFu, min(req_stream_tiles, min(num_bufs, MAX_STAGE_RING_BUFS)));
+    const uint32_t n_pack = (stream_all_tiles != 0u && req_stream_tiles <= MAX_STAGE_RING_BUFS)
+        ? req_stream_tiles
+        : np;
     const uint32_t ts = min(tile_size, 32u);
     uint32_t valid = 0u;
-    for (uint32_t b = 0u; b < np; ++b) {
+    for (uint32_t b = 0u; b < n_pack; ++b) {
         for (uint32_t i = 0u; i < ts; ++i) {
             const int32_t eid = __ldcg(&tile_eids_2d[b * tile_size + i]);
             if (eid >= 0 && valid < MAX_MAILBOX_ROUTES_V9) {
@@ -6450,6 +6455,422 @@ void hybrid_moe_batch_prefill_combine(
     );
 }
 
+void op2a_filter_norm_probs(
+    torch::Tensor scores_f32,
+    torch::Tensor valid_u8,
+    torch::Tensor top_k_i32,
+    torch::Tensor top_p_f32,
+    torch::Tensor params_f32,
+    std::optional<torch::Tensor> slots_i32,
+    int64_t capacity,
+    int64_t param_stride,
+    int64_t cur_width,
+    torch::Tensor out_probs_f32
+) {
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const int32_t R = static_cast<int32_t>(scores_f32.size(0));
+    const int32_t V = static_cast<int32_t>(scores_f32.size(1));
+    const int32_t* slots_ptr = (slots_i32.has_value() && slots_i32->defined() && slots_i32->numel() >= 1)
+        ? slots_i32->data_ptr<int32_t>() : nullptr;
+    const uint64_t ws_bytes = xflare_op2::op2a_ws_bytes(R);
+    auto ws = at::empty({static_cast<int64_t>(ws_bytes)}, scores_f32.options().dtype(at::kByte));
+    cudaError_t rc = xflare_op2::launch_op2a_filter_norm_probs_ws(
+        scores_f32.data_ptr<float>(),
+        reinterpret_cast<uint8_t*>(valid_u8.data_ptr()),
+        top_k_i32.data_ptr<int32_t>(),
+        top_p_f32.data_ptr<float>(),
+        params_f32.data_ptr<float>(),
+        slots_ptr,
+        static_cast<int32_t>(capacity),
+        static_cast<int32_t>(param_stride),
+        static_cast<int32_t>(cur_width),
+        out_probs_f32.data_ptr<float>(),
+        ws.data_ptr(),
+        ws_bytes,
+        R,
+        V,
+        stream
+    );
+    TORCH_CHECK(rc == cudaSuccess, "xflare op2a_filter_norm_probs failed: ", cudaGetErrorString(rc));
+}
+
+void op2b_stochastic_verify(
+    torch::Tensor draft_probs_f32,
+    torch::Tensor draft_ids_i64,
+    torch::Tensor draft_valid_u8,
+    torch::Tensor target_probs_f32,
+    torch::Tensor target_valid_u8,
+    torch::Tensor slots_i32,
+    torch::Tensor generations_i64,
+    torch::Tensor live_rows_i32,
+    torch::Tensor state_gen_i64,
+    torch::Tensor state_status_i32,
+    torch::Tensor state_seed_u64,
+    torch::Tensor rng_gen_i64,
+    torch::Tensor rng_offset_i64,
+    std::optional<torch::Tensor> token_limits_i32,
+    torch::Tensor out_tokens_i64,
+    torch::Tensor out_proposed_i32,
+    torch::Tensor out_accepted_i32,
+    torch::Tensor out_offered_i32,
+    torch::Tensor out_valid_u8,
+    torch::Tensor out_rng_inc_i64,
+    torch::Tensor out_survival_f32,
+    int64_t capacity,
+    int64_t draw_reservation,
+    int64_t draft_k,
+    int64_t survival_cols
+) {
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const int32_t B = static_cast<int32_t>(target_probs_f32.size(0));
+    const int32_t width = static_cast<int32_t>(target_probs_f32.size(1));
+    const int32_t V = static_cast<int32_t>(target_probs_f32.size(2));
+    const int32_t* lim_ptr = (token_limits_i32.has_value() && token_limits_i32->defined())
+        ? token_limits_i32->data_ptr<int32_t>() : nullptr;
+    const uint64_t ws_bytes = xflare_op2::op2b_ws_bytes(B);
+    auto ws = at::empty({static_cast<int64_t>(ws_bytes)}, target_probs_f32.options().dtype(at::kByte));
+    cudaError_t rc = xflare_op2::launch_op2b_stochastic_verify_ws(
+        draft_probs_f32.data_ptr<float>(),
+        draft_ids_i64.data_ptr<int64_t>(),
+        reinterpret_cast<const uint8_t*>(draft_valid_u8.data_ptr()),
+        target_probs_f32.data_ptr<float>(),
+        reinterpret_cast<const uint8_t*>(target_valid_u8.data_ptr()),
+        slots_i32.data_ptr<int32_t>(),
+        generations_i64.data_ptr<int64_t>(),
+        live_rows_i32.data_ptr<int32_t>(),
+        state_gen_i64.data_ptr<int64_t>(),
+        state_status_i32.data_ptr<int32_t>(),
+        reinterpret_cast<const uint64_t*>(state_seed_u64.data_ptr()),
+        rng_gen_i64.data_ptr<int64_t>(),
+        rng_offset_i64.data_ptr<int64_t>(),
+        lim_ptr,
+        out_tokens_i64.data_ptr<int64_t>(),
+        out_proposed_i32.data_ptr<int32_t>(),
+        out_accepted_i32.data_ptr<int32_t>(),
+        out_offered_i32.data_ptr<int32_t>(),
+        reinterpret_cast<uint8_t*>(out_valid_u8.data_ptr()),
+        out_rng_inc_i64.data_ptr<int64_t>(),
+        out_survival_f32.data_ptr<float>(),
+        ws.data_ptr(),
+        ws_bytes,
+        B,
+        width,
+        static_cast<int32_t>(draft_k),
+        static_cast<int32_t>(survival_cols),
+        V,
+        static_cast<int32_t>(capacity),
+        draw_reservation,
+        stream
+    );
+    TORCH_CHECK(rc == cudaSuccess, "xflare op2b_stochastic_verify failed: ", cudaGetErrorString(rc));
+}
+
+void op2c_draft_score_select_sample(
+    torch::Tensor logits,
+    int64_t logit_stride,
+    std::optional<torch::Tensor> bias,
+    int64_t bias_stride,
+    torch::Tensor histogram_i32,
+    int64_t hist_stride,
+    torch::Tensor prefix_ids_i64,
+    int64_t candidate_stride,
+    int64_t prefix_len,
+    torch::Tensor slots_i32,
+    torch::Tensor generations_i64,
+    torch::Tensor live_rows_i32,
+    torch::Tensor state_gen_i64,
+    torch::Tensor state_status_i32,
+    torch::Tensor state_topk_i32,
+    torch::Tensor params_f32,
+    torch::Tensor grammar_mask_i32,
+    int64_t mask_stride,
+    torch::Tensor grammar_en_i32,
+    torch::Tensor seed_i64,
+    torch::Tensor offset_i64,
+    torch::Tensor local_cands_i64,
+    torch::Tensor block_max_f32,
+    torch::Tensor maximum_f32,
+    torch::Tensor valid_u8,
+    torch::Tensor packed_topk_i32,
+    torch::Tensor packed_topp_f32,
+    std::optional<torch::Tensor> probs_f32,
+    torch::Tensor sampled_i64,
+    std::optional<torch::Tensor> support_ids_i64,
+    std::optional<torch::Tensor> support_probs_f32,
+    bool write_dense,
+    int64_t B,
+    int64_t V,
+    int64_t capacity
+) {
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const int32_t logits_is_bf16 = (logits.scalar_type() == at::kBFloat16) ? 1 : 0;
+    const void* bias_ptr = (bias.has_value() && bias->defined()) ? bias->data_ptr() : nullptr;
+    const int32_t bias_is_bf16 = (bias_ptr && bias->scalar_type() == at::kBFloat16) ? 1 : 0;
+    float* probs_ptr = (write_dense && probs_f32.has_value() && probs_f32->defined())
+        ? probs_f32->data_ptr<float>() : nullptr;
+    int64_t* sup_ids_ptr = (support_ids_i64.has_value() && support_ids_i64->defined())
+        ? support_ids_i64->data_ptr<int64_t>() : nullptr;
+    float* sup_probs_ptr = (support_probs_f32.has_value() && support_probs_f32->defined())
+        ? support_probs_f32->data_ptr<float>() : nullptr;
+    cudaError_t rc = xflare_op2::launch_op2c_draft_score_select_sample(
+        logits.data_ptr(),
+        logits_is_bf16,
+        logit_stride,
+        bias_ptr,
+        bias_is_bf16,
+        bias_stride,
+        histogram_i32.data_ptr<int32_t>(),
+        hist_stride,
+        prefix_ids_i64.data_ptr<int64_t>(),
+        candidate_stride,
+        static_cast<int32_t>(prefix_len),
+        slots_i32.data_ptr<int32_t>(),
+        generations_i64.data_ptr<int64_t>(),
+        live_rows_i32.data_ptr<int32_t>(),
+        state_gen_i64.data_ptr<int64_t>(),
+        state_status_i32.data_ptr<int32_t>(),
+        state_topk_i32.data_ptr<int32_t>(),
+        params_f32.data_ptr<float>(),
+        grammar_mask_i32.data_ptr<int32_t>(),
+        mask_stride,
+        grammar_en_i32.data_ptr<int32_t>(),
+        reinterpret_cast<const int64_t*>(seed_i64.data_ptr()),
+        offset_i64.data_ptr<int64_t>(),
+        local_cands_i64.data_ptr<int64_t>(),
+        block_max_f32.data_ptr<float>(),
+        maximum_f32.data_ptr<float>(),
+        reinterpret_cast<uint8_t*>(valid_u8.data_ptr()),
+        packed_topk_i32.data_ptr<int32_t>(),
+        packed_topp_f32.data_ptr<float>(),
+        probs_ptr,
+        sampled_i64.data_ptr<int64_t>(),
+        sup_ids_ptr,
+        sup_probs_ptr,
+        write_dense ? 1 : 0,
+        static_cast<int32_t>(B),
+        static_cast<int32_t>(V),
+        static_cast<int32_t>(capacity),
+        stream
+    );
+    TORCH_CHECK(rc == cudaSuccess, "xflare op2c_draft_score_select_sample failed: ", cudaGetErrorString(rc));
+}
+
+int64_t recall_v4_ws_bytes() {
+    static_assert(
+        offsetof(XFlareMailbox, sam_ctrl) == xflare_recall_v4::kMappedRecallCtrlOffset,
+        "XFlareMailbox::sam_ctrl offset must match recall_v4_gpu_sam.cuh"
+    );
+    return static_cast<int64_t>(xflare_recall_v4::ws_bytes());
+}
+
+void recall_v4_init_ws(torch::Tensor sam_ws) {
+    TORCH_CHECK(sam_ws.is_cuda() && sam_ws.is_contiguous(), "recall_v4_init_ws requires contiguous CUDA tensor");
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    cudaError_t rc = xflare_recall_v4::launch_init_ws(
+        sam_ws.data_ptr(), static_cast<uint64_t>(sam_ws.nbytes()), stream
+    );
+    TORCH_CHECK(rc == cudaSuccess, "xflare recall_v4_init_ws failed: ", cudaGetErrorString(rc));
+}
+
+void recall_v4_ingest_prefill(
+    torch::Tensor sam_ws,
+    torch::Tensor mailbox_u8,
+    torch::Tensor token_ids_i64,
+    torch::Tensor live_counts_i32,
+    torch::Tensor row_slots_i32,
+    torch::Tensor row_gens_i64
+) {
+    const int32_t max_tokens = static_cast<int32_t>(token_ids_i64.numel());
+    if (max_tokens <= 0) return;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const uint64_t mb_bytes = static_cast<uint64_t>(mailbox_u8.nbytes());
+    void* mb_ptr = (mb_bytes >= sizeof(xflare_recall_v4::HostSeqlockRecallCtrl)) ? mailbox_u8.data_ptr() : nullptr;
+    cudaError_t rc = xflare_recall_v4::launch_ingest_prefill(
+        sam_ws.data_ptr(), static_cast<uint64_t>(sam_ws.nbytes()),
+        mb_ptr, mb_bytes,
+        token_ids_i64.data_ptr<int64_t>(),
+        live_counts_i32.data_ptr<int32_t>(),
+        row_slots_i32.data_ptr<int32_t>(),
+        row_gens_i64.data_ptr<int64_t>(),
+        max_tokens,
+        stream
+    );
+    TORCH_CHECK(rc == cudaSuccess, "xflare recall_v4_ingest_prefill failed: ", cudaGetErrorString(rc));
+}
+
+void recall_v4_ingest_prefill_packed(
+    torch::Tensor sam_ws,
+    torch::Tensor mailbox_u8,
+    torch::Tensor token_ids_i64,
+    torch::Tensor query_start_loc_i32,
+    torch::Tensor lengths_i32,
+    torch::Tensor row_slots_i32,
+    torch::Tensor row_gens_i64
+) {
+    const int32_t max_tokens = static_cast<int32_t>(token_ids_i64.numel());
+    const int32_t num_rows = static_cast<int32_t>(lengths_i32.numel());
+    if (max_tokens <= 0 || num_rows <= 0) return;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const uint64_t mb_bytes = static_cast<uint64_t>(mailbox_u8.nbytes());
+    void* mb_ptr = (mb_bytes >= sizeof(xflare_recall_v4::HostSeqlockRecallCtrl)) ? mailbox_u8.data_ptr() : nullptr;
+    cudaError_t rc = xflare_recall_v4::launch_ingest_prefill_packed(
+        sam_ws.data_ptr(), static_cast<uint64_t>(sam_ws.nbytes()),
+        mb_ptr, mb_bytes,
+        token_ids_i64.data_ptr<int64_t>(),
+        query_start_loc_i32.data_ptr<int32_t>(),
+        lengths_i32.data_ptr<int32_t>(),
+        row_slots_i32.data_ptr<int32_t>(),
+        row_gens_i64.data_ptr<int64_t>(),
+        num_rows,
+        max_tokens,
+        stream
+    );
+    TORCH_CHECK(rc == cudaSuccess, "xflare recall_v4_ingest_prefill_packed failed: ", cudaGetErrorString(rc));
+}
+
+void recall_v4_ingest_decode(
+    torch::Tensor sam_ws,
+    torch::Tensor mailbox_u8,
+    torch::Tensor row_slots_i32,
+    torch::Tensor row_gens_i64,
+    torch::Tensor candidates_i64,
+    torch::Tensor emitted_ids_i64,
+    torch::Tensor emitted_count_i32
+) {
+    const int32_t B = static_cast<int32_t>(row_slots_i32.numel());
+    const int32_t W = static_cast<int32_t>(candidates_i64.size(1));
+    if (B <= 0 || W <= 0) return;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const uint64_t mb_bytes = static_cast<uint64_t>(mailbox_u8.nbytes());
+    void* mb_ptr = (mb_bytes >= sizeof(xflare_recall_v4::HostSeqlockRecallCtrl)) ? mailbox_u8.data_ptr() : nullptr;
+    cudaError_t rc = xflare_recall_v4::launch_ingest_decode(
+        sam_ws.data_ptr(), static_cast<uint64_t>(sam_ws.nbytes()),
+        mb_ptr, mb_bytes,
+        row_slots_i32.data_ptr<int32_t>(),
+        row_gens_i64.data_ptr<int64_t>(),
+        candidates_i64.data_ptr<int64_t>(),
+        emitted_ids_i64.data_ptr<int64_t>(),
+        emitted_count_i32.data_ptr<int32_t>(),
+        B, W, stream
+    );
+    TORCH_CHECK(rc == cudaSuccess, "xflare recall_v4_ingest_decode failed: ", cudaGetErrorString(rc));
+}
+
+void recall_v4_propose_and_gate(
+    torch::Tensor sam_ws,
+    torch::Tensor mailbox_u8,
+    torch::Tensor row_slots_i32,
+    torch::Tensor row_gens_i64,
+    torch::Tensor submitted_u8,
+    torch::Tensor prefix_limits_i32,
+    torch::Tensor candidates_i64,
+    torch::Tensor drafts_i64,
+    torch::Tensor valid_u8,
+    torch::Tensor probabilities_f32,
+    torch::Tensor raw_conf_f32,
+    torch::Tensor cal_conf_out_f32,
+    torch::Tensor selected_m_out_i32,
+    torch::Tensor frame_idx,
+    torch::Tensor conf_frame_out_f32
+) {
+    const int32_t B = static_cast<int32_t>(drafts_i64.size(0));
+    const int32_t D = static_cast<int32_t>(drafts_i64.size(1));
+    const int32_t V = static_cast<int32_t>(probabilities_f32.size(2));
+    if (B <= 0 || D <= 0 || V <= 0) return;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const uint64_t mb_bytes = static_cast<uint64_t>(mailbox_u8.nbytes());
+    void* mb_ptr = (mb_bytes >= sizeof(xflare_recall_v4::HostSeqlockRecallCtrl)) ? mailbox_u8.data_ptr() : nullptr;
+
+    const bool has_frame = (frame_idx.numel() > 0 && conf_frame_out_f32.numel() > 0 && conf_frame_out_f32.dim() == 3);
+    const void* frame_ptr = has_frame ? frame_idx.data_ptr() : nullptr;
+    const int32_t frame_is_i64 = (has_frame && frame_idx.scalar_type() == at::kLong) ? 1 : 0;
+    float* conf_frame_ptr = has_frame ? conf_frame_out_f32.data_ptr<float>() : nullptr;
+    const int32_t num_frames = has_frame ? static_cast<int32_t>(conf_frame_out_f32.size(0)) : 0;
+    const int32_t cap        = has_frame ? static_cast<int32_t>(conf_frame_out_f32.size(1)) : 0;
+    const int32_t out_d      = has_frame ? static_cast<int32_t>(conf_frame_out_f32.size(2)) : 0;
+
+    cudaError_t rc = xflare_recall_v4::launch_propose_and_gate(
+        sam_ws.data_ptr(), static_cast<uint64_t>(sam_ws.nbytes()),
+        mb_ptr, mb_bytes,
+        row_slots_i32.data_ptr<int32_t>(),
+        row_gens_i64.data_ptr<int64_t>(),
+        reinterpret_cast<const uint8_t*>(submitted_u8.data_ptr()),
+        prefix_limits_i32.data_ptr<int32_t>(),
+        candidates_i64.data_ptr<int64_t>(),
+        drafts_i64.data_ptr<int64_t>(),
+        reinterpret_cast<uint8_t*>(valid_u8.data_ptr()),
+        probabilities_f32.data_ptr<float>(),
+        raw_conf_f32.data_ptr<float>(),
+        cal_conf_out_f32.data_ptr<float>(),
+        selected_m_out_i32.data_ptr<int32_t>(),
+        frame_ptr, frame_is_i64, conf_frame_ptr, num_frames, cap, out_d,
+        B, D, V, stream
+    );
+    TORCH_CHECK(rc == cudaSuccess, "xflare recall_v4_propose_and_gate failed: ", cudaGetErrorString(rc));
+}
+
+void recall_v4_apply_ngram_prior_step(
+    torch::Tensor sam_ws,
+    torch::Tensor mailbox_u8,
+    torch::Tensor pending_tokens_i64,
+    torch::Tensor candidates_i64,
+    int64_t prefix_offset,
+    torch::Tensor slots_i32,
+    torch::Tensor draft_logits,
+    double prior_scale
+) {
+    const int32_t B = static_cast<int32_t>(draft_logits.size(0));
+    const int32_t V = static_cast<int32_t>(draft_logits.size(1));
+    const int32_t capacity = static_cast<int32_t>(pending_tokens_i64.numel());
+    if (B <= 0 || V <= 0 || capacity <= 0) return;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const uint64_t mb_bytes = static_cast<uint64_t>(mailbox_u8.nbytes());
+    const void* mb_ptr = (mb_bytes >= sizeof(xflare_recall_v4::HostSeqlockRecallCtrl)) ? mailbox_u8.data_ptr() : nullptr;
+    const int32_t logits_is_bf16 = (draft_logits.scalar_type() == at::kBFloat16) ? 1 : 0;
+    const int64_t cand_stride = (candidates_i64.dim() >= 2) ? static_cast<int64_t>(candidates_i64.stride(0)) : 0;
+    const int32_t cand_cols = (candidates_i64.dim() >= 2) ? static_cast<int32_t>(candidates_i64.size(1)) : 0;
+    cudaError_t rc = xflare_recall_v4::launch_apply_ngram_prior_step(
+        sam_ws.data_ptr(), static_cast<uint64_t>(sam_ws.nbytes()),
+        mb_ptr, mb_bytes,
+        pending_tokens_i64.data_ptr<int64_t>(),
+        capacity,
+        candidates_i64.data_ptr<int64_t>(),
+        cand_stride,
+        cand_cols,
+        static_cast<int32_t>(prefix_offset),
+        slots_i32.data_ptr<int32_t>(),
+        draft_logits.data_ptr(),
+        logits_is_bf16,
+        static_cast<int64_t>(draft_logits.stride(0)),
+        static_cast<float>(prior_scale),
+        B, V, stream
+    );
+    TORCH_CHECK(rc == cudaSuccess, "xflare recall_v4_apply_ngram_prior_step failed: ", cudaGetErrorString(rc));
+}
+
+void recall_v4_query_debug(
+    torch::Tensor sam_ws,
+    int64_t slot_id,
+    int64_t next_pending,
+    torch::Tensor bridge_tokens_i32,
+    torch::Tensor out_meta_i32,
+    torch::Tensor out_tokens_i32
+) {
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const int32_t nb = static_cast<int32_t>(bridge_tokens_i32.numel());
+    const int32_t* br_ptr = (nb > 0) ? bridge_tokens_i32.data_ptr<int32_t>() : nullptr;
+    cudaError_t rc = xflare_recall_v4::launch_query_debug(
+        sam_ws.data_ptr(), static_cast<uint64_t>(sam_ws.nbytes()),
+        static_cast<int32_t>(slot_id),
+        static_cast<int32_t>(next_pending),
+        br_ptr, nb,
+        out_meta_i32.data_ptr<int32_t>(),
+        out_tokens_i32.data_ptr<int32_t>(),
+        stream
+    );
+    TORCH_CHECK(rc == cudaSuccess, "xflare recall_v4_query_debug failed: ", cudaGetErrorString(rc));
+}
+
 } // namespace xflare
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -6497,4 +6918,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("hybrid_causal_draft_truncate", &xflare::hybrid_causal_draft_truncate, "XFlare v2.9 Strict F_{i-1}-Measurable Lossless Causal Draft Truncation");
     m.def("hybrid_causal_draft_truncate_and_publish", &xflare::hybrid_causal_draft_truncate_and_publish, "XFlare v2.9 Fused Zero-Alias Confidence Publish + Lossless Causal Draft Truncation");
     m.def("hybrid_fast_copy_requests", &xflare::hybrid_fast_copy_requests, "XFlare Round 5 Vectorized uint4 Engram Mailbox Copy (50.85 GB/s)");
+    m.def("op2a_filter_norm_probs", &xflare::op2a_filter_norm_probs, "XFlare v0.8.0 SM120a Op-2A Multi-CTA Fused TopK/Softmax/TopP/MinP");
+    m.def("op2b_stochastic_verify", &xflare::op2b_stochastic_verify, "XFlare v0.8.0 SM120a Op-2B Multi-CTA Fused Stochastic Chain Verify");
+    m.def("op2c_draft_score_select_sample", &xflare::op2c_draft_score_select_sample, "XFlare v0.8.0 SM120a Op-2C Multi-CTA Fused Draft Score + Top-64 + Sample");
+    m.def("recall_v4_ws_bytes", &xflare::recall_v4_ws_bytes, "XFlare v0.8.0 Context Recall v4 GPU SAM Workspace Bytes (<= 82 MiB)");
+    m.def("recall_v4_init_ws", &xflare::recall_v4_init_ws, "XFlare v0.8.0 Context Recall v4 Initialize Persistent GPU SAM Workspace");
+    m.def("recall_v4_ingest_prefill", &xflare::recall_v4_ingest_prefill, "XFlare v0.8.0 Context Recall v4 Single-Row Prefill Ingest");
+    m.def("recall_v4_ingest_prefill_packed", &xflare::recall_v4_ingest_prefill_packed, "XFlare v0.8.0 Context Recall v4 Multi-Row Packed Prefill Ingest");
+    m.def("recall_v4_ingest_decode", &xflare::recall_v4_ingest_decode, "XFlare v0.8.0 Context Recall v4 Decode Commit Ingest");
+    m.def("recall_v4_propose_and_gate", &xflare::recall_v4_propose_and_gate, "XFlare v0.8.0 Context Recall v4 Tri-Source Propose + Gate");
+    m.def("recall_v4_apply_ngram_prior_step", &xflare::recall_v4_apply_ngram_prior_step, "XFlare v0.8.0 Context Recall v4 Session Trigram Soft Prior");
+    m.def("recall_v4_query_debug", &xflare::recall_v4_query_debug, "XFlare v0.8.0 Context Recall v4 Debug Query");
 }

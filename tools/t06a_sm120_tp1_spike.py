@@ -23,6 +23,7 @@ import sys
 import time
 import uuid
 
+os.environ.setdefault("B12X_DYNAMIC_DETERMINISTIC_OUTPUT", "1")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
 _ENGRAM_REL_TARGETS = (
@@ -178,14 +179,16 @@ def main() -> int:
     ap.add_argument("--mtp-only", action="store_true", help="Skip duplicate -no-mtp graphs (saves ~1.5 GiB CUDA Graph driver VRAM + 2x faster capture)")
     ap.add_argument("--dynamic-hot-swap", action="store_true", help="Enable Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swapping")
     ap.add_argument("--cpushare-prefill", action="store_true", help="Enable v2.3 zero-VRAM cooperative Prefill CPU-Share (offload last 2 cold tiles to 64 EPYC cores)")
-    ap.add_argument("--context-recall", action="store_true", help="Enable v2.3 100% lossless GPU Context Recall (1M ring + 5/3-gram exact proposal override)")
+    ap.add_argument("--context-recall", action="store_true", help="Enable 100%% lossless GPU Context Recall (auto selects v4 for TP1 c=1, v3 for c>=2)")
+    ap.add_argument("--recall-tier", choices=("auto", "v3", "v4"), default="auto", help="Context Recall tier: auto (v4 if TP1 && max_active==1 else v3), v3, or v4 (Fail-Closed)")
     ap.add_argument("--vision", action="store_true", help="Enable native DeepSeek-V4.1 multimodal Vision encoder (ViT + aligner + image placeholder tokens)")
     ap.add_argument("--image-concurrency", type=int, default=None, help="Max concurrent in-flight image requests (default None -> min(4, max_active))")
     ap.add_argument("--prompt-logprobs", action="store_true", help="Capture scored_prefill graphs for exact prompt token NLL/PPL & top-k logprobs evaluation")
     ap.add_argument("--snapshot-budget-mib", type=int, default=4096, help="Continuation snapshot pool budget in MiB (default 4096; v2.2 Core-A uses 256)")
     ap.add_argument("--reserve-mib", type=int, default=1024, help="Exported server reserve_bytes in MiB (default 1024; v2.2 Core-A uses 512)")
-    ap.add_argument("--staging-dir", default="/data/fast/nvme1/xflare-env/export-staging", help="Temporary export staging directory (may reside on Optane P5800X or 9100 PRO)")
-    ap.add_argument("--core-cache-dir", default="/data/fast/nvme1/xflare-env/core-cache", help="Ignition content-addressed core-cache directory")
+    ap.add_argument("--kernel-cache-dir", default=None, help="Ignition compiled kernel-cache directory (recommended on 9100 PRO cold1)")
+    ap.add_argument("--staging-dir", default="/data/fast/nvme1/xflare-env/export-staging", help="Temporary export staging directory (recommended on 9100 PRO cold4)")
+    ap.add_argument("--core-cache-dir", default="/data/fast/nvme1/xflare-env/core-cache", help="Ignition content-addressed core-cache directory (recommended on 9100 PRO cold3)")
     ap.add_argument("--skip-export", action="store_true", help="Only run prepare_rank_tp1 + memory_report")
     args = ap.parse_args()
 
@@ -220,7 +223,7 @@ def main() -> int:
     use_dspark = args.dspark if args.dspark is not None else (not is_spike)
 
     env_root = Path(os.environ.get("XFLARE_ENV_ROOT", "/data/fast/nvme1/xflare-env"))
-    kernel_cache = env_root / "kernel-cache"
+    kernel_cache = Path(args.kernel_cache_dir) if args.kernel_cache_dir else (env_root / "kernel-cache")
     core_cache = Path(args.core_cache_dir)
     staging_dir = Path(args.staging_dir)
     for d in (kernel_cache, core_cache, staging_dir):
@@ -287,6 +290,7 @@ def main() -> int:
         dynamic_hot_swap=args.dynamic_hot_swap,
         cpushare_prefill=args.cpushare_prefill,
         context_recall=args.context_recall,
+        recall_tier=args.recall_tier,
         snapshot_budget_bytes=args.snapshot_budget_mib << 20,
         headroom_bytes=args.headroom_mib << 20,
         include_vision=bool(args.vision),
@@ -380,6 +384,7 @@ def main() -> int:
                 cold_rank_order=cold_order_export,
                 cpushare_prefill=bool(args.cpushare_prefill),
                 stage_tile_experts=int(args.stage_tile_experts),
+                recall_tier=getattr(prepared, "xflare_recall_tier", None) or "v3",
             )
         exp_s = round(time.monotonic() - t_exp, 2)
         export_info = {

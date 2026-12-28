@@ -1,7 +1,7 @@
 """Private WebUI console wiring for XFlare pure-Rust SM120 Hybrid MoE (zero modifications to /data/fast/workspaces/xtier).
 
 Registers XFlare's pure-Rust SM120 hybrid MoE launch card inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`):
-  - `XFLARE-DS41-1214-U` (`:39504`, `DeepSeek-V4.1-Flash-1214` Native Uncensored v2.10 / v2.9b / v2.9 · 1M, `order=29`; default Core `v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3` + rollback `v29b-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl` & `v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl`, `16 GiB` DDR5 Host-KV default, zero-copy dual-Optane `1214` Engram)
+  - `XFLARE-DS41-1214-U` (`:39504`, `DeepSeek-V4.1-Flash-1214` Native Uncensored v0.8.0 / v2.10 / v2.9b / v2.9 · 1M, `order=29`; default Core `v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3` + rollback `v29b-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl` & `v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl`, `16 GiB` DDR5 Host-KV default, zero-copy dual-Optane `1214` Engram)
   - Note (2026-12-15): Production switched to `1214`; `1017` weights/Engram archived to FX700 (`/data/fast/ds41/models/DeepSeek-V4.1-Flash-1017*`) and `XFLARE-DS41` / `XFLARE-DS41-U` retired so WebUI keeps only one XFlare DS4.1 card (`XFLARE-DS41-1214-U`).
   - Note (2026-12-14): `XFLARE-GLM53` hidden from WebUI launchpad per user request (keep XTier `glm53`; code retained).
   - Note (2026-12-08): `Inkling-2-Small` archived to FX700 (`/data/fast/ds41/models/Inkling-2-Small*`); retired from both XTier & XFlare WebUI.
@@ -57,6 +57,11 @@ UNCENSORED_CORES = {
 }
 
 UNCENSORED_1214_CORES = {
+    "v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3": (
+        ENV_ROOT / "cores" / "v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3",
+        "61",
+        "1214 单会话 1M 旗舰主力档（v0.8.0 · DS41-ASM 无损通用移植）· Op-2A/2B/2C + W4A16TopKSum + cuStreamWriteValue32_v2 零CE0阻塞 + 拓扑自适应19:10 + MPOL_INTERLEAVE + 1M+256 split_256 + Recall v3/v4 双档 + 纯 Rust xflare-gateway · 常驻 67.95 GiB · 2.67M 纯显存 + 16G DDR5 KV · 5域c=1均解 113.4 (code_py 127.7 +12.1%) · c=4 185.4–189.4 · 4K 1,563 (+8.6%) · 512K NIAH 11,314 · 53K |ΔNLL|=0.000773 · 10分钟 Agent Gate 62/62 (max mid-TTFT 1.644s) PASS",
+    ),
     "v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3": (
         ENV_ROOT / "cores" / "v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3",
         "61",
@@ -185,26 +190,31 @@ def _tags_xflare(o: dict, variant: str = "1017u") -> list[str]:
     core_key = o.get("core", "")
     is_v27 = variant == "1214u" or core_key.startswith("v27-") or (variant == "1017u" and not core_key)
     if variant == "1214u":
-        is_v210 = core_key.startswith("v210-") or not core_key
+        is_v080 = core_key.startswith("v080-") or not core_key
+        is_v210 = core_key.startswith("v210-")
         is_v29b = core_key.startswith("v29b-")
         is_v29 = core_key.startswith("v29-")
         ver_tag = (
-            "纯 Rust Helios v2.10 · v0.7.0 · 单会话 1M"
-            if is_v210
+            "纯 Rust Helios v0.8.0 · DS41-ASM 无损移植 · 单会话 1M"
+            if is_v080
             else (
-                "纯 Rust Helios v2.9b · ABI v10.4 · 单会话 1M"
-                if is_v29b
-                else "纯 Rust Helios v2.9 · 单会话 1M"
+                "纯 Rust Helios v2.10 · v0.7.0 · 单会话 1M"
+                if is_v210
+                else (
+                    "纯 Rust Helios v2.9b · ABI v10.4 · 单会话 1M"
+                    if is_v29b
+                    else "纯 Rust Helios v2.9 · 单会话 1M"
+                )
             )
         )
         tags = [
             ver_tag,
-            "1214 外部权重叠加 + s2b 0-ULP 压缩",
-            "512–2K 单发批预填 DMA (+22%~+56%)" if (is_v210 or is_v29b) else "S=61 + ring2 16K 零 miss 跨层预填",
-            "Recall v3.6 + 宿主 SAM + 因果停时",
+            "Op-2A/2B/2C + Recall v3/v4 + Rust Gateway" if is_v080 else "1214 外部权重叠加 + s2b 0-ULP 压缩",
+            "W4A16TopKSum + 1M+256 split_256 + 零CE0换槽" if is_v080 else ("512–2K 单发批预填 DMA (+22%~+56%)" if (is_v210 or is_v29b) else "S=61 + ring2 16K 零 miss 跨层预填"),
+            "Recall v3/v4 双档 + 0-VmLck REST" if is_v080 else "Recall v3.6 + 宿主 SAM + 因果停时",
             "W-TinyLFU 抗噪换槽",
             "原生多模态视觉 Vision",
-            "2.71M 显存 KV (+28.5%)" if (is_v210 or is_v29b) else "2.72M 显存 KV (+28.6%)",
+            "2.67M 显存 KV (+16G DDR5)" if is_v080 else ("2.71M 显存 KV (+28.5%)" if (is_v210 or is_v29b) else "2.72M 显存 KV (+28.6%)"),
             "4-Ring 双傲腾 1214 Engram",
         ]
     elif variant == "1017":
@@ -345,22 +355,21 @@ def _make_card(
     engram_shards: tuple[str, str] | None = None,
 ) -> dict:
     if variant == "1214u":
-        arch = "40 层 · 384 专家 · 1214 单会话 1M · 纯 Rust Helios v2.10 (v0.7.0 · 上游 73a95ac+2bbdfb3+ac3f26c2a · ABI v10.4 512–2K 批预填 DMA + Zen4 L1D 4×6 微核 + S=61 + ring2 16K + s2b 压缩 -11.1G + 原生 112T + 4-Ring 傲腾) + Recall v3.6 宿主 SAM + 原生 Vision + 16.95M 分级 KV (2.71M+16G)"
+        arch = "40 层 · 384 专家 · 1214 单会话 1M · 纯 Rust Helios v0.8.0 (DS41-ASM 无损通用移植 · Op-2A/2B/2C + W4A16TopKSum + cuStreamWriteValue32_v2 零CE0阻塞 + 拓扑自适应19:10 + MPOL_INTERLEAVE + 1M+256 split_256 + Recall v3/v4 双档 + 纯 Rust xflare-gateway) + 原生 Vision + 16.9M 分级 KV (2.67M+16G)"
         core_hint = (
-            "DeepSeek-V4.1-Flash-1214 单会话 1M 旗舰主力档（默认 v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3，保留 v29b 与 v29 双回滚档）："
-            "跟进上游 hyperflare-inference@73a95ac (+143) / hyperflare-recipes@2bbdfb3 (+197) / flashinfer@ac3f26c2a (+178)，叠加 ABI v10.4 512–2K 单发批预填 DMA + 1536 独立桶 + Zen 4 L1D 4×6 AVX-512 微核与每核 L2 Phase B，"
-            "完整兑现全套无损发版门禁：Copy 0/28、Quality+3 路工具 9/9、Multimodal Recall 6/6、NIAH 3/3 (64K/256K/512K 11.2–11.7K tok/s)、53K NLL 1.20967 (较 v28 降 -0.00109)、16G Host-KV 12×250K 105.8× 回载、10 分钟真实编码 Agent Gate 63/63 PASS (mid-band max 1.941s <= 2.8s)。"
+            "DeepSeek-V4.1-Flash-1214 单会话 1M 旗舰主力档（XFlare v0.8.0，默认 v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3，保留 v210 / v29b / v29 三代回滚档）："
+            "零上游源码改动完成 DS41-ASM 无损通用移植（Op-2A/2B/2C + W4A16TopKSum + cuStreamWriteValue32_v2 零CE0阻塞 + 拓扑自适应19:10 + MPOL_INTERLEAVE + 1M+256 split_256 + Recall v3/v4 双档 + 纯 Rust xflare-gateway），"
+            "通过全量 6 道无损发版门禁：Copy 0/28、T15 PASS (c=1 104.11 +6.3%)、Quality 9/9、Multimodal 6/6、NIAH 3/3 (512K 11,314 tok/s)、53K |ΔNLL|=0.000773 (NLL 1.21044)、nsys Op-2A/2B/2C & W4A16TopKSum 实锤命中、Live xflare-gateway PNG 重编码 100% KV 命中、10 分钟经 xflare-gateway 转发 Agent Gate 62/62 PASS (mid-band max 1.644s)。"
         )
         bench = {
             "kind": "agent",
-            "dec": "97.9–124.9 / 159.7 / 207.9–218.9",
-            "pre": "946–1233 (512–2K) / 11705 (64K) / 11732 (128K)",
+            "dec": "104.1–127.7 / 140.4–146.7 / 185.4–189.4",
+            "pre": "1563 (4K) / 10308 (128K) / 11314 (512K) / 11019 (933K)",
             "title": (
-                "2026-12-28 XFlare v0.7.0 / v2.10（上游 73a95ac+2bbdfb3+ac3f26c2a）· DeepSeek-V4.1-Flash-1214 单会话 1M 全量验收与 v29b 同口径 A/B 实测："
-                "Core `v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3`（74 图含 1536 独立桶，常驻 67.92 GiB，2.71M 纯显存 [inspect 2.75M] + 16 GiB DDR5 KV，冷启 31.1s，est_step 33.99ms vs v29b 34.49ms，avg_cpu 492.3us vs 509.2us，timeouts=0，Swap +0 B）："
-                "中段无断崖 512/1K/1.5K/2K 946 / 1,116 / 1,189 / 1,233 tok/s（4/4 DMA 精度一致），长预填 64K 11,705 / 128K 11,732 / 256K NIAH 11,738 / 512K NIAH 11,294 tok/s，"
-                "Decode T15 c=1/2/4 97.9 / 159.7 / 207.9（A/B c=4 218.9 net，10 分钟 Agent Gate 均解 124.9 tok/s）；"
-                "全套无损门禁 Copy 0/28、Quality+Tools 9/9、Multimodal 6/6、NIAH 3/3、53K NLL 1.20967 (PPL 3.3524)、16G Host-KV 12/12 命中 (0.220s, 105.8×)、10 分钟 Agent Gate 63/63 (mid-band max 1.941s) 与 WebUI :8090→:8000 全链路 E2E 全 PASS。"
+                "2026-12-29 XFlare v0.8.0（DS41-ASM 无损通用移植）· DeepSeek-V4.1-Flash-1214 单会话 1M 全量 6 门禁与 v210 同口径 A/B 实测："
+                "Core `v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3`（74 图，常驻 67.95 GiB，2.67M 纯显存 + 16 GiB DDR5 KV，冷启 31.5s，est_step 36.82ms vs v210 37.73ms [10分钟实战 26.58ms]，avg_cpu 346.4us，timeouts=0，Swap +0 B）："
+                "5 域 c=1 均解 113.37 tok/s vs v210 110.01 (+3.1%，code_py 127.65 +12.1%，code_json 149.81 +8.1%)，c=4 185.43–189.42，T15 c=1 104.11 (+6.3%)，4K 预填 1,563 (+8.6%)，933K 冷预填 11,018.5 (+1.6%)；"
+                "c=1 Recall v4 (81.01 MiB GPU SAM, 0-VmLck) 20K 代码重构 115.59 tok/s；全套无损门禁 Copy 0/28、Quality 9/9、Multimodal 6/6、NIAH 3/3 (512K 11,314)、53K |ΔNLL|=0.000773 (NLL 1.21044)、nsys Op-2A/2B/2C & W4A16TopKSum 实锤命中、Live xflare-gateway PNG 重编码 100% KV 命中、10 分钟经 xflare-gateway 转发 Agent Gate 62/62 (mid-band max 1.644s) 与 WebUI :8090→:8000 E2E 全 PASS。"
             ),
         }
     elif variant == "1017":
@@ -775,7 +784,7 @@ def configure(models: dict) -> dict:
     if any(p.is_dir() for p, _, _ in UNCENSORED_1214_CORES.values()):
         models["xflare_ds41_1214_uncensored"] = _make_card(
             "xflare_ds41_1214_uncensored",
-            "XFlare v2.10 · DeepSeek V4.1 Flash 1214（单会话 1M · v0.7.0 · 2.71M+16G KV · S=61）",
+            "XFlare v0.8.0 · DeepSeek V4.1 Flash 1214（单会话 1M · DS41-ASM 无损移植 · 2.67M+16G KV · S=61）",
             "XFLARE-DS41-1214-U",
             29,
             UNCENSORED_1214_CORES,

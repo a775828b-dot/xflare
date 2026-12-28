@@ -39,20 +39,54 @@ if [ "${TMUX_SESSION}" != "xf_4x2_router" ]; then
 fi
 sleep 0.5
 
-printf -v ROUTER_CMD \
-  'exec python3 %q --host %q --port %q --backend-host %q --ports %q --max-inflight %q --max-skew %q --api-key-file %q 2>&1 | tee -a %q' \
-  "${SCRIPT_DIR}/standalone_4x2_router.py" \
-  "${ROUTER_HOST}" \
-  "${ROUTER_PORT}" \
-  "${BACKEND_HOST}" \
-  "${BACKEND_PORTS}" \
-  "${MAX_INFLIGHT}" \
-  "${MAX_SKEW}" \
-  "${ROUTER_API_KEY_FILE}" \
-  "${RUN_DIR}/router-${ROUTER_PORT}.log"
+ENV_ROOT="${XFLARE_ENV_ROOT:-/data/fast/nvme1/xflare-env}"
+RUST_GW_BIN="${XFLARE_GATEWAY_BIN:-}"
+if [ -z "${RUST_GW_BIN}" ]; then
+  if [ -x "${ENV_ROOT}/target/release/xflare-gateway" ]; then
+    RUST_GW_BIN="${ENV_ROOT}/target/release/xflare-gateway"
+  elif [ -x "${SCRIPT_DIR}/../target/release/xflare-gateway" ]; then
+    RUST_GW_BIN="${SCRIPT_DIR}/../target/release/xflare-gateway"
+  fi
+fi
+
+if [ "${XFLARE_GATEWAY_BACKEND:-rust}" != "python" ] && [ -n "${RUST_GW_BIN}" ] && [ -x "${RUST_GW_BIN}" ]; then
+  IFS=',' read -r -a _p_arr <<< "${BACKEND_PORTS}"
+  _backends=""
+  for _p in "${_p_arr[@]}"; do
+    _p="${_p// /}"
+    [ -z "${_p}" ] && continue
+    [ -n "${_backends}" ] && _backends="${_backends},"
+    _backends="${_backends}${BACKEND_HOST}:${_p}"
+  done
+  printf -v ROUTER_CMD \
+    'exec %q --host %q --port %q --backends %q --max-inflight %q --max-skew %q --api-key-file %q --keys-file %q 2>&1 | tee -a %q' \
+    "${RUST_GW_BIN}" \
+    "${ROUTER_HOST}" \
+    "${ROUTER_PORT}" \
+    "${_backends}" \
+    "${MAX_INFLIGHT}" \
+    "${MAX_SKEW}" \
+    "${ROUTER_API_KEY_FILE}" \
+    "${ROUTER_API_KEY_FILE}.keys.json" \
+    "${RUN_DIR}/router-${ROUTER_PORT}.log"
+  GW_MODE="rust-xflare-gateway (${RUST_GW_BIN})"
+else
+  printf -v ROUTER_CMD \
+    'exec python3 %q --host %q --port %q --backend-host %q --ports %q --max-inflight %q --max-skew %q --api-key-file %q 2>&1 | tee -a %q' \
+    "${SCRIPT_DIR}/standalone_4x2_router.py" \
+    "${ROUTER_HOST}" \
+    "${ROUTER_PORT}" \
+    "${BACKEND_HOST}" \
+    "${BACKEND_PORTS}" \
+    "${MAX_INFLIGHT}" \
+    "${MAX_SKEW}" \
+    "${ROUTER_API_KEY_FILE}" \
+    "${RUN_DIR}/router-${ROUTER_PORT}.log"
+  GW_MODE="python-standalone-router"
+fi
 
 tmux new-session -d -s "${TMUX_SESSION}" "${ROUTER_CMD}"
 
 sleep 1.0
-echo "XFlare sticky gateway listening on http://${ROUTER_HOST}:${ROUTER_PORT}/v1 -> ${BACKEND_HOST}:[${BACKEND_PORTS}] (tmux=${TMUX_SESSION})"
+echo "XFlare sticky gateway [${GW_MODE}] listening on http://${ROUTER_HOST}:${ROUTER_PORT}/v1 -> ${BACKEND_HOST}:[${BACKEND_PORTS}] (tmux=${TMUX_SESSION})"
 echo "Master API key file: ${ROUTER_API_KEY_FILE} (hot-reload multi-keys: ${ROUTER_API_KEY_FILE}.keys.json)"

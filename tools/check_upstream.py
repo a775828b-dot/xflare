@@ -162,7 +162,87 @@ PYTHON_SYMBOL_SPECS: list[dict[str, Any]] = [
     {
         "module": "hyperflare_recipes.components.dspark",
         "symbol": "PreparedMarkov",
+        "kind": "hook_or_override",
+        "required_attrs": ["__init__", "__call__"],
+    },
+    {
+        "module": "hyperflare_recipes.components.markov_sampling",
+        "symbol": "RowScaledFP8MarkovWeight",
         "kind": "api",
+    },
+    {
+        "module": "hyperflare_recipes.components.speculation",
+        "symbol": "PreparedSpeculativeDistributions",
+        "kind": "hook_or_override",
+        "required_attrs": ["run", "_validate_runtime_inputs"],
+    },
+    {
+        "module": "hyperflare_recipes.components.speculation",
+        "symbol": "_target_scores_kernel",
+        "kind": "hook_or_override",
+    },
+    {
+        "module": "hyperflare_recipes.components.speculation",
+        "symbol": "_target_scores_finish",
+        "kind": "hook_or_override",
+    },
+    {
+        "module": "hyperflare_recipes.components.speculation",
+        "symbol": "_SCORE_BLOCK",
+        "kind": "constant",
+        "expected_value": 4096,
+    },
+    {
+        "module": "hyperflare_recipes.components.speculation",
+        "symbol": "PreparedStochasticVerification",
+        "kind": "hook_or_override",
+        "required_attrs": ["run"],
+    },
+    {
+        "module": "hyperflare_recipes.components.speculation",
+        "symbol": "SpeculativeAcceptance",
+        "kind": "api",
+        "required_attrs": ["allocate_empty"],
+    },
+    {
+        "module": "hyperflare_recipes.components.draft_sampling",
+        "symbol": "PreparedDraftDistribution",
+        "kind": "hook_or_override",
+        "required_attrs": ["prepare", "run", "release_scratch"],
+    },
+    {
+        "module": "hyperflare_recipes.components.packed_speculation",
+        "symbol": "PreparedPackedSpeculativeRound",
+        "kind": "hook_or_override",
+        "required_attrs": ["__init__"],
+    },
+    {
+        "module": "hyperflare_recipes.components.parallel_draft",
+        "symbol": "PreparedParallelDraftRound",
+        "kind": "hook_or_override",
+        "required_attrs": ["__init__"],
+    },
+    {
+        "module": "hyperflare_recipes.components.paged_batch",
+        "symbol": "PreparedBatch",
+        "kind": "hook_or_override",
+        "required_attrs": ["validate"],
+    },
+    {
+        "module": "ignition.components.sampling",
+        "symbol": "RUNNING",
+        "kind": "constant",
+        "expected_value": 1,
+    },
+    {
+        "module": "b12x.moe._shared.kernels.tiny_decode",
+        "symbol": "tiny_decode_max_tokens",
+        "kind": "hook_or_override",
+    },
+    {
+        "module": "hyperflare_recipes.components.moe",
+        "symbol": "_supports_prequant_mxfp8_tuning",
+        "kind": "hook_or_override",
     },
     {
         "module": "hyperflare_recipes.components.paged_batch",
@@ -272,6 +352,13 @@ PYTHON_SYMBOL_SPECS: list[dict[str, Any]] = [
         "kind": "api",
     },
     {
+        "module": "b12x.moe.fused_moe",
+        "symbol": "RoutingSpec",
+        "kind": "api",
+        "required_params": ["deterministic_output"],
+        "critical_defaults": ["deterministic_output"],
+    },
+    {
         "module": "b12x.moe.fused_moe.planning",
         "symbol": "prepare_weights",
         "kind": "api",
@@ -321,7 +408,14 @@ def _strip_docstrings(node: ast.AST) -> ast.AST:
     return node
 
 
+def _unwrap_triton_jit(obj: Any) -> Any:
+    if hasattr(obj, "fn") and callable(getattr(obj, "fn")):
+        return obj.fn
+    return obj
+
+
 def ast_fingerprint(obj: Any) -> str | None:
+    obj = _unwrap_triton_jit(obj)
     try:
         src = inspect.getsource(obj)
         import textwrap
@@ -346,9 +440,9 @@ def _default_repr(val: Any) -> str:
 
 
 def signature_record(obj: Any) -> list[dict[str, Any]] | None:
-    target = obj
-    if inspect.isclass(obj):
-        target = obj.__init__
+    target = _unwrap_triton_jit(obj)
+    if inspect.isclass(target):
+        target = target.__init__
     if not callable(target):
         return None
     try:
@@ -471,6 +565,12 @@ def inspect_current_upstream(env_root: Path) -> dict[str, Any]:
             rec_entry["attr_required_params"] = attr_req_params
         if spec.get("critical_defaults"):
             rec_entry["critical_defaults"] = list(spec["critical_defaults"])
+        if spec.get("kind") == "constant" and "expected_value" in spec:
+            exp_val = spec["expected_value"]
+            rec_entry["expected_value"] = exp_val
+            rec_entry["constant_value"] = obj if isinstance(obj, (bool, int, float, str, type(None))) else repr(obj)
+            if obj != exp_val:
+                errors.append(f"Constant mismatch on {key}: expected {exp_val!r}, got {obj!r}")
         records[key] = rec_entry
 
     # Check Rust `flare-helios` source surface
@@ -604,6 +704,12 @@ def compare_against_contract(baseline: dict[str, Any], current: dict[str, Any], 
             )
             if not ok_a:
                 breaking.append(f"Signature breakage on {key}.{attr}: {reason_a}")
+
+        if b_rec.get("kind") == "constant" and "expected_value" in b_rec:
+            if c_rec.get("constant_value") != b_rec["expected_value"]:
+                breaking.append(
+                    f"Constant value drift on {key}: expected {b_rec['expected_value']!r}, got {c_rec.get('constant_value')!r}"
+                )
 
         # Track AST changes on hooked/overridden internals
         if b_rec.get("kind") == "hook_or_override":

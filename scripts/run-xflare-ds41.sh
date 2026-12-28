@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch pure-Rust XFlare (`xflare-serve` v2.10 / v2.9b / v2.9) for DeepSeek-V4.1-Flash-1214 (v210 / v29b / v29) under WebUI / xtier-dev.scope.
+# Launch pure-Rust XFlare (`xflare-serve` v0.8.0 / v2.10 / v2.9b / v2.9) for DeepSeek-V4.1-Flash-1214 (v080 / v210 / v29b / v29) under WebUI / xtier-dev.scope.
 #
 # Environment variables (set by deploy/xflare_console_models.py or caller):
 #   PORT                     Listening port (default 39504, matching :8000 Usage Proxy backend)
@@ -17,7 +17,7 @@
 #   XFLARE_SWAP_BURST_MAX    Domain-Shift Burst Swap cap/step when hit rate dips (default 12, 0 disables)
 #   XFLARE_SWAP_BURST_MAX_TOKENS  Max packed tokens/step eligible for burst (default 12, protects c>=2 batches)
 #   XFLARE_SWAP_DOORKEEPER   v2.6 W-TinyLFU 1-bit Doorkeeper + 3-bit aging sketch filter (default 1)
-#   XFLARE_SWAP_GPU_GUARD_US v2.6 GPU-slow-leg guard threshold in us (default 170)
+#   XFLARE_SWAP_GPU_GUARD_US v0.8 GPU-slow-leg guard threshold in us (default 0)
 #   XFLARE_ADAPTIVE_ALPHA    Optional Helios DSpark adaptive verification alpha (empty = Helios default 1.0)
 #   XFLARE_ENGRAM_CACHE_GIB  Host RAM Engram embedding cache in GiB (default 16)
 #   XFLARE_ENGRAM_WORKERS    Parallel Optane/NVMe Engram reader workers (default 4 = 4 io_uring rings/table)
@@ -31,6 +31,8 @@ PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1214}"
 if [[ -n "${XFLARE_CORE:-}" ]]; then
   CORE="${XFLARE_CORE}"
+elif [[ -d "${ENV_ROOT}/cores/v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3" ]]; then
+  CORE="${ENV_ROOT}/cores/v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3"
 elif [[ -d "${ENV_ROOT}/cores/v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3" ]]; then
   CORE="${ENV_ROOT}/cores/v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3"
 elif [[ -d "${ENV_ROOT}/cores/v29b-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl" ]]; then
@@ -59,7 +61,7 @@ DYN_SWAPS="${XFLARE_DYN_SWAPS:-4}"
 export XFLARE_SWAP_BURST_MAX="${XFLARE_SWAP_BURST_MAX:-12}"
 export XFLARE_SWAP_BURST_MAX_TOKENS="${XFLARE_SWAP_BURST_MAX_TOKENS:-12}"
 export XFLARE_SWAP_DOORKEEPER="${XFLARE_SWAP_DOORKEEPER:-1}"
-export XFLARE_SWAP_GPU_GUARD_US="${XFLARE_SWAP_GPU_GUARD_US:-170}"
+export XFLARE_SWAP_GPU_GUARD_US="${XFLARE_SWAP_GPU_GUARD_US:-0}"
 ADAPTIVE_ALPHA="${XFLARE_ADAPTIVE_ALPHA:-}"
 ENGRAM_GIB="${XFLARE_ENGRAM_CACHE_GIB:-16}"
 ENGRAM_WORKERS="${XFLARE_ENGRAM_WORKERS:-4}"

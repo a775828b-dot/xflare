@@ -12,10 +12,11 @@
 
 ```
 crates/
-├── xflare-cpu/       纯 Rust 多精度 AVX-512 MoE 引擎、8-NUMA/2-NUMA 线程池、Stage-DMA、动态换槽与 io_uring 冷尾
-└── xflare-runtime/   纯 Rust Helios 静态图服务进程（xflare-serve），兼容 OpenAI HTTP API 与 ZKV1 内存 KV 卸载
-csrc/                 CUDA 信箱、动态热槽与无损 GPU Context Recall v3.5 核
-python/xflare_recipes/ 编译期 Ignition 混合导出配方（DeepSeek-V4.1 TP1/TP2/TP4、Layer-Major 64K、GLM-5.3、Inkling-2）
+├── xflare-cpu/       纯 Rust 多精度 AVX-512 MoE 引擎、拓扑自适应 19:10 线程池、MPOL_INTERLEAVE、Stage-DMA、零 CE0 阻塞换槽与 0-VmLck REST
+├── xflare-runtime/   纯 Rust Helios 静态图服务进程（xflare-serve），支持 Recall v3/v4 双档自动调度与 ZKV1 内存 KV 卸载
+└── xflare-gateway/   纯 Rust 进程外 HTTP/SSE 网关（OpenAI Chat/Responses + Anthropic Messages 真流式 + CanonicalImageLru 100% KV 命中）
+csrc/                 CUDA 信箱、步间 Op-2A/2B/2C 融合采样核、动态热槽与无损 GPU Context Recall v3.6 / v4 (81.01 MiB Full-1M SAM) 核
+python/xflare_recipes/ 编译期 Ignition 混合导出配方（DeepSeek-V4.1 TP1/TP2/TP4、Op-2 运行期钩子、adaptive_topk 1M+256 分流、GLM-5.3、Inkling-2）
 tools/ scripts/       离线导出器（export_ds41_tp.py 等）、上游守卫（check_upstream.py）与一键启动脚本
 gateway_console/      独立于引擎的 OpenAI 前缀粘滞多 Key 网关（:8000）与零依赖 WebUI 运维启动台（:8100）
 bench/ tests/ docs/   验收与矩阵测速脚本、原始 JSON 结果、单测与专题报告
@@ -28,13 +29,14 @@ bench/ tests/ docs/   验收与矩阵测速脚本、原始 JSON 结果、单测�
 # 需准备 CUDA 13.2+ 与 Rust 1.94+（x86_64 AVX-512F+BW+VL+VBMI+BF16）
 cargo test --release -p xflare-cpu
 CARGO_TARGET_DIR=target cargo build --release --manifest-path crates/xflare-runtime/Cargo.toml
-# 产物：target/release/xflare-serve（未设 CARGO_TARGET_DIR 时位于 crates/xflare-runtime/target/release/xflare-serve）
+CARGO_TARGET_DIR=target cargo build --release --manifest-path crates/xflare-gateway/Cargo.toml
+# 产物：target/release/xflare-serve 与 target/release/xflare-gateway
 ```
 
 ### 2. DeepSeek-V4.1-Flash（`TP1` / `TP2` / `TP4`，复用单份 `XFW1` 专家池）
 导出前请先 `unset PYTORCH_CUDA_ALLOC_CONF`：
 ```bash
-# TP1（单卡 72 GB，DeepSeek-V4.1-Flash-1214 v2.10 / v0.7.0：S=61 + ABI v10.4 512–2K 批预填 DMA + 2.71M 显存 KV + 1M 单会话 + Vision + Recall v3.6）
+# TP1（单卡 72 GB，DeepSeek-V4.1-Flash-1214 v0.8.0：S=61 + Op-2A/2B/2C + W4A16TopKSum + split_256 + Recall v3/v4 双档 + Vision + 四盘均衡导图）
 python tools/t06a_sm120_tp1_spike.py \
   --mode full --model /path/to/DeepSeek-V4.1-Flash-1214 \
   --weight-overlay /path/to/wo_b_overlay.safetensors \
@@ -45,9 +47,9 @@ python tools/t06a_sm120_tp1_spike.py \
   --dspark --draft-tokens 7 --mtp-only --autotune-effort default --mla-compute-mode bf16 \
   --headroom-mib 512 --draft-head-quant nvfp4 --markov-head-quant nvfp4 \
   --native-dense --stage-prefill --layer-major-prefill \
-  --dynamic-hot-swap --context-recall --vision --image-concurrency 2 \
+  --dynamic-hot-swap --context-recall --recall-tier auto --vision --image-concurrency 2 \
   --snapshot-budget-mib 256 --reserve-mib 512 \
-  --export-dir /path/to/cores/v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3
+  --export-dir /path/to/cores/v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3
 
 # TP2（2 卡 72 GB，S=114 + 64K Layer-Major ring2 + 10.84M 显存 KV + c=12 + Vision）
 python tools/export_ds41_tp.py \

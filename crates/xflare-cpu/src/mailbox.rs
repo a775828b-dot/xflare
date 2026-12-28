@@ -369,13 +369,20 @@ pub struct SamSlotHint {
     pub valid_k: i32,
     pub source_tier: u32,
     pub recalled: [i32; 16],
-    pub _pad: [u32; 6],
+    pub extra_meta: [u32; 6],
     pub seq2: AtomicU64,
 }
 
 /// ABI v10.3 Zero-Wait Inter-Step Host SAM + Strict Causal Draft Truncation control block (`303,232 B`,
 /// appended strictly after `tp_coop` inside the existing 8 MiB `MAILBOX_ALLOC_BYTES` region so all
 /// existing v10/v10.2 Cores keep 100% identical byte offsets in `0..6_521_472`!).
+pub const SAM_MODE_FLAG_GPU_SAM: u32 = 1 << 0;
+pub const SAM_MODE_FLAG_HOST_REST: u32 = 1 << 1;
+pub const SAM_MODE_FLAG_NGRAM: u32 = 1 << 2;
+pub const SAM_MODE_FLAG_T8_GATE: u32 = 1 << 3;
+pub const SAM_MODE_FLAG_DSPARK_ONLY: u32 = 1 << 4;
+pub const SAM_MODE_FLAG_V4_GPU_SAM: u32 = 1 << 8;
+
 #[repr(C, align(64))]
 pub struct SamRecallDesc {
     pub enabled: AtomicU32,
@@ -383,7 +390,7 @@ pub struct SamRecallDesc {
     pub tau_b1: f32,
     pub tau_b2: f32,
     pub tau_b4: f32,
-    pub _pad0: u32,
+    pub mode_flags: AtomicU32,
     pub ingest_write_seq: AtomicU64,
     pub ingest_read_seq: AtomicU64,
     pub sam_hits: AtomicU64,

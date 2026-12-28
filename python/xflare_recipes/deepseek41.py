@@ -114,6 +114,7 @@ from .ops import (
 )
 from .recall import (
     RecallState,
+    resolve_recall_tier,
     wrap_recall_prefill,
     wrap_recall_speculative,
 )
@@ -511,6 +512,7 @@ class XFlareTP1Config(BasePreparationConfig):
     dynamic_hot_swap: bool = False
     cpushare_prefill: bool = False
     context_recall: bool = False
+    recall_tier: str = "auto"
     include_vision: bool = False
 
     @property
@@ -772,8 +774,13 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         stage_ring_bufs=eff_stage_ring_bufs,
     )
     hybrid_rt = HybridMoeRuntime(hybrid_cfg, device=device, core_storage=core_storage)
+    eff_recall_tier = (
+        resolve_recall_tier(config.recall_tier, world_size=1, max_active=config.max_active)
+        if (config.context_recall and config.dspark and config.host_mode == "mailbox")
+        else "v3"
+    )
     recall_state = (
-        RecallState(device, mailbox_view=hybrid_rt.mailbox.device_view)
+        RecallState(device, mailbox_view=hybrid_rt.mailbox.device_view, tier=eff_recall_tier)
         if (config.context_recall and config.dspark and config.host_mode == "mailbox")
         else None
     )
@@ -946,6 +953,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
             "dynamic_hot_swap": config.dynamic_hot_swap,
             "cpushare_prefill": config.cpushare_prefill,
             "context_recall": config.context_recall,
+            "recall_tier": eff_recall_tier if recall_state is not None else "none",
             "xflare_dispatch_abi": (
                 9
                 if eff_elastic_slots > 0
@@ -1448,6 +1456,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         "expert_scale_compression": None,
         "mla_compute_mode": config.mla_compute_mode,
         "context_recall": recall_state is not None,
+        "recall_tier": None if recall_state is None else recall_state.tier,
         "cpushare_prefill": config.cpushare_prefill,
         "vision": vision_state is not None,
         "recall_bytes": 0 if recall_state is None else recall_state.nbytes,
@@ -1527,6 +1536,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         model.proposal_confidence = confidence.host_view
     model.xflare_hot_ids = hot_ids
     model.xflare_cold_rank_order = cold_order
+    model.xflare_recall_tier = None if recall_state is None else recall_state.tier
     return model
 
 
@@ -1541,6 +1551,7 @@ def write_ds41_tp1_hot_init_manifest(
     cold_rank_order: list[list[int]] | None = None,
     cpushare_prefill: bool = False,
     stage_tile_experts: int = 32,
+    recall_tier: str = "v3",
 ) -> Path:
     """Write `xflare_hot_init.json` for DS4.1 TP1 with optional per-layer `cold_rank_order`."""
     return write_hot_init_manifest(
@@ -1553,4 +1564,5 @@ def write_ds41_tp1_hot_init_manifest(
         cold_rank_order=cold_rank_order,
         cpushare_prefill=cpushare_prefill,
         stage_tile_experts=stage_tile_experts,
+        recall_tier=recall_tier,
     )

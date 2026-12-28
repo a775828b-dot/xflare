@@ -1,0 +1,33 @@
+[workspace]
+
+[package]
+name = "xflare-gateway"
+version = "0.8.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Pure-Rust out-of-process HTTP/SSE gateway & prefix-sticky router for XFlare (OpenAI Chat/Responses + Anthropic Messages + CanonicalImageLru)"
+
+[[bin]]
+name = "xflare-gateway"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "original-uri", "query", "tokio"] }
+base64 = "0.22"
+blake3 = "1"
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

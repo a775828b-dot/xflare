@@ -82,7 +82,9 @@ def main() -> int:
     ap.add_argument("--snapshot-budget-mib", type=int, default=4096, help="Continuation snapshot pool budget in MiB (default 4096; v2.2 Core-A uses 256)")
     ap.add_argument("--reserve-mib", type=int, default=1024, help="Exported server reserve_bytes in MiB (default 1024; v2.2 Core-A uses 512)")
     default_env_root = os.environ.get("XFLARE_ENV_ROOT", "/data/fast/nvme1/xflare-env")
-    ap.add_argument("--staging-dir", default=str(Path(default_env_root) / "export-staging"), help="Temporary export staging directory (may reside on fast NVMe / Optane)")
+    ap.add_argument("--kernel-cache-dir", default=str(Path(default_env_root) / "kernel-cache"), help="Ignition compiled kernel-cache directory (recommended on 9100 PRO cold1)")
+    ap.add_argument("--core-cache-dir", default=str(Path(default_env_root) / "core-cache"), help="Ignition content-addressed core-cache directory (recommended on 9100 PRO cold3)")
+    ap.add_argument("--staging-dir", default=str(Path(default_env_root) / "export-staging"), help="Temporary export staging directory (recommended on 9100 PRO cold4)")
     ap.add_argument("--skip-export", action="store_true", help="Only run prepare_rank_tp1 + memory_report")
     args = ap.parse_args()
     if args.layer_major_prefill:
@@ -100,9 +102,8 @@ def main() -> int:
     max_active = args.max_active if args.max_active is not None else (1 if is_spike else 4)
     use_dspark = args.dspark if args.dspark is not None else (not is_spike)
 
-    env_root = Path(default_env_root)
-    kernel_cache = env_root / "kernel-cache"
-    core_cache = env_root / "core-cache"
+    kernel_cache = Path(args.kernel_cache_dir)
+    core_cache = Path(args.core_cache_dir)
     staging_dir = Path(args.staging_dir)
     for d in (kernel_cache, core_cache, staging_dir):
         d.mkdir(parents=True, exist_ok=True)

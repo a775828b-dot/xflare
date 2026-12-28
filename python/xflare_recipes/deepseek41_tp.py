@@ -322,9 +322,11 @@ def xflare_ds41_tp_prepare_rank(
 
     recall_state = None
     if eff_recall:
-        from .recall import RecallState, wrap_recall_prefill, wrap_recall_speculative
+        from .recall import RecallState, resolve_recall_tier, wrap_recall_prefill, wrap_recall_speculative
 
-        recall_state = RecallState(dev)
+        req_tier = str(info.get("recall_tier") or os.environ.get("XFLARE_DS41_TP_RECALL_TIER", "auto"))
+        eff_tier = resolve_recall_tier(req_tier, world_size=world, max_active=int(getattr(config, "max_active", 4)))
+        recall_state = RecallState(dev, tier=eff_tier)
 
     _ACTIVE_RANK_RUNTIME["runtime"] = rt
     _ACTIVE_RANK_RUNTIME["rank"] = int(rank)
@@ -622,6 +624,7 @@ def xflare_ds41_tp_prepare_rank(
             model.memory_report.setdefault("hot_slots", eff_hot)
             model.memory_report.setdefault("mapped_host_bytes", hcfg.mailbox_bytes)
             model.memory_report["context_recall"] = recall_state is not None
+            model.memory_report["recall_tier"] = None if recall_state is None else recall_state.tier
             model.memory_report["recall_bytes"] = 0 if recall_state is None else recall_state.nbytes
             model.memory_report["layer_major_prefill"] = eff_layer_major
             model.memory_report["lm_sub_chunk"] = eff_lm_sub_chunk
@@ -834,6 +837,7 @@ def enable_ds41_tp_hybrid_hook_global(
     max_moe_chunk_tokens: int | None = None,
     dynamic_hot_swap: bool | None = None,
     context_recall: bool | None = None,
+    recall_tier: str | None = None,
     layer_major_prefill: bool | None = None,
     lm_sub_chunk: int | None = None,
     stage_ring_bufs: int | None = None,
@@ -863,6 +867,7 @@ def enable_ds41_tp_hybrid_hook_global(
     )
     eff_dyn = dynamic_hot_swap if dynamic_hot_swap is not None else (os.environ.get("XFLARE_DS41_TP_DYN_SWAP", "1") != "0")
     eff_recall = context_recall if context_recall is not None else (os.environ.get("XFLARE_DS41_TP_CONTEXT_RECALL", "1") != "0")
+    eff_recall_tier = recall_tier if recall_tier is not None else os.environ.get("XFLARE_DS41_TP_RECALL_TIER", "auto")
     eff_lm = (
         layer_major_prefill
         if layer_major_prefill is not None
@@ -978,6 +983,7 @@ def enable_ds41_tp_hybrid_hook_global(
         "max_moe_chunk_tokens": eff_max_chunk,
         "dynamic_hot_swap": eff_dyn,
         "context_recall": eff_recall,
+        "recall_tier": eff_recall_tier,
         "layer_major_prefill": eff_lm,
         "lm_sub_chunk": eff_lm_sub,
         "stage_ring_bufs": eff_ring_bufs,
@@ -1004,6 +1010,7 @@ def write_ds41_tp_hot_init_manifest(
     stage_tile_experts: int = 32,
     devices: Sequence[int] | None = None,
     context_recall: bool = True,
+    recall_tier: str = "v3",
     layer_major_prefill: bool = False,
     lm_sub_chunk: int = DEFAULT_LM_SUB_CHUNK,
     cold_rank_order: Sequence[Sequence[int]] | None = None,
@@ -1025,6 +1032,7 @@ def write_ds41_tp_hot_init_manifest(
         "elastic_hot_slots": 0,
         "stage_tile_experts": int(stage_tile_experts),
         "context_recall": bool(context_recall),
+        "recall_tier": str(recall_tier).strip().lower() if recall_tier else "v3",
         "layer_major_prefill": bool(layer_major_prefill),
         "lm_sub_chunk": int(lm_sub_chunk),
         "mailbox_abi_version": MAILBOX_ABI_VERSION,

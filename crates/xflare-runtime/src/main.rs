@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use xflare_cpu::mailbox::{MAILBOX_ABI_VERSION, MAILBOX_ALLOC_BYTES, XFlareMailbox};
+use xflare_cpu::mailbox::{MAILBOX_ABI_VERSION, MAILBOX_ALLOC_BYTES, SAM_MODE_FLAG_V4_GPU_SAM, XFlareMailbox};
 use xflare_cpu::swap::TpPeerRankDesc;
 use xflare_cpu::{HostExpertEngine, MailboxServeConfig};
 
@@ -291,6 +291,7 @@ struct CliArgs {
     publisher_keys: Vec<PathBuf>,
     devices: Vec<usize>,
     max_concurrency_arg: Option<usize>,
+    rest_repo: Option<PathBuf>,
 }
 
 impl Default for CliArgs {
@@ -330,6 +331,7 @@ impl Default for CliArgs {
             publisher_keys: Vec::new(),
             devices: vec![0],
             max_concurrency_arg: None,
+            rest_repo: None,
         }
     }
 }
@@ -395,6 +397,9 @@ impl CliArgs {
                 }
                 "--dump-profile" => {
                     out.dump_profile = Some(PathBuf::from(next_arg(&mut i, flag)?));
+                }
+                "--rest-repo" => {
+                    out.rest_repo = Some(PathBuf::from(next_arg(&mut i, flag)?));
                 }
                 "--engram-cache-gib" => {
                     let v = next_arg(&mut i, flag)?;
@@ -499,6 +504,7 @@ struct HotInitManifestMeta {
     stage_tile_experts: usize,
     effective_hot_slots: usize,
     cpushare_prefill: bool,
+    recall_tier: String,
     hot_eids: Option<Vec<Vec<u16>>>,
     cold_rank_order: Option<Vec<Vec<u16>>>,
 }
@@ -540,6 +546,12 @@ fn parse_hot_init_manifest_str(
         .get("cpushare_prefill")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let recall_tier = val
+        .get("recall_tier")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "v4" || s == "v3")
+        .unwrap_or_else(|| String::from("v3"));
 
     let effective_hot_slots = if hot_slots_explicit {
         cli_hot_slots
@@ -566,9 +578,32 @@ fn parse_hot_init_manifest_str(
         stage_tile_experts,
         effective_hot_slots,
         cpushare_prefill,
+        recall_tier,
         hot_eids,
         cold_rank_order,
     })
+}
+
+/// Authoritative cold-start Context Recall tier configuration on `XFlareMailbox::sam_ctrl`.
+///
+/// MUST execute strictly AFTER `mb.init_header()` / `mb.init_header_tp()` (which zeros `sam_ctrl`)
+/// and strictly BEFORE `mb_addr_slot.store(mb_desc.address, Ordering::Release)` so the background
+/// `HostExpertEngine` / `xflare-sam` thread observes `mode_flags` & `enabled` race-free via `Acquire`.
+fn configure_mailbox_recall_tier(mb: &XFlareMailbox, recall_tier: &str, rest_repo_mounted: bool) {
+    let low_override: u32 = std::env::var("XFLARE_RECALL_MODE_FLAGS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|v| v & 0xFF)
+        .unwrap_or(0);
+    if recall_tier.eq_ignore_ascii_case("v4") {
+        let flags = SAM_MODE_FLAG_V4_GPU_SAM | low_override;
+        mb.sam_ctrl.mode_flags.store(flags, Ordering::Relaxed);
+        let sam_env_off = std::env::var("XFLARE_SAM_ENABLE").ok().as_deref() == Some("0");
+        let eff_en = if rest_repo_mounted && !sam_env_off { 1u32 } else { 0u32 };
+        mb.sam_ctrl.enabled.store(eff_en, Ordering::Release);
+    } else if low_override != 0 {
+        mb.sam_ctrl.mode_flags.store(low_override, Ordering::Release);
+    }
 }
 
 struct NumaInterleaveGuard {
@@ -674,7 +709,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         publisher_keys,
         devices,
         max_concurrency_arg,
+        rest_repo,
     } = cli;
+    let effective_rest_repo = rest_repo.or_else(|| {
+        std::env::var("XFLARE_REST_REPO_TOKENS_PATH")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
+    let rest_repo_mounted = effective_rest_repo.as_ref().is_some_and(|p| p.is_file());
 
     validate_cli_compatibility(vram_exclusive, &devices)?;
     let core_path = core_path.ok_or("Missing required --core <PATH>")?;
@@ -746,6 +790,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let p_explayer_slot = Arc::clone(&prior_exp_layer_ns_slot);
             let dump_p = dump_profile.clone();
             let seed_p = seed_profile.clone();
+            let rest_p = effective_rest_repo.clone();
             let core_for_tier = core_path.clone();
             cpu_thread = Some(thread::spawn(move || {
                 let t_pool = Instant::now();
@@ -901,6 +946,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     cold_rank_order: parsed_cold_rank_order.clone(),
                                     stage_tile_experts: stage_tile_experts_meta,
                                     cpushare_prefill: cpushare_prefill_meta,
+                                    rest_repo_path: rest_p.clone(),
                                 };
                                 let mb = unsafe { &*(addr as *const XFlareMailbox) };
                                 engine.serve_mailbox_loop_with_config(mb, &stop_flag, cfg);
@@ -1128,6 +1174,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mb.init_header();
             }
         }
+        let core_recall_tier = std::fs::read_to_string(core_path.join("xflare_hot_init.json"))
+            .ok()
+            .and_then(|txt| parse_hot_init_manifest_str(&txt, hot_slots, hot_slots_explicit))
+            .map(|m| m.recall_tier)
+            .unwrap_or_else(|| String::from("v3"));
+        unsafe {
+            let mb = &*(mb_desc.address as *const XFlareMailbox);
+            configure_mailbox_recall_tier(mb, &core_recall_tier, rest_repo_mounted);
+        }
+        eprintln!(
+            "[xflare-serve] Configured Context Recall tier='{}' (rest_repo_mounted={})",
+            core_recall_tier, rest_repo_mounted
+        );
         mb_addr_slot.store(mb_desc.address, Ordering::Release);
         // Wait for eager CUDA stream + Socket-0 DMA slab registration while GPU is 100% idle!
         while !cuda_ready_flag.load(Ordering::Acquire) && !cpu_stop.load(Ordering::Acquire) {
@@ -1604,5 +1663,39 @@ mod tests {
 
         // 5. Socket-1 physical NUMA mask mapping (`[4, 5, 6, 7]` -> `0xE0`)
         assert_eq!(xflare_cpu::build_phys_numa_mask(&[4, 5, 6, 7], true), 0xE0);
+        assert_eq!(m_s0.recall_tier, "v3", "missing recall_tier must default to v3 for legacy Cores");
+    }
+
+    #[test]
+    fn test_recall_tier_manifest_and_mailbox_configuration() {
+        let json_v4 = r#"{"hot_slots": 61, "recall_tier": "v4", "hot_eids": [[0, 1]]}"#;
+        let m_v4 = parse_hot_init_manifest_str(json_v4, 60, false).unwrap();
+        assert_eq!(m_v4.recall_tier, "v4");
+
+        let json_legacy = r#"{"hot_slots": 61, "hot_eids": [[0, 1]]}"#;
+        let m_leg = parse_hot_init_manifest_str(json_legacy, 60, false).unwrap();
+        assert_eq!(m_leg.recall_tier, "v3");
+
+        let layout = std::alloc::Layout::new::<XFlareMailbox>();
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) as *mut XFlareMailbox };
+        assert!(!raw.is_null());
+        let mb = unsafe { &*raw };
+
+        mb.init_header();
+        configure_mailbox_recall_tier(mb, "v4", false);
+        assert_eq!(mb.sam_ctrl.mode_flags.load(Ordering::Acquire) & SAM_MODE_FLAG_V4_GPU_SAM, SAM_MODE_FLAG_V4_GPU_SAM);
+        assert_eq!(mb.sam_ctrl.enabled.load(Ordering::Acquire), 0);
+
+        mb.init_header();
+        configure_mailbox_recall_tier(mb, "v4", true);
+        assert_eq!(mb.sam_ctrl.mode_flags.load(Ordering::Acquire) & SAM_MODE_FLAG_V4_GPU_SAM, SAM_MODE_FLAG_V4_GPU_SAM);
+        assert_eq!(mb.sam_ctrl.enabled.load(Ordering::Acquire), 1);
+
+        mb.init_header();
+        configure_mailbox_recall_tier(mb, "v3", false);
+        assert_eq!(mb.sam_ctrl.mode_flags.load(Ordering::Acquire) & SAM_MODE_FLAG_V4_GPU_SAM, 0);
+        assert_eq!(mb.sam_ctrl.enabled.load(Ordering::Acquire), 1);
+
+        unsafe { std::alloc::dealloc(raw as *mut u8, layout) };
     }
 }

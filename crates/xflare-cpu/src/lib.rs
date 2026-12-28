@@ -23,7 +23,6 @@ pub mod swap;
 pub mod xfw;
 
 use serde::{Deserialize, Serialize};
-use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::arch::x86_64::*;
 use std::ffi::c_void;
 use std::ptr;
@@ -269,6 +268,14 @@ pub unsafe fn decode_ue8m0_s2b_vec_avx512(
                     let vals = _mm_add_epi8(deltas, _mm_set1_epi8(tag as i8));
                     _mm_storeu_si128(out_p.add(done) as *mut __m128i, vals);
                     done += 16;
+                } else if m - done == 8 {
+                    let packed2 = ptr::read_unaligned(c_ptr.add(1 + (done >> 2)) as *const u16);
+                    let qv = _mm_cvtsi64_si128(packed2 as i64);
+                    let sh = _mm_multishift_epi64_epi8(shift_2b_xmm, qv);
+                    let deltas = _mm_and_si128(sh, mask_03_xmm);
+                    let vals = _mm_add_epi8(deltas, _mm_set1_epi8(tag as i8));
+                    _mm_storel_epi64(out_p.add(done) as *mut __m128i, vals);
+                    done += 8;
                 }
                 while done < m {
                     let byte = *c_ptr.add(1 + (done >> 2));
@@ -961,19 +968,100 @@ pub fn compute_primary_numa_spill_masks(
     }
 }
 
+fn read_cpu_phys_core_id(cpu: usize) -> u32 {
+    let p = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    if let Ok(s) = std::fs::read_to_string(&p) {
+        if let Some(&first) = parse_cpu_list(&s).iter().min() {
+            return first as u32;
+        }
+    }
+    cpu as u32
+}
+
+/// Compute topology-adaptive per-lane static partition prefix weights (`w_cum[0..=lanes]`):
+/// - Solo physical core (1 active lane among `0..lanes` on that physical core): weight `19`
+/// - SMT-paired sibling core (2 active lanes sharing the same physical core): weight `10` each
+///   (`10 + 10 = 20 ≈ 1.053×` solo, eliminating the old `12:10 = +20%` SMT overload tail!)
+/// - 3+ way SMT (if any): weight `7` each
+/// Naturally degenerates to exact uniform `1 : 1` when all active lanes are solo (e.g. `lanes=8`
+/// or pure-physical 9K65) or all active lanes are paired SMT (e.g. `lanes=16` on 8-core CCD).
+#[inline]
+pub fn compute_topology_lane_weights(
+    core_ids: &[u32],
+    lanes: usize,
+    w_cum: &mut [usize],
+) -> usize {
+    let n = lanes.min(core_ids.len()).min(w_cum.len().saturating_sub(1));
+    w_cum[0] = 0;
+    for l in 0..n {
+        let cid = core_ids[l];
+        let mut sharing = 0usize;
+        for k in 0..n {
+            if core_ids[k] == cid {
+                sharing += 1;
+            }
+        }
+        let lw = match sharing {
+            0 | 1 => 19usize,
+            2 => 10usize,
+            _ => 7usize,
+        };
+        w_cum[l + 1] = w_cum[l] + lw;
+    }
+    w_cum[n].max(1)
+}
+
+/// Allocate a 4 KiB-page `MPOL_INTERLEAVE` zeroed buffer striped across all active physical NUMA
+/// nodes (`phys_node_ids`), preventing cross-socket xGMI hotspot contention on Node 0 without
+/// allocating hugetlb pages (`HugePages_Total` remains `0`).
+unsafe fn alloc_interleaved_4k_zeroed(byte_len: usize, phys_node_ids: &[usize]) -> (*mut u8, usize) {
+    let map_len = ((byte_len.max(4096) + 4095) & !4095) as usize;
+    let raw = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            map_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if raw == libc::MAP_FAILED || raw.is_null() {
+        panic!("alloc_interleaved_4k_zeroed: mmap({map_len}) failed");
+    }
+    unsafe {
+        // Force 4 KiB base pages so small shared activation buffers (2.5-10 MiB) interleave
+        // evenly across all active NUMA nodes instead of collapsing onto 1-2 THP 2 MiB pages.
+        let _ = libc::madvise(raw, map_len, libc::MADV_NOHUGEPAGE);
+        if phys_node_ids.len() > 1 {
+            let mask = build_phys_numa_mask(phys_node_ids, false);
+            let _ = libc::syscall(
+                libc::SYS_mbind,
+                raw,
+                map_len,
+                3i32, // MPOL_INTERLEAVE
+                &mask as *const u64,
+                64usize,
+                0u32,
+            );
+        }
+        let p = raw as *mut u8;
+        let mut off = 0usize;
+        while off < map_len {
+            p.add(off).write_volatile(0u8);
+            off += 4096;
+        }
+        (p, map_len)
+    }
+}
+
 fn detect_phys_cores_on_node(cpus: &[usize]) -> usize {
     let mut leaders = Vec::with_capacity(cpus.len());
     for &c in cpus {
-        let p = format!("/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list");
-        if let Ok(s) = std::fs::read_to_string(&p) {
-            if let Some(&first) = parse_cpu_list(&s).first() {
-                if !leaders.contains(&first) {
-                    leaders.push(first);
-                }
-                continue;
-            }
+        let first = read_cpu_phys_core_id(c) as usize;
+        if !leaders.contains(&first) {
+            leaders.push(first);
         }
-        leaders.push(c);
     }
     leaders.len().max(1)
 }
@@ -1651,15 +1739,18 @@ struct SharedExec {
     // Input activations (internal BF16 scratch [MAX_TOKENS, H] OR zero-copy external pointer `x_bf16_ext`)
     // and shared intermediate [MAX_ROUTES, I] BF16
     x_bf16: *mut u16,
+    x_bf16_map_len: usize,
     x_bf16_ext: AtomicU64,
     active_tok_mask: [AtomicU64; 4],
     skip_inactive_zero: AtomicBool,
     all_tokens_active: AtomicBool,
     phase_b_zero_f32: AtomicBool,
     use_static_partition: AtomicBool,
+    lane_phys_core_id: [[u32; MAX_LANES_PER_NODE]; MAX_NODES],
     phase_a_lane_q: [[AtomicU32; MAX_LANES_PER_NODE + 1]; MAX_NODES],
     phase_b_lane_r: [[AtomicU32; MAX_LANES_PER_NODE + 1]; MAX_NODES],
     mid_bf16: *mut u16,
+    mid_bf16_map_len: usize,
     // Output pointers (disjoint H/num_nodes slices per node!)
     out_f32: AtomicU64,
     out_bf16: AtomicU64, // optional: if non-zero, Phase B lanes zero out_f32 & pack directly -> out_bf16!
@@ -1777,10 +1868,12 @@ impl SharedExec {
 impl Drop for SharedExec {
     fn drop(&mut self) {
         unsafe {
-            let x_layout = Layout::from_size_align(MAX_TOKENS * self.geom.hidden * 2, 64).unwrap();
-            dealloc(self.x_bf16 as *mut u8, x_layout);
-            let m_layout = Layout::from_size_align(MAX_ROUTES * self.geom.inter * 2, 64).unwrap();
-            dealloc(self.mid_bf16 as *mut u8, m_layout);
+            if !self.x_bf16.is_null() && self.x_bf16_map_len > 0 {
+                libc::munmap(self.x_bf16 as *mut c_void, self.x_bf16_map_len);
+            }
+            if !self.mid_bf16.is_null() && self.mid_bf16_map_len > 0 {
+                libc::munmap(self.mid_bf16 as *mut c_void, self.mid_bf16_map_len);
+            }
         }
     }
 }
@@ -4410,6 +4503,8 @@ pub struct MailboxServeConfig {
     pub stage_tile_experts: usize,
     /// Whether the Core was exported with `cpushare_prefill` (9-tile GPU snake + 2-tile CPU tail).
     pub cpushare_prefill: bool,
+    /// Optional binary little-endian `i32` workspace repository token file for static `0-VmLck` REST retrieval.
+    pub rest_repo_path: Option<std::path::PathBuf>,
 }
 
 pub type MoECpuConfig = MailboxServeConfig;
@@ -4434,6 +4529,7 @@ impl Default for MailboxServeConfig {
             cold_rank_order: None,
             stage_tile_experts: stage::STAGE_TILE_EXPERTS,
             cpushare_prefill: false,
+            rest_repo_path: None,
         }
     }
 }
@@ -5251,12 +5347,13 @@ impl HostExpertEngine {
         assert_eq!(sum_i, geom.inter);
         assert_eq!(sum_h, geom.hidden);
 
-        let x_bf16 = unsafe {
-            alloc_zeroed(Layout::from_size_align(MAX_TOKENS * geom.hidden * 2, 64).unwrap()) as *mut u16
-        };
-        let mid_bf16 = unsafe {
-            alloc_zeroed(Layout::from_size_align(MAX_ROUTES * geom.inter * 2, 64).unwrap()) as *mut u16
-        };
+        let active_phys_nodes: Vec<usize> = shards.iter().map(|s| s.buf.node).collect();
+        let (x_raw, x_bf16_map_len) =
+            unsafe { alloc_interleaved_4k_zeroed(MAX_TOKENS * geom.hidden * 2, &active_phys_nodes) };
+        let (m_raw, mid_bf16_map_len) =
+            unsafe { alloc_interleaved_4k_zeroed(MAX_ROUTES * geom.inter * 2, &active_phys_nodes) };
+        let x_bf16 = x_raw as *mut u16;
+        let mid_bf16 = m_raw as *mut u16;
 
         let lanes_per_node = clamp_lanes_per_node(lanes_per_node);
         let phys_cores_per_node = detect_phys_cores_on_node(&topo.node_cpus[0]);
@@ -5292,6 +5389,14 @@ impl HostExpertEngine {
                 num_nodes,
                 smt_route_thresh
             );
+        }
+        let mut lane_phys_core_id = [[0u32; MAX_LANES_PER_NODE]; MAX_NODES];
+        for n in 0..num_nodes {
+            let cpus = &topo.node_cpus[n];
+            for l in 0..max_lanes_per_node.min(MAX_LANES_PER_NODE) {
+                let cpu = cpus[l % cpus.len()];
+                lane_phys_core_id[n][l] = read_cpu_phys_core_id(cpu);
+            }
         }
         let exec = Arc::new(SharedExec {
             geom,
@@ -5332,15 +5437,18 @@ impl HostExpertEngine {
             stage_layout: stage::StageSlabLayout::for_geometry(geom, stage::STAGE_TILE_EXPERTS),
             single_layout: stage::StageSlabLayout::for_geometry(geom, 1),
             x_bf16,
+            x_bf16_map_len,
             x_bf16_ext: AtomicU64::new(0),
             active_tok_mask: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             skip_inactive_zero: AtomicBool::new(false),
             all_tokens_active: AtomicBool::new(false),
             phase_b_zero_f32: AtomicBool::new(false),
             use_static_partition: AtomicBool::new(false),
+            lane_phys_core_id,
             phase_a_lane_q: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
             phase_b_lane_r: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))),
             mid_bf16,
+            mid_bf16_map_len,
             out_f32: AtomicU64::new(0),
             out_bf16: AtomicU64::new(0),
             node_phase_a_next: std::array::from_fn(|_| AlignedAtomicI32(AtomicI32::new(0))),
@@ -6309,24 +6417,10 @@ impl HostExpertEngine {
         } else {
             active_base
         };
-        let phys = self.exec.phys_cores_per_node;
         let static_part = !self.exec.force_guided && n_groups <= 128 && lanes <= MAX_LANES_PER_NODE;
         self.exec.use_static_partition.store(static_part, Ordering::Relaxed);
         if static_part {
             let mut w_cum = [0usize; MAX_LANES_PER_NODE + 1];
-            let paired = if lanes > phys { (lanes - phys).min(phys) } else { 0 };
-            for l in 0..lanes {
-                let lw = if lanes <= phys || (l >= paired && l < phys) {
-                    10usize
-                } else if l < paired || l < phys + paired {
-                    6usize
-                } else {
-                    5usize
-                };
-                w_cum[l + 1] = w_cum[l] + lw;
-            }
-            let w_tot = w_cum[lanes].max(1);
-
             let sh0 = &self.exec.shards[0];
             let group_cost = |g: &ExpertGroup| -> usize {
                 match sh0.expert_format(g.expert_id as usize) {
@@ -6335,7 +6429,7 @@ impl HostExpertEngine {
                         let m = g.m as usize;
                         if m <= 2 { 4 + m } else { 5 + m }
                     }
-                    ExpertFormat::Mxfp4Block32 | ExpertFormat::Mxfp4Scale2b => 2 + g.m as usize,
+                    ExpertFormat::Mxfp4Block32 | ExpertFormat::Mxfp4Scale2b => 5 + g.m as usize,
                 }
             };
             let mut base_weight_sum = 0usize;
@@ -6343,6 +6437,11 @@ impl HostExpertEngine {
                 base_weight_sum += group_cost(g);
             }
             for n in 0..self.exec.num_nodes {
+                let w_tot = compute_topology_lane_weights(
+                    &self.exec.lane_phys_core_id[n],
+                    lanes,
+                    &mut w_cum,
+                );
                 let i_n = self.exec.shards[n].inter_per_node;
                 let h_n = self.exec.shards[n].hidden_per_node;
                 let quads = h_n / 4;
@@ -7286,6 +7385,7 @@ impl HostExpertEngine {
                 mb as *const mailbox::XFlareMailbox as usize,
                 Arc::clone(&peer_stop),
                 sam_pin,
+                cfg.rest_repo_path.clone(),
             );
             r0_stage_cpus = r0_pool;
             if tp_world > 1 {
@@ -7730,18 +7830,27 @@ impl HostExpertEngine {
                     if tp_world == 1 && r0_ring_tx.is_some() && !stage_dma_failed {
                         r0_ring_epoch.store(seq, Ordering::Release);
                         let n_pref = num_tokens.clamp(1, mailbox::MAX_STAGE_RING_BUFS);
+                        let tot_tiles = mb.stage_ring_v9.total_tiles as usize;
+                        let is_autonomous_stream = tot_tiles > 0;
+                        let n_pack = if is_autonomous_stream
+                            && tot_tiles > n_pref
+                            && tot_tiles <= mailbox::MAX_STAGE_RING_BUFS
+                        {
+                            tot_tiles
+                        } else {
+                            n_pref
+                        };
                         let layer_off = (layer_id * num_experts) as u16;
                         let mut pref_tiles = [[u16::MAX; stage::STAGE_TILE_EXPERTS]; mailbox::MAX_STAGE_RING_BUFS];
                         for i in 0..num_routes.min(mailbox::MAX_MAILBOX_ROUTES_V9) {
                             let r = mb.routes_ext[i];
-                            let b = (r.flags as usize).min(n_pref - 1);
+                            let b = (r.flags as usize).min(n_pack - 1);
                             let pos = (r.token_id as usize).min(stage::STAGE_TILE_EXPERTS - 1);
                             pref_tiles[b][pos] = layer_off + r.expert_id;
                         }
-                        let is_autonomous_stream = mb.stage_ring_v9.total_tiles > 0;
                         let job = R0StageDmaJob::PrefetchRing {
                             layer_id,
-                            n_pref,
+                            n_pref: n_pack,
                             pref_tiles,
                             stream_seq: seq,
                             sync_ack: !is_autonomous_stream,
@@ -7764,11 +7873,17 @@ impl HostExpertEngine {
                         }
                     } else if let Some(ref mut eng) = stage_dma {
                         let n_pref = num_tokens.clamp(1, mailbox::MAX_STAGE_RING_BUFS);
+                        let tot_tiles = mb.stage_ring_v9.total_tiles as usize;
+                        let n_pack = if tot_tiles > n_pref && tot_tiles <= mailbox::MAX_STAGE_RING_BUFS {
+                            tot_tiles
+                        } else {
+                            n_pref
+                        };
                         let layer_off = (layer_id * num_experts) as u16;
                         let mut pref_tiles = [[u16::MAX; stage::STAGE_TILE_EXPERTS]; mailbox::MAX_STAGE_RING_BUFS];
                         for i in 0..num_routes.min(mailbox::MAX_MAILBOX_ROUTES_V9) {
                             let r = mb.routes_ext[i];
-                            let b = (r.flags as usize).min(n_pref - 1);
+                            let b = (r.flags as usize).min(n_pack - 1);
                             let pos = (r.token_id as usize).min(stage::STAGE_TILE_EXPERTS - 1);
                             pref_tiles[b][pos] = layer_off + r.expert_id;
                         }
@@ -7782,7 +7897,7 @@ impl HostExpertEngine {
                                 let idx = (nl * num_experts).min(sh0.expert_fmt.len().saturating_sub(1));
                                 sh0.expert_format(idx)
                             },
-                            &pref_tiles[..n_pref],
+                            &pref_tiles[..n_pack],
                             &mb.stage_ring_v9,
                             &mb.layer_tiles,
                             num_experts,
@@ -10757,6 +10872,88 @@ mod p64_tests {
                 rel_l2 < 1e-5,
                 "T={n_tok} layer={layer_id}: FP32 rel_l2={rel_l2:.3e} >= 1e-5"
             );
+        }
+    }
+
+    #[test]
+    fn test_p3_topology_adaptive_19_10_weights() {
+        let mut w_cum = [0usize; MAX_LANES_PER_NODE + 1];
+
+        // Case 1: 8-core Zen4 CCD (EPYC 9334), LANES=14 => 6 SMT pairs (12 lanes @ 10) + 2 solo (2 lanes @ 19)
+        let epyc9334 = [0u32, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7];
+        let tot14 = compute_topology_lane_weights(&epyc9334, 14, &mut w_cum);
+        assert_eq!(tot14, 12 * 10 + 2 * 19);
+        assert_eq!(w_cum[6] - w_cum[5], 10);
+        assert_eq!(w_cum[7] - w_cum[6], 19);
+        assert_eq!(w_cum[8] - w_cum[7], 19);
+        assert_eq!(w_cum[9] - w_cum[8], 10);
+
+        // Case 2: All solo physical cores (lanes=8) => exact uniform 1:1
+        let tot8 = compute_topology_lane_weights(&epyc9334, 8, &mut w_cum);
+        assert_eq!(tot8, 8 * 19);
+        for l in 0..8 {
+            assert_eq!(w_cum[l + 1] - w_cum[l], 19);
+        }
+
+        // Case 3: All SMT-paired (lanes=16) => exact uniform 1:1
+        let tot16 = compute_topology_lane_weights(&epyc9334, 16, &mut w_cum);
+        assert_eq!(tot16, 16 * 10);
+        for l in 0..16 {
+            assert_eq!(w_cum[l + 1] - w_cum[l], 10);
+        }
+
+        // Case 4: Arbitrary interleaved sibling ordering (e.g. 9K65 / non-contiguous layout)
+        let interleaved = [10u32, 10, 20, 30, 20, 40];
+        let tot_i = compute_topology_lane_weights(&interleaved, 6, &mut w_cum);
+        assert_eq!(tot_i, 4 * 10 + 2 * 19);
+        assert_eq!(w_cum[1] - w_cum[0], 10); // core 10 paired
+        assert_eq!(w_cum[2] - w_cum[1], 10); // core 10 paired
+        assert_eq!(w_cum[3] - w_cum[2], 10); // core 20 paired
+        assert_eq!(w_cum[4] - w_cum[3], 19); // core 30 solo
+        assert_eq!(w_cum[5] - w_cum[4], 10); // core 20 paired
+        assert_eq!(w_cum[6] - w_cum[5], 19); // core 40 solo
+    }
+
+    #[test]
+    fn test_p3_s2b_decode_tail8_and_interleaved_4k_alloc() {
+        let geom = MoeGeometry { hidden: 512, inter: 256, num_experts: 2, act: GatedAct::SwiGlu };
+        let shard = NodeWeightShard::alloc_synthetic_with_formats(
+            geom,
+            1,
+            0,
+            &[ExpertFormat::Mxfp4Scale2b],
+            2,
+            false,
+        )
+        .expect("alloc s2b shard");
+
+        // Test 72 (64+8 DS4.1 Down), 80 (64+16 DS4.1 Gate/Up), 8, 16, and 73 (odd tail)
+        for &n_blocks in &[8usize, 16, 72, 73, 80] {
+            let mut raw = vec![0u8; n_blocks];
+            for (i, v) in raw.iter_mut().enumerate() {
+                *v = 120u8.wrapping_add(((i * 3 + 1) % 4) as u8);
+            }
+            let enc_len = ExpertFormat::mxfp4_s2b_scale_vec_bytes(n_blocks);
+            let mut hdr = vec![0u8; enc_len];
+            encode_ue8m0_s2b_vec(&raw, &mut hdr, |_| panic!("unexpected escape for span<=3"));
+            let mut dec = vec![0xAAu8; n_blocks];
+            unsafe {
+                decode_ue8m0_s2b_vec_avx512(hdr.as_ptr(), n_blocks, &shard, dec.as_mut_ptr());
+            }
+            assert_eq!(dec, raw, "s2b AVX-512 decode mismatch for n_blocks={n_blocks}");
+        }
+
+        // Verify 4 KiB MPOL_INTERLEAVE allocation & munmap
+        unsafe {
+            let (ptr, map_len) = alloc_interleaved_4k_zeroed(256 * 5120 * 2, &[0, 1]);
+            assert!(!ptr.is_null());
+            assert!(map_len >= 256 * 5120 * 2);
+            assert_eq!(map_len % 4096, 0);
+            assert_eq!(*ptr, 0);
+            assert_eq!(*ptr.add(map_len - 1), 0);
+            *ptr.add(4096) = 0x5A;
+            assert_eq!(*ptr.add(4096), 0x5A);
+            libc::munmap(ptr as *mut c_void, map_len);
         }
     }
 }

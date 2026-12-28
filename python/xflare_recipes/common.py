@@ -143,6 +143,7 @@ def write_hot_init_manifest(
     cold_rank_order: list[list[int]] | None = None,
     cpushare_prefill: bool = False,
     stage_tile_experts: int = 32,
+    recall_tier: str = "v3",
 ) -> Path:
     """Persist exact initial GPU hot-slot `[layer][slot]` expert IDs (and optional per-layer
     `cold_rank_order`) to `<export_dir>/xflare_hot_init.json` so `xflare-serve --vram-exclusive`
@@ -163,6 +164,7 @@ def write_hot_init_manifest(
         "mailbox_struct_bytes": MAILBOX_STRUCT_BYTES,
         "cpushare_prefill": bool(cpushare_prefill),
         "stage_tile_experts": int(stage_tile_experts),
+        "recall_tier": str(recall_tier).strip().lower() if recall_tier else "v3",
         "hot_eids": [[int(e) for e in row] for row in hot_ids_per_layer],
     }
     if cold_rank_order is not None:
