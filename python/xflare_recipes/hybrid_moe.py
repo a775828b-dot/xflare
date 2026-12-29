@@ -1491,7 +1491,15 @@ class PreparedHybridRoutedExperts:
         self.hybrid_split_ring_moes: tuple[PreparedRoutedExperts, ...] | None = None
         self.dyn_split_eids_buf: torch.Tensor | None = None
         self._adaptive_stage_prune: bool = False
-        _bp_dma_on = os.environ.get("XFLARE_BATCH_PREFILL_DMA", "1") != "0"
+        _bp_dma_on = (
+            int(getattr(self.runtime.config, "tp_world_size", 1)) <= 1
+            and os.environ.get("XFLARE_BATCH_PREFILL_DMA", "1") != "0"
+        )
+        self._use_batch_prefill_dma: bool = bool(
+            self.host_mode == "mailbox"
+            and _bp_dma_on
+            and MAX_SINGLE_SHOT_TOKENS < self.tokens <= MAX_BATCH_PREFILL_TOKENS
+        )
         _tail_ov = int(os.environ.get("XFLARE_ADAPTIVE_TOPK_TAIL_MIN_ME", "0") or "0")
         _plan = compute_adaptive_topk_plan(
             tokens=self.tokens,
@@ -1756,6 +1764,7 @@ class PreparedHybridRoutedExperts:
             raise ValueError("shared experts cannot be fused with chunked outputs yet")
         use_adaptive_split_256 = (
             self.host_mode == "mailbox"
+            and int(getattr(self.runtime.config, "tp_world_size", 1)) <= 1
             and self.hybrid_split_gpu_tiles > 0
             and self.hybrid_split_ring_moes is not None
             and (self.stage_ring_layout is not None or self.stage_tensors_pair_v9 is not None or self.stage_tensors_pair is not None)
@@ -2741,7 +2750,11 @@ class PreparedHybridRoutedExperts:
             cold_counts_d = torch.where(self.hot_slot_map >= 0, -1, counts_d)
             n_gpu_exp = self.hybrid_split_gpu_experts if self.hybrid_split_gpu_experts > 0 else (k_gpu * tile_sz)
             n_top = max(1, min(n_gpu_exp, k_gpu * tile_sz, self.num_total_experts))
-            top_vals_d, top_cold_d = torch.topk(cold_counts_d, n_top, largest=True, sorted=True)
+            _tie_key = (cold_counts_d.to(torch.int64) << 12) + (
+                self.num_total_experts - torch.arange(self.num_total_experts, dtype=torch.int64, device=src_c.device)
+            )
+            _, top_cold_d = torch.topk(_tie_key, n_top, largest=True, sorted=True)
+            top_vals_d = cold_counts_d.gather(0, top_cold_d)
             gated_d = torch.where(top_vals_d >= int(self.hybrid_split_min_me), top_cold_d.to(torch.int32), -1)
             full_pad_d = torch.full((k_gpu * tile_sz,), -1, dtype=torch.int32, device=src_c.device)
             full_pad_d[:n_top].copy_(gated_d)
@@ -2928,10 +2941,8 @@ class PreparedHybridRoutedExperts:
             return res_sp
 
         use_batch_prefill_dma = (
-            self.host_mode == "mailbox"
-            and MAX_SINGLE_SHOT_TOKENS < self.tokens <= MAX_BATCH_PREFILL_TOKENS
+            self._use_batch_prefill_dma
             and source.dtype == torch.bfloat16
-            and os.environ.get("XFLARE_BATCH_PREFILL_DMA", "1") != "0"
         )
         if use_batch_prefill_dma:
             # ABI v10.4 Single-Shot Batched Medium Prefill (`256 < T < stage_min_tokens`):

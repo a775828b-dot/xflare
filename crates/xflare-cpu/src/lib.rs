@@ -7201,8 +7201,9 @@ impl HostExpertEngine {
                 }
                 let ded = spare[(spare.len() - 1).saturating_sub(rank_idx % spare.len())];
                 let mut pool = Vec::with_capacity(per_rank_repack.min(spare.len()));
+                let start = (rank_idx.saturating_mul(per_rank_repack)) % spare.len();
                 for k in 0..spare.len() {
-                    let c = spare[k];
+                    let c = spare[(start + k) % spare.len()];
                     if c != ded && pool.len() < per_rank_repack {
                         pool.push(c);
                     }
@@ -7213,14 +7214,13 @@ impl HostExpertEngine {
                 (Some(ded), pool)
             };
             let (r0_ded, r0_pool) = pick_spare_cpus(cfg.rank0_numa_node, 0);
-            if tp_world > 1 {
-                r0_repack_pool = Some(TpRepackPool::new(&r0_pool));
-            } else if stage_dma.is_some() {
+            if stage_dma.is_some() {
                 // Spawn dedicated `xflare-stage-ring-r0` thread backed by an independent read-only
-                // `TpRepackPool` (`tp_rank = 0, tp_world = 1`) owning the single `StageDmaEngine`
+                // `TpRepackPool` (`tp_rank = 0, tp_world = tp_world`) owning the single `StageDmaEngine`
                 // (with `cuCtxSetCurrent` bound on the worker thread and isolated `r0_ring_epoch`)
-                // so autonomous `ring3` streaming and `STAGE_DMA_TILE` share one unified pinned slab
-                // cache and run 100% concurrently with `CpuShare` without mid-graph re-init or stale `done_seq`!
+                // so autonomous ring streaming (`stream_seq_done`) and `STAGE_DMA_TILE` share one
+                // unified pinned slab cache and run 100% concurrently with `CpuShare` & `BatchPrefillDma`
+                // on TP1, TP2, and TP4!
                 let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Option<swap::StageDmaEngine>>(1);
                 let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<Option<R0StageDmaJob>>(2);
                 let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<bool>(2);
@@ -7232,18 +7232,23 @@ impl HostExpertEngine {
                 let r0_num_shards = self.exec.shards.len();
                 let r0_phys_lanes = self.exec.phys_cores_per_node.max(1);
                 let r0_pin_phys = !cfg.cpushare_prefill;
+                let r0_pool_w = r0_pool.clone();
                 if let Ok(hdl) = std::thread::Builder::new()
                     .name("xflare-stage-ring-r0".into())
                     .spawn(move || {
                         if let Some(c) = r0_ded {
                             pin_current_thread(c);
                         }
-                        let mut pool = TpRepackPool::new_numa_local(
-                            &r0_topo,
-                            r0_num_shards,
-                            r0_phys_lanes,
-                            r0_pin_phys,
-                        );
+                        let mut pool = if tp_world > 1 {
+                            TpRepackPool::new(&r0_pool_w)
+                        } else {
+                            TpRepackPool::new_numa_local(
+                                &r0_topo,
+                                r0_num_shards,
+                                r0_phys_lanes,
+                                r0_pin_phys,
+                            )
+                        };
                         let mut owned_eng: Option<swap::StageDmaEngine> = init_rx.recv().ok().flatten();
                         if let Some(ref eng) = owned_eng {
                             if !eng.bind_context_to_current_thread() {
@@ -7283,7 +7288,7 @@ impl HostExpertEngine {
                                                     &r0_exec.shards,
                                                     r0_exec.geom,
                                                     0,
-                                                    1,
+                                                    tp_world,
                                                     ids,
                                                     s0,
                                                     s1,
@@ -7346,7 +7351,7 @@ impl HostExpertEngine {
                                                     &r0_exec.shards,
                                                     r0_exec.geom,
                                                     0,
-                                                    1,
+                                                    tp_world,
                                                     ids,
                                                     s0,
                                                     s1,
@@ -7379,6 +7384,9 @@ impl HostExpertEngine {
                     r0_ring_return_rx = Some(ret_rx);
                     r0_ring_handle = Some(hdl);
                 }
+            }
+            if tp_world > 1 && r0_ring_tx.is_none() {
+                r0_repack_pool = Some(TpRepackPool::new(&r0_pool));
             }
             let sam_pin = r0_pool.last().copied().or(r0_ded);
             sam_handle = sam::spawn_sam_worker(
@@ -7457,15 +7465,34 @@ impl HostExpertEngine {
                                     }
                                     if let Some(ref mut eng) = eng_opt {
                                         let n_pref = n_t.clamp(1, mailbox::MAX_STAGE_RING_BUFS);
+                                        let tot_tiles = pmb.stage_ring_v9.total_tiles as usize;
+                                        let is_autonomous_stream = tot_tiles > 0;
+                                        let n_pack = if is_autonomous_stream
+                                            && tot_tiles > n_pref
+                                            && tot_tiles <= mailbox::MAX_STAGE_RING_BUFS
+                                        {
+                                            tot_tiles
+                                        } else {
+                                            n_pref
+                                        };
                                         let layer_off = (l_id * num_experts) as u16;
                                         let mut pref_tiles = [[u16::MAX; stage::STAGE_TILE_EXPERTS]; mailbox::MAX_STAGE_RING_BUFS];
                                         for i in 0..n_r.min(mailbox::MAX_MAILBOX_ROUTES_V9) {
                                             let r = pmb.routes_ext[i];
-                                            let b = (r.flags as usize).min(n_pref - 1);
+                                            let b = (r.flags as usize).min(n_pack - 1);
                                             let pos = (r.token_id as usize).min(stage::STAGE_TILE_EXPERTS - 1);
                                             pref_tiles[b][pos] = layer_off + r.expert_id;
                                         }
                                         let mut signaled = false;
+                                        let mut stream_done_published = false;
+                                        if is_autonomous_stream {
+                                            // Latch doorbell immediately (matching `xflare-stage-ring-r0`) so GPU
+                                            // `hybrid_stage_wait` overlaps Stage-DMA with Step-B / `self.hot` and
+                                            // never deadlocks when `tot_tiles > n_pref`!
+                                            signaled = true;
+                                            pmb.done.status.store(0, Ordering::Relaxed);
+                                            pmb.done.done_seq.store(seq, Ordering::Release);
+                                        }
                                         let ok = eng.execute_prefetch_ring_v9(
                                             l_id,
                                             num_layers,
@@ -7474,7 +7501,7 @@ impl HostExpertEngine {
                                                 let idx = (nl * num_experts).min(sh0.expert_fmt.len().saturating_sub(1));
                                                 sh0.expert_format(idx)
                                             },
-                                            &pref_tiles[..n_pref],
+                                            &pref_tiles[..n_pack],
                                             &pmb.stage_ring_v9,
                                             &pmb.layer_tiles,
                                             num_experts,
@@ -7494,6 +7521,10 @@ impl HostExpertEngine {
                                                 );
                                             },
                                             || {
+                                                if !stream_done_published {
+                                                    stream_done_published = true;
+                                                    pmb.stage_ring_v9.store_stream_done(seq);
+                                                }
                                                 if !signaled {
                                                     signaled = true;
                                                     pmb.done.status.store(0, Ordering::Relaxed);
@@ -7501,11 +7532,15 @@ impl HostExpertEngine {
                                                 }
                                             },
                                         );
+                                        if !stream_done_published {
+                                            pmb.stage_ring_v9.store_stream_done(seq);
+                                        }
                                         if !signaled {
                                             pmb.done.status.store(if ok { 0 } else { 2 }, Ordering::Relaxed);
                                             pmb.done.done_seq.store(seq, Ordering::Release);
                                         }
                                     } else {
+                                        pmb.stage_ring_v9.store_stream_done(seq);
                                         pmb.done.status.store(2, Ordering::Relaxed);
                                         pmb.done.done_seq.store(seq, Ordering::Release);
                                     }
@@ -7827,7 +7862,7 @@ impl HostExpertEngine {
                             }
                         }
                     }
-                    if tp_world == 1 && r0_ring_tx.is_some() && !stage_dma_failed {
+                    if r0_ring_tx.is_some() && !stage_dma_failed {
                         r0_ring_epoch.store(seq, Ordering::Release);
                         let n_pref = num_tokens.clamp(1, mailbox::MAX_STAGE_RING_BUFS);
                         let tot_tiles = mb.stage_ring_v9.total_tiles as usize;
@@ -7935,6 +7970,7 @@ impl HostExpertEngine {
                                 }
                             },
                             || {
+                                mb.stage_ring_v9.store_stream_done(seq);
                                 if !signaled {
                                     signaled = true;
                                     mb.done.status.store(0, Ordering::Relaxed);
@@ -7942,11 +7978,13 @@ impl HostExpertEngine {
                                 }
                             },
                         );
+                        mb.stage_ring_v9.store_stream_done(seq);
                         if !signaled {
                             mb.done.status.store(if ok { 0 } else { 2 }, Ordering::Relaxed);
                             mb.done.done_seq.store(seq, Ordering::Release);
                         }
                     } else {
+                        mb.stage_ring_v9.store_stream_done(seq);
                         mb.done.status.store(2, Ordering::Relaxed);
                         mb.done.done_seq.store(seq, Ordering::Release);
                     }
@@ -8031,7 +8069,7 @@ impl HostExpertEngine {
                         };
                         (cur_ids, next_ids, has_next, next_layer_hint, planes)
                     };
-                    if tp_world == 1 && r0_ring_tx.is_some() && !stage_dma_failed {
+                    if r0_ring_tx.is_some() && !stage_dma_failed {
                         r0_ring_epoch.store(seq, Ordering::Release);
                         let (cur_ids, next_ids, has_next, next_layer_hint, planes) = parse_dma_tile();
                         let job = R0StageDmaJob::DmaTile {

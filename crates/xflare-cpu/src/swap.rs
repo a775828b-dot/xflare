@@ -2374,11 +2374,20 @@ impl DynamicHotSwapper {
             items.sort_by_key(|it| !(it.prerepacked_slab < 0x8000 && (it.prerepacked_slab as usize) < bank_cap));
             let mut slot_idx = 0usize;
             let mut est_ce0_cursor_us = 0u64;
+            let tp_w = self.tp_world.max(1);
+            let default_ce0_cap = if tp_w > 1 {
+                (4 * tp_w).min(self.max_swaps_per_step).max(4)
+            } else {
+                4usize
+            };
             let ce0_cap: usize = std::env::var("XFLARE_SWAP_CE0_CAP")
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(4usize)
+                .unwrap_or(default_ce0_cap)
                 .clamp(1, bank_cap.max(1));
+            // Per-expert CE0 H2D time scales inversely with TP world size (18MB TP1 ~335us, 9MB TP2 ~167us, 4.5MB TP4 ~84us).
+            let est_dma_us: u64 = (335u64 / (tp_w as u64)).max(84);
+            let ce0_budget_us: u64 = if tp_w > 1 { eff_budget_us.min(2000) } else { eff_budget_us.min(1600) };
             for (i, mut item) in items.iter().copied().enumerate() {
                 let raw_tag = item.prerepacked_slab;
                 let already_packed = raw_tag < 0x8000 && (raw_tag as usize) < bank_cap;
@@ -2391,10 +2400,10 @@ impl DynamicHotSwapper {
                 };
                 let now_us = t_step_swaps.elapsed().as_micros() as u64;
                 let est_enq_us = if already_packed { now_us + 6 } else { now_us + 142 };
-                let proj_ce0_end_us = est_enq_us.max(est_ce0_cursor_us) + 335;
+                let proj_ce0_end_us = est_enq_us.max(est_ce0_cursor_us) + est_dma_us;
                 let ce0_spill = !did_fast_fill
                     && !self.burst_active
-                    && (slot_idx >= ce0_cap || (slot_idx >= 1 && proj_ce0_end_us > eff_budget_us.min(1600)));
+                    && (slot_idx >= ce0_cap || (slot_idx >= 1 && proj_ce0_end_us > ce0_budget_us));
                 if doorbell_seq.load(Ordering::Acquire) != last_seq
                     || t_win.elapsed() >= budget
                     || slot_idx >= bank_cap
@@ -2460,7 +2469,7 @@ impl DynamicHotSwapper {
                 self.dma_enq_ns += t_d.elapsed().as_nanos() as u64;
                 if ok {
                     let post_enq_us = t_step_swaps.elapsed().as_micros() as u64;
-                    est_ce0_cursor_us = post_enq_us.max(est_ce0_cursor_us) + 335;
+                    est_ce0_cursor_us = post_enq_us.max(est_ce0_cursor_us) + est_dma_us;
                     self.dma_queue.push(item);
                     slot_idx += 1;
                 }
@@ -2806,14 +2815,18 @@ impl DynamicHotSwapper {
         }
         self.evict_ns += t_e.elapsed().as_nanos() as u64;
 
-        // Dual-bank (`0..7` / `8..15`) step-tail pre-repack overlapped behind in-flight CE0 DMA so the
-        // next step's STAGE 2b launches H2D DMA immediately with ~0 us CPU repack head-of-line delay!
+        // Dual-bank (`0..bank_size-1` / `bank_size..2*bank_size-1`) step-tail pre-repack overlapped
+        // behind in-flight CE0 DMA so the next step's STAGE 2b launches H2D DMA immediately with ~0 us
+        // CPU repack head-of-line delay on both TP1 and multi-GPU TP2/TP4!
         if !self.evicted_queue.is_empty()
             && !self.vram_exclusive
-            && self.peers.is_empty()
             && max_h2d_slabs >= 16
         {
-            let bank_size = 8usize;
+            let bank_size = if self.tp_world > 1 {
+                self.max_swaps_per_step.clamp(8, max_h2d_slabs / 2)
+            } else {
+                8usize
+            };
             let pre_bank = (self.h2d_bank_toggle & 1) * bank_size;
             self.h2d_bank_toggle = self.h2d_bank_toggle.wrapping_add(1);
             for (k, item) in self.evicted_queue.iter_mut().enumerate().take(bank_size) {
@@ -2831,6 +2844,13 @@ impl DynamicHotSwapper {
                 let t_r = std::time::Instant::now();
                 let global_eid = item.layer * self.num_experts + item.new_eid;
                 repack_rank_expert(0, global_eid, slab_ptr);
+                if !self.peers.is_empty() {
+                    for peer in &self.peers {
+                        if let Some(ref pdrv) = peer.driver {
+                            repack_rank_expert(peer.rank_id, global_eid, pdrv.slab_ptr(s_idx));
+                        }
+                    }
+                }
                 self.repack_ns += t_r.elapsed().as_nanos() as u64;
                 item.prerepacked_slab = s_idx as u16;
             }
@@ -5932,6 +5952,7 @@ pub struct BatchPrefillDma {
     max_tokens: usize,
     _lib: *mut c_void,
     _ctx: *mut c_void,
+    cu_ctx_set_current: CuCtxSetCurrent,
     d2h_stream: *mut c_void,
     h2d_stream: *mut c_void,
     cu_stream_destroy: CuStreamDestroy,
@@ -6113,6 +6134,7 @@ impl BatchPrefillDma {
                 max_tokens,
                 _lib: lib,
                 _ctx: ctx,
+                cu_ctx_set_current,
                 d2h_stream,
                 h2d_stream,
                 cu_stream_destroy,
@@ -6167,6 +6189,7 @@ impl BatchPrefillDma {
         let w_bytes = n_tok * top_k * std::mem::size_of::<f32>();
         let t0 = std::time::Instant::now();
         let ok = unsafe {
+            let _ = (self.cu_ctx_set_current)(self._ctx);
             let rc1 = (self.cu_memcpy_dtoh_async)(
                 self.x_host as *mut c_void,
                 desc.x_gpu_ptr,
@@ -6186,11 +6209,35 @@ impl BatchPrefillDma {
                 self.d2h_stream,
             );
             if rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS {
-                while (self.cu_stream_query)(self.d2h_stream) != CUDA_SUCCESS {
+                let mut ok_q = false;
+                loop {
+                    let qrc = (self.cu_stream_query)(self.d2h_stream);
+                    if qrc == CUDA_SUCCESS {
+                        ok_q = true;
+                        break;
+                    }
+                    if qrc != 600 {
+                        eprintln!(
+                            "[xflare-batch-prefill] ERROR: fetch_layer cuStreamQuery failed qrc={qrc} layer={} n_tok={} x=0x{:x} ids=0x{:x} w=0x{:x}",
+                            desc.layer_id, n_tok, desc.x_gpu_ptr, desc.miss_ids_gpu_ptr, desc.weights_gpu_ptr
+                        );
+                        break;
+                    }
+                    if t0.elapsed().as_secs() >= 4 {
+                        eprintln!(
+                            "[xflare-batch-prefill] ERROR: fetch_layer D2H timed out (>4s) layer={} n_tok={} x=0x{:x} ids=0x{:x} w=0x{:x}",
+                            desc.layer_id, n_tok, desc.x_gpu_ptr, desc.miss_ids_gpu_ptr, desc.weights_gpu_ptr
+                        );
+                        break;
+                    }
                     std::hint::spin_loop();
                 }
-                true
+                ok_q
             } else {
+                eprintln!(
+                    "[xflare-batch-prefill] ERROR: fetch_layer cuMemcpyDtoHAsync failed rc=({rc1},{rc2},{rc3}) layer={} n_tok={} x=0x{:x}",
+                    desc.layer_id, n_tok, desc.x_gpu_ptr
+                );
                 false
             }
         };
@@ -6223,6 +6270,7 @@ impl BatchPrefillDma {
         let bytes = n_tok * self.hidden * std::mem::size_of::<u16>();
         let t0 = std::time::Instant::now();
         let ok = unsafe {
+            let _ = (self.cu_ctx_set_current)(self._ctx);
             let rc = (self.cu_memcpy_htod_async)(
                 desc.out_gpu_ptr,
                 self.out_host as *const c_void,
@@ -6230,11 +6278,35 @@ impl BatchPrefillDma {
                 self.h2d_stream,
             );
             if rc == CUDA_SUCCESS {
-                while (self.cu_stream_query)(self.h2d_stream) != CUDA_SUCCESS {
+                let mut ok_q = false;
+                loop {
+                    let qrc = (self.cu_stream_query)(self.h2d_stream);
+                    if qrc == CUDA_SUCCESS {
+                        ok_q = true;
+                        break;
+                    }
+                    if qrc != 600 {
+                        eprintln!(
+                            "[xflare-batch-prefill] ERROR: push_output cuStreamQuery failed qrc={qrc} layer={} n_tok={} out=0x{:x}",
+                            desc.layer_id, n_tok, desc.out_gpu_ptr
+                        );
+                        break;
+                    }
+                    if t0.elapsed().as_secs() >= 4 {
+                        eprintln!(
+                            "[xflare-batch-prefill] ERROR: push_output H2D timed out (>4s) layer={} n_tok={} out=0x{:x}",
+                            desc.layer_id, n_tok, desc.out_gpu_ptr
+                        );
+                        break;
+                    }
                     std::hint::spin_loop();
                 }
-                true
+                ok_q
             } else {
+                eprintln!(
+                    "[xflare-batch-prefill] ERROR: push_output cuMemcpyHtoDAsync failed rc={rc} layer={} n_tok={} out=0x{:x}",
+                    desc.layer_id, n_tok, desc.out_gpu_ptr
+                );
                 false
             }
         };
@@ -6246,6 +6318,7 @@ impl BatchPrefillDma {
 impl Drop for BatchPrefillDma {
     fn drop(&mut self) {
         unsafe {
+            let _ = (self.cu_ctx_set_current)(self._ctx);
             let _ = (self.cu_stream_destroy)(self.d2h_stream);
             let _ = (self.cu_stream_destroy)(self.h2d_stream);
             let _ = (self.cu_mem_host_unregister)(self.raw_ptr as *mut c_void);
