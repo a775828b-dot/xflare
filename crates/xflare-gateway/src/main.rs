@@ -19,8 +19,10 @@ mod stream;
 mod vision_cache;
 
 use crate::protocols::{
-    anthropic_to_openai_chat, openai_chat_to_anthropic_json, openai_chat_to_responses_json,
-    responses_to_openai_chat, AnthropicStreamTranslator, ResponsesStreamTranslator,
+    anthropic_to_openai_chat, openai_chat_to_anthropic_json,
+    openai_chat_to_responses_json_with_tools, responses_to_openai_chat,
+    normalize_openai_chat_request, strip_ctx_suffix, AnthropicStreamTranslator,
+    ResponsesStreamTranslator, ToolNameResolver,
 };
 use crate::router::{extract_routing_keys, PrefixStickyRouter, RouteLease};
 use crate::security::{normalize_v1_path, validate_cl_te_headers, ApiKeyAuthorizer};
@@ -254,21 +256,6 @@ impl GatewayState {
         }
         Ok(())
     }
-}
-
-fn strip_ctx_suffix(name: &str) -> &str {
-    if let Some(open) = name.rfind('[') {
-        if name.ends_with(']') {
-            let inner = &name[open + 1..name.len() - 1];
-            if inner.len() >= 2
-                && inner[..inner.len() - 1].bytes().all(|b| b.is_ascii_digit())
-                && matches!(inner.as_bytes()[inner.len() - 1], b'k' | b'K' | b'm' | b'M')
-            {
-                return &name[..open];
-            }
-        }
-    }
-    name
 }
 
 fn unix_secs() -> u64 {
@@ -632,6 +619,9 @@ async fn handle_chat_completions(
 
     // 1. Canonicalize all inbound image Data-URIs in-place (PNG lvl=1 -> lvl=9 => 100% backend KV hit!)
     let uri_to_rgb = state.vision.canonicalize_openai_payload(&mut payload);
+    // 2. Sanitize community client quirks (developer->system, [512k] suffix, tool content, include_usage)
+    normalize_openai_chat_request(&mut payload);
+    let tool_resolver = ToolNameResolver::from_request(&payload);
 
     let req_model = payload
         .get("model")
@@ -685,7 +675,7 @@ async fn handle_chat_completions(
         state.router.release(&lease, status.is_success(), None);
         if status.is_success() {
             if let Ok(mut parsed) = serde_json::from_slice::<Value>(&raw) {
-                normalize_non_stream_chat_response(&mut parsed, profile);
+                normalize_non_stream_chat_response(&mut parsed, profile, Some(&tool_resolver));
                 return (status, Json(parsed)).into_response();
             }
         }
@@ -702,7 +692,7 @@ async fn handle_chat_completions(
     let req_id = state.next_id("chat");
     let st_clone = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut proc = SseDeltaProcessor::new(req_id, profile);
+        let mut proc = SseDeltaProcessor::with_tool_resolver(req_id, profile, tool_resolver);
         let mut body = up_body;
         let mut line_buf = Vec::<u8>::new();
         let mut completed_ok = false;
@@ -802,6 +792,19 @@ async fn handle_completions(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    if is_stream {
+        if let Some(obj) = payload.as_object_mut() {
+            let opts = obj
+                .entry("stream_options".to_string())
+                .or_insert_with(|| json!({}));
+            if !opts.is_object() {
+                *opts = json!({});
+            }
+            if let Some(o) = opts.as_object_mut() {
+                o.insert("include_usage".to_string(), json!(true));
+            }
+        }
+    }
     let empty_map = HashMap::new();
     let (pinned, hashes, session) = extract_routing_keys(&payload, &headers, &empty_map);
     let out_bytes = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
@@ -909,6 +912,7 @@ async fn handle_anthropic_messages(
             )
         }
     };
+    let tool_resolver = ToolNameResolver::from_request(&req_val);
     let (mut oai_payload, uri_to_rgb, is_stream, req_model) =
         match anthropic_to_openai_chat(&req_val, &state.vision) {
             Ok(v) => v,
@@ -977,7 +981,7 @@ async fn handle_anthropic_messages(
                 )
             }
         };
-        normalize_non_stream_chat_response(&mut parsed, profile);
+        normalize_non_stream_chat_response(&mut parsed, profile, Some(&tool_resolver));
         let anth_json = openai_chat_to_anthropic_json(&parsed, &resp_model, &msg_id);
         return (StatusCode::OK, Json(anth_json)).into_response();
     }
@@ -986,7 +990,7 @@ async fn handle_anthropic_messages(
     let (tx, rx) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
     let st_clone = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut proc = SseDeltaProcessor::new(msg_id.clone(), profile);
+        let mut proc = SseDeltaProcessor::with_tool_resolver(msg_id.clone(), profile, tool_resolver);
         let mut trans = AnthropicStreamTranslator::new(msg_id, resp_model);
         let mut body = up_body;
         let mut line_buf = Vec::<u8>::new();
@@ -1093,6 +1097,7 @@ async fn handle_responses(
         Ok(v) => v,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}"), "bad_json"),
     };
+    let tool_resolver = ToolNameResolver::from_request(&req_val);
     let (mut oai_payload, uri_to_rgb, is_stream, req_model) =
         match responses_to_openai_chat(&req_val, &state.vision) {
             Ok(v) => v,
@@ -1166,8 +1171,14 @@ async fn handle_responses(
                 )
             }
         };
-        normalize_non_stream_chat_response(&mut parsed, profile);
-        let resp_json = openai_chat_to_responses_json(&parsed, &resp_model, &resp_id, created_at);
+        normalize_non_stream_chat_response(&mut parsed, profile, Some(&tool_resolver));
+        let resp_json = openai_chat_to_responses_json_with_tools(
+            &parsed,
+            &resp_model,
+            &resp_id,
+            created_at,
+            &tool_resolver,
+        );
         return (StatusCode::OK, Json(resp_json)).into_response();
     }
 
@@ -1175,8 +1186,17 @@ async fn handle_responses(
     let (tx, rx) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
     let st_clone = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut proc = SseDeltaProcessor::new(resp_id.clone(), profile);
-        let mut trans = ResponsesStreamTranslator::new(resp_id.clone(), resp_model, created_at);
+        let mut proc = SseDeltaProcessor::with_tool_resolver(
+            resp_id.clone(),
+            profile,
+            tool_resolver.clone(),
+        );
+        let mut trans = ResponsesStreamTranslator::with_tool_resolver(
+            resp_id.clone(),
+            resp_model,
+            created_at,
+            tool_resolver,
+        );
         let mut body = up_body;
         let mut line_buf = Vec::<u8>::new();
         let mut ok = false;

@@ -10,7 +10,307 @@
 use crate::stream::{NormalizedChunkEvent, UsageSummary};
 use crate::vision_cache::CanonicalImageLru;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Strip trailing context-window tag like `[512k]` or `[1m]` from a model name.
+pub fn strip_ctx_suffix(name: &str) -> &str {
+    if let Some(open) = name.rfind('[') {
+        if name.ends_with(']') {
+            let inner = &name[open + 1..name.len() - 1];
+            if inner.len() >= 2
+                && inner[..inner.len() - 1].bytes().all(|b| b.is_ascii_digit())
+                && matches!(inner.as_bytes()[inner.len() - 1], b'k' | b'K' | b'm' | b'M')
+            {
+                return &name[..open];
+            }
+        }
+    }
+    name
+}
+
+/// Normalize Responses-style flat `tool_choice` into OpenAI Chat Completions format:
+/// - `{"type": "auto"|"none"|"required"}` -> `"auto"|"none"|"required"`
+/// - `{"type": "function", "name": "foo"}` -> `{"type": "function", "function": {"name": "foo"}}`
+pub fn normalize_responses_tool_choice(tc: &Value) -> Value {
+    let Some(obj) = tc.as_object() else { return tc.clone(); };
+    match obj.get("type").and_then(Value::as_str) {
+        Some(mode @ ("auto" | "none" | "required")) => json!(mode),
+        Some("function") if obj.get("function").is_none() => {
+            if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                json!({"type": "function", "function": {"name": name}})
+            } else {
+                tc.clone()
+            }
+        }
+        _ => tc.clone(),
+    }
+}
+
+fn translate_responses_tool_choice(tc: &Value, resolver: &ToolNameResolver) -> Value {
+    let norm = normalize_responses_tool_choice(tc);
+    if let Some(obj) = norm.as_object() {
+        if obj.get("type").and_then(Value::as_str) == Some("function") {
+            if let Some(name) = obj.get("function").and_then(|f| f.get("name")).and_then(Value::as_str) {
+                return json!({"type": "function", "function": {"name": resolver.resolve_declared(name)}});
+            }
+        }
+    }
+    norm
+}
+
+/// Normalize third-party OpenAI `/v1/chat/completions` client quirks in-place without
+/// altering valid multimodal or structured requests:
+/// - Strip trailing `[512k]` / `[1m]` model context-window tags
+/// - Rewrite `role: "developer"` -> `"system"`
+/// - Backfill missing/empty `tool_call_id` on `role: "tool"` from preceding `assistant.tool_calls`
+/// - Flatten pure-text `role: "tool"` content arrays / JSON objects into strings (preserving images!)
+/// - Normalize `content: null` -> `""` on `assistant` messages carrying `tool_calls`
+/// - Normalize flat `tool_choice` objects & ensure `stream_options.include_usage = true`
+pub fn normalize_openai_chat_request(payload: &mut Value) {
+    let Some(obj) = payload.as_object_mut() else { return; };
+    if let Some(model) = obj.get("model").and_then(Value::as_str).map(str::to_string) {
+        let clean = strip_ctx_suffix(model.trim()).to_string();
+        if clean != model {
+            obj.insert("model".to_string(), json!(clean));
+        }
+    }
+    if obj.get("stream").and_then(Value::as_bool) == Some(true) {
+        let opts = obj.entry("stream_options".to_string()).or_insert_with(|| Value::Object(Map::new()));
+        if !opts.is_object() { *opts = Value::Object(Map::new()); }
+        if let Some(o) = opts.as_object_mut() { o.insert("include_usage".to_string(), json!(true)); }
+    }
+    if let Some(tc) = obj.get("tool_choice").cloned() {
+        let norm = normalize_responses_tool_choice(&tc);
+        if norm != tc { obj.insert("tool_choice".to_string(), norm); }
+    }
+    let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) else { return; };
+    let mut last_call_ids: Vec<String> = Vec::new();
+    let mut tool_idx: usize = 0;
+    for msg in msgs.iter_mut() {
+        let Some(m) = msg.as_object_mut() else { continue; };
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("").to_string();
+        if role == "developer" {
+            m.insert("role".to_string(), json!("system"));
+            last_call_ids.clear();
+            tool_idx = 0;
+        } else if role == "assistant" {
+            last_call_ids.clear();
+            tool_idx = 0;
+            let has_tc = m.get("tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            if has_tc && matches!(m.get("content"), None | Some(Value::Null)) {
+                m.insert("content".to_string(), json!(""));
+            }
+            if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                        last_call_ids.push(id.to_string());
+                    }
+                }
+            }
+        } else if role == "tool" {
+            let missing_id = m.get("tool_call_id").and_then(Value::as_str).map(str::trim).map_or(true, str::is_empty);
+            if missing_id {
+                if let Some(inferred) = last_call_ids.get(tool_idx) {
+                    m.insert("tool_call_id".to_string(), json!(inferred));
+                }
+            }
+            tool_idx += 1;
+            if let Some(c) = m.get("content") {
+                match c {
+                    Value::Array(parts) => {
+                        let all_plain_text = !parts.is_empty() && parts.iter().all(|p| {
+                            p.is_string() || (matches!(p.get("type").and_then(Value::as_str), Some("text" | "input_text" | "output_text")) && p.get("text").and_then(Value::as_str).is_some())
+                        });
+                        if all_plain_text {
+                            let joined: Vec<&str> = parts.iter().filter_map(|p| p.as_str().or_else(|| p.get("text").and_then(Value::as_str))).collect();
+                            m.insert("content".to_string(), json!(joined.join("\n")));
+                        }
+                    }
+                    Value::Object(_) => {
+                        let s = serde_json::to_string(c).unwrap_or_default();
+                        m.insert("content".to_string(), json!(s));
+                    }
+                    Value::Null => { m.insert("content".to_string(), json!("")); }
+                    _ => {}
+                }
+            }
+        } else {
+            last_call_ids.clear();
+            tool_idx = 0;
+        }
+    }
+}
+
+/// Unambiguous bidirectional MCP / namespaced tool-name canonicalizer (superset of PR #7 + v0.9.0).
+#[derive(Clone, Debug, Default)]
+pub struct ToolNameResolver {
+    exact_names: HashSet<String>,
+    strong_aliases: HashMap<String, Option<String>>,
+    bare_aliases: HashMap<String, Option<String>>,
+    lower_strong_aliases: HashMap<String, Option<String>>,
+    lower_bare_aliases: HashMap<String, Option<String>>,
+}
+
+impl ToolNameResolver {
+    fn insert_alias(map: &mut HashMap<String, Option<String>>, alias: String, declared: &str) {
+        if alias.is_empty() || alias == declared { return; }
+        match map.get_mut(&alias) {
+            None => { map.insert(alias, Some(declared.to_string())); }
+            Some(slot) if slot.as_deref() != Some(declared) => { *slot = None; }
+            _ => {}
+        }
+    }
+    fn insert_lower_alias(map: &mut HashMap<String, Option<String>>, alias: &str, declared: &str) {
+        if alias.is_empty() { return; }
+        let key = alias.to_ascii_lowercase();
+        match map.get_mut(&key) {
+            None => { map.insert(key, Some(declared.to_string())); }
+            Some(slot) if slot.as_deref() != Some(declared) => { *slot = None; }
+            _ => {}
+        }
+    }
+    fn extract_tool_name(tool: &Value) -> Option<&str> {
+        let obj = tool.as_object()?;
+        obj.get("function").and_then(|f| f.get("name"))
+            .or_else(|| obj.get("name"))
+            .and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    }
+    pub fn from_request(req: &Value) -> Self {
+        let Some(tools) = req.get("tools").and_then(Value::as_array) else { return Self::default(); };
+        let names: Vec<String> = tools.iter().filter_map(|t| Self::extract_tool_name(t).map(str::to_string)).collect();
+        Self::from_names(&names)
+    }
+    #[allow(dead_code)]
+    pub fn from_openai_payload(payload: &Value) -> Self { Self::from_request(payload) }
+    pub fn from_names(names: &[String]) -> Self {
+        let mut r = Self::default();
+        for n in names {
+            let t = n.trim();
+            if !t.is_empty() { r.exact_names.insert(t.to_string()); }
+        }
+        let snap: Vec<String> = r.exact_names.iter().cloned().collect();
+        for name in &snap {
+            let (mut s_seen, mut b_seen) = (HashSet::new(), HashSet::new());
+            let mut add_s = |c: String| {
+                if !c.is_empty() && s_seen.insert(c.clone()) {
+                    Self::insert_alias(&mut r.strong_aliases, c.clone(), name);
+                    Self::insert_lower_alias(&mut r.lower_strong_aliases, &c, name);
+                }
+            };
+            let mut add_b = |c: String| {
+                if !c.is_empty() && b_seen.insert(c.clone()) {
+                    Self::insert_alias(&mut r.bare_aliases, c.clone(), name);
+                    Self::insert_lower_alias(&mut r.lower_bare_aliases, &c, name);
+                }
+            };
+            add_s(name.clone());
+            add_s(name.replace('.', "_"));
+            add_s(name.replace('.', "__"));
+            add_s(name.replace('-', "_"));
+            add_s(name.replace('_', "-"));
+            if let Some(rest) = name.strip_prefix("mcp__") {
+                if let Some((srv, tp)) = rest.split_once("__") {
+                    if !srv.is_empty() && !tp.is_empty() {
+                        for sv in [srv.to_string(), srv.replace('-', "_"), srv.replace('_', "-")] {
+                            for tv in [tp.to_string(), tp.replace('-', "_"), tp.replace('_', "-")] {
+                                add_s(format!("mcp__{sv}__{tv}"));
+                                add_s(format!("{sv}.{tv}"));
+                                add_s(format!("{sv}_{tv}"));
+                                add_s(format!("{sv}:{tv}"));
+                                add_s(format!("{sv}/{tv}"));
+                            }
+                        }
+                        for tv in [tp.to_string(), tp.replace('-', "_"), tp.replace('_', "-")] { add_b(tv); }
+                    }
+                }
+            }
+            for sep in ['.', '/', ':'] {
+                if let Some((ns, tail)) = name.rsplit_once(sep) {
+                    if !ns.is_empty() && !tail.is_empty() {
+                        for sv in [ns.to_string(), ns.replace('-', "_"), ns.replace('_', "-")] {
+                            for tv in [tail.to_string(), tail.replace('-', "_"), tail.replace('_', "-")] {
+                                add_s(format!("mcp__{sv}__{tv}"));
+                                add_s(format!("{sv}.{tv}"));
+                                add_s(format!("{sv}_{tv}"));
+                            }
+                        }
+                        for tv in [tail.to_string(), tail.replace('-', "_"), tail.replace('_', "-")] { add_b(tv); }
+                    }
+                }
+            }
+        }
+        r
+    }
+    pub fn is_empty(&self) -> bool { self.exact_names.is_empty() }
+    pub fn resolve<'a>(&'a self, emitted: &str) -> Option<&'a str> {
+        let trimmed = emitted.trim();
+        if self.exact_names.is_empty() || trimmed.is_empty() || self.exact_names.contains(trimmed) { return None; }
+        let stripped = trimmed.strip_prefix("functions.").or_else(|| trimmed.strip_prefix("multi_tool_use.")).unwrap_or(trimmed);
+        if let Some(exact) = self.exact_names.get(stripped) { return Some(exact.as_str()); }
+        let s_cands = [trimmed.to_string(), stripped.to_string(), stripped.replace('-', "_"), stripped.replace('_', "-"), stripped.replace('.', "_"), stripped.replace('.', "__")];
+        for c in &s_cands { if let Some(Some(d)) = self.strong_aliases.get(c) { return Some(d.as_str()); } }
+        for c in &s_cands { if let Some(Some(d)) = self.lower_strong_aliases.get(&c.to_ascii_lowercase()) { return Some(d.as_str()); } }
+        let b_cands = [stripped.to_string(), stripped.replace('-', "_"), stripped.replace('_', "-")];
+        for c in &b_cands { if let Some(Some(d)) = self.bare_aliases.get(c) { return Some(d.as_str()); } }
+        for c in &b_cands { if let Some(Some(d)) = self.lower_bare_aliases.get(&c.to_ascii_lowercase()) { return Some(d.as_str()); } }
+        None
+    }
+    pub fn resolve_declared(&self, raw: &str) -> String {
+        let t = raw.trim();
+        self.resolve(t).map(str::to_string).unwrap_or_else(|| t.to_string())
+    }
+    pub fn rewrite_tool_calls_array(&self, tcs: &mut [Value]) {
+        if self.is_empty() { return; }
+        for tc in tcs.iter_mut() {
+            if let Some(f) = tc.get_mut("function").and_then(Value::as_object_mut) {
+                if let Some(name) = f.get("name").and_then(Value::as_str).map(str::to_string) {
+                    if let Some(res) = self.resolve(&name) { f.insert("name".to_string(), json!(res)); }
+                }
+            }
+        }
+    }
+    pub fn resolve_responses_call(&self, raw: &str) -> (Option<String>, String) {
+        let trimmed = raw.trim();
+        let mapped = self.resolve_declared(trimmed);
+        for cand in [mapped.as_str(), trimmed] {
+            if let Some(rest) = cand.strip_prefix("mcp__") {
+                if let Some((srv, tool)) = rest.split_once("__") {
+                    if !srv.is_empty() && !tool.is_empty() {
+                        return (Some(format!("mcp__{}", srv.replace('-', "_"))), tool.to_string());
+                    }
+                }
+            }
+            if let Some((ns, tool)) = cand.split_once('.') {
+                if !ns.is_empty() && !tool.is_empty() {
+                    let pfx = if matches!(ns, "functions"|"multi_tool_use"|"codex_app"|"tool_search"|"image_gen"|"web") { "" } else { "mcp__" };
+                    return (Some(format!("{pfx}{}", ns.replace('-', "_"))), tool.to_string());
+                }
+            }
+        }
+        (None, mapped)
+    }
+    #[allow(dead_code)]
+    pub fn rewrite_chat_response(&self, resp: &mut Value) {
+        if self.is_empty() { return; }
+        if let Some(choices) = resp.get_mut("choices").and_then(Value::as_array_mut) {
+            for ch in choices {
+                if let Some(tcs) = ch.get_mut("message").and_then(|m| m.get_mut("tool_calls")).and_then(Value::as_array_mut) {
+                    self.rewrite_tool_calls_array(tcs);
+                }
+            }
+        }
+    }
+    pub fn rewrite_chat_chunk(&self, chunk: &mut Value) {
+        if self.is_empty() { return; }
+        if let Some(choices) = chunk.get_mut("choices").and_then(Value::as_array_mut) {
+            for ch in choices {
+                if let Some(tcs) = ch.get_mut("delta").and_then(|d| d.get_mut("tool_calls")).and_then(Value::as_array_mut) {
+                    self.rewrite_tool_calls_array(tcs);
+                }
+            }
+        }
+    }
+}
 
 /// Translate Anthropic `/v1/messages` request JSON into OpenAI `/v1/chat/completions` JSON.
 /// Returns `(openai_payload, uri_to_rgb_map, client_wants_stream, requested_model)`.
@@ -53,11 +353,17 @@ pub fn anthropic_to_openai_chat(
             }
             Some(Value::Array(blocks)) => {
                 if role == "assistant" {
+                    let mut thinking_parts = Vec::new();
                     let mut text_parts = Vec::new();
                     let mut tool_calls = Vec::new();
                     for b in blocks {
                         let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
                         match btype {
+                            "thinking" => {
+                                if let Some(t) = b.get("thinking").and_then(Value::as_str) {
+                                    if !t.is_empty() { thinking_parts.push(t.to_string()); }
+                                }
+                            }
                             "text" => {
                                 if let Some(t) = b.get("text").and_then(Value::as_str) {
                                     text_parts.push(t.to_string());
@@ -88,37 +394,38 @@ pub fn anthropic_to_openai_chat(
                     }
                     let mut msg_obj = Map::new();
                     msg_obj.insert("role".to_string(), json!("assistant"));
+                    if !thinking_parts.is_empty() {
+                        msg_obj.insert("reasoning_content".to_string(), json!(thinking_parts.join("")));
+                    }
                     msg_obj.insert("content".to_string(), json!(text_parts.join("")));
                     if !tool_calls.is_empty() {
                         msg_obj.insert("tool_calls".to_string(), Value::Array(tool_calls));
                     }
                     oai_msgs.push(Value::Object(msg_obj));
                 } else {
-                    // User message: may mix `tool_result`, `text`, and `image` blocks
+                    // Keep all `tool_result` blocks contiguous right after `assistant.tool_calls`
+                    // so interleaved `<system-reminder>` text blocks never split tool groups.
+                    let mut tool_msgs: Vec<Value> = Vec::new();
                     let mut user_parts: Vec<Value> = Vec::new();
                     let mut has_image = false;
                     for b in blocks {
                         let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
                         match btype {
                             "tool_result" => {
-                                if !user_parts.is_empty() {
-                                    flush_user_parts(&mut oai_msgs, &mut user_parts, has_image);
-                                    has_image = false;
-                                }
-                                let tcid = b
-                                    .get("tool_use_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
+                                let tcid = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
                                 let content_str = match b.get("content") {
                                     Some(Value::String(s)) => s.clone(),
                                     Some(other) => flatten_anthropic_text_blocks(other),
                                     None => String::new(),
                                 };
-                                oai_msgs.push(json!({
-                                    "role": "tool",
-                                    "tool_call_id": tcid,
-                                    "content": content_str,
-                                }));
+                                let mut tmsg = Map::new();
+                                tmsg.insert("role".to_string(), json!("tool"));
+                                tmsg.insert("tool_call_id".to_string(), json!(tcid));
+                                tmsg.insert("content".to_string(), json!(content_str));
+                                if b.get("is_error").and_then(Value::as_bool) == Some(true) {
+                                    tmsg.insert("is_error".to_string(), json!(true));
+                                }
+                                tool_msgs.push(Value::Object(tmsg));
                             }
                             "text" => {
                                 if let Some(t) = b.get("text").and_then(Value::as_str) {
@@ -159,6 +466,7 @@ pub fn anthropic_to_openai_chat(
                             _ => {}
                         }
                     }
+                    oai_msgs.extend(tool_msgs);
                     if !user_parts.is_empty() {
                         flush_user_parts(&mut oai_msgs, &mut user_parts, has_image);
                     }
@@ -347,7 +655,7 @@ pub fn openai_chat_to_anthropic_json(oai: &Value, resp_model: &str, msg_id: &str
         "stop_reason": map_anthropic_stop_reason(finish_reason, saw_tools),
         "stop_sequence": null,
         "usage": {
-            "input_tokens": usage.prompt_tokens,
+            "input_tokens": usage.prompt_tokens.saturating_sub(usage.cached_tokens),
             "output_tokens": usage.completion_tokens,
             "cache_read_input_tokens": usage.cached_tokens,
         }
@@ -563,7 +871,7 @@ impl AnthropicStreamTranslator {
                 "type": "message_delta",
                 "delta": {"stop_reason": sr, "stop_sequence": null},
                 "usage": {
-                    "input_tokens": self.usage.prompt_tokens,
+                    "input_tokens": self.usage.prompt_tokens.saturating_sub(self.usage.cached_tokens),
                     "output_tokens": self.usage.completion_tokens,
                     "cache_read_input_tokens": self.usage.cached_tokens,
                 }
@@ -584,14 +892,17 @@ pub fn responses_to_openai_chat(
     let Some(obj) = req.as_object() else {
         return Err("request body must be a JSON object".to_string());
     };
-    let model = obj
+    let tool_resolver = ToolNameResolver::from_request(req);
+    let raw_model = obj
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let model = strip_ctx_suffix(raw_model.trim()).to_string();
     let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let mut uri_to_rgb = HashMap::new();
     let mut oai_msgs: Vec<Value> = Vec::new();
+    let mut any_image = false;
 
     if let Some(instr) = obj.get("instructions").and_then(Value::as_str) {
         if !instr.is_empty() {
@@ -607,60 +918,103 @@ pub fn responses_to_openai_chat(
             oai_msgs.push(json!({"role": "user", "content": s}));
         }
         Value::Array(items) => {
+            // Buffer plaintext assistant reasoning so it merges onto the following assistant
+            // message or coalesced parallel `function_call` group (preserving multi-turn prefix KV!).
+            let mut pending_reasoning: Option<String> = None;
             for item in items {
                 if let Some(s) = item.as_str() {
+                    pending_reasoning = None;
                     oai_msgs.push(json!({"role": "user", "content": s}));
                     continue;
                 }
-                let Some(iobj) = item.as_object() else {
-                    continue;
-                };
+                let Some(iobj) = item.as_object() else { continue; };
                 let itype = iobj.get("type").and_then(Value::as_str).unwrap_or("");
                 match itype {
-                    "function_call" => {
-                        let call_id = iobj
-                            .get("call_id")
-                            .or_else(|| iobj.get("id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("call_0");
-                        let name = iobj.get("name").and_then(Value::as_str).unwrap_or("");
-                        let arguments = iobj
-                            .get("arguments")
-                            .and_then(Value::as_str)
-                            .unwrap_or("{}");
-                        oai_msgs.push(json!({
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [{
-                                "id": call_id,
-                                "type": "function",
-                                "function": {"name": name, "arguments": arguments}
-                            }]
-                        }));
+                    "reasoning" => {
+                        let rtxt = extract_responses_reasoning_text(iobj);
+                        if !rtxt.is_empty() {
+                            match pending_reasoning.as_mut() {
+                                Some(existing) => existing.push_str(&rtxt),
+                                None => pending_reasoning = Some(rtxt),
+                            }
+                        }
                     }
-                    "function_call_output" => {
-                        let call_id = iobj
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
+                    "item_reference" => { continue; }
+                    "function_call" | "custom_tool_call" => {
+                        let call_id = iobj.get("call_id").or_else(|| iobj.get("id")).and_then(Value::as_str).unwrap_or("call_0");
+                        let raw_name = iobj.get("name").and_then(Value::as_str).unwrap_or("");
+                        let ns = iobj.get("namespace").and_then(Value::as_str).unwrap_or("");
+                        let combined = if !ns.is_empty() && !raw_name.contains("__") && !raw_name.contains('.') {
+                            if ns.starts_with("mcp__") { format!("{ns}__{raw_name}") } else { format!("{ns}.{raw_name}") }
+                        } else {
+                            raw_name.to_string()
+                        };
+                        let resolved_name = tool_resolver.resolve_declared(&combined);
+                        let arguments = iobj.get("arguments").or_else(|| iobj.get("input")).map(|v| match v {
+                            Value::String(s) => s.clone(),
+                            Value::Null => "{}".to_string(),
+                            other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+                        }).unwrap_or_else(|| "{}".to_string());
+                        let tc = json!({"id": call_id, "type": "function", "function": {"name": resolved_name, "arguments": arguments}});
+                        let merged = if let Some(last_obj) = oai_msgs.last_mut().and_then(Value::as_object_mut) {
+                            if last_obj.get("role").and_then(Value::as_str) == Some("assistant") {
+                                if let Some(r) = pending_reasoning.take() {
+                                    let comb = match last_obj.get("reasoning_content").and_then(Value::as_str) {
+                                        Some(prev) if !prev.is_empty() => format!("{prev}{r}"),
+                                        _ => r,
+                                    };
+                                    last_obj.insert("reasoning_content".to_string(), json!(comb));
+                                }
+                                if matches!(last_obj.get("content"), None | Some(Value::Null)) {
+                                    last_obj.insert("content".to_string(), json!(""));
+                                }
+                                match last_obj.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                                    Some(arr) => arr.push(tc.clone()),
+                                    None => { last_obj.insert("tool_calls".to_string(), Value::Array(vec![tc.clone()])); }
+                                }
+                                true
+                            } else { false }
+                        } else { false };
+                        if !merged {
+                            let mut amsg = Map::new();
+                            amsg.insert("role".to_string(), json!("assistant"));
+                            if let Some(r) = pending_reasoning.take() {
+                                amsg.insert("reasoning_content".to_string(), json!(r));
+                            }
+                            amsg.insert("content".to_string(), json!(""));
+                            amsg.insert("tool_calls".to_string(), Value::Array(vec![tc]));
+                            oai_msgs.push(Value::Object(amsg));
+                        }
+                    }
+                    "function_call_output" | "custom_tool_call_output" => {
+                        pending_reasoning = None;
+                        let call_id = iobj.get("call_id").and_then(Value::as_str).unwrap_or("");
                         let output = match iobj.get("output") {
                             Some(Value::String(s)) => s.clone(),
+                            Some(Value::Array(parts)) => {
+                                let texts: Vec<&str> = parts.iter().filter_map(|p| p.get("text").or_else(|| p.get("output_text")).and_then(Value::as_str)).collect();
+                                if !texts.is_empty() { texts.join("\n") } else { serde_json::to_string(parts).unwrap_or_default() }
+                            }
                             Some(v) => serde_json::to_string(v).unwrap_or_default(),
                             None => String::new(),
                         };
-                        oai_msgs.push(json!({
-                            "role": "tool",
-                            "tool_call_id": call_id,
-                            "content": output
-                        }));
+                        let mut tmsg = Map::new();
+                        tmsg.insert("role".to_string(), json!("tool"));
+                        tmsg.insert("tool_call_id".to_string(), json!(call_id));
+                        tmsg.insert("content".to_string(), json!(output));
+                        if iobj.get("is_error").and_then(Value::as_bool) == Some(true) {
+                            tmsg.insert("is_error".to_string(), json!(true));
+                        }
+                        oai_msgs.push(Value::Object(tmsg));
                     }
                     _ => {
-                        let role = iobj.get("role").and_then(Value::as_str).unwrap_or("user");
+                        let Some(role) = iobj.get("role").and_then(Value::as_str).or_else(|| if itype == "message" { Some("user") } else { None }) else {
+                            continue;
+                        };
                         let norm_role = if role == "developer" { "system" } else { role };
-                        match iobj.get("content") {
-                            Some(Value::String(s)) => {
-                                oai_msgs.push(json!({"role": norm_role, "content": s}));
-                            }
+                        if norm_role != "assistant" { pending_reasoning = None; }
+                        let mut msg_val = match iobj.get("content") {
+                            Some(Value::String(s)) => json!({"role": norm_role, "content": s}),
                             Some(Value::Array(parts)) => {
                                 let mut out_parts = Vec::new();
                                 let mut has_img = false;
@@ -675,45 +1029,40 @@ pub fn responses_to_openai_chat(
                                         "input_image" | "image_url" => {
                                             let raw_url = match p.get("image_url") {
                                                 Some(Value::String(u)) => Some(u.as_str()),
-                                                Some(Value::Object(m)) => {
-                                                    m.get("url").and_then(Value::as_str)
-                                                }
+                                                Some(Value::Object(m)) => m.get("url").and_then(Value::as_str),
                                                 _ => p.get("url").and_then(Value::as_str),
                                             };
                                             if let Some(u) = raw_url {
-                                                let final_url = if let Some(res) =
-                                                    vision.canonicalize_data_uri(u)
-                                                {
+                                                let final_url = if let Some(res) = vision.canonicalize_data_uri(u) {
                                                     let cu = res.canonical_uri.to_string();
-                                                    uri_to_rgb
-                                                        .insert(cu.clone(), res.rgb_blake3_hex);
+                                                    uri_to_rgb.insert(cu.clone(), res.rgb_blake3_hex);
                                                     cu
-                                                } else {
-                                                    u.to_string()
-                                                };
-                                                out_parts.push(json!({
-                                                    "type": "image_url",
-                                                    "image_url": {"url": final_url}
-                                                }));
+                                                } else { u.to_string() };
+                                                out_parts.push(json!({"type": "image_url", "image_url": {"url": final_url}}));
                                                 has_img = true;
+                                                any_image = true;
                                             }
                                         }
                                         _ => {}
                                     }
                                 }
-                                if !has_img && out_parts.len() == 1 {
-                                    if let Some(t) = out_parts[0].get("text").and_then(Value::as_str)
-                                    {
-                                        oai_msgs.push(json!({"role": norm_role, "content": t}));
-                                        continue;
-                                    }
+                                if !has_img {
+                                    let joined: Vec<&str> = out_parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect();
+                                    json!({"role": norm_role, "content": joined.join("\n")})
+                                } else {
+                                    json!({"role": norm_role, "content": out_parts})
                                 }
-                                oai_msgs.push(json!({"role": norm_role, "content": out_parts}));
                             }
-                            _ => {
-                                oai_msgs.push(json!({"role": norm_role, "content": ""}));
+                            _ => json!({"role": norm_role, "content": ""}),
+                        };
+                        if norm_role == "assistant" {
+                            if let Some(r) = pending_reasoning.take() {
+                                if let Some(m) = msg_val.as_object_mut() {
+                                    m.insert("reasoning_content".to_string(), json!(r));
+                                }
                             }
                         }
+                        oai_msgs.push(msg_val);
                     }
                 }
             }
@@ -735,6 +1084,9 @@ pub fn responses_to_openai_chat(
         .and_then(Value::as_u64)
     {
         out.insert("max_tokens".to_string(), json!(mt));
+    } else if any_image {
+        // Bounded default output budget when images are present and max_output_tokens is omitted.
+        out.insert("max_tokens".to_string(), json!(8192));
     }
     if let Some(t) = obj.get("temperature") {
         out.insert("temperature".to_string(), t.clone());
@@ -772,18 +1124,57 @@ pub fn responses_to_openai_chat(
         }
     }
     if let Some(tc) = obj.get("tool_choice") {
-        out.insert("tool_choice".to_string(), tc.clone());
+        out.insert(
+            "tool_choice".to_string(),
+            translate_responses_tool_choice(tc, &tool_resolver),
+        );
     }
 
     Ok((Value::Object(out), uri_to_rgb, stream, model))
 }
 
+/// Extract plaintext reasoning from a Responses API `{"type": "reasoning", ...}` item.
+fn extract_responses_reasoning_text(item: &Map<String, Value>) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for key in ["content", "summary"] {
+        if let Some(arr) = item.get(key).and_then(Value::as_array) {
+            for p in arr {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    if !t.is_empty() { parts.push(t); }
+                }
+            }
+            if !parts.is_empty() { break; }
+        } else if let Some(s) = item.get(key).and_then(Value::as_str) {
+            if !s.is_empty() { parts.push(s); break; }
+        }
+    }
+    parts.join("\n")
+}
+
 /// Non-streaming OpenAI Chat Completions JSON -> OpenAI Responses JSON.
+#[allow(dead_code)]
 pub fn openai_chat_to_responses_json(
     oai: &Value,
     resp_model: &str,
     resp_id: &str,
     created_at: u64,
+) -> Value {
+    openai_chat_to_responses_json_with_tools(
+        oai,
+        resp_model,
+        resp_id,
+        created_at,
+        &ToolNameResolver::default(),
+    )
+}
+
+/// Non-streaming OpenAI Chat Completions JSON -> OpenAI Responses JSON with MCP namespace split.
+pub fn openai_chat_to_responses_json_with_tools(
+    oai: &Value,
+    resp_model: &str,
+    resp_id: &str,
+    created_at: u64,
+    tool_resolver: &ToolNameResolver,
 ) -> Value {
     let ch0 = oai
         .get("choices")
@@ -827,7 +1218,7 @@ pub fn openai_chat_to_responses_json(
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("call_{resp_id}_{i}"));
             let func = tc.get("function");
-            let name = func
+            let raw_name = func
                 .and_then(|f| f.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
@@ -835,14 +1226,18 @@ pub fn openai_chat_to_responses_json(
                 .and_then(|f| f.get("arguments"))
                 .and_then(Value::as_str)
                 .unwrap_or("{}");
-            output_items.push(json!({
-                "id": format!("fc_{resp_id}_{i}"),
-                "type": "function_call",
-                "call_id": call_id,
-                "name": name,
-                "arguments": args,
-                "status": "completed"
-            }));
+            let (ns_opt, short_name) = tool_resolver.resolve_responses_call(raw_name);
+            let mut item = Map::new();
+            item.insert("id".to_string(), json!(format!("fc_{resp_id}_{i}")));
+            item.insert("type".to_string(), json!("function_call"));
+            item.insert("call_id".to_string(), json!(call_id));
+            if let Some(ns) = ns_opt {
+                item.insert("namespace".to_string(), json!(ns));
+            }
+            item.insert("name".to_string(), json!(short_name));
+            item.insert("arguments".to_string(), json!(args));
+            item.insert("status".to_string(), json!("completed"));
+            output_items.push(Value::Object(item));
         }
     }
 
@@ -874,6 +1269,7 @@ struct RespToolState {
     output_index: usize,
     item_id: String,
     call_id: String,
+    namespace: Option<String>,
     name: String,
     arguments: String,
 }
@@ -893,10 +1289,21 @@ pub struct ResponsesStreamTranslator {
     tools: HashMap<usize, RespToolState>,
     tool_order: Vec<usize>,
     usage: UsageSummary,
+    tool_resolver: ToolNameResolver,
 }
 
 impl ResponsesStreamTranslator {
+    #[allow(dead_code)]
     pub fn new(resp_id: String, model: String, created_at: u64) -> Self {
+        Self::with_tool_resolver(resp_id, model, created_at, ToolNameResolver::default())
+    }
+
+    pub fn with_tool_resolver(
+        resp_id: String,
+        model: String,
+        created_at: u64,
+        tool_resolver: ToolNameResolver,
+    ) -> Self {
         Self {
             resp_id,
             model,
@@ -911,6 +1318,7 @@ impl ResponsesStreamTranslator {
             tools: HashMap::new(),
             tool_order: Vec::new(),
             usage: UsageSummary::default(),
+            tool_resolver,
         }
     }
 
@@ -1039,20 +1447,24 @@ impl ResponsesStreamTranslator {
                     let item_id = format!("fc_{}_{}", self.resp_id, index);
                     let call_id =
                         id.unwrap_or_else(|| format!("call_{}_{}", self.resp_id, index));
-                    let fname = name.unwrap_or_default();
+                    let raw_fname = name.unwrap_or_default();
+                    let (ns_opt, fname) = self.tool_resolver.resolve_responses_call(&raw_fname);
+                    let mut item_obj = Map::new();
+                    item_obj.insert("id".to_string(), json!(item_id));
+                    item_obj.insert("type".to_string(), json!("function_call"));
+                    item_obj.insert("call_id".to_string(), json!(call_id));
+                    if let Some(ref ns) = ns_opt {
+                        item_obj.insert("namespace".to_string(), json!(ns));
+                    }
+                    item_obj.insert("name".to_string(), json!(fname));
+                    item_obj.insert("arguments".to_string(), json!(""));
+                    item_obj.insert("status".to_string(), json!("in_progress"));
                     out.push((
                         "response.output_item.added".to_string(),
                         json!({
                             "type": "response.output_item.added",
                             "output_index": oidx,
-                            "item": {
-                                "id": item_id,
-                                "type": "function_call",
-                                "call_id": call_id,
-                                "name": fname,
-                                "arguments": "",
-                                "status": "in_progress"
-                            }
+                            "item": Value::Object(item_obj)
                         }),
                     ));
                     self.tools.insert(
@@ -1061,6 +1473,7 @@ impl ResponsesStreamTranslator {
                             output_index: oidx,
                             item_id,
                             call_id,
+                            namespace: ns_opt,
                             name: fname,
                             arguments: String::new(),
                         },
@@ -1145,24 +1558,34 @@ impl ResponsesStreamTranslator {
 
         for idx in &self.tool_order {
             if let Some(ts) = self.tools.get(idx) {
+                let mut args_done = Map::new();
+                args_done.insert(
+                    "type".to_string(),
+                    json!("response.function_call_arguments.done"),
+                );
+                args_done.insert("item_id".to_string(), json!(ts.item_id));
+                args_done.insert("output_index".to_string(), json!(ts.output_index));
+                args_done.insert("call_id".to_string(), json!(ts.call_id));
+                if let Some(ref ns) = ts.namespace {
+                    args_done.insert("namespace".to_string(), json!(ns));
+                }
+                args_done.insert("name".to_string(), json!(ts.name));
+                args_done.insert("arguments".to_string(), json!(ts.arguments));
                 out.push((
                     "response.function_call_arguments.done".to_string(),
-                    json!({
-                        "type": "response.function_call_arguments.done",
-                        "item_id": ts.item_id,
-                        "output_index": ts.output_index,
-                        "call_id": ts.call_id,
-                        "arguments": ts.arguments
-                    }),
+                    Value::Object(args_done),
                 ));
-                let item = json!({
-                    "id": ts.item_id,
-                    "type": "function_call",
-                    "call_id": ts.call_id,
-                    "name": ts.name,
-                    "arguments": ts.arguments,
-                    "status": "completed"
-                });
+                let mut item_obj = Map::new();
+                item_obj.insert("id".to_string(), json!(ts.item_id));
+                item_obj.insert("type".to_string(), json!("function_call"));
+                item_obj.insert("call_id".to_string(), json!(ts.call_id));
+                if let Some(ref ns) = ts.namespace {
+                    item_obj.insert("namespace".to_string(), json!(ns));
+                }
+                item_obj.insert("name".to_string(), json!(ts.name));
+                item_obj.insert("arguments".to_string(), json!(ts.arguments));
+                item_obj.insert("status".to_string(), json!("completed"));
+                let item = Value::Object(item_obj);
                 out.push((
                     "response.output_item.done".to_string(),
                     json!({
@@ -1333,5 +1756,262 @@ mod tests {
         assert!(resp_types.contains(&"response.output_text.delta".to_string()));
         assert!(resp_types.contains(&"response.function_call_arguments.delta".to_string()));
         assert!(resp_types.contains(&"response.completed".to_string()));
+    }
+
+    #[test]
+    fn responses_skips_reasoning_coalesces_parallel_calls_and_handles_tool_choice_and_image_budget() {
+        let lru = CanonicalImageLru::new(16, 16 * 1024 * 1024);
+        let b64 = make_png_b64(CompressionType::Fast);
+        let uri = format!("data:image/png;base64,{b64}");
+        let req = json!({
+            "model": "GLM-5.4-NVFP4[512k]",
+            "stream": true,
+            "tools": [
+                {"type": "function", "name": "mcp__fs__read_file", "parameters": {"type": "object"}},
+                {"type": "function", "name": "mcp__git__status", "parameters": {"type": "object"}}
+            ],
+            "tool_choice": {"type": "function", "name": "read_file"},
+            "input": [
+                {"role": "developer", "content": "Follow rules."},
+                {"role": "user", "content": [{"type": "input_image", "image_url": uri}, {"type": "input_text", "text": "inspect"}]},
+                {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "thinking..."}]},
+                {"type": "item_reference", "id": "ref_1"},
+                {"type": "function_call", "call_id": "c1", "namespace": "mcp__fs", "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"},
+                {"type": "function_call", "call_id": "c2", "namespace": "mcp__git", "name": "status", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": {"ok": true}},
+                {"type": "function_call_output", "call_id": "c2", "output": "clean"}
+            ]
+        });
+
+        let (oai, _, is_stream, model) = responses_to_openai_chat(&req, &lru).unwrap();
+        assert!(is_stream);
+        assert_eq!(model, "GLM-5.4-NVFP4");
+        assert_eq!(oai["model"], "GLM-5.4-NVFP4");
+        assert_eq!(oai["max_tokens"], 8192);
+        assert_eq!(
+            oai["tool_choice"],
+            json!({"type": "function", "function": {"name": "mcp__fs__read_file"}})
+        );
+        let msgs = oai["messages"].as_array().unwrap();
+        // Expect exactly 5 messages: system, user(image+text), ONE coalesced assistant(2 tool_calls), tool(c1), tool(c2).
+        // Zero bogus empty user messages from reasoning / item_reference!
+        assert_eq!(msgs.len(), 5, "msgs={msgs:?}");
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["reasoning_content"], "thinking...");
+        let tcs = msgs[2]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0]["id"], "c1");
+        assert_eq!(tcs[0]["function"]["name"], "mcp__fs__read_file");
+        assert_eq!(tcs[1]["id"], "c2");
+        assert_eq!(tcs[1]["function"]["name"], "mcp__git__status");
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["content"], "{\"ok\":true}");
+        assert_eq!(msgs[4]["role"], "tool");
+        assert_eq!(msgs[4]["content"], "clean");
+    }
+
+    #[test]
+    fn sanitize_openai_chat_rewrites_developer_suffix_tool_content_and_usage() {
+        let mut payload = json!({
+            "model": "DeepSeek-V4.1-Flash-1214[1m]",
+            "stream": true,
+            "messages": [
+                {"role": "developer", "content": "sys instructions"},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "line1"}, {"type": "text", "text": "line2"}]},
+                {"role": "tool", "tool_call_id": "c2", "content": {"exit_code": 0}}
+            ]
+        });
+        normalize_openai_chat_request(&mut payload);
+        assert_eq!(payload["model"], "DeepSeek-V4.1-Flash-1214");
+        assert_eq!(payload["stream_options"]["include_usage"], true);
+        let msgs = payload["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["content"], "");
+        assert_eq!(msgs[2]["content"], "line1\nline2");
+        assert_eq!(msgs[3]["content"], "{\"exit_code\":0}");
+    }
+
+    #[test]
+    fn mcp_tool_name_aliases_resolve_for_chat_anthropic_and_responses() {
+        let req = json!({
+            "tools": [
+                {"type": "function", "function": {"name": "mcp__my-fs__read_file"}},
+                {"type": "function", "function": {"name": "mcp__srv_a__ping"}},
+                {"type": "function", "function": {"name": "mcp__srv_b__ping"}}
+            ]
+        });
+        let resolver = ToolNameResolver::from_request(&req);
+        assert_eq!(resolver.resolve_declared("read_file"), "mcp__my-fs__read_file");
+        assert_eq!(resolver.resolve_declared("my_fs.read_file"), "mcp__my-fs__read_file");
+        assert_eq!(resolver.resolve_declared("functions.read_file"), "mcp__my-fs__read_file");
+        assert_eq!(resolver.resolve_declared("multi_tool_use.my-fs.read_file"), "mcp__my-fs__read_file");
+        // Ambiguous bare `ping` across two servers must NOT be guessed!
+        assert_eq!(resolver.resolve_declared("ping"), "ping");
+        // Disambiguated server.tool works
+        assert_eq!(resolver.resolve_declared("srv_b.ping"), "mcp__srv_b__ping");
+
+        // Non-streaming Responses JSON splits namespace + name
+        let mut oai_resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{\"p\":\"x\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        resolver.rewrite_chat_response(&mut oai_resp);
+        assert_eq!(
+            oai_resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "mcp__my-fs__read_file"
+        );
+        let resp_json = openai_chat_to_responses_json_with_tools(&oai_resp, "m", "r1", 1, &resolver);
+        assert_eq!(resp_json["output"][0]["namespace"], "mcp__my_fs");
+        assert_eq!(resp_json["output"][0]["name"], "read_file");
+
+        // Streaming Responses translator splits namespace + name across added / args.done / item.done / completed
+        let mut trans = ResponsesStreamTranslator::with_tool_resolver(
+            "r2".into(),
+            "m".into(),
+            1,
+            resolver,
+        );
+        let evs1 = trans.push_event(NormalizedChunkEvent::ToolCallDelta {
+            index: 0,
+            id: Some("c1".into()),
+            name: Some("read_file".into()),
+            arguments_delta: Some("{\"a\":1}".into()),
+        });
+        let added = evs1
+            .iter()
+            .find(|(t, _)| t == "response.output_item.added")
+            .unwrap();
+        assert_eq!(added.1["item"]["namespace"], "mcp__my_fs");
+        assert_eq!(added.1["item"]["name"], "read_file");
+
+        let fin = trans.finish_frames();
+        let args_done = fin
+            .iter()
+            .find(|(t, _)| t == "response.function_call_arguments.done")
+            .unwrap();
+        assert_eq!(args_done.1["namespace"], "mcp__my_fs");
+        assert_eq!(args_done.1["name"], "read_file");
+
+        let item_done = fin
+            .iter()
+            .find(|(t, _)| t == "response.output_item.done")
+            .unwrap();
+        assert_eq!(item_done.1["item"]["namespace"], "mcp__my_fs");
+        assert_eq!(item_done.1["item"]["name"], "read_file");
+
+        let completed = fin
+            .iter()
+            .find(|(t, _)| t == "response.completed")
+            .unwrap();
+        assert_eq!(completed.1["response"]["output"][0]["namespace"], "mcp__my_fs");
+        assert_eq!(completed.1["response"]["output"][0]["name"], "read_file");
+    }
+
+    #[test]
+    fn responses_coalesces_reasoning_and_parallel_calls_without_empty_user_turn() {
+        let lru = CanonicalImageLru::new(16, 16 * 1024 * 1024);
+        let req = json!({
+            "model": "DeepSeek-V4.1-Flash",
+            "instructions": "Be concise.",
+            "tool_choice": {"type": "function", "name": "read_file"},
+            "input": [
+                {"role": "user", "content": "Read a.py and b.py"},
+                {"type": "reasoning", "id": "rs_1", "status": "completed", "summary": [{"type": "summary_text", "text": "Need both files"}]},
+                {"type": "function_call", "call_id": "c1", "name": "read_file", "arguments": "{\"path\":\"a.py\"}"},
+                {"type": "custom_tool_call", "call_id": "c2", "name": "read_file", "input": {"path": "b.py"}},
+                {"type": "function_call_output", "call_id": "c1", "output": "A=1"},
+                {"type": "custom_tool_call_output", "call_id": "c2", "is_error": true, "output": [{"type": "output_text", "text": "B=2"}]},
+                {"type": "item_reference", "id": "ir_unknown"}
+            ]
+        });
+        let (oai, _, _, _) = responses_to_openai_chat(&req, &lru).unwrap();
+        let msgs = oai["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5, "msgs={msgs:?}");
+        assert_eq!(msgs[2]["reasoning_content"], "Need both files");
+        assert_eq!(msgs[2]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(msgs[4]["is_error"], true);
+        assert_eq!(msgs[4]["content"], "B=2");
+        assert_eq!(oai["tool_choice"], json!({"type": "function", "function": {"name": "read_file"}}));
+    }
+
+    #[test]
+    fn anthropic_preserves_thinking_is_error_contiguous_tools_and_uncached_usage() {
+        let lru = CanonicalImageLru::new(16, 16 * 1024 * 1024);
+        let req = json!({
+            "model": "DeepSeek-V4.1-Flash",
+            "max_tokens": 128,
+            "messages": [
+                {"role": "user", "content": "Run two tools"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "step 1"},
+                    {"type": "tool_use", "id": "tu_1", "name": "t1", "input": {}},
+                    {"type": "tool_use", "id": "tu_2", "name": "t2", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "is_error": true, "content": "boom"},
+                    {"type": "text", "text": "<system-reminder>hi</system-reminder>"},
+                    {"type": "tool_result", "tool_use_id": "tu_2", "content": "ok"}
+                ]}
+            ]
+        });
+        let (oai, _, _, _) = anthropic_to_openai_chat(&req, &lru).unwrap();
+        let msgs = oai["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[1]["reasoning_content"], "step 1");
+        assert_eq!(msgs[2]["tool_call_id"], "tu_1");
+        assert_eq!(msgs[2]["is_error"], true);
+        assert_eq!(msgs[3]["tool_call_id"], "tu_2");
+        assert_eq!(msgs[4]["role"], "user");
+
+        let oai_resp = json!({"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 3216, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": 3200}}});
+        let anth_resp = openai_chat_to_anthropic_json(&oai_resp, "m", "msg_1");
+        assert_eq!(anth_resp["usage"]["input_tokens"], 16);
+        assert_eq!(anth_resp["usage"]["cache_read_input_tokens"], 3200);
+        let mut tr = AnthropicStreamTranslator::new("msg_1".into(), "m".into());
+        tr.push_event(NormalizedChunkEvent::Usage(UsageSummary { prompt_tokens: 3216, completion_tokens: 12, cached_tokens: 3200 }));
+        let fin = tr.finish_frames();
+        let md = fin.iter().find(|(k, _)| k == "message_delta").unwrap();
+        assert_eq!(md.1["usage"]["input_tokens"], 16);
+    }
+
+    #[test]
+    fn normalizes_developer_missing_tool_call_id_and_preserves_tool_images() {
+        let mut req = json!({
+            "model": "DeepSeek-V4.1-Flash[1m]",
+            "stream": true,
+            "tool_choice": {"type": "function", "name": "read_file"},
+            "messages": [
+                {"role": "developer", "content": "Be strict."},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_a", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                    {"id": "call_b", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "content": [{"type": "text", "text": "line 1"}, {"type": "text", "text": "line 2"}]},
+                {"role": "tool", "tool_call_id": "", "content": [{"type": "text", "text": "img"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}
+            ]
+        });
+        normalize_openai_chat_request(&mut req);
+        assert_eq!(req["model"], "DeepSeek-V4.1-Flash");
+        assert_eq!(req["stream_options"]["include_usage"], true);
+        let msgs = req["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["content"], "");
+        assert_eq!(msgs[2]["tool_call_id"], "call_a");
+        assert_eq!(msgs[2]["content"], "line 1\nline 2");
+        assert_eq!(msgs[3]["tool_call_id"], "call_b");
+        assert!(msgs[3]["content"].is_array());
     }
 }

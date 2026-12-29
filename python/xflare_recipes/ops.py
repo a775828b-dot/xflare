@@ -1812,6 +1812,75 @@ def ensure_custom_ops_registered() -> None:
         return None
 
     @torch.library.custom_op(
+        "xflare::hybrid_stage_ring_stream_start_pair_v9",
+        mutates_args=("mailbox_u8", "dev_seq_state"),
+    )
+    def _hybrid_stage_ring_stream_start_pair_v9(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        s0_w1: torch.Tensor,
+        s0_s1: torch.Tensor,
+        s0_g1: torch.Tensor,
+        s0_w2: torch.Tensor,
+        s0_s2: torch.Tensor,
+        s0_g2: torch.Tensor,
+        s1_w1: torch.Tensor,
+        s1_s1: torch.Tensor,
+        s1_g1: torch.Tensor,
+        s1_w2: torch.Tensor,
+        s1_s2: torch.Tensor,
+        s1_g2: torch.Tensor,
+        num_prefetch: int,
+        expert_format: int,
+        layer_id: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_stage_ring_stream_start_pair_v9(
+            mailbox_u8,
+            dev_seq_state,
+            tile_eids_2d.contiguous(),
+            s0_w1,
+            s0_s1,
+            s0_g1,
+            s0_w2,
+            s0_s2,
+            s0_g2,
+            s1_w1,
+            s1_s1,
+            s1_g1,
+            s1_w2,
+            s1_s2,
+            s1_g2,
+            int(num_prefetch),
+            int(expert_format),
+            int(layer_id),
+        )
+
+    @_hybrid_stage_ring_stream_start_pair_v9.register_fake
+    def _hybrid_stage_ring_stream_start_pair_v9_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        tile_eids_2d: torch.Tensor,
+        s0_w1: torch.Tensor,
+        s0_s1: torch.Tensor,
+        s0_g1: torch.Tensor,
+        s0_w2: torch.Tensor,
+        s0_s2: torch.Tensor,
+        s0_g2: torch.Tensor,
+        s1_w1: torch.Tensor,
+        s1_s1: torch.Tensor,
+        s1_g1: torch.Tensor,
+        s1_w2: torch.Tensor,
+        s1_s2: torch.Tensor,
+        s1_g2: torch.Tensor,
+        num_prefetch: int,
+        expert_format: int,
+        layer_id: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
         "xflare::hybrid_stage_ring_wait_tile_v9",
         mutates_args=("mailbox_u8",),
     )

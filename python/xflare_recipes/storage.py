@@ -13,13 +13,17 @@ modifications to upstream `hyperflare-inference` or `hyperflare-recipes`).
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 from ignition.preparation.core_storage import CoreStorage
 
 
 class XFlareCoreStorage(CoreStorage):
     """`CoreStorage` subclass enabling retired-pool transient fixtures outside `retain_transient_backing()`."""
 
+    @contextmanager
     def transient(self, *, allow_pinned: bool | None = None):
         if allow_pinned is None:
             allow_pinned = not bool(getattr(self, "_retention_scope", False))
-        return super().transient(allow_pinned=allow_pinned)
+        with super().transient(allow_pinned=allow_pinned):
+            yield

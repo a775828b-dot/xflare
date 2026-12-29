@@ -426,6 +426,26 @@ impl ColdTierEngine {
     }
 
     #[inline]
+    pub fn pin_ram_slots(&mut self, slots: &[(usize, u16)]) {
+        for &(layer_id, slot) in slots {
+            let si = slot as usize;
+            if layer_id < self.slot_dma_pinned.len() && si < self.slot_dma_pinned[layer_id].len() {
+                self.slot_dma_pinned[layer_id][si] = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn unpin_ram_slots(&mut self, slots: &[(usize, u16)]) {
+        for &(layer_id, slot) in slots {
+            let si = slot as usize;
+            if layer_id < self.slot_dma_pinned.len() && si < self.slot_dma_pinned[layer_id].len() {
+                self.slot_dma_pinned[layer_id][si] = false;
+            }
+        }
+    }
+
+    #[inline]
     pub fn record_access(&mut self, layer_id: usize, local_eid: usize) {
         if layer_id < self.num_layers && local_eid < self.num_experts {
             self.live_freq[layer_id][local_eid] = (self.live_freq[layer_id][local_eid] + 1.0).min(16.0);

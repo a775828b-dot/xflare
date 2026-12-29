@@ -178,7 +178,8 @@ pub struct LayerHotDescV9 {
     pub num_experts: u32,
     pub expert_format: u32,
     pub initialized: u32,
-    pub _pad: [u32; 12],
+    pub g1_cols: u32,
+    pub _pad: [u32; 11],
 }
 
 /// ABI v9 double-buffered GPU VRAM staging weight pointers supporting 6 planes (`w1, s1, g1, w2, s2, g2`)
@@ -194,7 +195,8 @@ pub struct StageBufDescV9 {
     pub g2_ptr: [u64; 2],
     pub expert_format: [u32; 2],
     pub initialized: [u32; 2],
-    pub _pad: [u32; 4],
+    pub g1_cols: [u32; 2],
+    pub _pad: [u32; 2],
 }
 
 /// Cache-line isolated control state for read-only elastic GPU hot-expert slots sharing a prefill workspace arena (64 B).
@@ -224,7 +226,8 @@ pub struct StageRingDescV9 {
     pub gpu_consumed_tiles: u32,
     pub stream_seq_started: u64,
     pub stream_seq_done: u64,
-    pub _pad: [u32; 6],
+    pub g1_cols: u32,
+    pub _pad: [u32; 5],
 }
 
 impl StageRingDescV9 {

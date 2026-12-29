@@ -396,6 +396,21 @@ const _: () = {
     assert!(std::mem::size_of::<ExpertGroup>() == 128);
 };
 
+/// Single-pass wide-M expert span for `forward_bf16_batch_prefill` (`len` up to `BATCH_SPAN_MAX_M`).
+/// Eliminates redundant DDR5 weight reads & NVFP4/MXFP4 VBMI unpacks when an expert hits >12 tokens!
+const BATCH_SPAN_MAX_M: usize = 128;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BatchExpertSpan {
+    expert_id: u16,
+    is_l3_hot: u8,
+    _pad: u8,
+    row_base: u16,
+    len: u16,
+    start: u32,
+}
+
 /// Precomputed BF16 lookup table for MXFP4: `MXFP4_BF16_LUT[ue8m0_scale][e2m1_nibble]`.
 /// Each scale entry is 32 bytes (16 x u16 BF16), fitting in half a ZMM register for single-source `vpermb`!
 #[repr(C, align(64))]
@@ -543,6 +558,30 @@ unsafe fn unpack_nvfp4_16_vbmi_ymm(
     }
 }
 
+/// Combine two contiguous 16-element NVFP4 blocks into one 32-element `__m512bh` for L1D 4x6 ZMM GEMM.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
+unsafe fn unpack_nvfp4_32_vbmi_zmm(
+    p16: *const u8,
+    s_lo: u8,
+    s_hi: u8,
+    shift_tbl: __m256i,
+    sel_tbl: __m256i,
+    mask1e: __m256i,
+) -> __m512bh {
+    unsafe {
+        let lo = std::mem::transmute::<__m256bh, __m256i>(
+            unpack_nvfp4_16_vbmi_ymm(p16, s_lo, shift_tbl, sel_tbl, mask1e),
+        );
+        let hi = std::mem::transmute::<__m256bh, __m256i>(
+            unpack_nvfp4_16_vbmi_ymm(p16.add(8), s_hi, shift_tbl, sel_tbl, mask1e),
+        );
+        std::mem::transmute::<__m512i, __m512bh>(
+            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi),
+        )
+    }
+}
+
 /// 4-way SIMD horizontal reduction for 256-bit `__m256` accumulators -> `__m128`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512vl")]
@@ -672,6 +711,23 @@ unsafe fn unpack_mxfp8_32_reg(p: *const u8, scale: u8) -> __m512bh {
 /// Guided dynamic row-range claimer: starts with long contiguous chunks (`remaining / (2 * lanes)`)
 /// to saturate DDR5 row buffers & Zen 4 L2 stream prefetchers, shrinking to `grain` at the tail.
 #[inline(always)]
+fn claim_guided_capped(counter: &AtomicI32, total: usize, grain: usize, max_chunk: usize, unit: usize, lanes: usize) -> Option<(usize, usize)> {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        if (cur as usize) >= total {
+            return None;
+        }
+        let rem = total - (cur as usize);
+        let raw = (rem / (2 * lanes).max(1)) / unit * unit;
+        let size = raw.max(grain).min(max_chunk).min(rem);
+        let next = (cur as usize + size) as i32;
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some((cur as usize, cur as usize + size)),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 fn claim_guided(counter: &AtomicI32, total: usize, grain: usize, unit: usize, lanes: usize) -> Option<(usize, usize)> {
     let mut cur = counter.load(Ordering::Relaxed);
     loop {
@@ -1120,6 +1176,72 @@ fn read_numa_node_memtotal_bytes(node: usize) -> Option<usize> {
     None
 }
 
+/// Bind `[base, base + total_len)` evenly across every NUMA node set in `mask` using
+/// strict per-node `MPOL_BIND` chunks (2 MiB aligned when possible).
+///
+/// Linux 6.x `MADV_HUGEPAGE` + `MADV_POPULATE_WRITE` on an `MPOL_INTERLEAVE` VMA can fall
+/// back to the calling thread's local NUMA node and dump multi-GiB spills onto Node 0 or a
+/// single remote node, causing localized swap thrashing even when other nodes have 20+ GiB
+/// free. Splitting into contiguous `MPOL_BIND` chunks guarantees exact per-node placement.
+pub(crate) unsafe fn mbind_strict_per_node_chunks(
+    base: *mut u8,
+    total_len: usize,
+    mask: u64,
+    flags: u32,
+) -> libc::c_long {
+    if total_len == 0 || mask == 0 {
+        return 0;
+    }
+    let mut nodes: Vec<usize> = Vec::with_capacity(8);
+    for bit in 0..64usize {
+        if (mask & (1u64 << bit)) != 0 {
+            nodes.push(bit);
+        }
+    }
+    if nodes.is_empty() {
+        return 0;
+    }
+    const TWO_MB: usize = 2 << 20;
+    const PAGE: usize = 4096;
+    let align = if total_len >= nodes.len() * TWO_MB && (total_len & (TWO_MB - 1)) == 0 {
+        TWO_MB
+    } else {
+        PAGE
+    };
+    let total_units = total_len / align;
+    let base_units = total_units / nodes.len();
+    let rem_units = total_units % nodes.len();
+    let mut off = 0usize;
+    for (idx, &n) in nodes.iter().enumerate() {
+        let units = base_units + usize::from(idx < rem_units);
+        let chunk = if idx + 1 == nodes.len() {
+            total_len.saturating_sub(off)
+        } else {
+            units.saturating_mul(align)
+        };
+        if chunk == 0 {
+            continue;
+        }
+        let nmask: u64 = 1u64 << n;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_mbind,
+                base.add(off) as *mut c_void,
+                chunk,
+                2i32, // MPOL_BIND
+                &nmask as *const u64,
+                64usize,
+                flags,
+            )
+        };
+        if rc != 0 {
+            return rc;
+        }
+        off += chunk;
+    }
+    0
+}
+
 impl NumaBuffer {
     pub fn alloc_on_node(node: usize, len: usize, use_hugetlb: bool) -> std::io::Result<Self> {
         Self::alloc_inner(node, len, use_hugetlb, true, 1, 0)
@@ -1214,11 +1336,25 @@ impl NumaBuffer {
             // to avoid cross-socket xGMI hops at the 8-NUMA barrier, overflowing to `rem_sock_mask` only
             // if local-socket sibling headroom (leaving >= 2.25 GiB free/node) is exceeded!
             let s0_spill = if s0_mask != 0 {
+                let n_s0 = s0_mask.count_ones() as usize;
+                let n_rem = rem_sock_mask.count_ones() as usize;
                 if let Some(sib_total) = sib_phys_opt.and_then(read_numa_node_memtotal_bytes) {
-                    let per_node_margin = (2usize << 30) + (256usize << 20); // 2.25 GiB/node headroom
-                    let per_node_avail = sib_total.saturating_sub(aligned_len.saturating_add(per_node_margin));
-                    let s0_cap = (per_node_avail.saturating_mul(3)) & !(TWO_MB - 1);
-                    spill_len.min(s0_cap) & !(TWO_MB - 1)
+                    let soft_margin = (3usize << 30) + (512usize << 20); // 3.5 GiB/node same-socket preference
+                    let hard_margin = 2usize << 30; // 2.0 GiB/node floor before overflowing
+                    let soft_avail = sib_total.saturating_sub(aligned_len.saturating_add(soft_margin));
+                    let hard_avail = sib_total.saturating_sub(aligned_len.saturating_add(hard_margin));
+                    let s0_soft_cap = soft_avail.saturating_mul(n_s0) & !(TWO_MB - 1);
+                    let s0_hard_cap = hard_avail.saturating_mul(n_s0) & !(TWO_MB - 1);
+                    if spill_len <= s0_soft_cap || n_rem == 0 {
+                        spill_len.min(s0_hard_cap) & !(TWO_MB - 1)
+                    } else {
+                        // Balance evenly across all sibling nodes (both sockets) so remote nodes
+                        // never starve and swap while local-socket siblings sit with 3+ GiB idle.
+                        let prop = (spill_len.saturating_mul(n_s0) / (n_s0 + n_rem)) & !(TWO_MB - 1);
+                        prop.max(s0_soft_cap).min(s0_hard_cap).min(spill_len) & !(TWO_MB - 1)
+                    }
+                } else if n_rem > 0 {
+                    (spill_len.saturating_mul(n_s0) / (n_s0 + n_rem)) & !(TWO_MB - 1)
                 } else {
                     0
                 }
@@ -1227,13 +1363,10 @@ impl NumaBuffer {
             };
             if s0_spill > 0 {
                 let rc1 = unsafe {
-                    libc::syscall(
-                        libc::SYS_mbind,
-                        aligned_ptr.add(local_cap) as *mut c_void,
+                    mbind_strict_per_node_chunks(
+                        aligned_ptr.add(local_cap),
                         s0_spill,
-                        3i32, // MPOL_INTERLEAVE
-                        &s0_mask as *const u64,
-                        64usize,
+                        s0_mask,
                         1u32, // MPOL_MF_STRICT
                     )
                 };
@@ -1247,13 +1380,10 @@ impl NumaBuffer {
             let eff_rem_mask: u64 = if s0_spill > 0 { rem_sock_mask } else { spill_mask };
             if rem_spill > 0 {
                 let rc2 = unsafe {
-                    libc::syscall(
-                        libc::SYS_mbind,
-                        aligned_ptr.add(local_cap + s0_spill) as *mut c_void,
+                    mbind_strict_per_node_chunks(
+                        aligned_ptr.add(local_cap + s0_spill),
                         rem_spill,
-                        3i32, // MPOL_INTERLEAVE
-                        &eff_rem_mask as *const u64,
-                        64usize,
+                        eff_rem_mask,
                         1u32, // MPOL_MF_STRICT
                     )
                 };
@@ -1640,21 +1770,21 @@ impl NodeWeightShard {
     #[inline(always)]
     pub unsafe fn raw_slot_ptr(&self, expert_id: usize) -> *const u8 {
         let off = self.slot_byte_off[expert_id].load(Ordering::Relaxed);
-        debug_assert_ne!(off, usize::MAX, "Expert {expert_id} is not RAM-resident");
+        assert_ne!(off, usize::MAX, "Expert {expert_id} is not RAM-resident");
         unsafe { self.buf.ptr.add(off) }
     }
 
     #[inline(always)]
     pub unsafe fn nvfp4_meta(&self, expert_id: usize) -> Nvfp4ExpertMeta {
         let off = self.slot_byte_off[expert_id].load(Ordering::Relaxed);
-        debug_assert_ne!(off, usize::MAX, "Expert {expert_id} is not RAM-resident");
+        assert_ne!(off, usize::MAX, "Expert {expert_id} is not RAM-resident");
         unsafe { *(self.buf.ptr.add(off) as *const Nvfp4ExpertMeta) }
     }
 
     #[inline(always)]
     pub unsafe fn gate_up_ptr(&self, expert_id: usize) -> *const u8 {
         let off = self.slot_byte_off[expert_id].load(Ordering::Relaxed);
-        debug_assert_ne!(off, usize::MAX, "Expert {expert_id} is not RAM-resident");
+        assert_ne!(off, usize::MAX, "Expert {expert_id} is not RAM-resident");
         let meta = self.expert_fmt[expert_id].meta_bytes();
         unsafe { self.buf.ptr.add(off + meta) }
     }
@@ -1662,7 +1792,7 @@ impl NodeWeightShard {
     #[inline(always)]
     pub unsafe fn down_ptr(&self, expert_id: usize) -> *const u8 {
         let off = self.slot_byte_off[expert_id].load(Ordering::Relaxed);
-        debug_assert_ne!(off, usize::MAX, "Expert {expert_id} is not RAM-resident");
+        assert_ne!(off, usize::MAX, "Expert {expert_id} is not RAM-resident");
         let meta = self.expert_fmt[expert_id].meta_bytes();
         let gu = self.gu_bytes_lut[expert_id] as usize;
         unsafe { self.buf.ptr.add(off + meta + gu) }
@@ -1720,6 +1850,10 @@ struct SharedExec {
     num_tokens_active: AtomicU32,
     num_groups: AtomicU32,
     groups: Box<[ExpertGroup]>,
+    batch_span_mode: AtomicBool,
+    batch_toks_ptr: AtomicU64,
+    batch_wts_ptr: AtomicU64,
+    batch_spans: Box<[BatchExpertSpan]>,
     prestash_count: AtomicU32,
     prestash_completed: AtomicU32,
     prestash_expert_done_lanes: [AtomicU32; 32],
@@ -1731,9 +1865,11 @@ struct SharedExec {
     stage_slab_ptr: AtomicU64,
     stage_tp_rank: AtomicU32,
     stage_tp_world: AtomicU32,
+    stage_g1_cols: AtomicU32,
     unpack_layer_id: AtomicU32,
     unpack_ram_slot: AtomicU32,
     stage_layout: stage::StageSlabLayout,
+    #[allow(dead_code)]
     single_layout: stage::StageSlabLayout,
 
     // Input activations (internal BF16 scratch [MAX_TOKENS, H] OR zero-copy external pointer `x_bf16_ext`)
@@ -2378,7 +2514,7 @@ unsafe fn run_gate_up_tile<const M: usize, const SCALE_2B: bool>(
         } else {
             // Wide-M (5..=12): L1D-unpacked 4x6 AVX-512 vdpbf16ps GEMM (0 register spills, 1.0x MXFP4/s2b
             // unpack amortized across all M tokens, vectorized 4-way ClampedSwiGLU + BF16 store).
-            const K_TILE: usize = 32; // 32 * 4 * 64B = 8 KiB gate + 8 KiB up = 16 KiB <= 32 KiB L1D
+            const K_TILE: usize = 32; // 32 * 4 * 64B = 8 KiB <= 32 KiB L1D
             let mut wg_tile = std::mem::MaybeUninit::<[__m512bh; 4 * K_TILE]>::uninit();
             let mut wu_tile = std::mem::MaybeUninit::<[__m512bh; 4 * K_TILE]>::uninit();
             let wg_ptr = wg_tile.as_mut_ptr() as *mut __m512bh;
@@ -2528,6 +2664,10 @@ unsafe fn accum_4x_k_tile<const TM: usize>(
         let mut a2 = [_mm512_setzero_ps(); TM];
         let mut a3 = [_mm512_setzero_ps(); TM];
 
+        let mut x_ptrs = [ptr::null::<u16>(); TM];
+        for t in 0..TM {
+            x_ptrs[t] = (*xs_ptr.add(t)).add(c_base);
+        }
         let mut k = 0usize;
         while k < k_len {
             let wp = w_tile.add(k * 4);
@@ -2535,10 +2675,10 @@ unsafe fn accum_4x_k_tile<const TM: usize>(
             let w1 = *wp.add(1);
             let w2 = *wp.add(2);
             let w3 = *wp.add(3);
-            let c = c_base + k * 32;
+            let off = k * 32;
             for t in 0..TM {
                 let xb = std::mem::transmute::<__m512i, __m512bh>(
-                    _mm512_loadu_si512((*xs_ptr.add(t)).add(c) as *const __m512i),
+                    _mm512_loadu_si512(x_ptrs[t].add(off) as *const __m512i),
                 );
                 a0[t] = _mm512_dpbf16_ps(a0[t], w0, xb);
                 a1[t] = _mm512_dpbf16_ps(a1[t], w1, xb);
@@ -2572,6 +2712,34 @@ unsafe fn accum_4x_k_tile_all<const M: usize>(
             m0 += 6;
         }
         match M - m0 {
+            0 => {}
+            1 => accum_4x_k_tile::<1>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0)),
+            2 => accum_4x_k_tile::<2>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0)),
+            3 => accum_4x_k_tile::<3>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0)),
+            4 => accum_4x_k_tile::<4>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0)),
+            5 => accum_4x_k_tile::<5>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0)),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+unsafe fn accum_4x_k_tile_slice(
+    w_tile: *const __m512bh,
+    xs: &[*const u16],
+    c_base: usize,
+    k_len: usize,
+    sums_out: &mut [[f32; 4]],
+) {
+    unsafe {
+        let m = xs.len();
+        let mut m0 = 0usize;
+        while m0 + 6 <= m {
+            accum_4x_k_tile::<6>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0));
+            m0 += 6;
+        }
+        match m - m0 {
             0 => {}
             1 => accum_4x_k_tile::<1>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0)),
             2 => accum_4x_k_tile::<2>(w_tile, xs.as_ptr().add(m0), c_base, k_len, sums_out.as_mut_ptr().add(m0)),
@@ -3028,53 +3196,59 @@ unsafe fn run_gate_up_tile_nvfp4<const M: usize>(
                 }
                 r += 2;
             }
-        } else if M <= 6 {
-            // R=1 YMM Gate/Up with hoisted xv[M] for M=5..6: <=12 acc + <=6 xv + 3 const + 3 tmp <= 24 YMM (0 spills!)
-            while r < r1 {
-                let row_ptr = base_ptr.add(r * row_bytes);
-                let sg_ptr = row_ptr;
-                let su_ptr = row_ptr.add(s_stride);
-                let w_ptr = row_ptr.add(2 * s_stride);
-                let mut ag = [_mm256_setzero_ps(); M];
-                let mut au = [_mm256_setzero_ps(); M];
+        } else {
+            // Wide-M (5..=12): L1D-unpacked 4x6 AVX-512 ZMM vdpbf16ps GEMM (0 register spills, 1.0x NVFP4 unpack!)
+            const K_TILE: usize = 32; // 32 * 4 * 64B = 8 KiB <= 32 KiB L1D
+            let mut wg_tile = std::mem::MaybeUninit::<[__m512bh; 4 * K_TILE]>::uninit();
+            let mut wu_tile = std::mem::MaybeUninit::<[__m512bh; 4 * K_TILE]>::uninit();
+            let wg_ptr = wg_tile.as_mut_ptr() as *mut __m512bh;
+            let wu_ptr = wu_tile.as_mut_ptr() as *mut __m512bh;
+            let sg_vec = _mm_set1_ps(scale_g);
+            let su_vec = _mm_set1_ps(scale_u);
 
-                for b in 0..n_blocks32 {
-                    let c = b * 32;
-                    let sb = b * 2;
-                    let mut xv = [_mm256_setzero_si256(); M];
-                    for t in 0..M {
-                        xv[t] = _mm256_loadu_si256(xs[t].add(c) as *const __m256i);
-                    }
-                    let wg = unpack_nvfp4_16_vbmi_ymm(w_ptr.add(c), *sg_ptr.add(sb), shift_tbl, sel_tbl, mask1e);
-                    for t in 0..M {
-                        ag[t] = _mm256_dpbf16_ps(ag[t], wg, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
-                    }
-                    let wu = unpack_nvfp4_16_vbmi_ymm(w_ptr.add(c + 16), *su_ptr.add(sb), shift_tbl, sel_tbl, mask1e);
-                    for t in 0..M {
-                        au[t] = _mm256_dpbf16_ps(au[t], wu, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
-                    }
+            while r + 4 <= r1 {
+                let row0 = base_ptr.add(r * row_bytes);
+                let row1 = row0.add(row_bytes);
+                let row2 = row1.add(row_bytes);
+                let row3 = row2.add(row_bytes);
+                let w0 = row0.add(2 * s_stride);
+                let w1 = row1.add(2 * s_stride);
+                let w2 = row2.add(2 * s_stride);
+                let w3 = row3.add(2 * s_stride);
 
-                    for t in 0..M {
-                        xv[t] = _mm256_loadu_si256(xs[t].add(c + 16) as *const __m256i);
+                let mut g_sums = [[0.0f32; 4]; M];
+                let mut u_sums = [[0.0f32; 4]; M];
+                let mut b0 = 0usize;
+                while b0 < n_blocks32 {
+                    let k_len = (n_blocks32 - b0).min(K_TILE);
+                    for k in 0..k_len {
+                        let b = b0 + k;
+                        let c = b * 32;
+                        let sb = b * 2;
+                        let gd = wg_ptr.add(k * 4);
+                        let ud = wu_ptr.add(k * 4);
+                        *gd = unpack_nvfp4_32_vbmi_zmm(w0.add(c), *row0.add(sb), *row0.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                        *ud = unpack_nvfp4_32_vbmi_zmm(w0.add(c + 16), *row0.add(s_stride + sb), *row0.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e);
+                        *gd.add(1) = unpack_nvfp4_32_vbmi_zmm(w1.add(c), *row1.add(sb), *row1.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                        *ud.add(1) = unpack_nvfp4_32_vbmi_zmm(w1.add(c + 16), *row1.add(s_stride + sb), *row1.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e);
+                        *gd.add(2) = unpack_nvfp4_32_vbmi_zmm(w2.add(c), *row2.add(sb), *row2.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                        *ud.add(2) = unpack_nvfp4_32_vbmi_zmm(w2.add(c + 16), *row2.add(s_stride + sb), *row2.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e);
+                        *gd.add(3) = unpack_nvfp4_32_vbmi_zmm(w3.add(c), *row3.add(sb), *row3.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                        *ud.add(3) = unpack_nvfp4_32_vbmi_zmm(w3.add(c + 16), *row3.add(s_stride + sb), *row3.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e);
                     }
-                    let wg = unpack_nvfp4_16_vbmi_ymm(w_ptr.add(c + 8), *sg_ptr.add(sb + 1), shift_tbl, sel_tbl, mask1e);
-                    for t in 0..M {
-                        ag[t] = _mm256_dpbf16_ps(ag[t], wg, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
-                    }
-                    let wu = unpack_nvfp4_16_vbmi_ymm(w_ptr.add(c + 24), *su_ptr.add(sb + 1), shift_tbl, sel_tbl, mask1e);
-                    for t in 0..M {
-                        au[t] = _mm256_dpbf16_ps(au[t], wu, std::mem::transmute::<__m256i, __m256bh>(xv[t]));
-                    }
+                    accum_4x_k_tile_all::<M>(wg_ptr, &xs, b0 * 32, k_len, &mut g_sums);
+                    accum_4x_k_tile_all::<M>(wu_ptr, &xs, b0 * 32, k_len, &mut u_sums);
+                    b0 += k_len;
                 }
 
-                let col = node_col_off + r;
+                let col0 = node_col_off + r;
                 for t in 0..M {
-                    let g = hsum1_ps_ymm(ag[t]) * scale_g;
-                    let u = hsum1_ps_ymm(au[t]) * scale_u;
-                    *exec.mid_bf16.add((grp.row_base as usize + t) * i_total + col) =
-                        f32_to_bf16(apply_gated_act(act, g, u));
+                    let gv = _mm_mul_ps(_mm_loadu_ps(g_sums[t].as_ptr()), sg_vec);
+                    let uv = _mm_mul_ps(_mm_loadu_ps(u_sums[t].as_ptr()), su_vec);
+                    let row_off = (grp.row_base as usize + t) * i_total + col0;
+                    apply_gated_act4_store_bf16(act, gv, uv, exec.mid_bf16.add(row_off));
                 }
-                r += 1;
+                r += 4;
             }
         }
 
@@ -3203,8 +3377,53 @@ unsafe fn run_down_tile_nvfp4<const M: usize>(
                 }
                 r += 4;
             }
+        } else if (i_total % 32) == 0 {
+            // Wide-M (5..=12): L1D-unpacked 4x6 AVX-512 ZMM vdpbf16ps GEMM (0 register spills, 1.0x NVFP4 unpack!)
+            const K_TILE: usize = 32; // 32 * 4 * 64B = 8 KiB <= 32 KiB L1D (exact 2 tiles for inter=2048!)
+            let n_blocks32 = i_total / 32;
+            let mut wd_tile = std::mem::MaybeUninit::<[__m512bh; 4 * K_TILE]>::uninit();
+            let wd_ptr = wd_tile.as_mut_ptr() as *mut __m512bh;
+
+            while r + 4 <= r1 {
+                let row0 = base_ptr.add(r * row_bytes);
+                let row1 = row0.add(row_bytes);
+                let row2 = row1.add(row_bytes);
+                let row3 = row2.add(row_bytes);
+                let w0 = row0.add(s_stride);
+                let w1 = row1.add(s_stride);
+                let w2 = row2.add(s_stride);
+                let w3 = row3.add(s_stride);
+
+                let mut d_sums = [[0.0f32; 4]; M];
+                let mut b0 = 0usize;
+                while b0 < n_blocks32 {
+                    let k_len = (n_blocks32 - b0).min(K_TILE);
+                    for k in 0..k_len {
+                        let b = b0 + k;
+                        let wo = b * 16;
+                        let sb = b * 2;
+                        let dst = wd_ptr.add(k * 4);
+                        *dst = unpack_nvfp4_32_vbmi_zmm(w0.add(wo), *row0.add(sb), *row0.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                        *dst.add(1) = unpack_nvfp4_32_vbmi_zmm(w1.add(wo), *row1.add(sb), *row1.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                        *dst.add(2) = unpack_nvfp4_32_vbmi_zmm(w2.add(wo), *row2.add(sb), *row2.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                        *dst.add(3) = unpack_nvfp4_32_vbmi_zmm(w3.add(wo), *row3.add(sb), *row3.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    }
+                    accum_4x_k_tile_all::<M>(wd_ptr, &mids, b0 * 32, k_len, &mut d_sums);
+                    b0 += k_len;
+                }
+
+                let out_col = out_col_base + (r - r0);
+                for t in 0..M {
+                    let wt = _mm_set1_ps(eff_weights[t]);
+                    let sums = _mm_loadu_ps(d_sums[t].as_ptr());
+                    let base_out = out_ptr.add((grp.tokens[t] as usize) * out_stride + out_col);
+                    let prev = _mm_loadu_ps(base_out);
+                    _mm_storeu_ps(base_out, _mm_fmadd_ps(sums, wt, prev));
+                }
+                r += 4;
+            }
         } else if M <= 6 {
-            // R=2 unrolled YMM Down for M=5..6: <=12 acc + <=6 mv + 3 const + 3 tmp <= 24 YMM (0 spills!)
+            // R=2 unrolled YMM Down for M=5..6 (fallback when inter % 32 != 0)
             while r + 2 <= r1 {
                 let row0 = base_ptr.add(r * row_bytes);
                 let row1 = row0.add(row_bytes);
@@ -3607,6 +3826,560 @@ unsafe fn run_down_tile_mxfp8<const M: usize>(
     }
 }
 
+/// Single-pass wide-M (`13..=BATCH_SPAN_MAX_M`) Phase A kernel for NVFP4 (`Nvfp4Block16`/`Nvfp4B12xBlock16`).
+/// Unpacks each 4x32 weight tile into L1D (`16 KiB`) EXACTLY ONCE and sweeps zero-spill `4x6` ZMM GEMM across all M tokens!
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
+unsafe fn run_gate_up_wide_nvfp4(
+    exec: &SharedExec,
+    node: usize,
+    span: &BatchExpertSpan,
+    r0: usize,
+    r1: usize,
+) {
+    unsafe {
+        let m = (span.len as usize).min(BATCH_SPAN_MAX_M);
+        if m == 0 {
+            return;
+        }
+        let h = exec.geom.hidden;
+        let i_total = exec.geom.inter;
+        let n_blocks32 = h / 32;
+        let s_stride = h / 16;
+        let row_bytes = ExpertFormat::Nvfp4Block16.gate_up_row_bytes(h);
+        let shard = &exec.shards[node];
+        let node_col_off = shard.inter_col_offset;
+        let eid = span.expert_id as usize;
+        let meta = shard.nvfp4_meta(eid);
+        let sg_vec = _mm_set1_ps(meta.scale_gu);
+        let su_vec = _mm_set1_ps(meta.effective_scale_up());
+        let base_ptr = shard.gate_up_ptr(eid);
+        let shift_tbl = _mm256_load_si256(VBMI_SHIFT.0.as_ptr() as *const __m256i);
+        let sel_tbl = _mm256_load_si256(VBMI_SELECT.0.as_ptr() as *const __m256i);
+        let mask1e = _mm256_set1_epi8(0x1E);
+        let act = exec.geom.act;
+
+        let x_ext = exec.x_bf16_ext.load(Ordering::Relaxed) as *const u16;
+        let x_base = if x_ext.is_null() { exec.x_bf16 as *const u16 } else { x_ext };
+        let toks_base = (exec.batch_toks_ptr.load(Ordering::Relaxed) as *const u16).add(span.start as usize);
+        let mut xs_arr = [ptr::null::<u16>(); BATCH_SPAN_MAX_M];
+        for t in 0..m {
+            xs_arr[t] = x_base.add((*toks_base.add(t) as usize) * h);
+        }
+        let xs = &xs_arr[..m];
+
+        // Fused 2-row Gate+Up [g0, g1, u0, u1] in ONE 8 KiB L1D tile -> 2x fewer xs loads & 100% L1D hit!
+        const K_TILE: usize = 32; // 32 * 4 * 64B = 8 KiB + 8 KiB NVFP4_LUT = 16 KiB <= 32 KiB L1D!
+        let mut wgu_tile = std::mem::MaybeUninit::<[__m512bh; 4 * K_TILE]>::uninit();
+        let wgu_ptr = wgu_tile.as_mut_ptr() as *mut __m512bh;
+        let mut gu_sums = [[0.0f32; 4]; BATCH_SPAN_MAX_M];
+        let s_vec = _mm_setr_ps(meta.scale_gu, meta.scale_gu, meta.effective_scale_up(), meta.effective_scale_up());
+        let _ = (sg_vec, su_vec);
+
+        let mut r = r0;
+        while r + 2 <= r1 {
+            let row0 = base_ptr.add(r * row_bytes);
+            let row1 = row0.add(row_bytes);
+            let w0 = row0.add(2 * s_stride);
+            let w1 = row1.add(2 * s_stride);
+
+            for t in 0..m {
+                gu_sums[t] = [0.0; 4];
+            }
+            let mut b0 = 0usize;
+            while b0 < n_blocks32 {
+                let k_len = (n_blocks32 - b0).min(K_TILE);
+                for k in 0..k_len {
+                    let b = b0 + k;
+                    let c = b * 32;
+                    let sb = b * 2;
+                    let dst = wgu_ptr.add(k * 4);
+                    *dst = unpack_nvfp4_32_vbmi_zmm(w0.add(c), *row0.add(sb), *row0.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    *dst.add(1) = unpack_nvfp4_32_vbmi_zmm(w1.add(c), *row1.add(sb), *row1.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    *dst.add(2) = unpack_nvfp4_32_vbmi_zmm(w0.add(c + 16), *row0.add(s_stride + sb), *row0.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e);
+                    *dst.add(3) = unpack_nvfp4_32_vbmi_zmm(w1.add(c + 16), *row1.add(s_stride + sb), *row1.add(s_stride + sb + 1), shift_tbl, sel_tbl, mask1e);
+                }
+                accum_4x_k_tile_slice(wgu_ptr, xs, b0 * 32, k_len, &mut gu_sums[..m]);
+                b0 += k_len;
+            }
+
+            let col0 = node_col_off + r;
+            for t in 0..m {
+                let gu = _mm_mul_ps(_mm_loadu_ps(gu_sums[t].as_ptr()), s_vec);
+                let row_off = (span.row_base as usize + t) * i_total + col0;
+                apply_gated_act2_store_bf16(act, gu, exec.mid_bf16.add(row_off));
+            }
+            r += 2;
+        }
+        if r < r1 {
+            // Tail rows (<4): fall back via chunked ExpertGroup slices
+            dispatch_gate_up_span_fallback(exec, node, span, r, r1, false);
+        }
+    }
+}
+
+/// Single-pass wide-M (`13..=BATCH_SPAN_MAX_M`) Phase B kernel for NVFP4 (`Nvfp4Block16`/`Nvfp4B12xBlock16`).
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
+unsafe fn run_down_wide_nvfp4(
+    exec: &SharedExec,
+    node: usize,
+    span: &BatchExpertSpan,
+    r0: usize,
+    r1: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+    out_col_base: usize,
+) {
+    unsafe {
+        let m = (span.len as usize).min(BATCH_SPAN_MAX_M);
+        if m == 0 {
+            return;
+        }
+        let i_total = exec.geom.inter;
+        let n_blocks32 = i_total / 32;
+        let s_stride = i_total / 16;
+        let row_bytes = ExpertFormat::Nvfp4Block16.down_row_bytes(i_total);
+        let shard = &exec.shards[node];
+        let eid = span.expert_id as usize;
+        let scale_dn = shard.nvfp4_meta(eid).scale_dn;
+        let base_ptr = shard.down_ptr(eid);
+        let shift_tbl = _mm256_load_si256(VBMI_SHIFT.0.as_ptr() as *const __m256i);
+        let sel_tbl = _mm256_load_si256(VBMI_SELECT.0.as_ptr() as *const __m256i);
+        let mask1e = _mm256_set1_epi8(0x1E);
+
+        let toks_base = (exec.batch_toks_ptr.load(Ordering::Relaxed) as *const u16).add(span.start as usize);
+        let wts_base = (exec.batch_wts_ptr.load(Ordering::Relaxed) as *const f32).add(span.start as usize);
+        let mut mids_arr = [ptr::null::<u16>(); BATCH_SPAN_MAX_M];
+        let mut tok_arr = [0usize; BATCH_SPAN_MAX_M];
+        let mut eff_wts = [0.0f32; BATCH_SPAN_MAX_M];
+        for t in 0..m {
+            mids_arr[t] = exec.mid_bf16.add((span.row_base as usize + t) * i_total);
+            tok_arr[t] = *toks_base.add(t) as usize;
+            eff_wts[t] = (*wts_base.add(t)) * scale_dn;
+        }
+        let mids = &mids_arr[..m];
+
+        const K_TILE: usize = 64; // 64 * 4 * 64B = 16 KiB <= 32 KiB L1D (1 single K-tile for inter=2048!)
+        let mut wd_tile = std::mem::MaybeUninit::<[__m512bh; 4 * K_TILE]>::uninit();
+        let wd_ptr = wd_tile.as_mut_ptr() as *mut __m512bh;
+        let mut d_sums = [[0.0f32; 4]; BATCH_SPAN_MAX_M];
+
+        let mut r = r0;
+        while r + 4 <= r1 {
+            let row0 = base_ptr.add(r * row_bytes);
+            let row1 = row0.add(row_bytes);
+            let row2 = row1.add(row_bytes);
+            let row3 = row2.add(row_bytes);
+            let w0 = row0.add(s_stride);
+            let w1 = row1.add(s_stride);
+            let w2 = row2.add(s_stride);
+            let w3 = row3.add(s_stride);
+
+            for t in 0..m {
+                d_sums[t] = [0.0; 4];
+            }
+            let mut b0 = 0usize;
+            while b0 < n_blocks32 {
+                let k_len = (n_blocks32 - b0).min(K_TILE);
+                for k in 0..k_len {
+                    let b = b0 + k;
+                    let wo = b * 16;
+                    let sb = b * 2;
+                    let dst = wd_ptr.add(k * 4);
+                    *dst = unpack_nvfp4_32_vbmi_zmm(w0.add(wo), *row0.add(sb), *row0.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    *dst.add(1) = unpack_nvfp4_32_vbmi_zmm(w1.add(wo), *row1.add(sb), *row1.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    *dst.add(2) = unpack_nvfp4_32_vbmi_zmm(w2.add(wo), *row2.add(sb), *row2.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                    *dst.add(3) = unpack_nvfp4_32_vbmi_zmm(w3.add(wo), *row3.add(sb), *row3.add(sb + 1), shift_tbl, sel_tbl, mask1e);
+                }
+                accum_4x_k_tile_slice(wd_ptr, mids, b0 * 32, k_len, &mut d_sums[..m]);
+                b0 += k_len;
+            }
+
+            let out_col = out_col_base + (r - r0);
+            for t in 0..m {
+                let wt = _mm_set1_ps(eff_wts[t]);
+                let sums = _mm_loadu_ps(d_sums[t].as_ptr());
+                let base_out = out_ptr.add(tok_arr[t] * out_stride + out_col);
+                let prev = _mm_loadu_ps(base_out);
+                _mm_storeu_ps(base_out, _mm_fmadd_ps(sums, wt, prev));
+            }
+            r += 4;
+        }
+        if r < r1 {
+            dispatch_down_span_fallback(exec, node, span, r, r1, out_ptr, out_stride, out_col_base + (r - r0), false);
+        }
+    }
+}
+
+/// Single-pass wide-M (`13..=BATCH_SPAN_MAX_M`) Phase A kernel for MXFP4 (`Mxfp4Block32`/`Mxfp4Scale2b`).
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
+unsafe fn run_gate_up_wide_mxfp4<const SCALE_2B: bool>(
+    exec: &SharedExec,
+    node: usize,
+    span: &BatchExpertSpan,
+    r0: usize,
+    r1: usize,
+) {
+    unsafe {
+        let m = (span.len as usize).min(BATCH_SPAN_MAX_M);
+        if m == 0 {
+            return;
+        }
+        let h = exec.geom.hidden;
+        let i_total = exec.geom.inter;
+        let n_blocks = h / 32;
+        let s2b_vec_b = ExpertFormat::mxfp4_s2b_scale_vec_bytes(n_blocks);
+        let gu_hdr_b = if SCALE_2B {
+            ExpertFormat::mxfp4_s2b_gu_scale_header_bytes(h)
+        } else {
+            2 * n_blocks
+        };
+        let row_bytes = if SCALE_2B {
+            ExpertFormat::Mxfp4Scale2b.gate_up_row_bytes(h)
+        } else {
+            exec.geom.gate_up_row_bytes()
+        };
+        let shard = &exec.shards[node];
+        let node_col_off = shard.inter_col_offset;
+        let base_ptr = shard.gate_up_ptr(span.expert_id as usize);
+        let shift_tbl = _mm512_set1_epi64(0x0b0b_0707_0303_3f3f_i64);
+        let sel_tbl = _mm512_set1_epi16(0x0100);
+        let mask1e = _mm512_set1_epi8(0x1E);
+        let act = exec.geom.act;
+
+        let x_ext = exec.x_bf16_ext.load(Ordering::Relaxed) as *const u16;
+        let x_base = if x_ext.is_null() { exec.x_bf16 as *const u16 } else { x_ext };
+        let toks_base = (exec.batch_toks_ptr.load(Ordering::Relaxed) as *const u16).add(span.start as usize);
+        let mut xs_arr = [ptr::null::<u16>(); BATCH_SPAN_MAX_M];
+        for t in 0..m {
+            xs_arr[t] = x_base.add((*toks_base.add(t) as usize) * h);
+        }
+        let xs = &xs_arr[..m];
+        let mut sg_s = [[0u8; MAX_MXFP4_SCALE_BLOCKS]; 4];
+        let mut su_s = [[0u8; MAX_MXFP4_SCALE_BLOCKS]; 4];
+
+        const K_TILE: usize = 32;
+        let mut wg_tile = std::mem::MaybeUninit::<[__m512bh; 4 * K_TILE]>::uninit();
+        let mut wu_tile = std::mem::MaybeUninit::<[__m512bh; 4 * K_TILE]>::uninit();
+        let wg_ptr = wg_tile.as_mut_ptr() as *mut __m512bh;
+        let wu_ptr = wu_tile.as_mut_ptr() as *mut __m512bh;
+        let mut g_sums = [[0.0f32; 4]; BATCH_SPAN_MAX_M];
+        let mut u_sums = [[0.0f32; 4]; BATCH_SPAN_MAX_M];
+
+        let mut r = r0;
+        while r + 4 <= r1 {
+            let row0 = base_ptr.add(r * row_bytes);
+            let row1 = row0.add(row_bytes);
+            let row2 = row1.add(row_bytes);
+            let row3 = row2.add(row_bytes);
+            let (sg0, su0, sg1, su1, sg2, su2, sg3, su3) = if SCALE_2B {
+                decode_ue8m0_s2b_vec_avx512(row0, n_blocks, shard, sg_s[0].as_mut_ptr());
+                decode_ue8m0_s2b_vec_avx512(row0.add(s2b_vec_b), n_blocks, shard, su_s[0].as_mut_ptr());
+                decode_ue8m0_s2b_vec_avx512(row1, n_blocks, shard, sg_s[1].as_mut_ptr());
+                decode_ue8m0_s2b_vec_avx512(row1.add(s2b_vec_b), n_blocks, shard, su_s[1].as_mut_ptr());
+                decode_ue8m0_s2b_vec_avx512(row2, n_blocks, shard, sg_s[2].as_mut_ptr());
+                decode_ue8m0_s2b_vec_avx512(row2.add(s2b_vec_b), n_blocks, shard, su_s[2].as_mut_ptr());
+                decode_ue8m0_s2b_vec_avx512(row3, n_blocks, shard, sg_s[3].as_mut_ptr());
+                decode_ue8m0_s2b_vec_avx512(row3.add(s2b_vec_b), n_blocks, shard, su_s[3].as_mut_ptr());
+                (sg_s[0].as_ptr(), su_s[0].as_ptr(), sg_s[1].as_ptr(), su_s[1].as_ptr(), sg_s[2].as_ptr(), su_s[2].as_ptr(), sg_s[3].as_ptr(), su_s[3].as_ptr())
+            } else {
+                (row0, row0.add(n_blocks), row1, row1.add(n_blocks), row2, row2.add(n_blocks), row3, row3.add(n_blocks))
+            };
+            let w0 = row0.add(gu_hdr_b);
+            let w1 = row1.add(gu_hdr_b);
+            let w2 = row2.add(gu_hdr_b);
+            let w3 = row3.add(gu_hdr_b);
+            for t in 0..m {
+                g_sums[t] = [0.0; 4];
+                u_sums[t] = [0.0; 4];
+            }
+            let mut b0 = 0usize;
+            while b0 < n_blocks {
+                let k_len = (n_blocks - b0).min(K_TILE);
+                for k in 0..k_len {
+                    let b = b0 + k;
+                    let c = b * 32;
+                    let gd = wg_ptr.add(k * 4);
+                    let ud = wu_ptr.add(k * 4);
+                    *gd = unpack_mxfp4_32_vbmi(w0.add(c), *sg0.add(b), shift_tbl, sel_tbl, mask1e);
+                    *ud = unpack_mxfp4_32_vbmi(w0.add(c + 16), *su0.add(b), shift_tbl, sel_tbl, mask1e);
+                    *gd.add(1) = unpack_mxfp4_32_vbmi(w1.add(c), *sg1.add(b), shift_tbl, sel_tbl, mask1e);
+                    *ud.add(1) = unpack_mxfp4_32_vbmi(w1.add(c + 16), *su1.add(b), shift_tbl, sel_tbl, mask1e);
+                    *gd.add(2) = unpack_mxfp4_32_vbmi(w2.add(c), *sg2.add(b), shift_tbl, sel_tbl, mask1e);
+                    *ud.add(2) = unpack_mxfp4_32_vbmi(w2.add(c + 16), *su2.add(b), shift_tbl, sel_tbl, mask1e);
+                    *gd.add(3) = unpack_mxfp4_32_vbmi(w3.add(c), *sg3.add(b), shift_tbl, sel_tbl, mask1e);
+                    *ud.add(3) = unpack_mxfp4_32_vbmi(w3.add(c + 16), *su3.add(b), shift_tbl, sel_tbl, mask1e);
+                }
+                accum_4x_k_tile_slice(wg_ptr, xs, b0 * 32, k_len, &mut g_sums[..m]);
+                accum_4x_k_tile_slice(wu_ptr, xs, b0 * 32, k_len, &mut u_sums[..m]);
+                b0 += k_len;
+            }
+            let col0 = node_col_off + r;
+            for t in 0..m {
+                let gv = _mm_loadu_ps(g_sums[t].as_ptr());
+                let uv = _mm_loadu_ps(u_sums[t].as_ptr());
+                let row_off = (span.row_base as usize + t) * i_total + col0;
+                apply_gated_act4_store_bf16(act, gv, uv, exec.mid_bf16.add(row_off));
+            }
+            r += 4;
+        }
+        if r < r1 {
+            dispatch_gate_up_span_fallback(exec, node, span, r, r1, false);
+        }
+    }
+}
+
+/// Single-pass wide-M (`13..=BATCH_SPAN_MAX_M`) Phase B kernel for MXFP4 (`Mxfp4Block32`/`Mxfp4Scale2b`).
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
+unsafe fn run_down_wide_mxfp4<const SCALE_2B: bool>(
+    exec: &SharedExec,
+    node: usize,
+    span: &BatchExpertSpan,
+    r0: usize,
+    r1: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+    out_col_base: usize,
+) {
+    unsafe {
+        let m = (span.len as usize).min(BATCH_SPAN_MAX_M);
+        if m == 0 {
+            return;
+        }
+        let i_total = exec.geom.inter;
+        let n_blocks = i_total / 32;
+        let dn_hdr_b = if SCALE_2B {
+            ExpertFormat::mxfp4_s2b_dn_scale_header_bytes(i_total)
+        } else {
+            n_blocks
+        };
+        let row_bytes = if SCALE_2B {
+            ExpertFormat::Mxfp4Scale2b.down_row_bytes(i_total)
+        } else {
+            exec.geom.down_row_bytes()
+        };
+        let shard = &exec.shards[node];
+        let base_ptr = shard.down_ptr(span.expert_id as usize);
+        let shift_tbl = _mm512_set1_epi64(0x0b0b_0707_0303_3f3f_i64);
+        let sel_tbl = _mm512_set1_epi16(0x0100);
+        let mask1e = _mm512_set1_epi8(0x1E);
+
+        let toks_base = (exec.batch_toks_ptr.load(Ordering::Relaxed) as *const u16).add(span.start as usize);
+        let wts_base = (exec.batch_wts_ptr.load(Ordering::Relaxed) as *const f32).add(span.start as usize);
+        let mut mids_arr = [ptr::null::<u16>(); BATCH_SPAN_MAX_M];
+        let mut tok_arr = [0usize; BATCH_SPAN_MAX_M];
+        let mut w_arr = [0.0f32; BATCH_SPAN_MAX_M];
+        for t in 0..m {
+            mids_arr[t] = exec.mid_bf16.add((span.row_base as usize + t) * i_total);
+            tok_arr[t] = *toks_base.add(t) as usize;
+            w_arr[t] = *wts_base.add(t);
+        }
+        let mids = &mids_arr[..m];
+        let mut sd_s = [[0u8; MAX_MXFP4_SCALE_BLOCKS]; 4];
+
+        const K_TILE: usize = 36;
+        let mut wd_tile = std::mem::MaybeUninit::<[__m512bh; 4 * K_TILE]>::uninit();
+        let wd_ptr = wd_tile.as_mut_ptr() as *mut __m512bh;
+        let mut d_sums = [[0.0f32; 4]; BATCH_SPAN_MAX_M];
+
+        let mut r = r0;
+        while r + 4 <= r1 {
+            let r_p0 = base_ptr.add(r * row_bytes);
+            let r_p1 = r_p0.add(row_bytes);
+            let r_p2 = r_p1.add(row_bytes);
+            let r_p3 = r_p2.add(row_bytes);
+            let (row0, row1, row2, row3) = if SCALE_2B {
+                decode_ue8m0_s2b_vec_avx512(r_p0, n_blocks, shard, sd_s[0].as_mut_ptr());
+                decode_ue8m0_s2b_vec_avx512(r_p1, n_blocks, shard, sd_s[1].as_mut_ptr());
+                decode_ue8m0_s2b_vec_avx512(r_p2, n_blocks, shard, sd_s[2].as_mut_ptr());
+                decode_ue8m0_s2b_vec_avx512(r_p3, n_blocks, shard, sd_s[3].as_mut_ptr());
+                (sd_s[0].as_ptr(), sd_s[1].as_ptr(), sd_s[2].as_ptr(), sd_s[3].as_ptr())
+            } else {
+                (r_p0, r_p1, r_p2, r_p3)
+            };
+            let w0 = r_p0.add(dn_hdr_b);
+            let w1 = r_p1.add(dn_hdr_b);
+            let w2 = r_p2.add(dn_hdr_b);
+            let w3 = r_p3.add(dn_hdr_b);
+            for t in 0..m {
+                d_sums[t] = [0.0; 4];
+            }
+            let mut b0 = 0usize;
+            while b0 < n_blocks {
+                let k_len = (n_blocks - b0).min(K_TILE);
+                for k in 0..k_len {
+                    let b = b0 + k;
+                    let off = b * 16;
+                    let dst = wd_ptr.add(k * 4);
+                    *dst = unpack_mxfp4_32_vbmi(w0.add(off), *row0.add(b), shift_tbl, sel_tbl, mask1e);
+                    *dst.add(1) = unpack_mxfp4_32_vbmi(w1.add(off), *row1.add(b), shift_tbl, sel_tbl, mask1e);
+                    *dst.add(2) = unpack_mxfp4_32_vbmi(w2.add(off), *row2.add(b), shift_tbl, sel_tbl, mask1e);
+                    *dst.add(3) = unpack_mxfp4_32_vbmi(w3.add(off), *row3.add(b), shift_tbl, sel_tbl, mask1e);
+                }
+                accum_4x_k_tile_slice(wd_ptr, mids, b0 * 32, k_len, &mut d_sums[..m]);
+                b0 += k_len;
+            }
+            let out_col = out_col_base + (r - r0);
+            for t in 0..m {
+                let wt = _mm_set1_ps(w_arr[t]);
+                let sums = _mm_loadu_ps(d_sums[t].as_ptr());
+                let base_out = out_ptr.add(tok_arr[t] * out_stride + out_col);
+                let prev = _mm_loadu_ps(base_out);
+                _mm_storeu_ps(base_out, _mm_fmadd_ps(sums, wt, prev));
+            }
+            r += 4;
+        }
+        if r < r1 {
+            dispatch_down_span_fallback(exec, node, span, r, r1, out_ptr, out_stride, out_col_base + (r - r0), false);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
+unsafe fn dispatch_gate_up_span_fallback(
+    exec: &SharedExec,
+    node: usize,
+    span: &BatchExpertSpan,
+    r0: usize,
+    r1: usize,
+    use_nta: bool,
+) {
+    unsafe {
+        let toks_base = (exec.batch_toks_ptr.load(Ordering::Relaxed) as *const u16).add(span.start as usize);
+        let wts_base = (exec.batch_wts_ptr.load(Ordering::Relaxed) as *const f32).add(span.start as usize);
+        let mut off = 0usize;
+        let len = span.len as usize;
+        while off < len {
+            let m = (len - off).min(MAX_GROUP_M);
+            let mut toks = [0u16; MAX_GROUP_M];
+            let mut wts = [0.0f32; MAX_GROUP_M];
+            for j in 0..m {
+                toks[j] = *toks_base.add(off + j);
+                wts[j] = *wts_base.add(off + j);
+            }
+            let grp = ExpertGroup {
+                expert_id: span.expert_id,
+                m: m as u8,
+                is_l3_hot: span.is_l3_hot,
+                row_base: (span.row_base as usize + off) as u16,
+                tokens: toks,
+                weights: wts,
+            };
+            dispatch_gate_up(exec, node, &grp, r0, r1, use_nta);
+            off += m;
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
+unsafe fn dispatch_down_span_fallback(
+    exec: &SharedExec,
+    node: usize,
+    span: &BatchExpertSpan,
+    r0: usize,
+    r1: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+    out_col_base: usize,
+    use_nta: bool,
+) {
+    unsafe {
+        let toks_base = (exec.batch_toks_ptr.load(Ordering::Relaxed) as *const u16).add(span.start as usize);
+        let wts_base = (exec.batch_wts_ptr.load(Ordering::Relaxed) as *const f32).add(span.start as usize);
+        let mut off = 0usize;
+        let len = span.len as usize;
+        while off < len {
+            let m = (len - off).min(MAX_GROUP_M);
+            let mut toks = [0u16; MAX_GROUP_M];
+            let mut wts = [0.0f32; MAX_GROUP_M];
+            for j in 0..m {
+                toks[j] = *toks_base.add(off + j);
+                wts[j] = *wts_base.add(off + j);
+            }
+            let grp = ExpertGroup {
+                expert_id: span.expert_id,
+                m: m as u8,
+                is_l3_hot: span.is_l3_hot,
+                row_base: (span.row_base as usize + off) as u16,
+                tokens: toks,
+                weights: wts,
+            };
+            dispatch_down(exec, node, &grp, r0, r1, out_ptr, out_stride, out_col_base, use_nta);
+            off += m;
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
+unsafe fn dispatch_gate_up_span(
+    exec: &SharedExec,
+    node: usize,
+    span: &BatchExpertSpan,
+    r0: usize,
+    r1: usize,
+    use_nta: bool,
+) {
+    unsafe {
+        let len = span.len as usize;
+        if len > MAX_GROUP_M && (exec.geom.hidden % 32) == 0 {
+            match exec.shards[node].expert_format(span.expert_id as usize) {
+                ExpertFormat::Nvfp4Block16 | ExpertFormat::Nvfp4B12xBlock16 => {
+                    run_gate_up_wide_nvfp4(exec, node, span, r0, r1);
+                    return;
+                }
+                ExpertFormat::Mxfp4Block32 => {
+                    run_gate_up_wide_mxfp4::<false>(exec, node, span, r0, r1);
+                    return;
+                }
+                ExpertFormat::Mxfp4Scale2b => {
+                    run_gate_up_wide_mxfp4::<true>(exec, node, span, r0, r1);
+                    return;
+                }
+                ExpertFormat::Mxfp8Block32 => {}
+            }
+        }
+        dispatch_gate_up_span_fallback(exec, node, span, r0, r1, use_nta);
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
+unsafe fn dispatch_down_span(
+    exec: &SharedExec,
+    node: usize,
+    span: &BatchExpertSpan,
+    r0: usize,
+    r1: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+    out_col_base: usize,
+    use_nta: bool,
+) {
+    unsafe {
+        let len = span.len as usize;
+        if len > MAX_GROUP_M && (exec.geom.inter % 32) == 0 {
+            match exec.shards[node].expert_format(span.expert_id as usize) {
+                ExpertFormat::Nvfp4Block16 | ExpertFormat::Nvfp4B12xBlock16 => {
+                    run_down_wide_nvfp4(exec, node, span, r0, r1, out_ptr, out_stride, out_col_base);
+                    return;
+                }
+                ExpertFormat::Mxfp4Block32 => {
+                    run_down_wide_mxfp4::<false>(exec, node, span, r0, r1, out_ptr, out_stride, out_col_base);
+                    return;
+                }
+                ExpertFormat::Mxfp4Scale2b => {
+                    run_down_wide_mxfp4::<true>(exec, node, span, r0, r1, out_ptr, out_stride, out_col_base);
+                    return;
+                }
+                ExpertFormat::Mxfp8Block32 => {}
+            }
+        }
+        dispatch_down_span_fallback(exec, node, span, r0, r1, out_ptr, out_stride, out_col_base, use_nta);
+    }
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512bf16")]
 unsafe fn dispatch_gate_up(exec: &SharedExec, node: usize, grp: &ExpertGroup, r0: usize, r1: usize, use_nta: bool) {
     unsafe {
@@ -3804,20 +4577,14 @@ fn run_worker_job(
         let slab_base = exec.stage_slab_ptr.load(Ordering::Relaxed) as *mut u8;
         if !slab_base.is_null() && start < cnt {
             let shard = &exec.shards[node];
+            let g1_cols = exec.stage_g1_cols.load(Ordering::Relaxed) as usize;
             let mut slot = start + lane;
             while slot < cnt {
                 let global_eid = exec.stage_experts[slot] as usize;
                 if global_eid != u16::MAX as usize {
+                    let lay = stage::StageSlabLayout::for_format_ex(exec.geom, shard.expert_format(global_eid).gpu_wire_format(), stage::STAGE_TILE_EXPERTS, g1_cols);
                     unsafe {
-                        stage::repack_expert_node_to_b12x(
-                            shard,
-                            exec.geom,
-                            &exec.stage_layout,
-                            node,
-                            global_eid,
-                            slot,
-                            slab_base,
-                        );
+                        stage::repack_expert_node_to_b12x(shard, exec.geom, &lay, node, global_eid, slot, slab_base);
                     }
                 }
                 slot += exec.lanes_per_node;
@@ -3850,11 +4617,13 @@ fn run_worker_job(
             let dn_blks = shard.hidden_per_node / row_gran;
             let dn_b0 = (lane * dn_blks) / exec.lanes_per_node;
             let dn_b1 = ((lane + 1) * dn_blks) / exec.lanes_per_node;
+            let g1_cols = exec.stage_g1_cols.load(Ordering::Relaxed) as usize;
+            let single_lay = stage::StageSlabLayout::for_format_ex(exec.geom, fmt.gpu_wire_format(), 1, g1_cols);
             unsafe {
                 stage::repack_expert_node_range_to_b12x(
                     shard,
                     exec.geom,
-                    &exec.single_layout,
+                    &single_lay,
                     node,
                     global_eid,
                     0,
@@ -3936,12 +4705,14 @@ fn run_worker_job(
             let dn_blks = shard.hidden_per_node / row_gran;
             let dn_b0 = (lane * dn_blks) / exec.lanes_per_node;
             let dn_b1 = ((lane + 1) * dn_blks) / exec.lanes_per_node;
+            let g1_cols = exec.stage_g1_cols.load(Ordering::Relaxed) as usize;
             unsafe {
-                stage::unpack_expert_node_range_from_slab(
+                stage::unpack_expert_node_range_from_slab_ex(
                     shard,
                     exec.geom,
                     fmt,
                     1,
+                    g1_cols,
                     0,
                     slab_base,
                     dst_off,
@@ -4049,11 +4820,9 @@ fn run_worker_job(
             return;
         }
         let static_part = exec.use_static_partition.load(Ordering::Relaxed);
+        let span_mode = exec.batch_span_mode.load(Ordering::Relaxed);
 
         // --- Phase A: Gate/Up + GatedAct ---
-        // For decode batches (`n_groups <= 24`), weight-balanced 32-row/4-row-aligned static
-        // partitioning eliminates ALL atomic CAS contention, cross-NUMA RFO resets, `mid_bf16`
-        // false sharing, and `M=4..6` vs `M=1` tail-lane stalls at the Phase A barrier!
         let total_gu_rows = n_groups * i_n;
         if static_part {
             let mut q = exec.phase_a_lane_q[node][lane].load(Ordering::Relaxed) as usize;
@@ -4068,6 +4837,22 @@ fn run_worker_job(
                     dispatch_gate_up(exec, node, grp, r0, r1, use_nta);
                 }
                 q += r1 - r0;
+            }
+        } else if span_mode {
+            while let Some((mut q, q_end)) =
+                claim_guided_capped(&exec.node_phase_a_next[node].0, total_gu_rows, 16, 32, 4, lanes_usize)
+            {
+                while q < q_end {
+                    let g = q / i_n;
+                    let r0 = q % i_n;
+                    let r1 = (r0 + (q_end - q)).min(i_n);
+                    let span = &exec.batch_spans[g];
+                    let use_nta = use_nta_cfg && (span.is_l3_hot == 0);
+                    unsafe {
+                        dispatch_gate_up_span(exec, node, span, r0, r1, use_nta);
+                    }
+                    q += r1 - r0;
+                }
             }
         } else {
             while let Some((mut q, q_end)) =
@@ -4145,10 +4930,18 @@ fn run_worker_job(
                             ptr::write_bytes(out_bf16_ptr.add(t * h + out_col), 0, width);
                         }
                     }
-                    for g in 0..n_groups {
-                        let grp = &exec.groups[g];
-                        let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
-                        dispatch_down(exec, node, grp, r0, r1, lp, width, 0, use_nta);
+                    if span_mode {
+                        for g in 0..n_groups {
+                            let span = &exec.batch_spans[g];
+                            let use_nta = use_nta_cfg && (span.is_l3_hot == 0);
+                            dispatch_down_span(exec, node, span, r0, r1, lp, width, 0, use_nta);
+                        }
+                    } else {
+                        for g in 0..n_groups {
+                            let grp = &exec.groups[g];
+                            let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
+                            dispatch_down(exec, node, grp, r0, r1, lp, width, 0, use_nta);
+                        }
                     }
                     for t in 0..n_tok {
                         if tok_active(t) {
@@ -4173,10 +4966,18 @@ fn run_worker_job(
                             ptr::copy_nonoverlapping(out_ptr.add(t * h + out_col), lp.add(t * width), width);
                         }
                     }
-                    for g in 0..n_groups {
-                        let grp = &exec.groups[g];
-                        let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
-                        dispatch_down(exec, node, grp, r0, r1, lp, width, 0, use_nta);
+                    if span_mode {
+                        for g in 0..n_groups {
+                            let span = &exec.batch_spans[g];
+                            let use_nta = use_nta_cfg && (span.is_l3_hot == 0);
+                            dispatch_down_span(exec, node, span, r0, r1, lp, width, 0, use_nta);
+                        }
+                    } else {
+                        for g in 0..n_groups {
+                            let grp = &exec.groups[g];
+                            let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
+                            dispatch_down(exec, node, grp, r0, r1, lp, width, 0, use_nta);
+                        }
                     }
                     for t in 0..n_tok {
                         if tok_active(t) {
@@ -4192,7 +4993,7 @@ fn run_worker_job(
             // Accumulates all `n_groups` experts into a core-private NUMA-local `[n_tok, width]` buffer
             // (`<= 128 KiB` at `T=2048, width=16` -> 100% resident in Zen 4 1 MiB private L2!), eliminating
             // cross-NUMA xGMI RMW & TLB thrashing on 40 MiB interleaved `out_f32`!
-            if all_active && width <= 16 && n_tok > L1_MAX_TOK {
+            if all_active && width <= 32 && n_tok > L1_MAX_TOK {
                 thread_local! {
                     static BATCH_PHASE_B_BUF: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
                 }
@@ -4205,10 +5006,18 @@ fn run_worker_job(
                     let lp = buf.as_mut_ptr();
                     unsafe {
                         ptr::write_bytes(lp, 0, need);
-                        for g in 0..n_groups {
-                            let grp = &exec.groups[g];
-                            let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
-                            dispatch_down(exec, node, grp, r0, r1, lp, width, 0, use_nta);
+                        if span_mode {
+                            for g in 0..n_groups {
+                                let span = &exec.batch_spans[g];
+                                let use_nta = use_nta_cfg && (span.is_l3_hot == 0);
+                                dispatch_down_span(exec, node, span, r0, r1, lp, width, 0, use_nta);
+                            }
+                        } else {
+                            for g in 0..n_groups {
+                                let grp = &exec.groups[g];
+                                let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
+                                dispatch_down(exec, node, grp, r0, r1, lp, width, 0, use_nta);
+                            }
                         }
                         if zero_f32 {
                             if !out_ptr.is_null() {
@@ -4253,11 +5062,21 @@ fn run_worker_job(
                     }
                 }
             }
-            for g in 0..n_groups {
-                let grp = &exec.groups[g];
-                let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
-                unsafe {
-                    dispatch_down(exec, node, grp, r0, r1, out_ptr, h, out_col, use_nta);
+            if span_mode {
+                for g in 0..n_groups {
+                    let span = &exec.batch_spans[g];
+                    let use_nta = use_nta_cfg && (span.is_l3_hot == 0);
+                    unsafe {
+                        dispatch_down_span(exec, node, span, r0, r1, out_ptr, h, out_col, use_nta);
+                    }
+                }
+            } else {
+                for g in 0..n_groups {
+                    let grp = &exec.groups[g];
+                    let use_nta = use_nta_cfg && (grp.is_l3_hot == 0);
+                    unsafe {
+                        dispatch_down(exec, node, grp, r0, r1, out_ptr, h, out_col, use_nta);
+                    }
                 }
             }
             if !out_bf16_ptr.is_null() {
@@ -4292,8 +5111,9 @@ fn run_worker_job(
             let q1 = ((lane + 1) * quads) / lanes_usize;
             let mut r = q0 * 4;
             let band_end = if lane + 1 == lanes_usize { h_n } else { q1 * 4 };
+            let slice_w = if n_tok <= 2048 { 32 } else { 16 };
             while r < band_end {
-                let rend = (r + 16).min(band_end);
+                let rend = (r + slice_w).min(band_end);
                 run_phase_b_slice(r, rend);
                 r = rend;
             }
@@ -4818,6 +5638,7 @@ struct TpRepackJob {
     jobs_len: usize,
     active_workers: usize,
     numa_local_mode: bool,
+    g1_cols: usize,
 }
 
 struct TpRepackPoolShared {
@@ -4857,6 +5678,7 @@ impl TpRepackPool {
             jobs_len: 0,
             active_workers: 0,
             numa_local_mode: false,
+            g1_cols: 2,
         };
         let shared = Arc::new(TpRepackPoolShared {
             epoch: AtomicU64::new(0),
@@ -4929,11 +5751,33 @@ impl TpRepackPool {
         }
     }
 
+    /// Spawn NUMA-local repack workers pinned in REVERSE physical-core order (`[phys-1, phys-2, ..., 0]`).
+    /// When `BatchPrefillDma` yields the top `3` physical cores/node (`[0..5]` active, `[5,6,7]` free),
+    /// `repack_tile_range_capped(..., 3)` wakes ONLY lanes `0..3` pinned to `[7,6,5]` (ZERO core overlap,
+    /// ZERO Linux CFS preemption convoy!), while idle `Stage-DMA` uses all `8` physical cores `[7..0]`!
+    pub fn new_numa_local_reversed(
+        tp_topo: &NumaTopology,
+        num_shards: usize,
+        phys_lanes_per_node: usize,
+    ) -> Self {
+        Self::new_numa_local_ex(tp_topo, num_shards, phys_lanes_per_node, true, usize::MAX)
+    }
+
     pub fn new_numa_local(
         tp_topo: &NumaTopology,
         num_shards: usize,
         phys_lanes_per_node: usize,
         pin_physical: bool,
+    ) -> Self {
+        Self::new_numa_local_ex(tp_topo, num_shards, phys_lanes_per_node, pin_physical, 0)
+    }
+
+    fn new_numa_local_ex(
+        tp_topo: &NumaTopology,
+        num_shards: usize,
+        phys_lanes_per_node: usize,
+        pin_physical: bool,
+        lane_cpu_offset: usize,
     ) -> Self {
         let numa_nodes = num_shards.min(tp_topo.node_cpus.len()).max(1);
         let lanes_per_node = phys_lanes_per_node.clamp(1, 16);
@@ -4950,6 +5794,7 @@ impl TpRepackPool {
             jobs_len: 0,
             active_workers: 0,
             numa_local_mode: true,
+            g1_cols: 2,
         };
         let shared = Arc::new(TpRepackPoolShared {
             epoch: AtomicU64::new(0),
@@ -4964,7 +5809,12 @@ impl TpRepackPool {
             let n_cpus = tp_topo.node_cpus.get(node).cloned().unwrap_or_default();
             for lane in 0..lanes_per_node {
                 let cpu_opt = if pin_physical {
-                    n_cpus.get(lane).copied()
+                    if lane_cpu_offset == usize::MAX {
+                        let top = lanes_per_node.min(n_cpus.len());
+                        n_cpus.get(top.saturating_sub(1 + lane)).copied()
+                    } else {
+                        n_cpus.get(lane_cpu_offset + lane).copied()
+                    }
                 } else {
                     None
                 };
@@ -5021,10 +5871,11 @@ impl TpRepackPool {
                                     let mut idx = lane;
                                     while idx < jobs.len() {
                                         let (slot, gid) = jobs[idx];
-                                        let fmt_layout = stage::StageSlabLayout::for_format(
+                                        let fmt_layout = stage::StageSlabLayout::for_format_ex(
                                             job.geom,
                                             shard.expert_format(gid),
                                             stage::STAGE_TILE_EXPERTS,
+                                            job.g1_cols,
                                         );
                                         unsafe {
                                             stage::repack_expert_node_to_b12x(
@@ -5069,6 +5920,38 @@ impl TpRepackPool {
         s1: usize,
         slab_base: *mut u8,
     ) {
+        self.repack_tile_range_ex(shards, geom, tp_rank, tp_world, ids, s0, s1, slab_base, 2);
+    }
+
+    #[inline]
+    pub fn repack_tile_range_ex(
+        &mut self,
+        shards: &[NodeWeightShard],
+        geom: MoeGeometry,
+        tp_rank: usize,
+        tp_world: usize,
+        ids: &[u16; stage::STAGE_TILE_EXPERTS],
+        s0: usize,
+        s1: usize,
+        slab_base: *mut u8,
+        g1_cols: usize,
+    ) {
+        self.repack_tile_range_capped(shards, geom, tp_rank, tp_world, ids, s0, s1, slab_base, g1_cols, self.lanes_per_node);
+    }
+
+    pub fn repack_tile_range_capped(
+        &mut self,
+        shards: &[NodeWeightShard],
+        geom: MoeGeometry,
+        tp_rank: usize,
+        tp_world: usize,
+        ids: &[u16; stage::STAGE_TILE_EXPERTS],
+        s0: usize,
+        s1: usize,
+        slab_base: *mut u8,
+        g1_cols: usize,
+        max_lanes: usize,
+    ) {
         let mut jobs_buf = [(0usize, 0usize); stage::STAGE_TILE_EXPERTS];
         let mut n_jobs = 0usize;
         for slot in s0..s1.min(stage::STAGE_TILE_EXPERTS) {
@@ -5082,7 +5965,8 @@ impl TpRepackPool {
             return;
         }
         if self.numa_nodes > 0 && tp_world == 1 && shards.len() == self.numa_nodes {
-            let active_lanes = n_jobs.min(self.lanes_per_node).max(1);
+            let cap = max_lanes.clamp(1, self.lanes_per_node);
+            let active_lanes = n_jobs.min(cap).max(1);
             let expected_done = self.numa_nodes * active_lanes;
             let layout = stage::StageSlabLayout::for_geometry(geom, stage::STAGE_TILE_EXPERTS);
             unsafe {
@@ -5098,6 +5982,7 @@ impl TpRepackPool {
                     jobs_len: n_jobs,
                     active_workers: active_lanes,
                     numa_local_mode: true,
+                    g1_cols,
                 };
             }
             self.shared.done.store(0, Ordering::Relaxed);
@@ -5142,6 +6027,7 @@ impl TpRepackPool {
                 jobs_len: n_jobs,
                 active_workers: active,
                 numa_local_mode: false,
+                g1_cols,
             };
         }
         self.shared.done.store(0, Ordering::Relaxed);
@@ -5176,6 +6062,7 @@ pub struct HostExpertEngine {
     pub tier_plan: Option<xfw::TieredPoolPlan>,
     pub cold_tier: Option<cold_tier::ColdTierEngine>,
     miss_gpu_desc: *const mailbox::MissGpuDesc,
+    r0_inflight_pair: Option<(Arc<AtomicU64>, u64)>,
     miss_gpu_layer_meta: Vec<(usize, usize, u32)>,
 }
 
@@ -5422,6 +6309,10 @@ impl HostExpertEngine {
             num_tokens_active: AtomicU32::new(0),
             num_groups: AtomicU32::new(0),
             groups: vec![ExpertGroup::default(); MAX_ROUTES].into_boxed_slice(),
+            batch_span_mode: AtomicBool::new(false),
+            batch_toks_ptr: AtomicU64::new(0),
+            batch_wts_ptr: AtomicU64::new(0),
+            batch_spans: vec![BatchExpertSpan::default(); MAX_ROUTES].into_boxed_slice(),
             prestash_count: AtomicU32::new(0),
             prestash_completed: AtomicU32::new(0),
             prestash_expert_done_lanes: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -5432,6 +6323,7 @@ impl HostExpertEngine {
             stage_slab_ptr: AtomicU64::new(0),
             stage_tp_rank: AtomicU32::new(0),
             stage_tp_world: AtomicU32::new(1),
+            stage_g1_cols: AtomicU32::new(2),
             unpack_layer_id: AtomicU32::new(0),
             unpack_ram_slot: AtomicU32::new(0),
             stage_layout: stage::StageSlabLayout::for_geometry(geom, stage::STAGE_TILE_EXPERTS),
@@ -5501,6 +6393,7 @@ impl HostExpertEngine {
             tier_plan: None,
             cold_tier: None,
             miss_gpu_desc: ptr::null(),
+            r0_inflight_pair: None,
             miss_gpu_layer_meta: Vec::new(),
         })
     }
@@ -5564,7 +6457,19 @@ impl HostExpertEngine {
         ram_slot: u16,
         slab_base: *const u8,
     ) {
+        self.unpack_and_bind_expert_ex(layer_id, local_eid, ram_slot, slab_base, 2);
+    }
+
+    pub fn unpack_and_bind_expert_ex(
+        &mut self,
+        layer_id: usize,
+        local_eid: usize,
+        ram_slot: u16,
+        slab_base: *const u8,
+        g1_cols: usize,
+    ) {
         let global_eid = layer_id * self.exec.geom.num_experts + local_eid;
+        self.exec.stage_g1_cols.store(if g1_cols == 1 { 1 } else { 2 }, Ordering::Relaxed);
         self.seq += 1;
         let seq = self.seq;
         unsafe {
@@ -5714,6 +6619,11 @@ impl HostExpertEngine {
     /// Repack 1 single expert across ALL 64 physical cores (8 NUMA nodes x 8 lanes) into a
     /// `StageSlabLayout::for_geometry(geom, 1)` pinned buffer in ~0.36 ms (zero cache-line sharing).
     pub fn repack_single_expert_b12x(&mut self, global_eid: usize, slab_base: *mut u8) {
+        self.repack_single_expert_b12x_ex(global_eid, slab_base, 2);
+    }
+
+    pub fn repack_single_expert_b12x_ex(&mut self, global_eid: usize, slab_base: *mut u8, g1_cols: usize) {
+        self.exec.stage_g1_cols.store(if g1_cols == 1 { 1 } else { 2 }, Ordering::Relaxed);
         if self.cold_tier.is_some() && !self.exec.shards[0].is_ram_resident(global_eid) {
             self.ensure_global_experts_resident(&[global_eid as u16]);
         }
@@ -5760,7 +6670,19 @@ impl HostExpertEngine {
         end_slot: usize,
         slab_ptr: *mut u8,
     ) {
+        self.stage_b12x_tile_range_ex(global_experts, start_slot, end_slot, slab_ptr, 2);
+    }
+
+    pub fn stage_b12x_tile_range_ex(
+        &mut self,
+        global_experts: &[u16],
+        start_slot: usize,
+        end_slot: usize,
+        slab_ptr: *mut u8,
+        g1_cols: usize,
+    ) {
         let end = end_slot.min(global_experts.len()).min(stage::STAGE_TILE_EXPERTS);
+        self.exec.stage_g1_cols.store(if g1_cols == 1 { 1 } else { 2 }, Ordering::Relaxed);
         if start_slot >= end || slab_ptr.is_null() {
             return;
         }
@@ -6637,75 +7559,140 @@ impl HostExpertEngine {
             }
         }
 
-        // 2. Partition experts into waves with `<= MAX_ROUTES` routes and `<= MAX_ROUTES` groups each.
-        //    When a cold NVMe tier is active, also cap per-wave non-resident experts to fit RAM slots.
+        // 2. Partition experts into resident-first single-pass `BatchExpertSpan` waves (`<= BATCH_SPAN_MAX_M`
+        //    per span, `<= MAX_ROUTES` routes per wave). When NVMe cold-tail tiering is active, schedule
+        //    RAM-resident experts FIRST and asynchronously prefetch NVMe cold-tail experts via 8-worker
+        //    `O_DIRECT` in parallel with the preceding resident wave's ZMM compute (~0 ms visible NVMe stall!).
+        let has_cold = self.cold_tier.is_some() && self.tier_plan.is_some();
         let cold_wave_cap: usize = match (self.cold_tier.as_ref(), self.tier_plan.as_ref()) {
             (Some(ct), Some(plan)) => ct
                 .count_available_ram_slots(layer_id, &[0u64; cold_tier::EXPERT_PIN_MASK_WORDS], plan)
                 .max(1),
             _ => usize::MAX,
         };
+        let cold_io_batch_cap: usize = (256 / self.exec.num_nodes.max(1)).max(1);
         let layer_base = layer_id * num_e;
 
-        // Each wave holds `(global_eid, start_in_sorted, end_in_sorted, total_cnt_for_expert)` slices.
         struct WaveSlice {
             global_eid: u16,
             start: usize,
             end: usize,
             multi_group: bool,
         }
-        let mut waves: Vec<Vec<WaveSlice>> = Vec::new();
-        let mut cur_wave: Vec<WaveSlice> = Vec::new();
-        let mut cur_routes = 0usize;
-        let mut cur_groups = 0usize;
-        let mut cur_cold_nonres = 0usize;
+        let build_waves_for = |eids: &[usize], cap_unique: usize| -> Vec<Vec<WaveSlice>> {
+            let mut out: Vec<Vec<WaveSlice>> = Vec::new();
+            let mut cur_wave: Vec<WaveSlice> = Vec::new();
+            let mut cur_routes = 0usize;
+            let mut cur_spans = 0usize;
+            let mut cur_unique = 0usize;
+            let mut last_eid = u16::MAX;
+            for &e in eids {
+                let cnt = counts[e];
+                if cnt == 0 {
+                    continue;
+                }
+                let global_eid = (layer_base + e) as u16;
+                let mut s = offsets[e];
+                let e_end = offsets[e + 1];
+                let multi_group = cnt > MAX_GROUP_M;
+                while s < e_end {
+                    let rem = e_end - s;
+                    let take = rem.min(BATCH_SPAN_MAX_M).min(MAX_ROUTES);
+                    let adds_e = usize::from(global_eid != last_eid);
+                    let need_flush = !cur_wave.is_empty()
+                        && (cur_routes + take > MAX_ROUTES
+                            || cur_spans + 1 > MAX_ROUTES
+                            || cur_unique + adds_e > cap_unique);
+                    if need_flush {
+                        out.push(std::mem::take(&mut cur_wave));
+                        cur_routes = 0;
+                        cur_spans = 0;
+                        cur_unique = 0;
+                        last_eid = u16::MAX;
+                    }
+                    let added_after = usize::from(global_eid != last_eid);
+                    cur_wave.push(WaveSlice {
+                        global_eid,
+                        start: s,
+                        end: s + take,
+                        multi_group,
+                    });
+                    cur_routes += take;
+                    cur_spans += 1;
+                    cur_unique += added_after;
+                    last_eid = global_eid;
+                    s += take;
+                }
+            }
+            if !cur_wave.is_empty() {
+                out.push(cur_wave);
+            }
+            out
+        };
 
+        let mut res_eids: Vec<usize> = Vec::with_capacity(num_e);
+        let mut miss_eids: Vec<usize> = Vec::new();
         for e in 0..num_e {
-            let cnt = counts[e];
-            if cnt == 0 {
+            if counts[e] == 0 {
                 continue;
             }
-            let global_eid = (layer_base + e) as u16;
-            let non_res = self.cold_tier.is_some()
-                && !self.exec.shards[0].is_ram_resident(global_eid as usize);
-            let mut s = offsets[e];
-            let e_end = offsets[e + 1];
-            let multi_group = cnt > MAX_GROUP_M;
-            while s < e_end {
-                let rem = e_end - s;
-                let take = rem.min(MAX_ROUTES);
-                let n_g = (take + MAX_GROUP_M - 1) / MAX_GROUP_M;
-                let need_flush = !cur_wave.is_empty()
-                    && (cur_routes + take > MAX_ROUTES
-                        || cur_groups + n_g > MAX_ROUTES
-                        || (non_res && cur_cold_nonres + 1 > cold_wave_cap));
-                if need_flush {
-                    waves.push(std::mem::take(&mut cur_wave));
-                    cur_routes = 0;
-                    cur_groups = 0;
-                    cur_cold_nonres = 0;
-                }
-                cur_wave.push(WaveSlice {
-                    global_eid,
-                    start: s,
-                    end: s + take,
-                    multi_group,
-                });
-                cur_routes += take;
-                cur_groups += n_g;
-                if non_res {
-                    cur_cold_nonres += 1;
-                }
-                s += take;
+            if has_cold && !self.exec.shards[0].is_ram_resident(layer_base + e) {
+                miss_eids.push(e);
+            } else {
+                res_eids.push(e);
             }
         }
-        if !cur_wave.is_empty() {
-            waves.push(cur_wave);
+        // Sort resident experts descending by hit count so heavy experts start first in Phase A guided queue
+        res_eids.sort_unstable_by(|&a, &b| counts[b].cmp(&counts[a]).then(a.cmp(&b)));
+        miss_eids.sort_unstable_by(|&a, &b| counts[b].cmp(&counts[a]).then(a.cmp(&b)));
+
+        let mut res_waves = build_waves_for(&res_eids, usize::MAX);
+        let miss_waves = if !miss_eids.is_empty() {
+            let cap = cold_wave_cap.min(cold_io_batch_cap).max(1);
+            build_waves_for(&miss_eids, cap)
+        } else {
+            Vec::new()
+        };
+
+        // If we have cold misses AND only 1 resident wave (e.g. T=512..768) with insufficient free
+        // spare slots to prefetch without evicting active resident experts, peel off `head_e` finished
+        // experts into Wave 0 so Wave 1 can compute 100% overlapped with async O_DIRECT cold prefetch!
+        if !miss_waves.is_empty() && res_waves.len() == 1 && res_eids.len() >= 2 {
+            let need_cold = miss_waves[0]
+                .iter()
+                .map(|ws| ws.global_eid)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            let free_spare = self
+                .tier_plan
+                .as_ref()
+                .and_then(|p| p.free_cold_slots.get(layer_id))
+                .map(|v| v.len())
+                .unwrap_or(0);
+            if free_spare < need_cold && res_eids.len() > need_cold + 4 {
+                // Keep lightweight experts in head wave (fast ~2-3ms) so the heavier tail wave hides 100% of NVMe!
+                let head_cnt = (need_cold + 4).min(res_eids.len() / 2);
+                let split_at = res_eids.len() - head_cnt;
+                let tail_res = &res_eids[..split_at];
+                let head_res = &res_eids[split_at..];
+                let mut w_head = build_waves_for(head_res, usize::MAX);
+                let w_tail = build_waves_for(tail_res, usize::MAX);
+                w_head.extend(w_tail);
+                res_waves = w_head;
+            }
         }
 
-        // 3. Execute waves in sequence: Wave 0 zeroes `out_f32` in parallel, last wave packs `out_bf16` in parallel.
+        let n_res_waves = res_waves.len();
+        let mut waves: Vec<Vec<WaveSlice>> = Vec::with_capacity(n_res_waves + miss_waves.len());
+        waves.extend(res_waves);
+        waves.extend(miss_waves);
+
+        // 3. Execute waves in sequence: Wave 0 zeroes `out_f32`, last wave packs `out_bf16`.
         let num_waves = waves.len();
         self.exec.x_bf16_ext.store(x_bf16.as_ptr() as u64, Ordering::Relaxed);
+        self.exec.batch_toks_ptr.store(sorted_toks.as_ptr() as u64, Ordering::Relaxed);
+        self.exec.batch_wts_ptr.store(sorted_wts.as_ptr() as u64, Ordering::Relaxed);
+        self.exec.batch_span_mode.store(true, Ordering::Relaxed);
         self.exec.all_tokens_active.store(true, Ordering::Relaxed);
         self.exec.skip_inactive_zero.store(true, Ordering::Relaxed);
         self.exec.out_f32.store(out_f32.as_mut_ptr() as u64, Ordering::Relaxed);
@@ -6715,55 +7702,126 @@ impl HostExpertEngine {
             .active_lanes_per_node
             .load(Ordering::Relaxed)
             .clamp(1, self.exec.max_lanes_per_node.min(MAX_LANES_PER_NODE));
+        // Optional lane override for compute-bound batch prefill benchmarking/tuning (0 = auto).
+        static BP_LANES_OVERRIDE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let bp_lanes_ov = *BP_LANES_OVERRIDE.get_or_init(|| {
+            std::env::var("XFLARE_BATCH_PREFILL_LANES")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        });
         let mut wave_global_eids: Vec<u16> = Vec::new();
+        let mut next_cold_eids: Vec<u16> = Vec::new();
+        let mut async_cold_submitted_for: Option<usize> = None;
 
         for (w_idx, wave) in waves.iter().enumerate() {
-            if self.cold_tier.is_some() {
+            if has_cold {
+                // If this wave's cold experts were prefetched asynchronously during the previous wave,
+                // finalize the in-flight O_DIRECT reads now (normally ~0.0 ms wait!).
+                if async_cold_submitted_for == Some(w_idx) {
+                    if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+                        if ct.has_inflight() {
+                            if let Err(e) = ct.complete_inflight(&self.exec.shards, plan) {
+                                panic!("[xflare-cold-tier] FATAL async batch-prefill cold complete failed for layer {layer_id}: {e}");
+                            }
+                        }
+                    }
+                    async_cold_submitted_for = None;
+                }
+                // Guarantee every expert in this wave is resident (no-op for resident waves & prefetched cold waves).
                 wave_global_eids.clear();
+                let mut any_missing = false;
                 for ws in wave {
-                    if !self.exec.shards[0].is_ram_resident(ws.global_eid as usize) {
+                    if wave_global_eids.last().copied() != Some(ws.global_eid) {
                         wave_global_eids.push(ws.global_eid);
                     }
+                    if !self.exec.shards[0].is_ram_resident(ws.global_eid as usize) {
+                        any_missing = true;
+                    }
                 }
-                if !wave_global_eids.is_empty() {
+                if any_missing {
                     self.ensure_global_experts_resident(&wave_global_eids);
+                }
+
+                // Lookahead: if `w_idx + 1` is a cold-miss wave, asynchronously submit its O_DIRECT
+                // fetches RIGHT NOW so 8 NVMe shard workers run 100% overlapped with `w_idx`'s ZMM compute!
+                if w_idx + 1 < num_waves && w_idx + 1 >= n_res_waves && async_cold_submitted_for.is_none() {
+                    next_cold_eids.clear();
+                    for ws in &waves[w_idx + 1] {
+                        let le = (ws.global_eid as usize) % num_e;
+                        if !self.exec.shards[0].is_ram_resident(ws.global_eid as usize)
+                            && !next_cold_eids.contains(&(le as u16))
+                        {
+                            next_cold_eids.push(le as u16);
+                        }
+                    }
+                    if !next_cold_eids.is_empty() {
+                        // Pin EVERY expert in `w_idx` (and any remaining resident waves) so prefetch NEVER
+                        // evicts an expert that is currently executing or still needed later!
+                        let mut pin_mask = [0u64; cold_tier::EXPERT_PIN_MASK_WORDS];
+                        for ws in wave {
+                            cold_tier::pin_active_expert(&mut pin_mask, (ws.global_eid as usize) % num_e);
+                        }
+                        for fut_w in (w_idx + 1)..n_res_waves {
+                            for ws in &waves[fut_w] {
+                                cold_tier::pin_active_expert(&mut pin_mask, (ws.global_eid as usize) % num_e);
+                            }
+                        }
+                        if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+                            let avail = ct.count_available_ram_slots(layer_id, &pin_mask, plan);
+                            if avail >= next_cold_eids.len() {
+                                match ct.submit_missing_experts(
+                                    layer_id,
+                                    &next_cold_eids,
+                                    &pin_mask,
+                                    &self.exec.shards,
+                                    plan,
+                                ) {
+                                    Ok(n) if n > 0 => {
+                                        async_cold_submitted_for = Some(w_idx + 1);
+                                    }
+                                    Ok(_) => {}
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
-            let groups_mut = unsafe {
+            let spans_mut = unsafe {
                 std::slice::from_raw_parts_mut(
-                    self.exec.groups.as_ptr() as *mut ExpertGroup,
+                    self.exec.batch_spans.as_ptr() as *mut BatchExpertSpan,
                     MAX_ROUTES,
                 )
             };
-            let mut n_groups = 0usize;
+            let mut n_spans = 0usize;
             let mut row_cursor = 0usize;
             for ws in wave {
-                let mut pos = ws.start;
-                while pos < ws.end {
-                    let m = (ws.end - pos).min(MAX_GROUP_M);
-                    let mut toks = [0u16; MAX_GROUP_M];
-                    let mut wts = [0.0f32; MAX_GROUP_M];
-                    for j in 0..m {
-                        toks[j] = sorted_toks[pos + j];
-                        wts[j] = sorted_wts[pos + j];
-                    }
-                    groups_mut[n_groups] = ExpertGroup {
-                        expert_id: ws.global_eid,
-                        m: m as u8,
-                        // Disable NTA when an expert spans >=2 consecutive M=12 groups so L2/L3 retains weights!
-                        is_l3_hot: if ws.multi_group { 1 } else { 0 },
-                        row_base: row_cursor as u16,
-                        tokens: toks,
-                        weights: wts,
-                    };
-                    n_groups += 1;
-                    row_cursor += m;
-                    pos += m;
-                }
+                let len = ws.end - ws.start;
+                spans_mut[n_spans] = BatchExpertSpan {
+                    expert_id: ws.global_eid,
+                    is_l3_hot: if ws.multi_group { 1 } else { 0 },
+                    _pad: 0,
+                    row_base: row_cursor as u16,
+                    len: len as u16,
+                    start: ws.start as u32,
+                };
+                n_spans += 1;
+                row_cursor += len;
             }
 
-            let lanes = if self.exec.max_lanes_per_node > active_base
+            let r0_busy = self
+                .r0_inflight_pair
+                .as_ref()
+                .map_or(false, |(done_a, sent)| done_a.load(Ordering::Acquire) < *sent);
+            let lanes = if bp_lanes_ov > 0 {
+                bp_lanes_ov.clamp(1, self.exec.max_lanes_per_node.min(MAX_LANES_PER_NODE))
+            } else if r0_busy {
+                // Leave 2 dedicated physical cores (+ all SMT CPUs) per NUMA node wide open for
+                // concurrent `xflare-stage-ring-r0` AVX-512 tile repack so PCIe 5.0 stays at 50+ GB/s!
+                self.exec.phys_cores_per_node.saturating_sub(3).max(4).min(active_base)
+            } else if self.exec.max_lanes_per_node > active_base
                 && row_cursor >= self.exec.smt_route_thresh
             {
                 self.exec.max_lanes_per_node
@@ -6776,7 +7834,7 @@ impl HostExpertEngine {
                 self.exec.node_phase_b_next[n].0.store(0, Ordering::Relaxed);
             }
             self.exec.num_tokens_active.store(num_tokens as u32, Ordering::Relaxed);
-            self.exec.num_groups.store(n_groups as u32, Ordering::Relaxed);
+            self.exec.num_groups.store(n_spans as u32, Ordering::Relaxed);
             self.exec.phase_b_zero_f32.store(w_idx == 0, Ordering::Relaxed);
             let out_bf16_ptr = if w_idx + 1 == num_waves {
                 out_bf16.as_mut_ptr()
@@ -6816,6 +7874,16 @@ impl HostExpertEngine {
             }
         }
 
+        // Safety cleanup in case any async prefetch remained in flight
+        if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_mut()) {
+            if ct.has_inflight() {
+                let _ = ct.complete_inflight(&self.exec.shards, plan);
+            }
+        }
+
+        self.exec.batch_span_mode.store(false, Ordering::Relaxed);
+        self.exec.batch_toks_ptr.store(0, Ordering::Relaxed);
+        self.exec.batch_wts_ptr.store(0, Ordering::Relaxed);
         self.exec.all_tokens_active.store(false, Ordering::Relaxed);
         self.exec.phase_b_zero_f32.store(false, Ordering::Relaxed);
         self.exec.skip_inactive_zero.store(false, Ordering::Relaxed);
@@ -7138,6 +8206,10 @@ impl HostExpertEngine {
             },
         }
         let r0_ring_epoch = Arc::new(AtomicU64::new(0));
+        let r0_ring_done_seq = Arc::new(AtomicU64::new(0));
+        let r0_bp_active = Arc::new(AtomicBool::new(false));
+        let mut r0_ring_sent_seq: u64 = 0;
+        let mut r0_pinned_slots: Vec<(usize, u16)> = Vec::with_capacity(128);
         let mut r0_ring_tx: Option<std::sync::mpsc::SyncSender<Option<R0StageDmaJob>>> = None;
         let mut r0_ring_ack_rx: Option<std::sync::mpsc::Receiver<bool>> = None;
         let mut r0_ring_return_rx: Option<std::sync::mpsc::Receiver<Option<swap::StageDmaEngine>>> = None;
@@ -7201,8 +8273,9 @@ impl HostExpertEngine {
                 }
                 let ded = spare[(spare.len() - 1).saturating_sub(rank_idx % spare.len())];
                 let mut pool = Vec::with_capacity(per_rank_repack.min(spare.len()));
+                let start = (rank_idx.saturating_mul(per_rank_repack)) % spare.len();
                 for k in 0..spare.len() {
-                    let c = spare[k];
+                    let c = spare[(start + k) % spare.len()];
                     if c != ded && pool.len() < per_rank_repack {
                         pool.push(c);
                     }
@@ -7213,37 +8286,54 @@ impl HostExpertEngine {
                 (Some(ded), pool)
             };
             let (r0_ded, r0_pool) = pick_spare_cpus(cfg.rank0_numa_node, 0);
-            if tp_world > 1 {
-                r0_repack_pool = Some(TpRepackPool::new(&r0_pool));
-            } else if stage_dma.is_some() {
+            if stage_dma.is_some() {
                 // Spawn dedicated `xflare-stage-ring-r0` thread backed by an independent read-only
-                // `TpRepackPool` (`tp_rank = 0, tp_world = 1`) owning the single `StageDmaEngine`
+                // `TpRepackPool` (`tp_rank = 0, tp_world = tp_world`) owning the single `StageDmaEngine`
                 // (with `cuCtxSetCurrent` bound on the worker thread and isolated `r0_ring_epoch`)
-                // so autonomous `ring3` streaming and `STAGE_DMA_TILE` share one unified pinned slab
-                // cache and run 100% concurrently with `CpuShare` without mid-graph re-init or stale `done_seq`!
+                // so autonomous ring streaming (`stream_seq_done`) and `STAGE_DMA_TILE` share one
+                // unified pinned slab cache and run 100% concurrently with `CpuShare` & `BatchPrefillDma`
+                // on TP1, TP2, and TP4 (including NVMe cold-tail tiering via `r0_pinned_slots` +
+                // `r0_ring_done_seq` handshaking and spare-SMT repack pinning)!
+                let r0_has_cold_tier = self.cold_tier.is_some();
+                if let Some(ref mut eng) = stage_dma {
+                    eng.disable_layer_ahead_repack = r0_has_cold_tier;
+                }
                 let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Option<swap::StageDmaEngine>>(1);
                 let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<Option<R0StageDmaJob>>(2);
                 let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<bool>(2);
                 let (ret_tx, ret_rx) = std::sync::mpsc::sync_channel::<Option<swap::StageDmaEngine>>(1);
                 let r0_exec = Arc::clone(&self.exec);
                 let r0_epoch_w = Arc::clone(&r0_ring_epoch);
+                let r0_done_w = Arc::clone(&r0_ring_done_seq);
+                let r0_bp_w = Arc::clone(&r0_bp_active);
                 let r0_mb_addr = mb as *const mailbox::XFlareMailbox as usize;
                 let r0_topo = tp_topo.clone();
                 let r0_num_shards = self.exec.shards.len();
                 let r0_phys_lanes = self.exec.phys_cores_per_node.max(1);
                 let r0_pin_phys = !cfg.cpushare_prefill;
+                let r0_pool_w = r0_pool.clone();
                 if let Ok(hdl) = std::thread::Builder::new()
                     .name("xflare-stage-ring-r0".into())
                     .spawn(move || {
                         if let Some(c) = r0_ded {
                             pin_current_thread(c);
                         }
-                        let mut pool = TpRepackPool::new_numa_local(
-                            &r0_topo,
-                            r0_num_shards,
-                            r0_phys_lanes,
-                            r0_pin_phys,
-                        );
+                        let mut pool = if tp_world > 1 {
+                            TpRepackPool::new(&r0_pool_w)
+                        } else if r0_has_cold_tier {
+                            TpRepackPool::new_numa_local_reversed(
+                                &r0_topo,
+                                r0_num_shards,
+                                r0_phys_lanes,
+                            )
+                        } else {
+                            TpRepackPool::new_numa_local(
+                                &r0_topo,
+                                r0_num_shards,
+                                r0_phys_lanes,
+                                r0_pin_phys,
+                            )
+                        };
                         let mut owned_eng: Option<swap::StageDmaEngine> = init_rx.recv().ok().flatten();
                         if let Some(ref eng) = owned_eng {
                             if !eng.bind_context_to_current_thread() {
@@ -7279,16 +8369,14 @@ impl HostExpertEngine {
                                             &rmb.abort.abort_flag,
                                             stream_seq,
                                             |ids, s0, s1, slab_ptr| {
-                                                pool.repack_tile_range(
-                                                    &r0_exec.shards,
-                                                    r0_exec.geom,
-                                                    0,
-                                                    1,
-                                                    ids,
-                                                    s0,
-                                                    s1,
-                                                    slab_ptr,
-                                                );
+                                                let rg1 = if rmb.stage_ring_v9.g1_cols == 1 { 1 } else { 2 };
+                                                let max_l = if r0_has_cold_tier && r0_bp_w.load(Ordering::Acquire) {
+                                                    let bp_c = r0_phys_lanes.saturating_sub(3).max(4).min(r0_phys_lanes.saturating_sub(1).max(1));
+                                                    r0_phys_lanes.saturating_sub(bp_c).max(1)
+                                                } else {
+                                                    r0_phys_lanes
+                                                };
+                                                pool.repack_tile_range_capped(&r0_exec.shards, r0_exec.geom, 0, tp_world, ids, s0, s1, slab_ptr, rg1, max_l);
                                             },
                                             || {
                                                 if !stream_done_published {
@@ -7313,6 +8401,7 @@ impl HostExpertEngine {
                                             let _ = ack_tx.send(false);
                                         }
                                     }
+                                    r0_done_w.fetch_add(1, Ordering::Release);
                                 }
                                 R0StageDmaJob::DmaTile {
                                     layer_id,
@@ -7342,16 +8431,7 @@ impl HostExpertEngine {
                                                 sh0.expert_format(idx)
                                             },
                                             |ids, s0, s1, slab_ptr| {
-                                                pool.repack_tile_range(
-                                                    &r0_exec.shards,
-                                                    r0_exec.geom,
-                                                    0,
-                                                    1,
-                                                    ids,
-                                                    s0,
-                                                    s1,
-                                                    slab_ptr,
-                                                );
+                                                pool.repack_tile_range_ex(&r0_exec.shards, r0_exec.geom, 0, tp_world, ids, s0, s1, slab_ptr, planes.eff_g1_cols());
                                             },
                                             || false,
                                             || {
@@ -7367,6 +8447,7 @@ impl HostExpertEngine {
                                     } else {
                                         let _ = ack_tx.send(false);
                                     }
+                                    r0_done_w.fetch_add(1, Ordering::Release);
                                 }
                             }
                         }
@@ -7379,6 +8460,9 @@ impl HostExpertEngine {
                     r0_ring_return_rx = Some(ret_rx);
                     r0_ring_handle = Some(hdl);
                 }
+            }
+            if tp_world > 1 && r0_ring_tx.is_none() {
+                r0_repack_pool = Some(TpRepackPool::new(&r0_pool));
             }
             let sam_pin = r0_pool.last().copied().or(r0_ded);
             sam_handle = sam::spawn_sam_worker(
@@ -7457,15 +8541,34 @@ impl HostExpertEngine {
                                     }
                                     if let Some(ref mut eng) = eng_opt {
                                         let n_pref = n_t.clamp(1, mailbox::MAX_STAGE_RING_BUFS);
+                                        let tot_tiles = pmb.stage_ring_v9.total_tiles as usize;
+                                        let is_autonomous_stream = tot_tiles > 0;
+                                        let n_pack = if is_autonomous_stream
+                                            && tot_tiles > n_pref
+                                            && tot_tiles <= mailbox::MAX_STAGE_RING_BUFS
+                                        {
+                                            tot_tiles
+                                        } else {
+                                            n_pref
+                                        };
                                         let layer_off = (l_id * num_experts) as u16;
                                         let mut pref_tiles = [[u16::MAX; stage::STAGE_TILE_EXPERTS]; mailbox::MAX_STAGE_RING_BUFS];
                                         for i in 0..n_r.min(mailbox::MAX_MAILBOX_ROUTES_V9) {
                                             let r = pmb.routes_ext[i];
-                                            let b = (r.flags as usize).min(n_pref - 1);
+                                            let b = (r.flags as usize).min(n_pack - 1);
                                             let pos = (r.token_id as usize).min(stage::STAGE_TILE_EXPERTS - 1);
                                             pref_tiles[b][pos] = layer_off + r.expert_id;
                                         }
                                         let mut signaled = false;
+                                        let mut stream_done_published = false;
+                                        if is_autonomous_stream {
+                                            // Latch doorbell immediately (matching `xflare-stage-ring-r0`) so GPU
+                                            // `hybrid_stage_wait` overlaps Stage-DMA with Step-B / `self.hot` and
+                                            // never deadlocks when `tot_tiles > n_pref`!
+                                            signaled = true;
+                                            pmb.done.status.store(0, Ordering::Relaxed);
+                                            pmb.done.done_seq.store(seq, Ordering::Release);
+                                        }
                                         let ok = eng.execute_prefetch_ring_v9(
                                             l_id,
                                             num_layers,
@@ -7474,7 +8577,7 @@ impl HostExpertEngine {
                                                 let idx = (nl * num_experts).min(sh0.expert_fmt.len().saturating_sub(1));
                                                 sh0.expert_format(idx)
                                             },
-                                            &pref_tiles[..n_pref],
+                                            &pref_tiles[..n_pack],
                                             &pmb.stage_ring_v9,
                                             &pmb.layer_tiles,
                                             num_experts,
@@ -7482,18 +8585,14 @@ impl HostExpertEngine {
                                             &pmb.abort.abort_flag,
                                             p_last_seq,
                                             |ids, s0, s1, slab_ptr| {
-                                                p_repack_pool.repack_tile_range(
-                                                    &p_exec.shards,
-                                                    p_exec.geom,
-                                                    p_rank,
-                                                    tp_world,
-                                                    ids,
-                                                    s0,
-                                                    s1,
-                                                    slab_ptr,
-                                                );
+                                                let rg1 = if pmb.stage_ring_v9.g1_cols == 1 { 1 } else { 2 };
+                                                p_repack_pool.repack_tile_range_ex(&p_exec.shards, p_exec.geom, p_rank, tp_world, ids, s0, s1, slab_ptr, rg1);
                                             },
                                             || {
+                                                if !stream_done_published {
+                                                    stream_done_published = true;
+                                                    pmb.stage_ring_v9.store_stream_done(seq);
+                                                }
                                                 if !signaled {
                                                     signaled = true;
                                                     pmb.done.status.store(0, Ordering::Relaxed);
@@ -7501,11 +8600,15 @@ impl HostExpertEngine {
                                                 }
                                             },
                                         );
+                                        if !stream_done_published {
+                                            pmb.stage_ring_v9.store_stream_done(seq);
+                                        }
                                         if !signaled {
                                             pmb.done.status.store(if ok { 0 } else { 2 }, Ordering::Relaxed);
                                             pmb.done.done_seq.store(seq, Ordering::Release);
                                         }
                                     } else {
+                                        pmb.stage_ring_v9.store_stream_done(seq);
                                         pmb.done.status.store(2, Ordering::Relaxed);
                                         pmb.done.done_seq.store(seq, Ordering::Release);
                                     }
@@ -7525,10 +8628,15 @@ impl HostExpertEngine {
                                         for i in 0..n_r.min(stage::STAGE_TILE_EXPERTS * 2) {
                                             let r = pmb.routes[i];
                                             let pos = (r.token_id as usize).min(stage::STAGE_TILE_EXPERTS - 1);
-                                            if (r.flags & 1) == 0 {
+                                            if r.flags == 0 {
                                                 cur_ids[pos] = layer_off + r.expert_id;
                                             } else {
                                                 let nl_off = match r.flags {
+                                                    f if (f & 0x80) != 0 => {
+                                                        let nl = ((f & 0x7F) as usize).min(num_layers - 1);
+                                                        next_layer_hint = Some(nl);
+                                                        (nl * num_experts) as u16
+                                                    }
                                                     3 => {
                                                         let nl = (l_id + 1).min(num_layers - 1);
                                                         next_layer_hint = Some(nl);
@@ -7570,16 +8678,7 @@ impl HostExpertEngine {
                                                 sh0.expert_format(idx)
                                             },
                                             |ids, s0, s1, slab_ptr| {
-                                                p_repack_pool.repack_tile_range(
-                                                    &p_exec.shards,
-                                                    p_exec.geom,
-                                                    p_rank,
-                                                    tp_world,
-                                                    ids,
-                                                    s0,
-                                                    s1,
-                                                    slab_ptr,
-                                                );
+                                                p_repack_pool.repack_tile_range_ex(&p_exec.shards, p_exec.geom, p_rank, tp_world, ids, s0, s1, slab_ptr, planes.eff_g1_cols());
                                             },
                                             || false,
                                             || {
@@ -7827,7 +8926,7 @@ impl HostExpertEngine {
                             }
                         }
                     }
-                    if tp_world == 1 && r0_ring_tx.is_some() && !stage_dma_failed {
+                    if r0_ring_tx.is_some() && !stage_dma_failed {
                         r0_ring_epoch.store(seq, Ordering::Release);
                         let n_pref = num_tokens.clamp(1, mailbox::MAX_STAGE_RING_BUFS);
                         let tot_tiles = mb.stage_ring_v9.total_tiles as usize;
@@ -7848,6 +8947,41 @@ impl HostExpertEngine {
                             let pos = (r.token_id as usize).min(stage::STAGE_TILE_EXPERTS - 1);
                             pref_tiles[b][pos] = layer_off + r.expert_id;
                         }
+                        if self.cold_tier.is_some() {
+                            while r0_ring_done_seq.load(Ordering::Acquire) < r0_ring_sent_seq {
+                                std::hint::spin_loop();
+                            }
+                            if !r0_pinned_slots.is_empty() {
+                                if let Some(ct) = self.cold_tier.as_mut() {
+                                    ct.unpin_ram_slots(&r0_pinned_slots);
+                                }
+                                r0_pinned_slots.clear();
+                            }
+                            let mut r0_eids = Vec::with_capacity(n_pack * stage::STAGE_TILE_EXPERTS);
+                            for b in 0..n_pack {
+                                for &gid in &pref_tiles[b] {
+                                    if gid != u16::MAX && !r0_eids.contains(&gid) {
+                                        r0_eids.push(gid);
+                                    }
+                                }
+                            }
+                            if !r0_eids.is_empty() {
+                                self.ensure_global_experts_resident(&r0_eids);
+                                if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_ref()) {
+                                    for &gid in &r0_eids {
+                                        let lid = (gid as usize) / num_experts;
+                                        let le = (gid as usize) % num_experts;
+                                        if lid < plan.ram_slot_of_eid.len() && le < plan.ram_slot_of_eid[lid].len() {
+                                            let slot = plan.ram_slot_of_eid[lid][le];
+                                            if slot != u16::MAX {
+                                                r0_pinned_slots.push((lid, slot));
+                                            }
+                                        }
+                                    }
+                                    ct.pin_ram_slots(&r0_pinned_slots);
+                                }
+                            }
+                        }
                         let job = R0StageDmaJob::PrefetchRing {
                             layer_id,
                             n_pref: n_pack,
@@ -7856,6 +8990,7 @@ impl HostExpertEngine {
                             sync_ack: !is_autonomous_stream,
                         };
                         if r0_ring_tx.as_ref().unwrap().send(Some(job)).is_ok() {
+                            r0_ring_sent_seq += 1;
                             let ok = if is_autonomous_stream {
                                 true
                             } else {
@@ -7931,10 +9066,12 @@ impl HostExpertEngine {
                                         );
                                     }
                                 } else {
-                                    (*eng_ptr).stage_b12x_tile_range(ids, s0, s1, slab_ptr)
+                                    let rg1 = if mb.stage_ring_v9.g1_cols == 1 { 1 } else { 2 };
+                                    (*eng_ptr).stage_b12x_tile_range_ex(ids, s0, s1, slab_ptr, rg1)
                                 }
                             },
                             || {
+                                mb.stage_ring_v9.store_stream_done(seq);
                                 if !signaled {
                                     signaled = true;
                                     mb.done.status.store(0, Ordering::Relaxed);
@@ -7942,11 +9079,13 @@ impl HostExpertEngine {
                                 }
                             },
                         );
+                        mb.stage_ring_v9.store_stream_done(seq);
                         if !signaled {
                             mb.done.status.store(if ok { 0 } else { 2 }, Ordering::Relaxed);
                             mb.done.done_seq.store(seq, Ordering::Release);
                         }
                     } else {
+                        mb.stage_ring_v9.store_stream_done(seq);
                         mb.done.status.store(2, Ordering::Relaxed);
                         mb.done.done_seq.store(seq, Ordering::Release);
                     }
@@ -8002,10 +9141,15 @@ impl HostExpertEngine {
                         for i in 0..num_routes.min(stage::STAGE_TILE_EXPERTS * 2) {
                             let r = mb.routes[i];
                             let pos = (r.token_id as usize).min(stage::STAGE_TILE_EXPERTS - 1);
-                            if (r.flags & 1) == 0 {
+                            if r.flags == 0 {
                                 cur_ids[pos] = layer_off + r.expert_id;
                             } else {
                                 let next_layer_off = match r.flags {
+                                    f if (f & 0x80) != 0 => {
+                                        let nl = ((f & 0x7F) as usize).min(num_layers - 1);
+                                        next_layer_hint = Some(nl);
+                                        (nl * num_experts) as u16
+                                    }
                                     3 => {
                                         let nl = (layer_id + 1).min(num_layers - 1);
                                         next_layer_hint = Some(nl);
@@ -8031,9 +9175,49 @@ impl HostExpertEngine {
                         };
                         (cur_ids, next_ids, has_next, next_layer_hint, planes)
                     };
-                    if tp_world == 1 && r0_ring_tx.is_some() && !stage_dma_failed {
+                    if r0_ring_tx.is_some() && !stage_dma_failed {
                         r0_ring_epoch.store(seq, Ordering::Release);
                         let (cur_ids, next_ids, has_next, next_layer_hint, planes) = parse_dma_tile();
+                        if self.cold_tier.is_some() {
+                            while r0_ring_done_seq.load(Ordering::Acquire) < r0_ring_sent_seq {
+                                std::hint::spin_loop();
+                            }
+                            if !r0_pinned_slots.is_empty() {
+                                if let Some(ct) = self.cold_tier.as_mut() {
+                                    ct.unpin_ram_slots(&r0_pinned_slots);
+                                }
+                                r0_pinned_slots.clear();
+                            }
+                            let mut r0_eids = Vec::with_capacity(stage::STAGE_TILE_EXPERTS * 2);
+                            for &gid in &cur_ids {
+                                if gid != u16::MAX && !r0_eids.contains(&gid) {
+                                    r0_eids.push(gid);
+                                }
+                            }
+                            if has_next {
+                                for &gid in &next_ids {
+                                    if gid != u16::MAX && !r0_eids.contains(&gid) {
+                                        r0_eids.push(gid);
+                                    }
+                                }
+                            }
+                            if !r0_eids.is_empty() {
+                                self.ensure_global_experts_resident(&r0_eids);
+                                if let (Some(ct), Some(plan)) = (self.cold_tier.as_mut(), self.tier_plan.as_ref()) {
+                                    for &gid in &r0_eids {
+                                        let lid = (gid as usize) / num_experts;
+                                        let le = (gid as usize) % num_experts;
+                                        if lid < plan.ram_slot_of_eid.len() && le < plan.ram_slot_of_eid[lid].len() {
+                                            let slot = plan.ram_slot_of_eid[lid][le];
+                                            if slot != u16::MAX {
+                                                r0_pinned_slots.push((lid, slot));
+                                            }
+                                        }
+                                    }
+                                    ct.pin_ram_slots(&r0_pinned_slots);
+                                }
+                            }
+                        }
                         let job = R0StageDmaJob::DmaTile {
                             layer_id,
                             cur_ids,
@@ -8044,6 +9228,7 @@ impl HostExpertEngine {
                             epoch_seq: seq,
                         };
                         let ok = if r0_ring_tx.as_ref().unwrap().send(Some(job)).is_ok() {
+                            r0_ring_sent_seq += 1;
                             r0_ring_ack_rx
                                 .as_ref()
                                 .and_then(|rx| rx.recv().ok())
@@ -8100,7 +9285,7 @@ impl HostExpertEngine {
                                         );
                                     }
                                 } else {
-                                    (*eng_ptr).stage_b12x_tile_range(ids, s0, s1, slab_ptr)
+                                    (*eng_ptr).stage_b12x_tile_range_ex(ids, s0, s1, slab_ptr, planes.eff_g1_cols())
                                 }
                             },
                             || false,
@@ -8205,6 +9390,12 @@ impl HostExpertEngine {
                             let tc0 = std::time::Instant::now();
                             let (x_s, ids_s, w_s, out_f32_s, out_bf16_s) =
                                 bp.host_slices_mut(req_tok, req_k);
+                            if r0_ring_done_seq.load(Ordering::Acquire) < r0_ring_sent_seq {
+                                self.r0_inflight_pair = Some((Arc::clone(&r0_ring_done_seq), r0_ring_sent_seq));
+                            } else {
+                                self.r0_inflight_pair = None;
+                            }
+                            r0_bp_active.store(true, Ordering::Release);
                             let (n_routes, n_waves) = self.forward_bf16_batch_prefill(
                                 bp_layer,
                                 req_tok,
@@ -8215,6 +9406,8 @@ impl HostExpertEngine {
                                 out_f32_s,
                                 out_bf16_s,
                             );
+                            r0_bp_active.store(false, Ordering::Release);
+                            self.r0_inflight_pair = None;
                             bp.total_compute_ns += tc0.elapsed().as_nanos() as u64;
                             bp.total_layers += 1;
                             bp.total_tokens += req_tok as u64;
@@ -8232,12 +9425,21 @@ impl HostExpertEngine {
                     total_calls += 1;
                 }
                 mailbox::MAILBOX_CMD_MOE_FORWARD => {
+                    if !r0_pinned_slots.is_empty() {
+                        while r0_ring_done_seq.load(Ordering::Acquire) < r0_ring_sent_seq {
+                            std::hint::spin_loop();
+                        }
+                        if let Some(ct) = self.cold_tier.as_mut() {
+                            ct.unpin_ram_slots(&r0_pinned_slots);
+                        }
+                        r0_pinned_slots.clear();
+                    }
                     if layer_id < first_routed_layer { first_routed_layer = layer_id; }
                     let t0 = std::time::Instant::now();
                     let is_decode_step = num_tokens <= 128 || (mb.door.flags & mailbox::MAILBOX_FLAG_HOT_HITS) != 0;
                     if is_decode_step {
                         r0_ring_epoch.store(seq, Ordering::Release);
-                        if last_done_layer != usize::MAX && layer_id < last_done_layer {
+                        if last_done_layer != usize::MAX && layer_id < last_done_layer && layer_id == first_routed_layer {
                             // Observed a true step wrap-around: latch the highest routed layer seen in a full pass
                             // (prevents false mid-step swap triggers on step 1 while supporting dense-prefix + MTP models).
                             if step_max_layer > first_routed_layer {
@@ -8434,14 +9636,17 @@ impl HostExpertEngine {
                                                     slab_ptr,
                                                 );
                                             } else {
-                                                (*eng_ptr).repack_single_expert_b12x(global_eid, slab_ptr);
+                                                let l_idx = global_eid / num_experts;
+                                                let g1c = if l_idx < mailbox::MAX_HOT_LAYERS && mb.layer_hot_v9[l_idx].g1_cols == 1 { 1 } else { 2 };
+                                                (*eng_ptr).repack_single_expert_b12x_ex(global_eid, slab_ptr, g1c);
                                             }
                                         },
                                         |l, e| unsafe { (*eng_ptr).is_expert_ram_resident(l, e) },
                                         |l| unsafe { (*eng_ptr).alloc_swap_ram_slot(l) },
                                         |l, s| unsafe { (*eng_ptr).free_swap_ram_slot(l, s) },
                                         |l, old_e, ram_slot, d2h_ptr| unsafe {
-                                            (*eng_ptr).unpack_and_bind_expert(l, old_e, ram_slot, d2h_ptr);
+                                            let g1c = if l < mailbox::MAX_HOT_LAYERS && mb.layer_hot_v9[l].g1_cols == 1 { 1 } else { 2 };
+                                            (*eng_ptr).unpack_and_bind_expert_ex(l, old_e, ram_slot, d2h_ptr, g1c);
                                         },
                                         |l, new_e| unsafe {
                                             (*eng_ptr).unbind_and_reclaim_swap_expert(l, new_e);
@@ -8572,6 +9777,15 @@ impl HostExpertEngine {
         }
 
         peer_stop.store(true, Ordering::SeqCst);
+        if !r0_pinned_slots.is_empty() {
+            while r0_ring_done_seq.load(Ordering::Acquire) < r0_ring_sent_seq {
+                std::hint::spin_loop();
+            }
+            if let Some(ct) = self.cold_tier.as_mut() {
+                ct.unpin_ram_slots(&r0_pinned_slots);
+            }
+            r0_pinned_slots.clear();
+        }
         if let Some(tx) = r0_ring_tx.take() {
             let _ = tx.send(None);
         }
@@ -10331,6 +11545,65 @@ mod p64_tests {
     }
 
     #[test]
+    #[ignore]
+    fn bench_glm54_nvfp4_batch_prefill() {
+        let geom = MoeGeometry {
+            hidden: 6144,
+            inter: 2048,
+            num_experts: 256,
+            act: GatedAct::SwiGlu,
+        };
+        for &fmt in &[ExpertFormat::Nvfp4B12xBlock16, ExpertFormat::Mxfp4Block32] {
+        let fmts = [fmt];
+        for &lanes in &[8usize, 14usize, 16usize] {
+            let mut eng = HostExpertEngine::new_synthetic_with_formats(geom, &fmts, 256, lanes, false, false).unwrap();
+            for &t_real in &[256usize, 512, 723, 1024, 1536, 2048] {
+                let top_k = 8usize;
+                let mut x_bf16 = vec![0u16; t_real * geom.hidden];
+                for (i, w) in x_bf16.iter_mut().enumerate() {
+                    *w = f32_to_bf16((((i * 19 + 7) % 41) as f32 - 20.0) * 0.03);
+                }
+                // Realistic ~90% cold routes (240 cold experts, Zipf-ish distribution)
+                let mut miss_ids = vec![-1i32; t_real * top_k];
+                let mut weights = vec![0.0f32; t_real * top_k];
+                let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+                for tok in 0..t_real {
+                    for k in 0..top_k {
+                        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                        let u = (rng & 0xFFFF) as f64 / 65536.0;
+                        // ~10% hot hit (-1), ~90% cold distributed with Zipf skew across 240 experts
+                        if (rng >> 16) % 10 == 0 {
+                            continue;
+                        }
+                        let eid = ((u * u * 240.0) as usize).min(239) + 16;
+                        miss_ids[tok * top_k + k] = eid as i32;
+                        weights[tok * top_k + k] = 0.125;
+                    }
+                }
+                let mut out_f32 = vec![0.0f32; t_real * geom.hidden];
+                let mut out_bf16 = vec![0u16; t_real * geom.hidden];
+                // Warmup 1 call
+                let (nr, nw) = eng.forward_bf16_batch_prefill(0, t_real, top_k, &x_bf16, &miss_ids, &weights, &mut out_f32, &mut out_bf16);
+                let iters = if t_real <= 1024 { 5 } else { 3 };
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    eng.forward_bf16_batch_prefill(0, t_real, top_k, &x_bf16, &miss_ids, &weights, &mut out_f32, &mut out_bf16);
+                }
+                let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+                let tot_103_s = avg_ms * 103.0 / 1000.0;
+                let flops_per_layer = (nr as f64) * 3.0 * (geom.hidden as f64) * (geom.inter as f64) * 2.0;
+                let tflops = flops_per_layer / (avg_ms * 1e-3) / 1e12;
+                println!(
+                    "[GLM54-BP {:?} lanes={lanes:2}] T={t_real:4} routes={nr:5} waves={nw} | {avg_ms:6.2} ms/L | 103L={tot_103_s:5.2}s | {tflops:5.2} TFLOPs",
+                    fmt
+                );
+            }
+            drop(eng);
+        }
+        }
+    }
+
+    #[test]
     fn test_smt_phys_only_prestash_and_m1_downshift_parity() {
         let topo = NumaTopology::detect();
         let phys = detect_phys_cores_on_node(&topo.node_cpus[0]);
@@ -10955,5 +12228,216 @@ mod p64_tests {
             assert_eq!(*ptr.add(4096), 0x5A);
             libc::munmap(ptr as *mut c_void, map_len);
         }
+    }
+
+    #[test]
+    fn test_b12x_nvfp4_g1_cols_1_vs_2_repack_unpack() {
+        let geom = MoeGeometry { hidden: 256, inter: 128, num_experts: 4, act: GatedAct::SwiGlu };
+        let shard = NodeWeightShard::alloc_synthetic_with_formats(
+            geom,
+            1,
+            0,
+            &[ExpertFormat::Nvfp4B12xBlock16],
+            4,
+            false,
+        )
+        .expect("alloc nvfp4 b12x shard");
+
+        // Assign distinct known global scales per expert (up == gate for a4_token)
+        let s_up = [0.25f32, 0.50, 0.75, 1.25];
+        let s_dn = [1.50f32, 2.50, 3.50, 4.50];
+        for eid in 0..4usize {
+            let off = shard.slot_byte_off[eid].load(Ordering::Relaxed);
+            unsafe {
+                let meta = shard.buf.ptr.add(off) as *mut Nvfp4ExpertMeta;
+                (*meta).scale_gu = s_up[eid];
+                (*meta).scale_up = s_up[eid];
+                (*meta).scale_dn = s_dn[eid];
+            }
+        }
+
+        // 1) g1_cols == 1 (`a4_token` 1D [S]): contiguous 4 B/expert (128 B for S=32)
+        let lay1 = stage::StageSlabLayout::for_format_ex(geom, ExpertFormat::Nvfp4B12xBlock16, 32, 1);
+        assert_eq!(lay1.g1_cols, 1);
+        assert_eq!(lay1.g1_bytes, 32 * 4);
+        assert_eq!(lay1.g2_bytes, 32 * 4);
+        let mut slab1 = vec![0xCCu8; lay1.slab_bytes];
+        for slot in 0..4usize {
+            unsafe {
+                stage::repack_expert_node_to_b12x(&shard, geom, &lay1, 0, slot, slot, slab1.as_mut_ptr());
+            }
+        }
+        unsafe {
+            let g1 = slab1.as_ptr().add(lay1.g1_off) as *const f32;
+            let g2 = slab1.as_ptr().add(lay1.g2_off) as *const f32;
+            for slot in 0..4usize {
+                assert_eq!(*g1.add(slot), s_up[slot], "1D g1 mismatch at slot {slot}");
+                assert_eq!(*g2.add(slot), s_dn[slot], "g2 mismatch at slot {slot}");
+            }
+        }
+
+        // 2) g1_cols == 2 (`a16` 2D [S, 2]): interleaved 8 B/expert (256 B for S=32)
+        let lay2 = stage::StageSlabLayout::for_format_ex(geom, ExpertFormat::Nvfp4B12xBlock16, 32, 2);
+        assert_eq!(lay2.g1_cols, 2);
+        assert_eq!(lay2.g1_bytes, 32 * 8);
+        assert_eq!(lay2.g2_bytes, 32 * 4);
+        let mut slab2 = vec![0xCCu8; lay2.slab_bytes];
+        for slot in 0..4usize {
+            unsafe {
+                stage::repack_expert_node_to_b12x(&shard, geom, &lay2, 0, slot, slot, slab2.as_mut_ptr());
+            }
+        }
+        unsafe {
+            let g1 = slab2.as_ptr().add(lay2.g1_off) as *const f32;
+            let g2 = slab2.as_ptr().add(lay2.g2_off) as *const f32;
+            for slot in 0..4usize {
+                assert_eq!(*g1.add(slot * 2), s_up[slot]);
+                assert_eq!(*g1.add(slot * 2 + 1), s_up[slot]);
+                assert_eq!(*g2.add(slot), s_dn[slot]);
+            }
+        }
+
+        // 3) Single-expert g1_cols == 1 repack -> unpack round-trip preserves scale_gu == scale_up
+        let lay_s1 = stage::StageSlabLayout::for_format_ex(geom, ExpertFormat::Nvfp4B12xBlock16, 1, 1);
+        assert_eq!(lay_s1.g1_bytes, 4);
+        let mut single_slab = vec![0u8; lay_s1.slab_bytes];
+        unsafe {
+            stage::repack_expert_node_to_b12x(&shard, geom, &lay_s1, 0, 2, 0, single_slab.as_mut_ptr());
+            let dst_off = shard.slot_byte_off[3].load(Ordering::Relaxed);
+            stage::unpack_expert_node_range_from_slab_ex(
+                &shard,
+                geom,
+                ExpertFormat::Nvfp4B12xBlock16,
+                1,
+                1,
+                0,
+                single_slab.as_ptr(),
+                dst_off,
+                0,
+                shard.inter_per_node,
+                0,
+                shard.hidden_per_node,
+            );
+            let dst_meta = *(shard.buf.ptr.add(dst_off) as *const Nvfp4ExpertMeta);
+            assert_eq!(dst_meta.scale_up, s_up[2]);
+            assert_eq!(dst_meta.scale_gu, s_up[2]);
+            assert_eq!(dst_meta.scale_dn, s_dn[2]);
+        }
+    }
+
+    #[test]
+    fn test_b12x_nvfp4_128tile_zero_rfo_repack_matches_unpack() {
+        // Exercise the exact 128-row aligned fast path (`inter_per_node = 256`, `hidden_per_node = 256`)
+        let geom = MoeGeometry { hidden: 256, inter: 256, num_experts: 2, act: GatedAct::SwiGlu };
+        let fmts = vec![ExpertFormat::Nvfp4B12xBlock16; 2];
+        let mut eng = HostExpertEngine::new_synthetic_with_formats(geom, &fmts, 1, 1, false, false).unwrap();
+        let lay = stage::StageSlabLayout::for_format_ex(geom, ExpertFormat::Nvfp4B12xBlock16, 1, 1);
+        let mut slab = vec![0u8; lay.slab_bytes + 64];
+        let align_off = (64 - (slab.as_ptr() as usize & 63)) & 63;
+        let slab_ptr = unsafe { slab.as_mut_ptr().add(align_off) };
+        let sh = &eng.exec.shards[0];
+        let orig_gu = unsafe { std::slice::from_raw_parts(sh.gate_up_ptr(0), sh.inter_per_node * ExpertFormat::Nvfp4B12xBlock16.gate_up_row_bytes(geom.hidden)).to_vec() };
+        let orig_dn = unsafe { std::slice::from_raw_parts(sh.down_ptr(0), sh.hidden_per_node * ExpertFormat::Nvfp4B12xBlock16.down_row_bytes(geom.inter)).to_vec() };
+        let orig_meta = unsafe { sh.nvfp4_meta(0) };
+        unsafe {
+            stage::repack_expert_node_to_b12x(sh, geom, &lay, 0, 0, 0, slab_ptr);
+        }
+        // Unpack into expert slot 1 and compare byte-for-byte with original expert 0!
+        eng.unpack_and_bind_expert_ex(0, 1, 1, slab_ptr, 1);
+        let sh2 = &eng.exec.shards[0];
+        let rt_gu = unsafe { std::slice::from_raw_parts(sh2.gate_up_ptr(1), orig_gu.len()) };
+        let rt_dn = unsafe { std::slice::from_raw_parts(sh2.down_ptr(1), orig_dn.len()) };
+        let rt_meta = unsafe { sh2.nvfp4_meta(1) };
+        assert_eq!(orig_gu, rt_gu, "128-row zero-RFO gate_up repack/unpack mismatch");
+        assert_eq!(orig_dn, rt_dn, "128-row zero-RFO down repack/unpack mismatch");
+        assert_eq!(orig_meta.effective_scale_up().to_bits(), rt_meta.effective_scale_up().to_bits());
+        assert_eq!(orig_meta.scale_dn.to_bits(), rt_meta.scale_dn.to_bits());
+    }
+
+    #[test]
+    fn test_nvfp4_wide_batch_prefill_matches_scalar_ref() {
+        // Verify M=5..12 L1D 4x6 ZMM NVFP4 kernel AND wide-M (M=37) single-pass BatchExpertSpan
+        // match `forward_scalar_ref` to BF16 precision (<= 0.025 rel err / 0.0005 cos delta).
+        let geom = MoeGeometry {
+            hidden: 256,
+            inter: 128,
+            num_experts: 8,
+            act: GatedAct::SwiGlu,
+        };
+        let fmts = [ExpertFormat::Nvfp4B12xBlock16];
+        let mut eng = HostExpertEngine::new_synthetic_with_formats(geom, &fmts, 8, 2, false, false).unwrap();
+        let t = 64usize;
+        let top_k = 4usize;
+        let mut x_bf16 = vec![0u16; t * geom.hidden];
+        for (i, w) in x_bf16.iter_mut().enumerate() {
+            *w = f32_to_bf16((((i * 23 + 11) % 37) as f32 - 18.0) * 0.025);
+        }
+        // Expert 0 gets 37 tokens (>12 -> wide-M path), Expert 1 gets 9 tokens (5..=12 ZMM path),
+        // Expert 2 gets 4 tokens (M<=4 YMM path), rest spread across 3..7.
+        let mut miss_ids = vec![-1i32; t * top_k];
+        let mut weights = vec![0.0f32; t * top_k];
+        let mut routes: Vec<CpuRoute> = Vec::new();
+        for tok in 0..t {
+            let e0 = if tok < 37 { 0 } else if tok < 46 { 1 } else if tok < 50 { 2 } else { 3 + (tok % 5) };
+            let e1 = (tok % 7) + 1;
+            for (slot, eid) in [(0, e0), (1, e1)] {
+                let wt = 0.25 + 0.05 * (slot as f32);
+                miss_ids[tok * top_k + slot] = eid as i32;
+                weights[tok * top_k + slot] = wt;
+                routes.push(CpuRoute {
+                    expert_id: eid as u16,
+                    token_id: tok as u8,
+                    flags: 0,
+                    weight: wt,
+                });
+            }
+        }
+        let mut out_f32 = vec![0.0f32; t * geom.hidden];
+        let mut out_bf16 = vec![0u16; t * geom.hidden];
+        let (nr, nw) = eng.forward_bf16_batch_prefill(0, t, top_k, &x_bf16, &miss_ids, &weights, &mut out_f32, &mut out_bf16);
+        assert_eq!(nr, routes.len());
+        assert!(nw >= 1);
+
+        let ref_f32 = eng.forward_bf16_scalar_ref(&x_bf16, &routes, t);
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        let mut max_abs = 0.0f32;
+        for i in 0..ref_f32.len() {
+            let a = f32::from_bits((out_bf16[i] as u32) << 16);
+            let b = ref_f32[i];
+            dot += (a as f64) * (b as f64);
+            na += (a as f64) * (a as f64);
+            nb += (b as f64) * (b as f64);
+            max_abs = max_abs.max((a - b).abs());
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        assert!(cos > 0.9999, "NVFP4 wide-M batch_prefill cos={cos:.6} max_abs={max_abs:.5}");
+    }
+
+    #[test]
+    fn test_stage_dma_cross_cycle_flag_decode() {
+        // Verify 0x80 | target_layer works for BOTH even (26, 54) and odd (3) layer IDs
+        let decode = |flag: u8, cur_layer: usize, first_layer: usize, num_layers: usize| -> (bool, Option<usize>) {
+            if flag == 0 {
+                (false, None)
+            } else {
+                let nl = match flag {
+                    f if (f & 0x80) != 0 => Some(((f & 0x7F) as usize).min(num_layers - 1)),
+                    3 => Some((cur_layer + 1).min(num_layers - 1)),
+                    5 => Some(if first_layer < num_layers { first_layer } else { 0 }),
+                    _ => None,
+                };
+                (true, nl)
+            }
+        };
+        assert_eq!(decode(0, 53, 3, 79), (false, None));
+        assert_eq!(decode(1, 53, 3, 79), (true, None));
+        assert_eq!(decode(3, 25, 3, 79), (true, Some(26)));
+        assert_eq!(decode(5, 77, 3, 79), (true, Some(3)));
+        // GLM-5.4 cross-cycle transitions: Cycle-0 L53 -> L26 (even!), Cycle-1 L53 -> L54 (even!), Coda L77 -> L3 (odd!)
+        assert_eq!(decode(0x80 | 26, 53, 3, 79), (true, Some(26)));
+        assert_eq!(decode(0x80 | 54, 53, 3, 79), (true, Some(54)));
+        assert_eq!(decode(0x80 | 3, 77, 3, 79), (true, Some(3)));
     }
 }

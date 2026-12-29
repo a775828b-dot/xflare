@@ -210,9 +210,15 @@ pub struct HotLayerPlanes {
     pub hot_slots: u32,
     pub num_experts: u32,
     pub fmt: ExpertFormat,
+    pub g1_cols: u8,
 }
 
 impl HotLayerPlanes {
+    #[inline(always)]
+    pub const fn eff_g1_cols(&self) -> usize {
+        if self.g1_cols == 1 { 1 } else { 2 }
+    }
+
     pub fn from_v8(d: &LayerHotDesc) -> Option<Self> {
         if d.initialized == 0 || d.hot_slot_map_ptr == 0 {
             return None;
@@ -228,6 +234,7 @@ impl HotLayerPlanes {
             hot_slots: d.hot_slots,
             num_experts: d.num_experts,
             fmt: ExpertFormat::Mxfp4Block32,
+            g1_cols: 2,
         })
     }
 
@@ -246,6 +253,7 @@ impl HotLayerPlanes {
             hot_slots: d.hot_slots,
             num_experts: d.num_experts,
             fmt: ExpertFormat::from_code(d.expert_format as u8),
+            g1_cols: if d.g1_cols == 1 { 1 } else { 2 },
         })
     }
 }
@@ -260,9 +268,15 @@ pub struct StagePlanes {
     pub s2_ptr: u64,
     pub g2_ptr: u64,
     pub fmt: ExpertFormat,
+    pub g1_cols: u8,
 }
 
 impl StagePlanes {
+    #[inline(always)]
+    pub const fn eff_g1_cols(&self) -> usize {
+        if self.g1_cols == 1 { 1 } else { 2 }
+    }
+
     pub fn from_v8(d: &StageBufDesc, buf_id: usize) -> Self {
         let b = buf_id & 1;
         Self {
@@ -273,6 +287,7 @@ impl StagePlanes {
             s2_ptr: d.w2_bs_ptr[b],
             g2_ptr: 0,
             fmt: ExpertFormat::Mxfp4Block32,
+            g1_cols: 2,
         }
     }
 
@@ -286,6 +301,7 @@ impl StagePlanes {
             s2_ptr: d.s2_ptr[b],
             g2_ptr: d.g2_ptr[b],
             fmt: ExpertFormat::from_code(d.expert_format[b] as u8),
+            g1_cols: if d.g1_cols[b] == 1 { 1 } else { 2 },
         }
     }
 
@@ -300,6 +316,7 @@ impl StagePlanes {
             s2_ptr: d.s2_ptr[b],
             g2_ptr: d.g2_ptr[b],
             fmt: ExpertFormat::from_code(d.expert_format as u8),
+            g1_cols: if d.g1_cols == 1 { 1 } else { 2 },
         }
     }
 }
@@ -483,15 +500,12 @@ impl CudaDriver {
                 .filter(|&m| m != 0)
                 .map(|m| m as libc::c_ulong)
                 .unwrap_or(default_nodemask);
-            let _ = libc::syscall(
-                SYS_MBIND,
-                raw_host,
-                raw_len,
-                MPOL_INTERLEAVE,
-                &nodemask as *const libc::c_ulong,
-                64usize,
-                0u32,
-            );
+            let eff_hs_mask: u64 = if (nodemask as u64 & !1u64) != 0 {
+                (nodemask as u64) & !1u64
+            } else {
+                nodemask as u64
+            };
+            let _ = crate::mbind_strict_per_node_chunks(raw_host as *mut u8, raw_len, eff_hs_mask, 0u32);
             libc::madvise(raw_host, raw_len, libc::MADV_HUGEPAGE);
             if libc::madvise(raw_host, raw_len, 23) != 0 {
                 let p = raw_host as *mut u8;
@@ -632,7 +646,8 @@ impl CudaDriver {
         geom: MoeGeometry,
         slab_idx: usize,
     ) -> bool {
-        let layout = StageSlabLayout::for_format(geom, desc.fmt, 1);
+        let g1_cols = desc.eff_g1_cols();
+        let layout = StageSlabLayout::for_format_ex(geom, desc.fmt, 1, g1_cols);
         unsafe {
             let src = self.slab_ptr(slab_idx);
             let s = victim_slot as u64;
@@ -666,7 +681,8 @@ impl CudaDriver {
                 let g2_src = src.add(layout.g2_off);
                 if desc.fmt == ExpertFormat::Nvfp4B12xBlock16 {
                     // `b12x` modelopt_nvfp4: `w1_alphas` is `[S, 2]` f32 (8B/expert), `w2_alphas` is `[S]` f32 (4B/expert).
-                    let r5 = (self.cu_memcpy_htod_async)(desc.g1_ptr + s * 8, g1_src as *const c_void, 8, self.stream);
+                    let g1_b = g1_cols * 4;
+                    let r5 = (self.cu_memcpy_htod_async)(desc.g1_ptr + s * (g1_b as u64), g1_src as *const c_void, g1_b, self.stream);
                     let r6 = (self.cu_memcpy_htod_async)(desc.g2_ptr + s * 4, g2_src as *const c_void, 4, self.stream);
                     ok = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS;
                 } else {
@@ -690,7 +706,8 @@ impl CudaDriver {
         geom: MoeGeometry,
         slab_idx: usize,
     ) -> bool {
-        let layout = StageSlabLayout::for_format(geom, desc.fmt, 1);
+        let g1_cols = desc.eff_g1_cols();
+        let layout = StageSlabLayout::for_format_ex(geom, desc.fmt, 1, g1_cols);
         unsafe {
             let dst = self.slab_ptr(slab_idx);
             let s = victim_slot as u64;
@@ -723,7 +740,8 @@ impl CudaDriver {
                 let g1_dst = dst.add(layout.g1_off);
                 let g2_dst = dst.add(layout.g2_off);
                 if desc.fmt == ExpertFormat::Nvfp4B12xBlock16 {
-                    let r5 = (self.cu_memcpy_dtoh_async)(g1_dst as *mut c_void, desc.g1_ptr + s * 8, 8, self.stream);
+                    let g1_b = g1_cols * 4;
+                    let r5 = (self.cu_memcpy_dtoh_async)(g1_dst as *mut c_void, desc.g1_ptr + s * (g1_b as u64), g1_b, self.stream);
                     let r6 = (self.cu_memcpy_dtoh_async)(g2_dst as *mut c_void, desc.g2_ptr + s * 4, 4, self.stream);
                     ok = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS;
                 } else {
@@ -2374,11 +2392,20 @@ impl DynamicHotSwapper {
             items.sort_by_key(|it| !(it.prerepacked_slab < 0x8000 && (it.prerepacked_slab as usize) < bank_cap));
             let mut slot_idx = 0usize;
             let mut est_ce0_cursor_us = 0u64;
+            let tp_w = self.tp_world.max(1);
+            let default_ce0_cap = if tp_w > 1 {
+                (4 * tp_w).min(self.max_swaps_per_step).max(4)
+            } else {
+                4usize
+            };
             let ce0_cap: usize = std::env::var("XFLARE_SWAP_CE0_CAP")
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(4usize)
+                .unwrap_or(default_ce0_cap)
                 .clamp(1, bank_cap.max(1));
+            // Per-expert CE0 H2D time scales inversely with TP world size (18MB TP1 ~335us, 9MB TP2 ~167us, 4.5MB TP4 ~84us).
+            let est_dma_us: u64 = (335u64 / (tp_w as u64)).max(84);
+            let ce0_budget_us: u64 = if tp_w > 1 { eff_budget_us.min(2000) } else { eff_budget_us.min(1600) };
             for (i, mut item) in items.iter().copied().enumerate() {
                 let raw_tag = item.prerepacked_slab;
                 let already_packed = raw_tag < 0x8000 && (raw_tag as usize) < bank_cap;
@@ -2391,10 +2418,10 @@ impl DynamicHotSwapper {
                 };
                 let now_us = t_step_swaps.elapsed().as_micros() as u64;
                 let est_enq_us = if already_packed { now_us + 6 } else { now_us + 142 };
-                let proj_ce0_end_us = est_enq_us.max(est_ce0_cursor_us) + 335;
+                let proj_ce0_end_us = est_enq_us.max(est_ce0_cursor_us) + est_dma_us;
                 let ce0_spill = !did_fast_fill
                     && !self.burst_active
-                    && (slot_idx >= ce0_cap || (slot_idx >= 1 && proj_ce0_end_us > eff_budget_us.min(1600)));
+                    && (slot_idx >= ce0_cap || (slot_idx >= 1 && proj_ce0_end_us > ce0_budget_us));
                 if doorbell_seq.load(Ordering::Acquire) != last_seq
                     || t_win.elapsed() >= budget
                     || slot_idx >= bank_cap
@@ -2460,7 +2487,7 @@ impl DynamicHotSwapper {
                 self.dma_enq_ns += t_d.elapsed().as_nanos() as u64;
                 if ok {
                     let post_enq_us = t_step_swaps.elapsed().as_micros() as u64;
-                    est_ce0_cursor_us = post_enq_us.max(est_ce0_cursor_us) + 335;
+                    est_ce0_cursor_us = post_enq_us.max(est_ce0_cursor_us) + est_dma_us;
                     self.dma_queue.push(item);
                     slot_idx += 1;
                 }
@@ -2806,14 +2833,18 @@ impl DynamicHotSwapper {
         }
         self.evict_ns += t_e.elapsed().as_nanos() as u64;
 
-        // Dual-bank (`0..7` / `8..15`) step-tail pre-repack overlapped behind in-flight CE0 DMA so the
-        // next step's STAGE 2b launches H2D DMA immediately with ~0 us CPU repack head-of-line delay!
+        // Dual-bank (`0..bank_size-1` / `bank_size..2*bank_size-1`) step-tail pre-repack overlapped
+        // behind in-flight CE0 DMA so the next step's STAGE 2b launches H2D DMA immediately with ~0 us
+        // CPU repack head-of-line delay on both TP1 and multi-GPU TP2/TP4!
         if !self.evicted_queue.is_empty()
             && !self.vram_exclusive
-            && self.peers.is_empty()
             && max_h2d_slabs >= 16
         {
-            let bank_size = 8usize;
+            let bank_size = if self.tp_world > 1 {
+                self.max_swaps_per_step.clamp(8, max_h2d_slabs / 2)
+            } else {
+                8usize
+            };
             let pre_bank = (self.h2d_bank_toggle & 1) * bank_size;
             self.h2d_bank_toggle = self.h2d_bank_toggle.wrapping_add(1);
             for (k, item) in self.evicted_queue.iter_mut().enumerate().take(bank_size) {
@@ -2831,6 +2862,13 @@ impl DynamicHotSwapper {
                 let t_r = std::time::Instant::now();
                 let global_eid = item.layer * self.num_experts + item.new_eid;
                 repack_rank_expert(0, global_eid, slab_ptr);
+                if !self.peers.is_empty() {
+                    for peer in &self.peers {
+                        if let Some(ref pdrv) = peer.driver {
+                            repack_rank_expert(peer.rank_id, global_eid, pdrv.slab_ptr(s_idx));
+                        }
+                    }
+                }
                 self.repack_ns += t_r.elapsed().as_nanos() as u64;
                 item.prerepacked_slab = s_idx as u16;
             }
@@ -3165,13 +3203,16 @@ pub struct StageDmaEngine {
     fallback_scratch: *mut u8,
     /// Cached global expert IDs & per-layer slab membership for pinned `slab[0..num_slabs]`.
     cache: StageSlabIndex,
-    active_cache_fmt: Option<ExpertFormat>,
+    active_cache_fmt: Option<(ExpertFormat, usize)>,
     next_evict: usize,
     /// Fallback learned per-layer cold tiles (populated automatically on Chunk 0 if `layer_tiles` isn't published yet).
     recorded_layer_tiles: Vec<Vec<[u16; STAGE_TILE_EXPERTS]>>,
     host_layer_tiles: Option<SharedLayerTiles>,
     /// One-time per-layer D2H tile table auto-sync flag (`MAX_HOT_LAYERS`).
     gpu_tiles_synced: Vec<bool>,
+    /// When true (NVMe cold-tail tiering on `xflare-stage-ring-r0`), skip speculative `host_layer_tiles`
+    /// lookahead repacks of layers whose experts were not explicitly ensured & DMA-pinned.
+    pub disable_layer_ahead_repack: bool,
     pub total_tiles: u64,
     pub lookahead_hits: u64,
     pub early_signals: u64,
@@ -3307,16 +3348,16 @@ impl StageDmaEngine {
                 return Err(format!("mmap({raw_len}) failed"));
             }
             let affinity_topo = crate::NumaTopology::detect();
-            let nodemask = default_stage_dma_nodemask(&affinity_topo.phys_node_ids, preferred_numa, raw_len);
-            let _ = libc::syscall(
-                SYS_MBIND,
-                raw,
-                raw_len,
-                MPOL_INTERLEAVE,
-                &nodemask as *const libc::c_ulong,
-                64usize,
-                0u32,
-            );
+            let raw_nodemask = default_stage_dma_nodemask(&affinity_topo.phys_node_ids, preferred_numa, raw_len);
+            // Exclude GPU-0's NUMA Node 0 when >= 2 nodes are available so 2.6 GiB pinned Stage-DMA
+            // slabs never contend with Helios Host-RAM KV on Node 0, and use strict per-node MPOL_BIND
+            // chunks so Linux 6.x THP MADV_POPULATE_WRITE never dumps slabs onto a single node.
+            let nodemask: libc::c_ulong = if (raw_nodemask & !1u64) != 0 && preferred_numa == Some(0) {
+                raw_nodemask & !1u64
+            } else {
+                raw_nodemask
+            };
+            let _ = crate::mbind_strict_per_node_chunks(raw as *mut u8, raw_len, nodemask as u64, 0u32);
             libc::madvise(raw, raw_len, libc::MADV_HUGEPAGE);
             // Fault pages with interleaved policy before pinning with CUDA driver!
             if libc::madvise(raw, raw_len, 23) != 0 {
@@ -3402,6 +3443,7 @@ impl StageDmaEngine {
                 recorded_layer_tiles: vec![Vec::new(); MAX_HOT_LAYERS],
                 host_layer_tiles: None,
                 gpu_tiles_synced: vec![false; MAX_HOT_LAYERS],
+                disable_layer_ahead_repack: false,
                 total_tiles: 0,
                 lookahead_hits: 0,
                 early_signals: 0,
@@ -3425,10 +3467,11 @@ impl StageDmaEngine {
     }
 
     #[inline(always)]
-    fn ensure_cache_format(&mut self, fmt: ExpertFormat) {
+    fn ensure_cache_format(&mut self, fmt: ExpertFormat, g1_cols: usize) {
         let fmt = fmt.gpu_wire_format();
-        if self.active_cache_fmt != Some(fmt) {
-            let layout = StageSlabLayout::for_format(self.geom, fmt, STAGE_TILE_EXPERTS);
+        let eff_g1 = if fmt == ExpertFormat::Nvfp4B12xBlock16 && g1_cols == 1 { 1 } else { 2 };
+        if self.active_cache_fmt != Some((fmt, eff_g1)) {
+            let layout = StageSlabLayout::for_format_ex(self.geom, fmt, STAGE_TILE_EXPERTS, eff_g1);
             let stride = (layout.slab_bytes + 4095) & !4095;
             if let Some((n_slabs, _tail_fits)) = compute_stage_cache_slabs(self.raw_len, stride) {
                 self.slab_stride = stride;
@@ -3436,7 +3479,7 @@ impl StageDmaEngine {
             }
             self.cache.reset(self.num_slabs);
             self.next_evict = 0;
-            self.active_cache_fmt = Some(fmt);
+            self.active_cache_fmt = Some((fmt, eff_g1));
         }
     }
 
@@ -3530,7 +3573,13 @@ impl StageDmaEngine {
         let b_s1 = (layout.w1_bs_bytes / te) * valid_slots;
         let b_w2 = (layout.w2_fp4_bytes / te) * valid_slots;
         let b_s2 = (layout.w2_bs_bytes / te) * valid_slots;
-        let total_b = b_w1 + b_s1 + b_w2 + b_s2 + layout.g1_bytes + layout.g2_bytes;
+        let b_g1 = if layout.g1_bytes > 0 {
+            if dst.fmt == ExpertFormat::Nvfp4B12xBlock16 { valid_slots * layout.g1_cols * 4 } else { layout.g1_bytes }
+        } else { 0 };
+        let b_g2 = if layout.g2_bytes > 0 {
+            if dst.fmt == ExpertFormat::Nvfp4B12xBlock16 { valid_slots * 4 } else { layout.g2_bytes }
+        } else { 0 };
+        let total_b = b_w1 + b_s1 + b_w2 + b_s2 + b_g1 + b_g2;
 
         unsafe {
             if valid_slots == te
@@ -3550,9 +3599,9 @@ impl StageDmaEngine {
             let rc3 = (self.cu_memcpy_htod_async)(dst.w2_ptr, src.add(layout.w2_fp4_off) as *const c_void, b_w2, self.stream);
             let rc4 = (self.cu_memcpy_htod_async)(dst.s2_ptr, src.add(layout.w2_bs_off) as *const c_void, b_s2, self.stream);
             let mut res = rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS && rc4 == CUDA_SUCCESS;
-            if res && layout.g1_bytes > 0 && dst.g1_ptr != 0 && dst.g2_ptr != 0 {
-                let r5 = (self.cu_memcpy_htod_async)(dst.g1_ptr, src.add(layout.g1_off) as *const c_void, layout.g1_bytes, self.stream);
-                let r6 = (self.cu_memcpy_htod_async)(dst.g2_ptr, src.add(layout.g2_off) as *const c_void, layout.g2_bytes, self.stream);
+            if res && b_g1 > 0 && dst.g1_ptr != 0 && dst.g2_ptr != 0 {
+                let r5 = (self.cu_memcpy_htod_async)(dst.g1_ptr, src.add(layout.g1_off) as *const c_void, b_g1, self.stream);
+                let r6 = (self.cu_memcpy_htod_async)(dst.g2_ptr, src.add(layout.g2_off) as *const c_void, b_g2, self.stream);
                 res = r5 == CUDA_SUCCESS && r6 == CUDA_SUCCESS;
             }
             (res, total_b)
@@ -3806,7 +3855,7 @@ impl StageDmaEngine {
         if dst.w1_ptr == 0 {
             return false;
         }
-        self.ensure_cache_format(dst.fmt);
+        self.ensure_cache_format(dst.fmt, dst.eff_g1_cols());
         let mut valid_slots = 0usize;
         for i in 0..STAGE_TILE_EXPERTS {
             if cur_ids[i] != u16::MAX {
@@ -3879,7 +3928,7 @@ impl StageDmaEngine {
             s
         };
 
-        let layout = StageSlabLayout::for_format(self.geom, dst.fmt, STAGE_TILE_EXPERTS);
+        let layout = StageSlabLayout::for_format_ex(self.geom, dst.fmt, STAGE_TILE_EXPERTS, dst.eff_g1_cols());
         let src = self.slab_ptr(src_slab);
         let t_dma0 = std::time::Instant::now();
         let (ok, tile_bytes_usz) = unsafe { self.enqueue_tile_dma(dst, &layout, src, valid_slots) };
@@ -3979,7 +4028,7 @@ impl StageDmaEngine {
             // pollution after Decode hot-slot swaps!).
             let total_recorded: usize = self.recorded_layer_tiles.iter().map(|v| v.len()).sum();
             let full_resident = is_full_resident_stage_cache(self.num_slabs, total_recorded);
-            if !full_resident && doorbell_seq.load(Ordering::Acquire) == last_seq {
+            if !self.disable_layer_ahead_repack && !full_resident && doorbell_seq.load(Ordering::Acquire) == last_seq {
                 let t_rep0 = std::time::Instant::now();
                 let mut next_tiles = Vec::with_capacity(self.num_slabs);
                 self.fetch_layer_tiles_host_only(next_l, &mut next_tiles);
@@ -3989,7 +4038,7 @@ impl StageDmaEngine {
                     }
                 }
                 if !next_tiles.is_empty() {
-                    self.ensure_cache_format(layer_fmt_fn(next_l));
+                    self.ensure_cache_format(layer_fmt_fn(next_l), dst.eff_g1_cols());
                 }
                 let cap = next_tiles.len().min(self.num_slabs);
                 'prepack: for tile in &next_tiles[..cap] {
@@ -4167,8 +4216,9 @@ impl StageDmaEngine {
         }
         let _ = self.bind_context_to_current_thread();
         let fmt = ExpertFormat::from_code(ring_desc.expert_format as u8);
-        self.ensure_cache_format(fmt);
-        let layout = StageSlabLayout::for_format(self.geom, fmt, STAGE_TILE_EXPERTS);
+        let g1_cols = if ring_desc.g1_cols == 1 { 1 } else { 2 };
+        self.ensure_cache_format(fmt, g1_cols);
+        let layout = StageSlabLayout::for_format_ex(self.geom, fmt, STAGE_TILE_EXPERTS, g1_cols);
         let max_bufs = (ring_desc.num_bufs as usize).clamp(1, MAX_STAGE_RING_BUFS);
         let n_pref = prefetch_tiles.len().min(max_bufs);
         let req_total = ring_desc.total_tiles as usize;
@@ -4396,7 +4446,7 @@ impl StageDmaEngine {
                 self.chunk_aborts = 0;
             }
             // Legacy mode (`req_total == 0`): pre-repack remaining tiles of `layer_id` while GPU is in Phase A Attention
-            if req_total == 0 && doorbell_seq.load(Ordering::Acquire) == last_seq {
+            if !self.disable_layer_ahead_repack && req_total == 0 && doorbell_seq.load(Ordering::Acquire) == last_seq {
                 let t_rep0 = std::time::Instant::now();
                 self.fetch_layer_tiles(layer_id, layer_tiles, num_experts, &mut cur_layer_tiles);
                 if cur_layer_tiles.len() > n_pref {
@@ -4795,7 +4845,7 @@ impl StageDmaEngine {
         // Overlap the final `max_bufs` tiles' ~29 ms PCIe H2D DMA drain (`stream_published < tot_t`)
         // with pre-repacking `next_l` `Tiles 0..` into the `num_slabs - max_bufs` free Host slabs,
         // polling `poll_publish_stream!(tot_t)` every 4 experts (~180 us) so GPU ready signals never stall!
-        if stream_published < tot_t && num_layers > 1 {
+        if !self.disable_layer_ahead_repack && stream_published < tot_t && num_layers > 1 {
             let mut next_l = next_prefetch_layer_id(layer_id, num_layers);
             let mut next_tiles = Vec::with_capacity(16);
             self.fetch_layer_tiles_host_only(next_l, &mut next_tiles);
@@ -4956,7 +5006,7 @@ impl StageDmaEngine {
             let s_start = ring_desc.load_stream_started();
             s_start == 0 || s_start == last_seq
         };
-        if num_layers > 1 && keep_going() {
+        if !self.disable_layer_ahead_repack && num_layers > 1 && keep_going() {
             let mut next_l = next_prefetch_layer_id(layer_id, num_layers);
             let mut next_tiles = Vec::with_capacity(16);
             self.fetch_layer_tiles_host_only(next_l, &mut next_tiles);
@@ -4972,7 +5022,7 @@ impl StageDmaEngine {
             if !next_tiles.is_empty() {
                 let t_rep0 = std::time::Instant::now();
                 let exact_next_fmt = layer_fmt_fn(next_l);
-                self.ensure_cache_format(exact_next_fmt);
+                self.ensure_cache_format(exact_next_fmt, g1_cols);
                 let next_cap = req_total.max(max_bufs).min(self.num_slabs).min(next_tiles.len());
                 'prepack_next: for idx in 0..next_cap {
                     if !keep_going() {
@@ -5932,6 +5982,7 @@ pub struct BatchPrefillDma {
     max_tokens: usize,
     _lib: *mut c_void,
     _ctx: *mut c_void,
+    cu_ctx_set_current: CuCtxSetCurrent,
     d2h_stream: *mut c_void,
     h2d_stream: *mut c_void,
     cu_stream_destroy: CuStreamDestroy,
@@ -6113,6 +6164,7 @@ impl BatchPrefillDma {
                 max_tokens,
                 _lib: lib,
                 _ctx: ctx,
+                cu_ctx_set_current,
                 d2h_stream,
                 h2d_stream,
                 cu_stream_destroy,
@@ -6167,6 +6219,7 @@ impl BatchPrefillDma {
         let w_bytes = n_tok * top_k * std::mem::size_of::<f32>();
         let t0 = std::time::Instant::now();
         let ok = unsafe {
+            let _ = (self.cu_ctx_set_current)(self._ctx);
             let rc1 = (self.cu_memcpy_dtoh_async)(
                 self.x_host as *mut c_void,
                 desc.x_gpu_ptr,
@@ -6186,11 +6239,35 @@ impl BatchPrefillDma {
                 self.d2h_stream,
             );
             if rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS {
-                while (self.cu_stream_query)(self.d2h_stream) != CUDA_SUCCESS {
+                let mut ok_q = false;
+                loop {
+                    let qrc = (self.cu_stream_query)(self.d2h_stream);
+                    if qrc == CUDA_SUCCESS {
+                        ok_q = true;
+                        break;
+                    }
+                    if qrc != 600 {
+                        eprintln!(
+                            "[xflare-batch-prefill] ERROR: fetch_layer cuStreamQuery failed qrc={qrc} layer={} n_tok={} x=0x{:x} ids=0x{:x} w=0x{:x}",
+                            desc.layer_id, n_tok, desc.x_gpu_ptr, desc.miss_ids_gpu_ptr, desc.weights_gpu_ptr
+                        );
+                        break;
+                    }
+                    if t0.elapsed().as_secs() >= 4 {
+                        eprintln!(
+                            "[xflare-batch-prefill] ERROR: fetch_layer D2H timed out (>4s) layer={} n_tok={} x=0x{:x} ids=0x{:x} w=0x{:x}",
+                            desc.layer_id, n_tok, desc.x_gpu_ptr, desc.miss_ids_gpu_ptr, desc.weights_gpu_ptr
+                        );
+                        break;
+                    }
                     std::hint::spin_loop();
                 }
-                true
+                ok_q
             } else {
+                eprintln!(
+                    "[xflare-batch-prefill] ERROR: fetch_layer cuMemcpyDtoHAsync failed rc=({rc1},{rc2},{rc3}) layer={} n_tok={} x=0x{:x}",
+                    desc.layer_id, n_tok, desc.x_gpu_ptr
+                );
                 false
             }
         };
@@ -6223,6 +6300,7 @@ impl BatchPrefillDma {
         let bytes = n_tok * self.hidden * std::mem::size_of::<u16>();
         let t0 = std::time::Instant::now();
         let ok = unsafe {
+            let _ = (self.cu_ctx_set_current)(self._ctx);
             let rc = (self.cu_memcpy_htod_async)(
                 desc.out_gpu_ptr,
                 self.out_host as *const c_void,
@@ -6230,11 +6308,35 @@ impl BatchPrefillDma {
                 self.h2d_stream,
             );
             if rc == CUDA_SUCCESS {
-                while (self.cu_stream_query)(self.h2d_stream) != CUDA_SUCCESS {
+                let mut ok_q = false;
+                loop {
+                    let qrc = (self.cu_stream_query)(self.h2d_stream);
+                    if qrc == CUDA_SUCCESS {
+                        ok_q = true;
+                        break;
+                    }
+                    if qrc != 600 {
+                        eprintln!(
+                            "[xflare-batch-prefill] ERROR: push_output cuStreamQuery failed qrc={qrc} layer={} n_tok={} out=0x{:x}",
+                            desc.layer_id, n_tok, desc.out_gpu_ptr
+                        );
+                        break;
+                    }
+                    if t0.elapsed().as_secs() >= 4 {
+                        eprintln!(
+                            "[xflare-batch-prefill] ERROR: push_output H2D timed out (>4s) layer={} n_tok={} out=0x{:x}",
+                            desc.layer_id, n_tok, desc.out_gpu_ptr
+                        );
+                        break;
+                    }
                     std::hint::spin_loop();
                 }
-                true
+                ok_q
             } else {
+                eprintln!(
+                    "[xflare-batch-prefill] ERROR: push_output cuMemcpyHtoDAsync failed rc={rc} layer={} n_tok={} out=0x{:x}",
+                    desc.layer_id, n_tok, desc.out_gpu_ptr
+                );
                 false
             }
         };
@@ -6246,6 +6348,7 @@ impl BatchPrefillDma {
 impl Drop for BatchPrefillDma {
     fn drop(&mut self) {
         unsafe {
+            let _ = (self.cu_ctx_set_current)(self._ctx);
             let _ = (self.cu_stream_destroy)(self.d2h_stream);
             let _ = (self.cu_stream_destroy)(self.h2d_stream);
             let _ = (self.cu_mem_host_unregister)(self.raw_ptr as *mut c_void);
@@ -6790,6 +6893,7 @@ mod tests {
             hot_slots: 8,
             num_experts: 64,
             fmt: ExpertFormat::Mxfp4Block32,
+            g1_cols: 2,
         };
         let peer = TpPeerRankDesc {
             rank_id: 1,

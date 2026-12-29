@@ -130,6 +130,210 @@ PYTHON_SYMBOL_SPECS: list[dict[str, Any]] = [
         "kind": "hook_or_override",
         "optional_fallback_symbols": ["PreparedDecoder"],
     },
+    # --- GLM-5.4 (`hyperflare_recipes.recipes.glm54.*`) zero-edit runtime hooks ---
+    {
+        "module": "hyperflare_recipes.recipes.glm54.bootstrap",
+        "symbol": "PreparationConfig",
+        "kind": "hook_or_override",
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.bootstrap",
+        "symbol": "prepare_rank",
+        "kind": "hook_or_override",
+        "required_params": ["snapshot", "config", "core_storage"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.weights",
+        "symbol": "Glm54WeightLoader",
+        "kind": "hook_or_override",
+        "required_attrs": ["_selected_names", "load_experts", "load_mlp", "load_mtp"],
+        "attr_required_params": {
+            "load_experts": ["layer", "expert_ids", "scale_scratch", "draft", "use_shared_columns"],
+        },
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.contract",
+        "symbol": "checkpoint_encoding",
+        "kind": "hook_or_override",
+        "required_params": ["name", "dtype", "shape"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.pool",
+        "symbol": "ContinuationPool",
+        "kind": "hook_or_override",
+        "required_attrs": ["allocate"],
+        "attr_required_params": {
+            "allocate": ["storage", "maximum_pages", "maximum_rows"],
+        },
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.state",
+        "symbol": "continuation_layout",
+        "kind": "hook_or_override",
+        "required_params": ["page_tokens", "mtp", "paged_swa", "dcp_size"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.stack",
+        "symbol": "DecoderScratch",
+        "kind": "hook_or_override",
+        "required_attrs": ["allocate", "rows", "layer"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.indexer",
+        "symbol": "IndexMetadata",
+        "kind": "api",
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.stack",
+        "symbol": "PreparedGlm54Stack",
+        "kind": "hook_or_override",
+        "required_attrs": ["forward", "commit_swa_records", "_run_cycle1_ring_staged"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.mla",
+        "symbol": "PreparedGlm54MLA",
+        "kind": "hook_or_override",
+        "required_attrs": ["_init_attention", "prepare_cycle1"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.decoder",
+        "symbol": "PreparedGlm54DecoderLayer",
+        "kind": "hook_or_override",
+        "required_attrs": ["prepare_cycle1", "functional", "forward"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.moe",
+        "symbol": "PreparedGlm54Moe",
+        "kind": "hook_or_override",
+        "required_attrs": ["__call__"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.speculative",
+        "symbol": "PreparedSpeculativeDecode",
+        "kind": "hook_or_override",
+        "required_attrs": ["prepare", "commit_state", "_verify", "forward"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.recipe",
+        "symbol": "Glm54Parameters",
+        "kind": "hook_or_override",
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.dcp",
+        "symbol": "PreparedGlm54DcpReconstruct",
+        "kind": "hook_or_override",
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.weights",
+        "symbol": "ModelWeights",
+        "kind": "hook_or_override",
+        "required_attrs": ["load", "embedding_gather"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.contract",
+        "symbol": "prepare",
+        "kind": "hook_or_override",
+        "required_params": ["signatures", "buffers", "pool", "draft_lag"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.pool",
+        "symbol": "page_bytes",
+        "kind": "hook_or_override",
+        "required_params": ["page_tokens", "mtp", "paged_swa", "dcp_size"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.generation",
+        "symbol": "PreparedGeneration",
+        "kind": "hook_or_override",
+        "required_attrs": ["forward", "rebind_pages"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.speculative",
+        "symbol": "SpeculativePreparation",
+        "kind": "hook_or_override",
+        "required_attrs": ["release_examples"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.glm54.speculative",
+        "symbol": "PreparedPrefill",
+        "kind": "hook_or_override",
+        "required_attrs": ["forward", "rebind_pages"],
+    },
+    # --- GLM-5.4 Stage 2c DFlash2 shared components ---
+    {
+        "module": "hyperflare_recipes.components.dflash2_geometry",
+        "symbol": "DFlash2Config",
+        "kind": "hook_or_override",
+        "required_attrs": ["from_dict"],
+    },
+    {
+        "module": "hyperflare_recipes.components.dflash2_geometry",
+        "symbol": "draft_context_specs",
+        "kind": "hook_or_override",
+        "required_params": ["config", "shard"],
+    },
+    {
+        "module": "hyperflare_recipes.components.dflash2_weights",
+        "symbol": "DraftWeights",
+        "kind": "hook_or_override",
+        "required_attrs": ["load"],
+    },
+    {
+        "module": "hyperflare_recipes.components.dflash2",
+        "symbol": "PreparedContextCapture",
+        "kind": "hook_or_override",
+        "required_attrs": ["begin", "functional", "write_selected", "__call__"],
+    },
+    {
+        "module": "hyperflare_recipes.components.dflash2",
+        "symbol": "PreparedContext",
+        "kind": "hook_or_override",
+        "required_attrs": ["functional", "__call__"],
+    },
+    {
+        "module": "ignition.preparation.examples",
+        "symbol": "declaration_tensor",
+        "kind": "api",
+    },
+    {
+        "module": "ignition.preparation.aot",
+        "symbol": "CompiledStage",
+        "kind": "api",
+    },
+    {
+        "module": "ignition.preparation.aot",
+        "symbol": "StageTensorSpec",
+        "kind": "api",
+    },
+    {
+        "module": "ignition.components.grammar_delivery",
+        "symbol": "publish_single_token_grammar_proposals",
+        "kind": "api",
+    },
+    {
+        "module": "hyperflare_recipes.components.dflash2",
+        "symbol": "PreparedDraft",
+        "kind": "hook_or_override",
+        "required_attrs": ["forward", "__call__"],
+    },
+    {
+        "module": "hyperflare_recipes.components.dflash2",
+        "symbol": "DraftScratch",
+        "kind": "hook_or_override",
+        "required_attrs": ["allocate", "rows"],
+    },
+    {
+        "module": "hyperflare_recipes.components.dflash2",
+        "symbol": "PreparedCandidateSelector",
+        "kind": "hook_or_override",
+        "required_attrs": ["prepare_shortlists", "apply_shortlist"],
+    },
+    {
+        "module": "hyperflare_recipes.components.paged_batch",
+        "symbol": "Metadata",
+        "kind": "hook_or_override",
+        "required_attrs": ["allocate", "pack"],
+    },
     # --- Shared `hyperflare_recipes.components` hooks ---
     {
         "module": "hyperflare_recipes.components.moe",
@@ -265,7 +469,8 @@ PYTHON_SYMBOL_SPECS: list[dict[str, Any]] = [
     {
         "module": "hyperflare_recipes.components.prompt_logprobs",
         "symbol": "PreparedScoredPrefill",
-        "kind": "api",
+        "kind": "hook_or_override",
+        "required_attrs": ["compiled_stages", "__call__"],
     },
     {
         "module": "hyperflare_recipes.components.side_streams",

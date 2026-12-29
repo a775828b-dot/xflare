@@ -324,7 +324,7 @@ pub fn build_tier_plan(num_layers: usize, num_experts: usize, cfg: &PoolTierConf
             && cfg
                 .explicit_hot_eids
                 .as_ref()
-                .is_some_and(|m| l < m.len() && m[l].is_empty());
+                .is_some_and(|m| m.get(l).is_none_or(|r| r.is_empty()));
         if is_empty_dense_layer {
             layer_ram_slots.push(0);
             eid_of_ram_slot.push(Vec::new());

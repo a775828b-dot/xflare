@@ -469,7 +469,7 @@ def test_packed_round_proxy_and_compile(dev: torch.device) -> None:
             )
             base_round = _FakePackedRound(owner, rank=rank, deferred_norm=deferred_norm)
             wrapped = RecallPackedSpeculativeRound(base_round, rstate)
-            assert wrapped.compilation_variant == "shared+recall_vp"
+            assert wrapped.compilation_variant == "shared+recall_v3_vp"
             compiled_fn = torch.compile(wrapped, fullgraph=True)
             compiled_fn()
 

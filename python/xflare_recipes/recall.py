@@ -243,7 +243,7 @@ def _apply_recall_v3_override(
     causal_confidence: torch.Tensor | None = None,
 ) -> None:
     """Invoke v3 full-vocab or vocabulary-parallel (`tile_masses` / `deferred_vocab_norm`) Recall + Host SAM override."""
-    assert not r.is_v4, "v3 override is unreachable in Context Recall v4 tier"
+    assert not getattr(r, "is_v4", False), "v3 override is unreachable in Context Recall v4 tier"
     assert r.ring_tokens is not None and r.ring_meta is not None
     assert r.ht_5gram is not None and r.ht_3gram is not None
     assert r.slot_tail is not None and r.slot_meta is not None
@@ -353,7 +353,7 @@ def _ingest_decode_commit(
     emitted_ids: torch.Tensor,
     emitted_count: torch.Tensor,
 ) -> None:
-    if r.is_v4:
+    if getattr(r, "is_v4", False):
         assert r.sam_ws is not None
         mb_arg = r.mailbox_view if r.has_mailbox else r._empty_u8
         torch.ops.xflare.recall_v4_ingest_decode(
@@ -410,7 +410,7 @@ class RecallPrefillGeneration:
         self.recall = recall
         self.completion = inner.completion
         base_var = getattr(inner, "compilation_variant", None) or "shared"
-        self.compilation_variant = f"{base_var}+recall_{recall.tier}"
+        self.compilation_variant = f"{base_var}+recall_{getattr(recall, "tier", "v3")}"
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("__") and name.endswith("__"):
@@ -445,7 +445,7 @@ class RecallPrefillGeneration:
                 )
             except ImportError:
                 pass
-        if r.is_v4:
+        if getattr(r, "is_v4", False):
             assert r.sam_ws is not None
             mb_arg = r.mailbox_view if r.has_mailbox else r._empty_u8
             if rows > 1:
@@ -553,7 +553,7 @@ class RecallSingleStepRound:
         self.inner = inner
         self.recall = recall
         base_var = getattr(inner, "compilation_variant", None) or "shared"
-        self.compilation_variant = f"{base_var}+recall_{recall.tier}"
+        self.compilation_variant = f"{base_var}+recall_{getattr(recall, "tier", "v3")}"
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("__") and name.endswith("__"):
@@ -589,10 +589,11 @@ class RecallParallelDraftRound:
         self.recall = recall
         self.vocab_offset = _resolve_vocab_offset(recall, inner, vocab_offset)
         is_vp = bool(getattr(inner, "vocabulary_parallel", False)) or (self.vocab_offset is not None)
-        if recall.is_v4:
+        if getattr(recall, "is_v4", False):
             assert not is_vp, "Context Recall v4 is TP1 non-VP only; use --recall-tier auto or v3 for TP>1"
         base_var = getattr(inner, "compilation_variant", None) or "shared"
-        suffix = f"recall_{recall.tier}_vp" if is_vp else f"recall_{recall.tier}"
+        tier = getattr(recall, "tier", "v3")
+        suffix = f"recall_{tier}_vp" if is_vp else f"recall_{tier}"
         self.compilation_variant = f"{base_var}+{suffix}"
 
     def __getattr__(self, name: str) -> Any:
@@ -620,7 +621,7 @@ class RecallParallelDraftRound:
         )
 
         is_vp = bool(getattr(inner, "vocabulary_parallel", False)) or (self.vocab_offset is not None)
-        if r.is_v4:
+        if getattr(r, "is_v4", False):
             assert not is_vp, "Context Recall v4 is TP1 non-VP only"
             assert r.sam_ws is not None
             mb_arg = r.mailbox_view if r.has_mailbox else r._empty_u8
@@ -747,7 +748,7 @@ class _RecallAllocatorProxy:
         mb_arg = r.mailbox_view if r.has_mailbox else r._empty_u8
         pl_i32 = prefix_limits.to(torch.int32).contiguous()
         is_vp = bool(getattr(s, "vocabulary_parallel", False)) or (self._vocab_offset is not None)
-        if r.is_v4:
+        if getattr(r, "is_v4", False):
             assert not is_vp, "Context Recall v4 is TP1 non-VP only"
             assert r.sam_ws is not None
             conf_for_alloc = torch.empty_like(confidence)
@@ -857,10 +858,10 @@ class RecallPackedSpeculativeRound:
         self.recall = recall
         self.vocab_offset = _resolve_vocab_offset(recall, inner.source, vocab_offset)
         is_vp = bool(getattr(inner.source, "vocabulary_parallel", False)) or (self.vocab_offset is not None)
-        if recall.is_v4:
+        if getattr(recall, "is_v4", False):
             assert not is_vp, "Context Recall v4 is TP1 non-VP only; use --recall-tier auto or v3 for TP>1"
         base_var = getattr(inner, "compilation_variant", None) or "shared"
-        suffix = f"recall_{recall.tier}_vp" if is_vp else f"recall_{recall.tier}"
+        suffix = f"recall_{getattr(recall, "tier", "v3")}_vp" if is_vp else f"recall_{getattr(recall, "tier", "v3")}"
         self.compilation_variant = f"{base_var}+{suffix}"
         self._box: list[Any] = [None, None]
         proxy = copy.copy(inner)

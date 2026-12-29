@@ -846,7 +846,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // (`CU_MEM_LOCATION_TYPE_HOST_NUMA`). Reserve `host_kv + 3.0 GiB` on Node 0 so
                     // Node 0's XFW shard spills cleanly across Nodes 1..7 instead of swapping!
                     node0_reserve_bytes: if host_kv_gib > 0.0 {
-                        ((host_kv_gib + 3.0) * (1u64 << 30) as f64) as usize
+                        ((host_kv_gib + 4.0) * (1u64 << 30) as f64) as usize
                     } else {
                         0
                     },

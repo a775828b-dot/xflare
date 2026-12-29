@@ -23,6 +23,8 @@
 #   XFLARE_ENGRAM_WORKERS    Parallel Optane/NVMe Engram reader workers (default 4 = 4 io_uring rings/table)
 #   XFLARE_HOST_KV_GIB       Helios native DDR5 Host-RAM secondary KV offload pool in GiB (default 16, 0 Swap)
 #   XFLARE_ENV_ROOT          Toolchain/runtime root on nvme1 (default /data/fast/nvme1/xflare-env)
+#   XFLARE_GATEWAY_PORT      Optional xflare-gateway sidecar port (default empty = disabled; e.g. 8000 for community standalone use)
+#   XFLARE_GATEWAY_HOST      Optional xflare-gateway listen host when XFLARE_GATEWAY_PORT is set (default 0.0.0.0)
 
 set -euo pipefail
 
@@ -136,16 +138,46 @@ if [[ -n "${ADAPTIVE_ALPHA}" ]]; then
 fi
 
 echo "[xflare] Starting pure-Rust xflare-serve on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}->${XFLARE_ELASTIC_SMT_LANES}/node[th=${XFLARE_SMT_ROUTE_THRESH},park=${XFLARE_SMT_PARK_MS}ms], prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}[burst=${XFLARE_SWAP_BURST_MAX}/tok<=${XFLARE_SWAP_BURST_MAX_TOKENS},dk=${XFLARE_SWAP_DOORKEEPER},guard=${XFLARE_SWAP_GPU_GUARD_US}us], alpha=${ADAPTIVE_ALPHA:-auto(1.0)}, engram=${ENGRAM_GIB} GiB/${ENGRAM_WORKERS}w, host_kv=${HOST_KV_GIB} GiB)"
-exec "${BIN}" \
-  --core "${CORE}" \
-  --pool "${POOL}" \
-  --bind "127.0.0.1:${PORT}" \
-  --served-model-name "${SERVED}" \
-  --lanes-per-node "${LANES}" \
-  --hot-slots "${HOT_SLOTS}" \
-  --prestash-k "${PRESTASH_K}" \
-  --dyn-swaps "${DYN_SWAPS}" \
-  --engram-cache-gib "${ENGRAM_GIB}" \
-  --no-nta \
-  --console-telemetry \
+SERVE_CMD=(
+  "${BIN}"
+  --core "${CORE}"
+  --pool "${POOL}"
+  --bind "127.0.0.1:${PORT}"
+  --served-model-name "${SERVED}"
+  --lanes-per-node "${LANES}"
+  --hot-slots "${HOT_SLOTS}"
+  --prestash-k "${PRESTASH_K}"
+  --dyn-swaps "${DYN_SWAPS}"
+  --engram-cache-gib "${ENGRAM_GIB}"
+  --no-nta
+  --console-telemetry
   "${EXTRA_ARGS[@]}"
+)
+
+if [[ -z "${XFLARE_GATEWAY_PORT:-}" ]]; then
+  exec "${SERVE_CMD[@]}"
+fi
+
+GW_HOST="${XFLARE_GATEWAY_HOST:-0.0.0.0}"
+GW_PORT="${XFLARE_GATEWAY_PORT}"
+SERVE_PID=""
+GW_PID=""
+cleanup_with_gateway() {
+  local rc=$?
+  trap - INT TERM EXIT
+  [[ -n "${GW_PID}" ]] && kill -TERM "${GW_PID}" 2>/dev/null || true
+  [[ -n "${SERVE_PID}" ]] && kill -TERM "${SERVE_PID}" 2>/dev/null || true
+  wait 2>/dev/null || true
+  exit "${rc}"
+}
+trap cleanup_with_gateway INT TERM EXIT
+"${SERVE_CMD[@]}" &
+SERVE_PID=$!
+XFLARE_GATEWAY_HOST="${GW_HOST}" \
+XFLARE_GATEWAY_PORT="${GW_PORT}" \
+XFLARE_GATEWAY_BACKENDS="127.0.0.1:${PORT}" \
+XFLARE_GATEWAY_PROFILE="deepseek" \
+XFLARE_ENV_ROOT="${ENV_ROOT}" \
+  "${SCRIPT_DIR}/run-xflare-gateway.sh" &
+GW_PID=$!
+wait "${SERVE_PID}"

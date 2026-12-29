@@ -36,6 +36,7 @@ struct SafetensorsIndex {
 
 #[derive(Deserialize, Clone, Debug)]
 struct TensorEntry {
+    #[allow(dead_code)]
     dtype: String,
     #[allow(dead_code)]
     shape: Vec<usize>,
@@ -438,10 +439,55 @@ fn main() -> io::Result<()> {
     let gu_rb = out_fmt.gate_up_row_bytes(hidden);
     let dn_rb = out_fmt.down_row_bytes(inter);
 
+    let cfg_path = model_dir.join("config.json");
+    if cfg_path.is_file() {
+        if let Ok(cfg_text) = fs::read_to_string(&cfg_path) {
+            if let Ok(cfg_val) = serde_json::from_str::<serde_json::Value>(&cfg_text) {
+                let text_cfg = cfg_val.get("text_config").unwrap_or(&cfg_val);
+                let cfg_h = text_cfg.get("hidden_size").and_then(|v| v.as_u64()).map(|v| v as usize);
+                let cfg_i = text_cfg.get("moe_intermediate_size").and_then(|v| v.as_u64()).map(|v| v as usize);
+                let cfg_e = text_cfg.get("n_routed_experts").and_then(|v| v.as_u64()).map(|v| v as usize);
+                let cfg_l = text_cfg.get("num_hidden_layers").and_then(|v| v.as_u64()).map(|v| v as usize);
+                if let Some(v) = cfg_h {
+                    assert_eq!(v, hidden, "config hidden_size={v} != --hidden {hidden}");
+                }
+                if let Some(v) = cfg_i {
+                    assert_eq!(v, inter, "config moe_intermediate_size={v} != --inter {inter}");
+                }
+                if let Some(v) = cfg_e {
+                    assert_eq!(v, num_experts, "config n_routed_experts={v} != --num-experts {num_experts}");
+                }
+                if let Some(v) = cfg_l {
+                    let expected_l = if include_mtp { v + 1 } else { v };
+                    if !num_layers_explicit {
+                        assert_eq!(expected_l, num_layers, "config layers={expected_l} != num_layers={num_layers}");
+                    }
+                }
+                println!(
+                    "[pack_glm] validated config.json (nested_text_config={}, L={:?}, E={:?}, H={:?}, I={:?})",
+                    cfg_val.get("text_config").is_some(),
+                    cfg_l,
+                    cfg_e,
+                    cfg_h,
+                    cfg_i,
+                );
+            }
+        }
+    }
+
     let idx_path = model_dir.join("model.safetensors.index.json");
     let idx: SafetensorsIndex = serde_json::from_str(&fs::read_to_string(&idx_path)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let wm = Arc::new(idx.weight_map);
+
+    let layer_prefix: &'static str = if wm.contains_key(&format!(
+        "model.language_model.layers.{first_routed}.mlp.experts.0.gate_proj.weight"
+    )) {
+        "model.language_model.layers."
+    } else {
+        "model.layers."
+    };
+    println!("[pack_glm] detected tensor layer prefix: {layer_prefix}");
 
     let active_layers: Vec<usize> = (first_routed..num_layers)
         .filter(|l| only_layer.map_or(true, |only| only == *l))
@@ -451,7 +497,7 @@ fn main() -> io::Result<()> {
     let mut layer_kinds = vec![LayerSrcKind::DenseEmpty; num_layers];
     let mut needed: HashMap<String, ()> = HashMap::new();
     for &l in &active_layers {
-        let probe_key = format!("model.layers.{l}.mlp.experts.0.gate_proj.weight_scale");
+        let probe_key = format!("{layer_prefix}{l}.mlp.experts.0.gate_proj.weight_scale");
         let is_nvfp4 = wm.contains_key(&probe_key);
         layer_kinds[l] = if is_nvfp4 { LayerSrcKind::Nvfp4 } else { LayerSrcKind::Bf16 };
         for e in 0..num_experts {
@@ -462,7 +508,7 @@ fn main() -> io::Result<()> {
                     &["weight"]
                 };
                 for suf in sufs {
-                    let k = format!("model.layers.{l}.mlp.experts.{e}.{p}.{suf}");
+                    let k = format!("{layer_prefix}{l}.mlp.experts.{e}.{p}.{suf}");
                     match wm.get(&k) {
                         Some(sh) => { needed.insert(sh.clone(), ()); }
                         None => return Err(io::Error::new(io::ErrorKind::NotFound, format!("Key {k} missing"))),
@@ -656,7 +702,7 @@ fn main() -> io::Result<()> {
                 }
                 let (l, e) = tasks[ti];
                 let kind = kinds[l];
-                let p = format!("model.layers.{l}.mlp.experts.{e}");
+                let p = format!("{layer_prefix}{l}.mlp.experts.{e}");
                 let read = |suf: &str, dst: &mut [u8]| -> io::Result<()> {
                     let key = format!("{p}.{suf}");
                     let sh = &wm[&key];

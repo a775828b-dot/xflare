@@ -1,6 +1,7 @@
 """Private WebUI console wiring for XFlare pure-Rust SM120 Hybrid MoE (zero modifications to /data/fast/workspaces/xtier).
 
 Registers XFlare's pure-Rust SM120 hybrid MoE launch card inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`):
+  - `XFLARE-GLM54-NVFP4-VL` (`:39504`, `GLM-5.4-NVFP4` v0.9.0 · 78L/106 逻辑层 GlmLoop · 原生 24L ViT · 512K 368B NVFP4 KV + 12G Host-KV · MXFP8 DFlash2 d=7 · Recall v4, `order=30`)
   - `XFLARE-DS41-1214-U` (`:39504`, `DeepSeek-V4.1-Flash-1214` Native Uncensored v0.8.0 / v2.10 / v2.9b / v2.9 · 1M, `order=29`; default Core `v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3` + rollback `v29b-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl` & `v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl`, `16 GiB` DDR5 Host-KV default, zero-copy dual-Optane `1214` Engram)
   - Note (2026-12-15): Production switched to `1214`; `1017` weights/Engram archived to FX700 (`/data/fast/ds41/models/DeepSeek-V4.1-Flash-1017*`) and `XFLARE-DS41` / `XFLARE-DS41-U` retired so WebUI keeps only one XFlare DS4.1 card (`XFLARE-DS41-1214-U`).
   - Note (2026-12-14): `XFLARE-GLM53` hidden from WebUI launchpad per user request (keep XTier `glm53`; code retained).
@@ -21,6 +22,8 @@ INKLING2_SERVED_MODEL = "Inkling-2-Small"
 INKLING2_POOL = "Inkling-2-Small"
 GLM53_SERVED_MODEL = "GLM-5.3"
 GLM53_POOL = "GLM-5.3-UNCENSORED-NVFP4-NATIVE"
+GLM54_SERVED_MODEL = "GLM-5.4-NVFP4"
+GLM54_POOL = "GLM-5.4-NVFP4"
 
 # Official and Uncensored 1017 share 100% bit-identical routed experts (verified across 3,200 tensors / 40 layers)
 # and 188.8 GiB dual-Optane Engram tables; only 38 attn.wo_b.weight tensors differ, so XFlare 1017 Uncensored
@@ -102,6 +105,15 @@ GLM53_CORES = {
         ENV_ROOT / "cores" / "glm53-uncensored-512k-native-nvfp4-s20-v2-c1",
         "20",
         "v2.7 32K 回滚版（Native-NVFP4 + Shared-NVFP4 + NVFP4 KV · S=20 均匀热槽 · 547K 纯显存 KV · 32K/64K/520K 预填 1,313/1,187/1,094 tok/s · 520K Needle PASS）",
+    ),
+}
+
+
+GLM54_CORES = {
+    "v090-glm54-nvfp4-vl-512k-kv368-dflash2-r4": (
+        ENV_ROOT / "cores" / "v090-glm54-nvfp4-vl-512k-kv368-dflash2-r4",
+        "16",
+        "GLM-5.4-NVFP4 视觉多模态旗舰（v0.9.0 · 78L/106 逻辑层 GlmLoop · 原生 24L ViT · 512K 368B NVFP4 KV + 12G DDR5 KV · L26..53 2× 加权热槽 S=29.4 · W4A16_NATIVE Stage-DMA · 1.88G MXFP8 DFlash2 d=7 · 81 MiB Recall v4）",
     ),
 }
 
@@ -643,6 +655,7 @@ def _build_xflare_glm53(o: dict, port: int, core_map: dict, pool_name: str = GLM
         "XFLARE_DYN_SWAPS": str(o.get("dynswaps", "8")),
         "XFLARE_VRAM_EXCLUSIVE": "1",
         "XFLARE_HOST_KV_GIB": hostkv,
+        "XFLARE_KV_COMPRESSION": "cpu",
         "XFLARE_COLD_TAIL_PCT": cold_tail,
         "XFLARE_DECODE_MISS_GPU": "0",
         "XFLARE_SWAP_DOORKEEPER": "1",
@@ -774,6 +787,163 @@ def _make_glm53_card(model_id: str, name: str, code: str, order: int, core_map: 
     }
 
 
+def _build_xflare_glm54(o: dict, port: int, core_map: dict, pool_name: str = GLM54_POOL):
+    for i in range(1, 5):
+        if not os.path.ismount(f"/data/fast/cold{i}"):
+            raise ValueError(f"9100 PRO /data/fast/cold{i} 未挂载，拒绝启动")
+
+    default_key = next(iter(core_map))
+    core_key = o.get("core", default_key)
+    if core_key not in core_map or not core_map[core_key][0].is_dir():
+        for k, (cp, _, _) in core_map.items():
+            if cp.is_dir():
+                core_key = k
+                break
+    core_dir, hot_slots, _ = core_map[core_key]
+    if not core_dir.is_dir():
+        raise ValueError(f"XFlare GLM-5.4 Core 不存在：{core_dir}")
+
+    pool_manifest = POOL_ROOT / pool_name / "manifest.json"
+    if not pool_manifest.is_file():
+        raise ValueError(f"GLM-5.4 Native-NVFP4 四盘条带池不存在：{pool_manifest}")
+
+    hostkv = str(o.get("hostkv", "12"))
+    cold_tail = str(o.get("coldtail", "8.5" if hostkv != "0" else "5.0"))
+    seed_prof = XFLARE_REPO / "bench" / "results" / "v090_glm54_20261229" / "glm54_hot_profile_full.json"
+    env = {
+        "PORT": str(port),
+        "XFLARE_SERVED_MODEL": GLM54_SERVED_MODEL,
+        "XFLARE_CORE": str(core_dir),
+        "XFLARE_POOL": str(pool_manifest),
+        "XFLARE_HOT_SLOTS": hot_slots,
+        "XFLARE_LANES_PER_NODE": str(o.get("lanes", "14")),
+        "XFLARE_PRESTASH_K": str(o.get("prestash", "6")),
+        "XFLARE_DYN_SWAPS": str(o.get("dynswaps", "8")),
+        "XFLARE_VRAM_EXCLUSIVE": "1",
+        "XFLARE_HOST_KV_GIB": hostkv,
+        "XFLARE_COLD_TAIL_PCT": cold_tail,
+        "XFLARE_DECODE_MISS_GPU": "0",
+        "XFLARE_SWAP_DOORKEEPER": "1",
+        "XFLARE_SWAP_MIN_STRIKES": "2",
+        "XFLARE_SWAP_RATIO": "1.5",
+        "XFLARE_SWAP_DECAY": "0.97",
+        "XFLARE_SWAP_COOLDOWN": "12",
+        "XFLARE_SWAP_SUBLINEAR": "1",
+        "XFLARE_CONSOLE_TELEMETRY": "1",
+        "XFLARE_NO_WARMUP": "0",
+        "XFLARE_DROP_CACHES": "1",
+        "XFLARE_ENV_ROOT": str(ENV_ROOT),
+    }
+    if seed_prof.is_file():
+        env["XFLARE_SEED_PROFILE"] = str(seed_prof)
+    return env, [str(XFLARE_REPO / "scripts" / "run-xflare-glm54.sh")]
+
+
+def _tags_xflare_glm54(o: dict) -> list[str]:
+    hkv = str(o.get("hostkv", "12"))
+    tags = [
+        "纯 Rust Helios v0.9.0 · GlmLoop 106 逻辑层",
+        "原生 24L BF16 ViT 视觉多模态",
+        "512K 纯显存 368B NVFP4 KV",
+    ]
+    if hkv != "0":
+        tags.append(f"+{hkv}G DDR5 KV (0 Swap)")
+    else:
+        tags.append("纯显存 512K 极速")
+    tags.append("L26..53 2× 热槽 (S=29.4) + W4A16_NATIVE Stage-DMA")
+    tags.append("1.88G MXFP8 DFlash2 (d=7) + 81M Recall v4")
+    pk = o.get("prestash", "6")
+    tags.append(f"L3 预取 K={pk}" if pk != "0" else "L3 预取关")
+    lanes = int(o.get("lanes", "14"))
+    tags.append(f"{lanes * 8} 线程 (8-NUMA 拓扑自适应)")
+    return tags
+
+
+def _glm54_options(core_map: dict):
+    choices = _core_choices(core_map)
+    default_core = choices[0][0]
+    return [
+        {
+            "key": "core",
+            "label": "编译 Core 档位",
+            "default": default_core,
+            "choices": choices,
+            "unavailable": _core_unavailable(core_map),
+            "hint": "GLM-5.4-NVFP4 (GlmLoop 78物理/106逻辑层 · 256E) 单卡 72 GB SM120 旗舰：原生 24L ViT + 512K 368B NVFP4 KV + L26..53 2.0× 加权背包热槽 (S=29.4) + W4A16_NATIVE 无损 Stage-DMA + 1.88 GiB MXFP8 DFlash2 (d=7) + 81 MiB Recall v4。",
+        },
+        {
+            "key": "hostkv",
+            "label": "DDR5 二级 KV 池",
+            "default": "12",
+            "choices": [
+                ["12", "12 GiB · 512K 纯显存 + 12G 宿主前缀缓存（8.5% O_DIRECT 冷尾 · CPU 无损压缩 · 0 Swap · 推荐）"],
+                ["0", "关 · 仅 512K 纯显存 KV（5% 冷尾）"],
+            ],
+            "hint": "Helios 原生 PrefixCacheOffload 二级 KV 池，368B NVFP4 页零误编码直通，保证 0 B Swap。",
+        },
+        {
+            "key": "dynswaps",
+            "label": "抗抖动动态换槽",
+            "default": "8",
+            "choices": [
+                ["8", "8 专家/步 · W-TinyLFU Doorkeeper + cuStreamWriteValue32_v2（推荐）"],
+                ["4", "4 专家/步 · 保守换槽"],
+                ["0", "关 · 纯静态热槽"],
+            ],
+            "hint": "零 CE0 阻塞 W-TinyLFU 热换槽，对双循环 L26..53 天然 2× 累积热度。",
+        },
+        {
+            "key": "prestash",
+            "label": "闲窗 L3 预取 (K)",
+            "default": "6",
+            "choices": [
+                ["6", "K=6 · 16 KiB 条带预取（实测最优 · 推荐）"],
+                ["0", "关 · 纯按需 DDR5 读"],
+            ],
+            "hint": "注意力闲窗预取冷专家至 Zen 4 L3 缓存。",
+        },
+        {
+            "key": "lanes",
+            "label": "CPU 专家线程",
+            "default": "14",
+            "choices": [
+                ["14", "112 线程（14/NUMA · 拓扑自适应 19:10 · 推荐）"],
+                ["16", "128 线程（16/NUMA · 全 SMT）"],
+                ["8", "64 物理核（8/NUMA）"],
+            ],
+            "hint": "8-NUMA NPS4 拓扑自适应权重，14/NUMA 留出 2 SMT 核服务网络/网关与 io_uring 冷尾。",
+        },
+    ]
+
+
+def _make_glm54_card(model_id: str, name: str, code: str, order: int, core_map: dict) -> dict:
+    return {
+        "id": model_id,
+        "name": name,
+        "code": code,
+        "order": order,
+        "port": 39504,
+        "served": GLM54_SERVED_MODEL,
+        "spec": "DFlash2",
+        "arch": "78 物理 / 106 逻辑层 GlmLoop · 256E Native-NVFP4 (L26..53 2× 热槽 S=29.4) · 原生 24L BF16 ViT · 512K 368B NVFP4 KV + 12G Host-KV · W4A16_NATIVE Stage-DMA · 1.88G MXFP8 DFlash2 (d=7) · 81M Recall v4",
+        "hardware": "RTX PRO 5000 72 GB · 2×EPYC 9334 NPS4 · :39504",
+        "ready_timeout": 240,
+        "guard_gib": 16,
+        "bench": {
+            "kind": "agent",
+            "dec": "18.4–21.6 tok/s（工具峰 45.0 · 500K 19.4）",
+            "pre": "613–839 tok/s（Stage-DMA 52 GB/s · 增量 512–1K 4.9–6.8s · L2 59×）",
+            "title": "XFlare v0.9.0 · GLM-5.4-NVFP4 (24L Vision + 512K 368B NVFP4 KV + 1.88G MXFP8 DFlash2 d=7 + Recall v4 + W4A16_NATIVE Stage-DMA)",
+        },
+        "options": _glm54_options(core_map),
+        "notes": [
+            {"when": {"dynswaps": "0"}, "warn": True, "text": "关闭动态换槽会降低 L26..53 循环层热命中率，建议保持默认 8。"},
+        ],
+        "build": lambda o, port, cm=core_map: _build_xflare_glm54(o, port, cm, GLM54_POOL),
+        "tags": _tags_xflare_glm54,
+    }
+
+
 def configure(models: dict) -> dict:
     """Inject single XFlare pure-Rust DS4.1 card (`XFLARE-DS41-1214-U`, 1214 Native Uncensored 1M) into WebUI console."""
     # Retired / hidden cards (production migrated to 1214; only keep XFLARE-DS41-1214-U for XFlare DS4.1)
@@ -795,4 +965,14 @@ def configure(models: dict) -> dict:
         )
     else:
         models.pop("xflare_ds41_1214_uncensored", None)
+    if any(cp.is_dir() for cp, _, _ in GLM54_CORES.values()):
+        models["xflare_glm54_nvfp4_vl"] = _make_glm54_card(
+            "xflare_glm54_nvfp4_vl",
+            "XFlare v0.9.0 · GLM-5.4-NVFP4 视觉多模态旗舰（512K · 24L ViT · 368B KV · DFlash2 d=7 · Recall v4）",
+            "XFLARE-GLM54-NVFP4-VL",
+            30,
+            GLM54_CORES,
+        )
+    else:
+        models.pop("xflare_glm54_nvfp4_vl", None)
     return models

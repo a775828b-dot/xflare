@@ -1,6 +1,6 @@
 # XFlare
 
-[架构设计](docs/architecture.md) · [混合推理方法论](docs/HYBRID_MOE_METHODOLOGY.md) · [DS4.1 多卡测速报告](docs/DS41_TP1_TP2_TP4_BENCHMARK_REPORT.md) · [4+4 线上踩坑与网关总结](docs/DS41_4X2_PRODUCTION_LESSONS.md) · [GLM-5.3 部署指南](docs/glm53-deployment.md) · [计划总表](docs/PLAN.md) · [开发交接](docs/HANDOVER.md)
+[架构设计](docs/architecture.md) · [混合推理方法论](docs/HYBRID_MOE_METHODOLOGY.md) · [DS4.1 多卡测速报告](docs/DS41_TP1_TP2_TP4_BENCHMARK_REPORT.md) · [4+4 线上踩坑与网关总结](docs/DS41_4X2_PRODUCTION_LESSONS.md) · [GLM-5.3 部署指南](docs/glm53-deployment.md) · [计划总表](docs/PLAN.md) · [更新日志](CHANGELOG.md) · [开发交接](docs/HANDOVER.md)
 
 **XFlare** 是面向单卡（`TP1`）与多卡（`TP2 / TP4`）Blackwell GPU + 多路 NUMA DDR5 + NVMe 的**模型无关通用多精度混合 MoE 推理引擎**，基于 [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) 与 [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes)，采用「编译期 Python `Ignition` 静态 CUDA Graph 导出 + 运行期 100% 纯 Rust `Helios` + `xflare-cpu`」双阶段架构。
 
@@ -16,7 +16,7 @@ crates/
 ├── xflare-runtime/   纯 Rust Helios 静态图服务进程（xflare-serve），支持 Recall v3/v4 双档自动调度与 ZKV1 内存 KV 卸载
 └── xflare-gateway/   纯 Rust 进程外 HTTP/SSE 网关（OpenAI Chat/Responses + Anthropic Messages 真流式 + CanonicalImageLru 100% KV 命中）
 csrc/                 CUDA 信箱、步间 Op-2A/2B/2C 融合采样核、动态热槽与无损 GPU Context Recall v3.6 / v4 (81.01 MiB Full-1M SAM) 核
-python/xflare_recipes/ 编译期 Ignition 混合导出配方（DeepSeek-V4.1 TP1/TP2/TP4、Op-2 运行期钩子、adaptive_topk 1M+256 分流、GLM-5.3、Inkling-2）
+python/xflare_recipes/ 编译期 Ignition 混合导出配方（DeepSeek-V4.1 TP1/TP2/TP4、GLM-5.4-NVFP4 VL 512K + DFlash2、Op-2 运行期钩子、adaptive_topk 并发混合分流、GLM-5.3、Inkling-2）
 tools/ scripts/       离线导出器（export_ds41_tp.py 等）、上游守卫（check_upstream.py）与一键启动脚本
 gateway_console/      独立于引擎的 OpenAI 前缀粘滞多 Key 网关（:8000）与零依赖 WebUI 运维启动台（:8100）
 bench/ tests/ docs/   验收与矩阵测速脚本、原始 JSON 结果、单测与专题报告
@@ -78,7 +78,41 @@ XFLARE_STAGE_SLABS=128 ./target/release/xflare-serve \
   --prestash-k 2 --dyn-swaps 12 --gpu-reserve-gib 1.0 --no-nta
 ```
 
-### 3. Inkling-2-Small & GLM-5.3-NVFP4（单卡 `TP1`）
+### 3. GLM-5.4-NVFP4（`TP1` 72 GB · 24L Vision + 512K 368B NVFP4 KV + DFlash2 `d=7` + Recall v4）
+```bash
+# 1) 将原生 NVFP4 权重打包为四盘均衡 XFW2 专家池（自动识别 language_model.layers / text_config）
+./target/release/xflare_pack_glm \
+  --model-dir /path/to/GLM-5.4-NVFP4 \
+  --out-dirs /path/to/pool-disk1,/path/to/pool-disk2,/path/to/pool-disk3,/path/to/pool-disk4 \
+  --native-nvfp4 --xfw-v2 --include-mtp --num-nodes 8
+
+# 2) 四盘分流离线导出 512K 旗舰 Core（368B NVFP4 KV + 29 段 Layer-Major Stage-DMA + 256..2048 并发混合预填 + DFlash2 d=7 + Recall v4）
+unset PYTORCH_CUDA_ALLOC_CONF
+python tools/export_glm54_tp1.py \
+  --model /path/to/GLM-5.4-NVFP4 \
+  --hot-slots 16 --hot-profile /path/to/glm54_hot_profile.json \
+  --context 524288 --prefill-chunk 32768 --lm-sub-chunk 4096 \
+  --stage-prefill --stage-min-tokens 4096 --stage-ring-bufs 2 \
+  --nvfp4-kv --dflash2 --draft-tokens 7 --context-recall --recall-tier auto \
+  --vision --image-concurrency 2 --host-embedding \
+  --export-dir /path/to/cores/v090-glm54-nvfp4-vl-512k-kv368-dflash2-r4
+
+# 3) 一键启动（384 GiB 主机默认 COLD_TAIL_PCT=8.5 + HOST_KV_GIB=12，保留 >=20 GiB MemAvailable、0 Swap）
+./scripts/run-xflare-glm54.sh
+```
+
+### 4. 社区独立 `xflare-gateway` 网关（开箱兼容第三方 Agent / MCP 客户端）
+若宿主机未部署独立代理，可直接启动纯 Rust `xflare-gateway`（默认 `:8000 -> 127.0.0.1:39504`），自动提供 OpenAI `/v1/chat/completions`、Anthropic `/v1/messages`（缓存去重 `input_tokens`、`thinking` 保留）与 OpenAI `/v1/responses`（`reasoning` 折叠、并行 `function_call` / `custom_tool_call` 聚合）、MCP 工具名无歧义归一、`developer->system` / `[512k]` 后缀清洗与多模态 `CanonicalImageLru` `100%` KV 命中：
+```bash
+# 方式 A：独立启动网关（默认监听 0.0.0.0:8000，转发至 127.0.0.1:39504）
+./scripts/run-xflare-gateway.sh
+
+# 方式 B：随模型脚本一键伴随拉起（默认留空不启用，与已有 :8000 代理零冲突）
+XFLARE_GATEWAY_PORT=8000 ./scripts/run-xflare-glm54.sh
+# 或：XFLARE_GATEWAY_PORT=8000 ./scripts/run-xflare-ds41.sh
+```
+
+### 5. Inkling-2-Small & GLM-5.3-NVFP4（单卡 `TP1`）
 - **Inkling-2-Small（594B `NVFP4+MXFP8` + 4×NVMe `io_uring` 冷尾）**：使用 `tools/export_inkling2.py` 导出并运行 `./scripts/run-xflare-inkling2.sh`。
 - **GLM-5.3-NVFP4（79L + L78 MTP，72 GB 原生 NVFP4 512K / 96 GB 549K）**：使用 `tools/t06b_glm_dsa_tp1.py` 导出并运行 `./scripts/run-xflare-glm53.sh`，完整步骤见 [GLM-5.3 部署指南](docs/glm53-deployment.md)。
 
@@ -87,6 +121,7 @@ XFLARE_STAGE_SLABS=128 ./target/release/xflare-serve \
 | 模型 | 架构 / 精度 | 已验证形态 |
 |---|---|---|
 | **DeepSeek-V4.1-Flash**（`1214 / 1017`） | 40L / 384E MXFP4 + Engram + Vision + DSpark `d=7` | `TP1`（1M 单会话）、`TP2`（12 并发 / 10.84M+200G KV）、`TP4`（24 并发 / 12M–20.5M+400G KV） |
+| **GLM-5.4-NVFP4** | 78L（106 逻辑层双循环）256E Native-NVFP4 + 24L Vision + 368B NVFP4 KV + 5L MXFP8 DFlash2 `d=7` + Recall v4 | `TP1`（72 GB 单卡 `581K` 纯显存 + `12G` Host-KV · `512K` NIAH · `256..2048` GPU+CPU 并发混合预填 · `8.5%` O_DIRECT 冷尾） |
 | **Inkling-2-Small**（594B） | 48L 混合 `NVFP4+MXFP8` + `SiTU` + 23L ViT + 5L DSpark | `TP1`（546K / 2 并发，Scheme A 显存独占 + 4×NVMe `io_uring` 冷尾） |
 | **GLM-5.3-NVFP4** | 79L / 256E Native-NVFP4 + 共享 DSA + L78 MTP | `TP1`（72 GB 原生 NVFP4 `587K+12G` KV / 96 GB `549K` `c=2`） |
 
@@ -104,12 +139,24 @@ XFLARE_STAGE_SLABS=128 ./target/release/xflare-serve \
 
 | 形态 | 配置（热槽 / 纯显存 KV + ZKV1） | `64K` 冷预填 | `128K` 冷预填 | `512K` 冷预填 | `1M` 冷预填 | 单流 `c=1` | 中高并发聚合（重叠 `D_ov`） | 精度 / 稳定性 |
 |---|---|---:|---:|---:|---:|---:|---|---|
+| **`TP1`**（1 卡双 CPU `v0.8.0` / `v0.9.0`） | `S=61` · **`2.67M`** + `16G` DDR5 · `Op-2A/2B/2C` + `Recall v3/v4` + `split_256` | **`11,245`** (NIAH) | **`11,748`** (`256K`) | **`11,314`** (NIAH) | **`11,018`** (`933K`) | **`113.4`**（SAM **`115.6`**, `v0.9.0` 回归 `99.1` prose） | `c=2` **`136.8`** · `c=4` **`171.6–189.4`** | `53K |ΔNLL| 0.00077` · 照抄 `0/28` · 9/9 · 6/6 · 3/3 NIAH · 10min Agent `62/62` PASS |
 | **`TP1`**（1 卡双 CPU `v0.7.0` / `v2.10`） | `S=61` · **`2.71M`** (`2.75M` 纯显存) + `16G` DDR5 · `512–2K` 批预填 (`946–1,233`) | **`11,705`** (`v0.6.0` `11.2–11.9K`) | **`11,732`** (`v0.6.0` `11.9–12.0K`) | **`11,294`** (NIAH) | **`10,717–10,942`** | **`97.9–124.9`**（SAM **`177.1`**） | `c=2` **`159.7`** · `c=4` **`207.9–218.9`** | `53K NLL 1.20967` · 照抄 `0/28` · 9/9 智力+工具 · 6/6 多模态 · 3/3 NIAH · 10 分钟 Agent Gate `63/63` PASS · `0` 超时 |
 | **`TP2`**（2 卡 Row-Shard `v0.5.0`） | `S=114` · **`12.61M`** + `200G` ZKV1 | **`21,188–21,430`**（NIAH **`21,931`**） | **`20,022–20,361`** | **`20,709–20,890`** | **`19,027–19,103`** | **`178.5–197.8`**（1024t `184.3`） | `c=4` **`340–397`** · `c=6` **`409–551`** · `c=12` **`697–766`**（`1M×12 D_wall 558.6`, `+91%`） | 20/20 格 PASS · `120s` 并发压测 `0` 错 · `miss=0` |
 | **`TP4` 20M 档**（4 卡 `64K LM`） | `S=186` · `20.53M` + `400G` ZKV1 | **`21,391–23,622`** | **`22,316–23,527`** | **`21,132–21,393`** | **`18,742–19,108`** | **`288.6–327.5`** | `c=6` **`833–937`** · `c=12` **`1,066–1,253`** · `c=24` **`1,549–1,641`**（`1M×24 2,711.1`） | 20/20 格 PASS · `hit=100%` · `0` 错 |
 | **`TP4` 12M 高预填档**（4 卡 Row-Shard `v0.5.0`） | `Enc256/Dec216` · **`11.72M`** (`1.75G`预留) + `400G` ZKV1 | **`31,866–33,002`** | **`29,847–30,768`** | **`30,205–30,428`** | **`26,596–26,880`** | **`294.2–330.0`**（1024t `326.1`） | `c=6` **`905–946`** · `c=12` **`1,222–1,364`** · `c=24` **`1,772–2,027`**（`8K–512K`） | 19/19 格 PASS · `120s` 并发压测 `69/69` `0` 错 |
 
-### 2. Inkling-2-Small（594B 混合精度 `NVFP4 + MXFP8` · 4×NVMe `io_uring`）
+### 2. GLM-5.4-NVFP4（`v0.9.0` · 106 逻辑层双循环 · 24L Vision + 512K 368B KV + DFlash2 `d=7` + 并发混合预填）
+
+72 GB SM120 单卡 + 384 GiB DDR5（`S=16` 加权 `L26..53 S=29.4`、`581K` 纯显存 368B NVFP4 KV + `12 GiB` Host-KV、`8.5%` O_DIRECT 冷尾、零 RFO AVX-512 重排 + `5/3 -> 8/0` 物理核硬隔离交接）：
+
+| 评测维度 | 指标（`v0.9.0` 终版 `5/3 -> 8/0`） | 对比优化前 / 门禁阈值 | 状态 |
+|---|---|---|---|
+| **精度与多模态** | `12.3K` 6 段 `ΔNLL = +0.004524` · Quality+Tools **`9/9`** · Copy **`28/28`** · Vision **`6/6`** · PNG `lvl1→9` **`100%`** KV 命中 | `|ΔNLL| <= 0.015`（相对 656B 基线） | **PASS** |
+| **长上下文 NIAH & Host-KV** | **`64K: 838.7 tok/s`** · **`256K: 783.2 tok/s`** · **`500K: 730.0 tok/s`**（`3/3` 全对）· Host-KV 回载 **`0.415s`（`59.4×`, `99.91%` 命中）** | `512K` 纯显存 + `0 B` Swap | **PASS** |
+| **增量预填 TTFT（`256..2048` 并发混合分流）** | `256t: 4.18s` · `503t: 4.91s` · **`732t: 6.14s`** · **`1003t: 6.79s`** · **`1513t: 9.62s`** · **`1993t: 10.15s`**（`Stage-DMA 51.9 GB/s`） | 优化前 `732..1993t` 为 `13.9–20.2s`（**提速 `2.0×–3.0×`**） | **PASS** |
+| **流式 Decode & 10 分钟真实 Agent 压测** | `stream_prose 18.4` / `stream_code16k 20.0 tok/s` · Agent **`14/14` HTTP 200** · 前缀命中 **`100.0%`** · 均解 **`21.6 tok/s`**（峰 **`45.0`**）· `mid_band` P90 **`11.91s`** | `mid_band` P90 `20.97s -> 11.91s` · `fatals=0` · `VmSwap=0` · `MemAvail=20.3 GiB > 16 GiB` | **PASS** |
+
+### 3. Inkling-2-Small（594B 混合精度 `NVFP4 + MXFP8` · 4×NVMe `io_uring`）
 
 `546K` 上下文 / `2` 并发（`S=32` + 弹性热槽、`541K` 纯显存 KV + `6 GiB` DDR5、冷尾 `1.04%`、23L ViT + 5L DSpark），存档 [stage3.4-inkling2-ab.json](bench/results/stage3.4-inkling2-ab.json)：
 
@@ -119,7 +166,7 @@ XFLARE_STAGE_SLABS=128 ./target/release/xflare-serve \
 
 > `ΔNLL = -0.00342`（PASS）、Copy `0/8` 差、Vision `4/4`+双图 PASS、`64K/262K` NIAH `100%`，`192` 次 NVMe 冷尾直读 `0` 超时。
 
-### 3. GLM-5.3-NVFP4（79 层 / 256 专家 · 共享 DSA + L78 MTP）
+### 4. GLM-5.3-NVFP4（79 层 / 256 专家 · 共享 DSA + L78 MTP）
 
 存档 [v28_glm53_v5_520k.json](bench/results/v28_glm53_v5_520k.json)，详见 [GLM-5.3 部署指南](docs/glm53-deployment.md)：
 
@@ -136,6 +183,7 @@ XFLARE_STAGE_SLABS=128 ./target/release/xflare-serve \
 
 - [@AllocatorXy](https://github.com/AllocatorXy)（PR #3 / #4）：多 NUMA 通用主机适配（2-NUMA 与单路隔离掩码、`--engram-storage`、`--api-key-file`、`XFLARE_ENV_ROOT`）、PCIe GPU→NUMA 只读自动探测（`gpu_numa.rs`）、Stage 3 `sp_t == ct` 换槽防覆写与 pinned `read_hot_slot_map` 保护、以及多卡 Context Recall 并行预填索引确定性修复。
 - [@alin899992](https://github.com/alin899992)（PR #1 / #2）：GLM-5.3 单卡配方、打包器与固定语料 NLL 门禁贡献。
+- PR #6 / #7（`v0.9.0` 合入）：多卡 `TP2/TP4` Stage-DMA 同步与换槽扩展修复、`xflare-gateway` `/v1/responses` `reasoning` 折叠与并行工具聚合、Anthropic `/v1/messages` `input_tokens` 缓存去重及 MCP 工具名无歧义归一。
 
 ## 许可
 

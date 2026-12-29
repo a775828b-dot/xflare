@@ -116,6 +116,22 @@ def compute_adaptive_topk_plan(
         eff_min_me = max(1, int(round(base_min_me * scale)))
         return ("split_256", 8, eff_min_me)
 
+    if (
+        expert_format == EXPERT_FMT_B12X_NVFP4
+        and batch_prefill_dma
+        and MAX_SINGLE_SHOT_TOKENS <= tokens < stage_min_tokens
+    ):
+        # Concurrent GPU PCIe 5.0 Stage-Ring || CPU AVX-512 BatchPrefillDma split across 256..2048:
+        # Balances PCIe 5.0 transfer (~1.33s/tile across 103L) against dual-EPYC AVX-512 ZMM compute
+        # so 512..2048 incremental prefill TTFT drops from 13-22s down to ~2.0-4.5s!
+        if tokens <= 256:
+            return ("split_256", 32, 6)
+        if tokens <= 512:
+            return ("split_256", 48, 12)
+        if tokens <= 1024:
+            return ("split_256", 64, 12)
+        return ("split_256", 96, 16)
+
     if stage_min_tokens <= tokens <= 8192:
         return ("stage_prune", 0, 1)
 
@@ -183,6 +199,7 @@ class HybridMoeConfig:
     tp_world_size: int = 1  # Tensor-parallel world size (1=TP1, 2=TP2, 4=TP4)
     stage_ring_bufs: int = 2  # Number of GPU staging ring buffers for b12x prefill (2=legacy double-buf, 4=inter-layer ring prefetch)
     stage_double_bank: bool = False  # 2x(K/2) ping-pong GPU stage banks (e.g. 2x4 on TP4) overlapping L+1 DMA across norm_b
+    stage_next_layer_map: tuple[tuple[int, int], ...] = ()  # Optional explicit (layer -> next_layer) Stage-DMA lookahead overrides (e.g. GlmLoop cycle-0 L53 -> L26)
 
     def resolved_stage_layer_end(self) -> int:
         return self.num_layers if self.stage_layer_end is None else int(self.stage_layer_end)
@@ -191,6 +208,44 @@ class HybridMoeConfig:
         if 0 <= layer < len(self.layer_formats):
             return int(self.layer_formats[layer])
         return EXPERT_FMT_B12X_MXFP4
+
+
+def _extract_b12x_nvfp4_6planes(weights: Any):
+    """Return canonical 6-plane `(w1, s1, g1, w2, s2, g2)` for `b12x_nvfp4` (including `W4A16_NATIVE`)."""
+    rep = getattr(weights, "representation", None)
+    rv = getattr(rep, "value", None) if rep is not None else None
+    if (
+        rv is not None
+        and hasattr(rv, "w13")
+        and hasattr(rv, "w13_scale")
+        and hasattr(rv, "w13_global_scale")
+        and hasattr(rv, "w2")
+        and hasattr(rv, "w2_scale")
+        and hasattr(rv, "w2_global_scale")
+    ):
+        return (
+            rv.w13,
+            rv.w13_scale,
+            rv.w13_global_scale,
+            rv.w2,
+            rv.w2_scale,
+            rv.w2_global_scale,
+        )
+    if (
+        hasattr(weights, "w1_alphas")
+        and weights.w1_alphas is not None
+        and hasattr(weights, "w2_alphas")
+        and weights.w2_alphas is not None
+    ):
+        return (
+            weights.w1_fp4,
+            weights.w1_blockscale,
+            weights.w1_alphas,
+            weights.w2_fp4,
+            weights.w2_blockscale,
+            weights.w2_alphas,
+        )
+    return None
 
 
 class HybridMoeRuntime:
@@ -271,6 +326,12 @@ class HybridMoeRuntime:
             from xflare_recipes.ops import load_hybrid_ops
 
             load_hybrid_ops()
+            # Eagerly allocate persistent 1-element ABI v9 sentinels BEFORE TorchDynamo tracing;
+            # lazy allocation inside traced forwards turns them into mutated attributes pointing
+            # into Inductor's transient memory-planning pool (pinning the entire pool on exit!).
+            self.get_v9_sentinels()
+            if config.stage_prefill:
+                self.get_dyn_split_eids_buf(config.stage_tile_experts)
 
     def get_example_routes(self, tokens: int, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
         key = (tokens, top_k)
@@ -321,29 +382,10 @@ class HybridMoeRuntime:
             )
             self.stage_experts_pair = (stage_experts, stage_experts_1)
             self.stage_tensors_pair = (t0, t1)
-            if (
-                hasattr(stage_experts, "w1_alphas")
-                and hasattr(stage_experts_1, "w1_alphas")
-                and stage_experts.w1_alphas is not None
-                and stage_experts.w1_alphas.ndim == 2
-            ):
-                t0_v9 = (
-                    stage_experts.w1_fp4,
-                    stage_experts.w1_blockscale,
-                    stage_experts.w1_alphas,
-                    stage_experts.w2_fp4,
-                    stage_experts.w2_blockscale,
-                    stage_experts.w2_alphas,
-                )
-                t1_v9 = (
-                    stage_experts_1.w1_fp4,
-                    stage_experts_1.w1_blockscale,
-                    stage_experts_1.w1_alphas,
-                    stage_experts_1.w2_fp4,
-                    stage_experts_1.w2_blockscale,
-                    stage_experts_1.w2_alphas,
-                )
-                self.stage_tensors_pair_v9 = (t0_v9, t1_v9)
+            p0_v9 = _extract_b12x_nvfp4_6planes(stage_experts)
+            p1_v9 = _extract_b12x_nvfp4_6planes(stage_experts_1)
+            if p0_v9 is not None and p1_v9 is not None and p0_v9[2].ndim in (1, 2):
+                self.stage_tensors_pair_v9 = (p0_v9, p1_v9)
 
     def get_dyn_split_eids_buf(self, tile_sz: int) -> torch.Tensor:
         """Lazily allocate persistent `(8, tile_sz)` int32 buffer for CUDA-Graph-safe dynamic Top-K tiles."""
@@ -409,19 +451,18 @@ class HybridMoeRuntime:
                     hot_weights.w2_blockscale,
                 )
                 _, sf32, _ = self.get_v9_sentinels()
-                has_b12x_alphas = (
-                    fmt == EXPERT_FMT_B12X_NVFP4
-                    and hasattr(hot_weights, "w1_alphas")
-                    and hot_weights.w1_alphas is not None
-                )
-                self.layer_hot_tensors_v9[layer] = (
-                    hot_weights.w1_fp4,
-                    hot_weights.w1_blockscale,
-                    hot_weights.w1_alphas if has_b12x_alphas else sf32,
-                    hot_weights.w2_fp4,
-                    hot_weights.w2_blockscale,
-                    hot_weights.w2_alphas if has_b12x_alphas else sf32,
-                )
+                p_v9 = _extract_b12x_nvfp4_6planes(hot_weights) if fmt == EXPERT_FMT_B12X_NVFP4 else None
+                if p_v9 is not None:
+                    self.layer_hot_tensors_v9[layer] = p_v9
+                else:
+                    self.layer_hot_tensors_v9[layer] = (
+                        hot_weights.w1_fp4,
+                        hot_weights.w1_blockscale,
+                        sf32,
+                        hot_weights.w2_fp4,
+                        hot_weights.w2_blockscale,
+                        sf32,
+                    )
             elif hasattr(hot_weights, "w13"):
                 _, sf32, _ = self.get_v9_sentinels()
                 fmt = self.config.format_for_layer(layer)
@@ -1004,12 +1045,22 @@ class HybridLayerExperts:
         return self.num_total_experts
 
     @property
+    def hidden_size(self) -> int:
+        return int(getattr(self.hot_weights, "hidden_size", self.runtime.config.hidden_size))
+
+    @property
+    def intermediate_size(self) -> int:
+        return int(getattr(self.hot_weights, "intermediate_size", self.runtime.config.intermediate_size))
+
+    @property
     def has_csf_blocks(self) -> bool:
         return False
 
 
 class PreparedHybridRoutedExperts:
     """Prepared hybrid CPU/GPU routed experts executing GPU-hot slots in-place via b12x."""
+
+    _is_tiered_routed_experts: ClassVar[bool] = True
 
     @classmethod
     def from_hybrid_layer(
@@ -1025,6 +1076,7 @@ class PreparedHybridRoutedExperts:
         workspace: Any = None,
         router_plan: Any = None,
         a4_prefill: bool = False,
+        a4_prefill_terms: int | None = None,
         routing: Any = None,
         router: Any = None,
         route_output: Any = None,
@@ -1045,6 +1097,7 @@ class PreparedHybridRoutedExperts:
             workspace=workspace,
             router_plan=None,  # ids/weights are remapped to hot slots before b12x executes
             a4_prefill=a4_prefill,
+            a4_prefill_terms=a4_prefill_terms,
             routing=routing,
             router=router,
             route_output=route_output,
@@ -1067,6 +1120,7 @@ class PreparedHybridRoutedExperts:
         workspace: Any = None,
         router_plan: Any = None,
         a4_prefill: bool = False,
+        a4_prefill_terms: int | None = None,
         routing: Any = None,
         router: Any = None,
         route_output: Any = None,
@@ -1157,11 +1211,15 @@ class PreparedHybridRoutedExperts:
             ex_moe_src, ex_moe_scales = ex_src, a_scales
 
         import inspect as _inspect
-        _supports_prequant_kw = "prequant_mxfp8" in _inspect.signature(PreparedRoutedExperts.__init__).parameters
+        _pre_sig_params = _inspect.signature(PreparedRoutedExperts.__init__).parameters
+        _supports_prequant_kw = "prequant_mxfp8" in _pre_sig_params
         hot_prequant = bool(prequant_mxfp8 and ex_moe_scales is None)
-        hot_prequant_kw = {"prequant_mxfp8": hot_prequant} if _supports_prequant_kw else {}
+        hot_prequant_kw: dict[str, Any] = {"prequant_mxfp8": hot_prequant} if _supports_prequant_kw else {}
         raw_prequant = bool(prequant_mxfp8 and a_scales is None)
-        raw_prequant_kw = {"prequant_mxfp8": raw_prequant} if _supports_prequant_kw else {}
+        raw_prequant_kw: dict[str, Any] = {"prequant_mxfp8": raw_prequant} if _supports_prequant_kw else {}
+        if a4_prefill_terms is not None and "a4_prefill_terms" in _pre_sig_params:
+            hot_prequant_kw["a4_prefill_terms"] = a4_prefill_terms
+            raw_prequant_kw["a4_prefill_terms"] = a4_prefill_terms
 
         # Scope `B12X_DYNAMIC_DETERMINISTIC_OUTPUT=1` (W4A16TopKSum) to small/medium M <= 2048
         # (all decode, speculative, DSpark, and split_256/medium prefill). On large Stage-DMA /
@@ -1217,6 +1275,26 @@ class PreparedHybridRoutedExperts:
                 else:
                     os.environ.pop("B12X_DYNAMIC_DETERMINISTIC_OUTPUT", None)
 
+    @staticmethod
+    def _filter_expert_call(
+        experts: Any, a4_prefill: bool, kw: dict[str, Any]
+    ) -> tuple[bool, dict[str, Any]]:
+        act = getattr(getattr(experts, "plan", None), "activation", None)
+        # W4A16_NATIVE (`a16_max_tokens > 0`) auto-selects `activation_mode="a16"` inside
+        # `PreparedRoutedExperts.__init__`, which b12x rejects if combined with `a4_prefill=True`
+        # or `a4_prefill_terms`.
+        if int(getattr(act, "a16_max_tokens", 0) or 0) > 0:
+            if "a4_prefill_terms" in kw:
+                kw = {k: v for k, v in kw.items() if k != "a4_prefill_terms"}
+            return False, kw
+        if getattr(act, "outer_scale", None) == "token" and "a4_prefill_terms" in kw:
+            return a4_prefill, {k: v for k, v in kw.items() if k != "a4_prefill_terms"}
+        return a4_prefill, kw
+
+    @staticmethod
+    def _filter_expert_kwargs(experts: Any, kw: dict[str, Any]) -> dict[str, Any]:
+        return PreparedHybridRoutedExperts._filter_expert_call(experts, False, kw)[1]
+
     def _init_prepared_routed_experts(
         self,
         *,
@@ -1243,6 +1321,7 @@ class PreparedHybridRoutedExperts:
         stage_end: int,
     ) -> None:
         # Wrap ONE unmodified b12x PreparedRoutedExperts bound directly to this layer's S hot slots!
+        _hot_a4, _hot_kw = self._filter_expert_call(layer_experts.hot_weights, a4_prefill, hot_prequant_kw)
         self.hot = PreparedRoutedExperts(
             ex_moe_src,
             layer_experts.hot_weights,
@@ -1253,11 +1332,11 @@ class PreparedHybridRoutedExperts:
             name=name,
             workspace=workspace,
             router_plan=None,
-            a4_prefill=a4_prefill,
+            a4_prefill=_hot_a4,
             activation_mode=activation_mode,
             a_scales=ex_moe_scales,
             reserve_sms=reserve_sms,
-            **hot_prequant_kw,
+            **_hot_kw,
         )
         self.plan = self.hot.plan
         self.elastic_hot: PreparedRoutedExperts | None = None
@@ -1267,6 +1346,7 @@ class PreparedHybridRoutedExperts:
             and self.elastic_weights is not None
             and self.elastic_slots > 0
         ):
+            _el_a4, _el_kw = self._filter_expert_call(self.elastic_weights, a4_prefill, hot_prequant_kw)
             self.elastic_hot = PreparedRoutedExperts(
                 ex_moe_src,
                 self.elastic_weights,
@@ -1277,11 +1357,11 @@ class PreparedHybridRoutedExperts:
                 name=f"{name}.elastic",
                 workspace=workspace,
                 router_plan=None,
-                a4_prefill=a4_prefill,
+                a4_prefill=_el_a4,
                 activation_mode=activation_mode,
                 a_scales=ex_moe_scales,
                 reserve_sms=reserve_sms,
-                **hot_prequant_kw,
+                **_el_kw,
             )
 
         # Phase 3 / 3.6: For large prefill (T >= stage_min_tokens), bind shared S_stage=16 b12x runner(s)!
@@ -1299,7 +1379,7 @@ class PreparedHybridRoutedExperts:
             and self.elastic_hot is None
             and self.runtime.stage_experts_pair is not None
             and self.runtime.stage_tensors_pair_v9 is not None
-            and os.environ.get("XFLARE_EXPORT_DECODE_MISS_GPU", "1") != "0"
+            and os.environ.get("XFLARE_EXPORT_DECODE_MISS_GPU", "0") != "0"
         ):
             mkey = (id(session), self.tokens, bool(a4_prefill), activation_mode, int(reserve_sms), raw_prequant)
             cached_mg = self.runtime._shared_miss_gpu_moe.get(mkey)
@@ -1307,6 +1387,7 @@ class PreparedHybridRoutedExperts:
                 mg_uid = len(self.runtime._shared_miss_gpu_moe)
                 mg_sfx = "" if mg_uid == 0 else f".u{mg_uid}"
                 ex_m_ids, ex_m_w = self.runtime.get_example_routes(self.tokens, 2)
+                _mg_a4, _mg_kw = self._filter_expert_call(self.runtime.stage_experts_pair[0], a4_prefill, raw_prequant_kw)
                 cached_mg = PreparedRoutedExperts(
                     source,
                     self.runtime.stage_experts_pair[0],
@@ -1317,11 +1398,11 @@ class PreparedHybridRoutedExperts:
                     name=f"xflare.miss_gpu.t{self.tokens}{mg_sfx}",
                     workspace=workspace,
                     router_plan=None,
-                    a4_prefill=a4_prefill,
+                    a4_prefill=_mg_a4,
                     activation_mode=activation_mode,
                     a_scales=a_scales,
                     reserve_sms=reserve_sms,
-                    **raw_prequant_kw,
+                    **_mg_kw,
                 )
                 self.runtime._shared_miss_gpu_moe[mkey] = cached_mg
                 print(
@@ -1377,17 +1458,19 @@ class PreparedHybridRoutedExperts:
             if cached_pair is None:
                 st_uid = len(self.runtime._shared_stage_moe_pairs)
                 st_sfx = "" if st_uid == 0 else f".u{st_uid}"
+                st0_a4, st0_kw = self._filter_expert_call(self.runtime.stage_experts_pair[0], a4_prefill, hot_prequant_kw)
+                st1_a4, st1_kw = self._filter_expert_call(self.runtime.stage_experts_pair[1], a4_prefill, hot_prequant_kw)
                 m0 = PreparedRoutedExperts(
                     ex_moe_src, self.runtime.stage_experts_pair[0], ex_ids, ex_weights, ex_out,
                     session=session, name=f"xflare.stage0.t{self.moe_chunk_tokens}{st_sfx}", workspace=workspace, router_plan=None,
-                    a4_prefill=a4_prefill, activation_mode=activation_mode, a_scales=ex_moe_scales, reserve_sms=reserve_sms,
-                    **hot_prequant_kw,
+                    a4_prefill=st0_a4, activation_mode=activation_mode, a_scales=ex_moe_scales, reserve_sms=reserve_sms,
+                    **st0_kw,
                 )
                 m1 = PreparedRoutedExperts(
                     ex_moe_src, self.runtime.stage_experts_pair[1], ex_ids, ex_weights, ex_out,
                     session=session, name=f"xflare.stage1.t{self.moe_chunk_tokens}{st_sfx}", workspace=workspace, router_plan=None,
-                    a4_prefill=a4_prefill, activation_mode=activation_mode, a_scales=ex_moe_scales, reserve_sms=reserve_sms,
-                    **hot_prequant_kw,
+                    a4_prefill=st1_a4, activation_mode=activation_mode, a_scales=ex_moe_scales, reserve_sms=reserve_sms,
+                    **st1_kw,
                 )
                 cached_pair = (m0, m1)
                 self.runtime._shared_stage_moe_pairs[stage_key] = cached_pair
@@ -1402,7 +1485,14 @@ class PreparedHybridRoutedExperts:
             # so encoder-only prefill graphs terminate at Layer 19 with ZERO dangling DMA!
             dec_boundary = 20 if self.runtime.config.num_layers == 40 else stage_end
             self.is_first_stage_layer = (self.layer == first_routed or self.layer == dec_boundary)
-            if (self.layer + 1) < stage_end and (self.layer + 1) in self.runtime.layer_tile_eids:
+            explicit_next_map = dict(self.runtime.config.stage_next_layer_map)
+            if self.layer in explicit_next_map:
+                nxt_l = int(explicit_next_map[self.layer])
+                nxt_tiles = self.runtime.layer_tile_eids.get(nxt_l)
+                if nxt_tiles:
+                    self.next_layer_tile0 = nxt_tiles[0]
+                    self.next_layer_flag = 100 + nxt_l
+            elif (self.layer + 1) < stage_end and (self.layer + 1) in self.runtime.layer_tile_eids:
                 nxt_tiles = self.runtime.layer_tile_eids[self.layer + 1]
                 if nxt_tiles:
                     self.next_layer_tile0 = nxt_tiles[0]
@@ -1429,14 +1519,15 @@ class PreparedHybridRoutedExperts:
                     r_uid = len(self.runtime._shared_stage_ring_moes)
                     ring_list = [cached_pair[0], cached_pair[1]]
                     for rb in range(2, len(ring_exps_b12x)):
+                        _rb_a4, _rb_kw = self._filter_expert_call(ring_exps_b12x[rb], a4_prefill, hot_prequant_kw)
                         ring_list.append(
                             PreparedRoutedExperts(
                                 ex_moe_src, ring_exps_b12x[rb], ex_ids, ex_weights, ex_out,
                                 session=session, name=f"xflare.stage{rb}.t{self.moe_chunk_tokens}.u{r_uid}",
                                 workspace=workspace, router_plan=None,
-                                a4_prefill=a4_prefill, activation_mode=activation_mode,
+                                a4_prefill=_rb_a4, activation_mode=activation_mode,
                                 a_scales=ex_moe_scales, reserve_sms=reserve_sms,
-                                **hot_prequant_kw,
+                                **_rb_kw,
                             )
                         )
                     cached_ring = tuple(ring_list)
@@ -1460,6 +1551,7 @@ class PreparedHybridRoutedExperts:
             and self.tokens >= self.runtime.config.stage_min_tokens
         ):
             # Reuse `output` and shared `(ex_ids, ex_weights)` — `functional()` only reads layout metadata!
+            _s1_a4, _s1_kw = self._filter_expert_call(self.runtime.stage_experts, a4_prefill, raw_prequant_kw)
             self.stage_moe = PreparedRoutedExperts(
                 source,
                 self.runtime.stage_experts,
@@ -1470,11 +1562,11 @@ class PreparedHybridRoutedExperts:
                 name=f"{name}.stage",
                 workspace=workspace,
                 router_plan=None,
-                a4_prefill=a4_prefill,
+                a4_prefill=_s1_a4,
                 activation_mode=activation_mode,
                 a_scales=a_scales,
                 reserve_sms=reserve_sms,
-                **raw_prequant_kw,
+                **_s1_kw,
             )
             self.stage_slab_view = self.runtime.stage_slab.device_view
             self.stage_tensors = self.runtime.stage_tensors
@@ -1491,7 +1583,15 @@ class PreparedHybridRoutedExperts:
         self.hybrid_split_ring_moes: tuple[PreparedRoutedExperts, ...] | None = None
         self.dyn_split_eids_buf: torch.Tensor | None = None
         self._adaptive_stage_prune: bool = False
-        _bp_dma_on = os.environ.get("XFLARE_BATCH_PREFILL_DMA", "1") != "0"
+        _bp_dma_on = (
+            int(getattr(self.runtime.config, "tp_world_size", 1)) <= 1
+            and os.environ.get("XFLARE_BATCH_PREFILL_DMA", "1") != "0"
+        )
+        self._use_batch_prefill_dma: bool = bool(
+            self.host_mode == "mailbox"
+            and _bp_dma_on
+            and MAX_SINGLE_SHOT_TOKENS < self.tokens <= MAX_BATCH_PREFILL_TOKENS
+        )
         _tail_ov = int(os.environ.get("XFLARE_ADAPTIVE_TOPK_TAIL_MIN_ME", "0") or "0")
         _plan = compute_adaptive_topk_plan(
             tokens=self.tokens,
@@ -1532,7 +1632,7 @@ class PreparedHybridRoutedExperts:
                 tile_sz_cfg = int(self.runtime.config.stage_tile_experts)
                 want_tiles = (want_exp + tile_sz_cfg - 1) // tile_sz_cfg
                 src_exps = ring_exps_b12x if use_ring_src else pair_exps
-                max_tiles = 8 if use_ring_src else 1
+                max_tiles = 8 if (use_ring_src or pair_v9 is not None) else 1
                 k_gpu = min(want_tiles, max_tiles, int(self.tile_2d[0].shape[0]))
                 n_gpu_exp = min(want_exp, k_gpu * tile_sz_cfg)
                 n_ring_moes = min(len(src_exps), k_gpu)
@@ -1552,25 +1652,28 @@ class PreparedHybridRoutedExperts:
                     cached_split = self.runtime._shared_stage_ring_moes.get(split_key)
                     if cached_split is None:
                         s_uid = len(self.runtime._shared_stage_ring_moes)
-                        cached_split = tuple(
-                            PreparedRoutedExperts(
-                                ex_src,
-                                src_exps[rb],
-                                ex_ids,
-                                ex_weights,
-                                ex_out,
-                                session=session,
-                                name=f"xflare.split{rb}.t{self.tokens}.u{s_uid}",
-                                workspace=workspace,
-                                router_plan=None,
-                                a4_prefill=a4_prefill,
-                                activation_mode=activation_mode,
-                                a_scales=a_scales,
-                                reserve_sms=reserve_sms,
-                                **raw_prequant_kw,
+                        _split_list = []
+                        for rb in range(n_ring_moes):
+                            _sp_a4, _sp_kw = self._filter_expert_call(src_exps[rb], a4_prefill, raw_prequant_kw)
+                            _split_list.append(
+                                PreparedRoutedExperts(
+                                    ex_src,
+                                    src_exps[rb],
+                                    ex_ids,
+                                    ex_weights,
+                                    ex_out,
+                                    session=session,
+                                    name=f"xflare.split{rb}.t{self.tokens}.u{s_uid}",
+                                    workspace=workspace,
+                                    router_plan=None,
+                                    a4_prefill=_sp_a4,
+                                    activation_mode=activation_mode,
+                                    a_scales=a_scales,
+                                    reserve_sms=reserve_sms,
+                                    **_sp_kw,
+                                )
                             )
-                            for rb in range(n_ring_moes)
-                        )
+                        cached_split = tuple(_split_list)
                         self.runtime._shared_stage_ring_moes[split_key] = cached_split
                     self.hybrid_split_gpu_tiles = k_gpu
                     self.hybrid_split_gpu_experts = n_gpu_exp
@@ -1584,7 +1687,7 @@ class PreparedHybridRoutedExperts:
                         self.stage_tensors_pair_v9 = pair_v9
                     self.tile_eids = self.runtime.layer_tile_eids[self.layer]
                     self.tile_maps = self.runtime.layer_tile_maps[self.layer]
-                    if self.layer in (0, int(self.runtime.config.num_layers) // 2):
+                    if self.layer in (0, 3, int(self.runtime.config.num_layers) // 2):
                         print(
                             f"[xflare-adaptive-topk] L={self.layer} T={self.tokens} k_gpu={k_gpu} "
                             f"n_exp={n_gpu_exp} min_me={min_me_gpu} nbufs={n_ring_moes} ring={use_ring_src}",
@@ -1756,6 +1859,7 @@ class PreparedHybridRoutedExperts:
             raise ValueError("shared experts cannot be fused with chunked outputs yet")
         use_adaptive_split_256 = (
             self.host_mode == "mailbox"
+            and int(getattr(self.runtime.config, "tp_world_size", 1)) <= 1
             and self.hybrid_split_gpu_tiles > 0
             and self.hybrid_split_ring_moes is not None
             and (self.stage_ring_layout is not None or self.stage_tensors_pair_v9 is not None or self.stage_tensors_pair is not None)
@@ -2741,7 +2845,11 @@ class PreparedHybridRoutedExperts:
             cold_counts_d = torch.where(self.hot_slot_map >= 0, -1, counts_d)
             n_gpu_exp = self.hybrid_split_gpu_experts if self.hybrid_split_gpu_experts > 0 else (k_gpu * tile_sz)
             n_top = max(1, min(n_gpu_exp, k_gpu * tile_sz, self.num_total_experts))
-            top_vals_d, top_cold_d = torch.topk(cold_counts_d, n_top, largest=True, sorted=True)
+            _tie_key = (cold_counts_d.to(torch.int64) << 12) + (
+                self.num_total_experts - torch.arange(self.num_total_experts, dtype=torch.int64, device=src_c.device)
+            )
+            _, top_cold_d = torch.topk(_tie_key, n_top, largest=True, sorted=True)
+            top_vals_d = cold_counts_d.gather(0, top_cold_d)
             gated_d = torch.where(top_vals_d >= int(self.hybrid_split_min_me), top_cold_d.to(torch.int32), -1)
             full_pad_d = torch.full((k_gpu * tile_sz,), -1, dtype=torch.int32, device=src_c.device)
             full_pad_d[:n_top].copy_(gated_d)
@@ -2769,25 +2877,40 @@ class PreparedHybridRoutedExperts:
             miss_ids = torch.empty_like(ids_i32)
             cpu_out_tmp = torch.empty_like(src_c)
 
-            if self.stage_ring_layout is not None:
-                r_arena, r_stride, r_s1, r_g1, r_w2, r_s2, r_g2, r_nbufs = self.stage_ring_layout
-                np_arg = min(k_gpu, int(r_nbufs)) | (k_gpu << 8)
-                torch.ops.xflare.hybrid_stage_ring_stream_start_v9(
-                    self.mailbox_view,
-                    self.dev_seq_state,
-                    dyn_eids,
-                    r_arena,
-                    r_stride,
-                    r_s1,
-                    r_g1,
-                    r_w2,
-                    r_s2,
-                    r_g2,
-                    r_nbufs,
-                    np_arg,
-                    self.expert_format,
-                    self.layer,
-                )
+            if self.stage_ring_layout is not None or self.stage_tensors_pair_v9 is not None:
+                if self.stage_ring_layout is not None:
+                    r_arena, r_stride, r_s1, r_g1, r_w2, r_s2, r_g2, r_nbufs = self.stage_ring_layout
+                    np_arg = min(k_gpu, int(r_nbufs)) | (k_gpu << 8)
+                    torch.ops.xflare.hybrid_stage_ring_stream_start_v9(
+                        self.mailbox_view,
+                        self.dev_seq_state,
+                        dyn_eids,
+                        r_arena,
+                        r_stride,
+                        r_s1,
+                        r_g1,
+                        r_w2,
+                        r_s2,
+                        r_g2,
+                        r_nbufs,
+                        np_arg,
+                        self.expert_format,
+                        self.layer,
+                    )
+                else:
+                    v0_w1, v0_s1, v0_g1, v0_w2, v0_s2, v0_g2 = self.stage_tensors_pair_v9[0]
+                    v1_w1, v1_s1, v1_g1, v1_w2, v1_s2, v1_g2 = self.stage_tensors_pair_v9[1]
+                    np_arg = min(k_gpu, 2) | (k_gpu << 8)
+                    torch.ops.xflare.hybrid_stage_ring_stream_start_pair_v9(
+                        self.mailbox_view,
+                        self.dev_seq_state,
+                        dyn_eids,
+                        v0_w1, v0_s1, v0_g1, v0_w2, v0_s2, v0_g2,
+                        v1_w1, v1_s1, v1_g1, v1_w2, v1_s2, v1_g2,
+                        np_arg,
+                        self.expert_format,
+                        self.layer,
+                    )
                 torch.ops.xflare.hybrid_stage_wait(
                     self.mailbox_view, self.dev_seq_state, PREFILL_TIMEOUT_NS
                 )
@@ -2928,10 +3051,8 @@ class PreparedHybridRoutedExperts:
             return res_sp
 
         use_batch_prefill_dma = (
-            self.host_mode == "mailbox"
-            and MAX_SINGLE_SHOT_TOKENS < self.tokens <= MAX_BATCH_PREFILL_TOKENS
+            self._use_batch_prefill_dma
             and source.dtype == torch.bfloat16
-            and os.environ.get("XFLARE_BATCH_PREFILL_DMA", "1") != "0"
         )
         if use_batch_prefill_dma:
             # ABI v10.4 Single-Shot Batched Medium Prefill (`256 < T < stage_min_tokens`):

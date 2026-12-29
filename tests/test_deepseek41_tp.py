@@ -1287,17 +1287,18 @@ def test_safe_remove_core_dir_redline4_and_scripts_and_webui_verify(tmp_path: Pa
     console_hdr = "\n".join((ROOT / "deploy" / "xflare_console_models.py").read_text(encoding="utf-8").splitlines()[:10])
     ds41_sh_txt = (ROOT / "scripts" / "run-xflare-ds41.sh").read_text(encoding="utf-8")
     ds41_sh_hdr = "\n".join(ds41_sh_txt.splitlines()[:10])
-    assert "v2.10" in console_hdr and "v210-ds41-1214u" in console_hdr and "v29b-ds41-1214u" in console_hdr and "v29-ds41-1214u" in console_hdr
-    assert "v2.10" in ds41_sh_hdr and "1214" in ds41_sh_hdr
+    assert "v0.8.0" in console_hdr and "v080-ds41-1214u" in console_hdr and "v29b-ds41-1214u" in console_hdr and "v29-ds41-1214u" in console_hdr
+    assert "v0.8.0" in ds41_sh_hdr and "1214" in ds41_sh_hdr
     assert 'HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-16}"' in ds41_sh_txt
 
     sys.path.insert(0, str(ROOT / "deploy"))
     import xflare_console_models as xcm
-    expected_v210 = "v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3"
-    assert next(iter(xcm.UNCENSORED_1214_CORES)) == expected_v210
-    v210_tags = xcm._tags_xflare({"core": expected_v210}, variant="1214u")
-    assert any("v2.10" in t for t in v210_tags) and any("2.71M" in t for t in v210_tags)
-    assert not any("v2.7" in t or "1.646M" in t for t in v210_tags)
+    expected_v080 = "v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3"
+    assert next(iter(xcm.UNCENSORED_1214_CORES)) == expected_v080
+    v080_tags = xcm._tags_xflare({"core": expected_v080}, variant="1214u")
+    assert any("v0.8.0" in t for t in v080_tags) and any("2.67M" in t for t in v080_tags)
+    expected_v210 = expected_v080
+    assert not any("v2.7" in t or "1.646M" in t for t in v080_tags)
     hostkv_opt = next(opt for opt in xcm._common_options(xcm.UNCENSORED_1214_CORES, "hint") if opt["key"] == "hostkv")
     assert hostkv_opt["default"] == "16"
     assert [c[0] for c in hostkv_opt["choices"]] == ["16", "12", "8", "0"]

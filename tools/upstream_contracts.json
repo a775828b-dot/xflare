@@ -1438,6 +1438,3589 @@
       "attr_signatures": {},
       "attr_asts": {}
     },
+    "hyperflare_recipes.recipes.glm54.bootstrap:PreparationConfig": {
+      "resolved_symbol": "PreparationConfig",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "parameters",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "<dataclasses._HAS_DEFAULT_FACTORY_CLASS>"
+        },
+        {
+          "name": "context",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "262144"
+        },
+        {
+          "name": "snapshot_budget_bytes",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "4294967296"
+        },
+        {
+          "name": "headroom_bytes",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "4294967296"
+        },
+        {
+          "name": "retain_graphs",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "kernel_cache",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "tuning_replica",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "devices",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "(0, 1, 2, 3)"
+        },
+        {
+          "name": "hosts",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "pages",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "minimum_pages",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "chat_template",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "expert_activation",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "'auto'"
+        },
+        {
+          "name": "expand_expert_scales",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "preparation_capabilities",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "compile_gpus",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "44f5adf9344c7079",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {}
+    },
+    "hyperflare_recipes.recipes.glm54.bootstrap:prepare_rank": {
+      "resolved_symbol": "prepare_rank",
+      "kind": "hook_or_override",
+      "type": "function",
+      "signature": [
+        {
+          "name": "snapshot",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "config",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "rank",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "group",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "progress",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "core_storage",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "a64e0009895003e7",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {},
+      "required_params": [
+        "snapshot",
+        "config",
+        "core_storage"
+      ]
+    },
+    "hyperflare_recipes.recipes.glm54.weights:Glm54WeightLoader": {
+      "resolved_symbol": "Glm54WeightLoader",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "manifest",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "device",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "shard",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "prefixes",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "progress",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "mtp",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "expert_activation",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "'a16'"
+        },
+        {
+          "name": "compress_expert_scales",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "True"
+        },
+        {
+          "name": "online_mxfp8",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "True"
+        },
+        {
+          "name": "draft_expert_quantization",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "'nvfp4_w4a16'"
+        },
+        {
+          "name": "draft_projection_quantization",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "'nvfp4'"
+        },
+        {
+          "name": "peers",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "421f30c140157b65",
+      "required_attrs": [
+        "_selected_names",
+        "load_experts",
+        "load_mlp",
+        "load_mtp"
+      ],
+      "attr_signatures": {
+        "_selected_names": [],
+        "load_experts": [
+          {
+            "name": "layer",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "expert_ids",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "scale_scratch",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "draft",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "use_shared_columns",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "True"
+          }
+        ],
+        "load_mlp": [
+          {
+            "name": "layer",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "scale_scratch",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "tiered_packer",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "projection_conversion",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "<builtins.ellipsis>"
+          },
+          {
+            "name": "draft",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          }
+        ],
+        "load_mtp": [
+          {
+            "name": "scale_scratch",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "draft_head",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ]
+      },
+      "attr_asts": {
+        "_selected_names": "43d9b2a3d8f7f83f",
+        "load_experts": "339b85b14ba89b4e",
+        "load_mlp": "bba99caf49da05ed",
+        "load_mtp": "21a7446bcd954291"
+      },
+      "attr_required_params": {
+        "load_experts": [
+          "layer",
+          "expert_ids",
+          "scale_scratch",
+          "draft",
+          "use_shared_columns"
+        ]
+      }
+    },
+    "hyperflare_recipes.recipes.glm54.contract:checkpoint_encoding": {
+      "resolved_symbol": "checkpoint_encoding",
+      "kind": "hook_or_override",
+      "type": "function",
+      "signature": [
+        {
+          "name": "name",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "dtype",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "shape",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        }
+      ],
+      "ast_sha256_16": "70fd6624759e706d",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {},
+      "required_params": [
+        "name",
+        "dtype",
+        "shape"
+      ]
+    },
+    "hyperflare_recipes.recipes.glm54.pool:ContinuationPool": {
+      "resolved_symbol": "ContinuationPool",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "backing",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "layout",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "memory_capacity",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "decoder",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "consumed_tokens",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "last_hidden",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "mrope_delta",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "page_tokens",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "blocks_per_page",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "paged_swa",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "swa_pages_per_slot",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "dcp_size",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "1"
+        },
+        {
+          "name": "draft",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "reserved_backing",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "452b994888efad49",
+      "required_attrs": [
+        "allocate"
+      ],
+      "attr_signatures": {
+        "allocate": [
+          {
+            "name": "config",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "slots",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "pages",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "device",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "page_tokens",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "64"
+          },
+          {
+            "name": "mtp",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "paged_swa",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "dcp_size",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "1"
+          },
+          {
+            "name": "storage",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "maximum_pages",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "maximum_rows",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "backed_slots",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "virtual",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ]
+      },
+      "attr_asts": {
+        "allocate": "c8aad039edbc010a"
+      },
+      "attr_required_params": {
+        "allocate": [
+          "storage",
+          "maximum_pages",
+          "maximum_rows"
+        ]
+      }
+    },
+    "hyperflare_recipes.recipes.glm54.state:continuation_layout": {
+      "resolved_symbol": "continuation_layout",
+      "kind": "hook_or_override",
+      "type": "function",
+      "signature": [
+        {
+          "name": "config",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "page_tokens",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "64"
+        },
+        {
+          "name": "mtp",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "paged_swa",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "dcp_size",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "1"
+        }
+      ],
+      "ast_sha256_16": "f98eb14f2f0dc4df",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {},
+      "required_params": [
+        "page_tokens",
+        "mtp",
+        "paged_swa",
+        "dcp_size"
+      ]
+    },
+    "hyperflare_recipes.recipes.glm54.stack:DecoderScratch": {
+      "resolved_symbol": "DecoderScratch",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "embedding",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "residual",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "normalized",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "hidden",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "local_logits",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "logits",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "mla",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "dense",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "moe",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "attention_output",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "mlp_output",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        }
+      ],
+      "ast_sha256_16": "4f9e69086769910e",
+      "required_attrs": [
+        "allocate",
+        "rows",
+        "layer"
+      ],
+      "attr_signatures": {
+        "allocate": [
+          {
+            "name": "tokens",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "blocks",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "mode",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "device",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "shard",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "sample_rows",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "page_tokens",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "64"
+          },
+          {
+            "name": "vocab_size",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "154880"
+          },
+          {
+            "name": "dense_intermediate_size",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "12288"
+          },
+          {
+            "name": "loop_swa_window",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "128"
+          },
+          {
+            "name": "logit_rows",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dcp_size",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "1"
+          },
+          {
+            "name": "empty",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          }
+        ],
+        "rows": [
+          {
+            "name": "tokens",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "mode",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "sample_rows",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          }
+        ],
+        "layer": [
+          {
+            "name": "sparse",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          }
+        ]
+      },
+      "attr_asts": {
+        "allocate": "d7fd9cba1d7f72da",
+        "rows": "dadd5faf7aaaf1cf",
+        "layer": "d559675f6686dc28"
+      }
+    },
+    "hyperflare_recipes.recipes.glm54.indexer:IndexMetadata": {
+      "resolved_symbol": "IndexMetadata",
+      "kind": "api",
+      "type": "type",
+      "signature": [
+        {
+          "name": "positions",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "mrope_positions",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "token_slots",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "swa_token_slots",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "requests",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "state_slots",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "query_start_loc",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "block_table",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "swa_block_table",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "num_tokens",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "num_seqs",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "active_width",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "dc524c96114ba889",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {}
+    },
+    "hyperflare_recipes.recipes.glm54.stack:PreparedGlm54Stack": {
+      "resolved_symbol": "PreparedGlm54Stack",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "weights",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "scratch",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "state",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "metadata",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "mode",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "vocabulary_runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "coordinator",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "session",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "name",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "workspace",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "page_tokens",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "64"
+        },
+        {
+          "name": "progress",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "feedback",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "max_cache_pages",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "vocabulary_parallel",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "scoring",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "vision",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "sample",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "True"
+        },
+        {
+          "name": "position_axes",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "3"
+        },
+        {
+          "name": "record_swa",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "verification_width",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "1"
+        },
+        {
+          "name": "memory_capacity",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "dcp",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "82ccdbb6d02b7ab6",
+      "required_attrs": [
+        "forward",
+        "commit_swa_records",
+        "_run_cycle1_ring_staged"
+      ],
+      "attr_signatures": {
+        "forward": [
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          }
+        ],
+        "commit_swa_records": [
+          {
+            "name": "swa_records",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "emitted_counts",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          }
+        ],
+        "_run_cycle1_ring_staged": [
+          {
+            "name": "hidden",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "indexed",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "first_cycle_topk",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "num_valid_tokens",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "token_scale",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "linear_latent_slab",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "recon_end_sp",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ]
+      },
+      "attr_asts": {
+        "forward": "c9a9908f8925613b",
+        "commit_swa_records": "23a11dd3e7f08ec1",
+        "_run_cycle1_ring_staged": "e6f9e22c0c73fddb"
+      }
+    },
+    "hyperflare_recipes.recipes.glm54.mla:PreparedGlm54MLA": {
+      "resolved_symbol": "PreparedGlm54MLA",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "module",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "weights",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "source",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "scratch",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "state",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "metadata",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "mode",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "session",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "name",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "workspace",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "page_tokens",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "64"
+        },
+        {
+          "name": "max_cache_pages",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "dual_bank",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "cache_only",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "swa_slot_builder",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "position_axes",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "3"
+        },
+        {
+          "name": "mrope_section",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "rope_theta",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "inv_freq",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "dcp",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "9747d2bd69e1a214",
+      "required_attrs": [
+        "_init_attention",
+        "prepare_cycle1"
+      ],
+      "attr_signatures": {
+        "_init_attention": [
+          {
+            "name": "scratch",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "state",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "metadata",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "session",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "name",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "workspace",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "dual_bank",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "swa_slot_builder",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "max_cache_pages",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          }
+        ],
+        "prepare_cycle1": [
+          {
+            "name": "session",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "name",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "workspace",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "scratch",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "metadata",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "swa_slot_builder",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "max_cache_pages",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ]
+      },
+      "attr_asts": {
+        "_init_attention": "4f33e098e73e1e21",
+        "prepare_cycle1": "ce9f7bf5993c9212"
+      }
+    },
+    "hyperflare_recipes.recipes.glm54.decoder:PreparedGlm54DecoderLayer": {
+      "resolved_symbol": "PreparedGlm54DecoderLayer",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "module",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "layer_weights",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "source",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "scratch",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "state",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "metadata",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "mode",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "coordinator",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "session",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "name",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "workspace",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "page_tokens",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "64"
+        },
+        {
+          "name": "max_cache_pages",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "dual_bank",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "swa_slot_builder",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "position_axes",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "3"
+        },
+        {
+          "name": "inv_freq",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "num_valid_tokens",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "reserve_sms",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "0"
+        },
+        {
+          "name": "steering",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "dcp",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "3dc90d492f3aebdb",
+      "required_attrs": [
+        "prepare_cycle1",
+        "functional",
+        "forward"
+      ],
+      "attr_signatures": {
+        "prepare_cycle1": [
+          {
+            "name": "session",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "name",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "workspace",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "scratch",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "metadata",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "swa_slot_builder",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "max_cache_pages",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ],
+        "functional": [
+          {
+            "name": "session",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          }
+        ],
+        "forward": [
+          {
+            "name": "hidden",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "prev_topk_indices",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "prev_selected_lengths",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "swa_selected_indices",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "swa_selected_lengths",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "reuse_topk",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "extra_cache",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "extra_slots",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "num_valid_tokens",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "token_scale",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "linear_latent_cache",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "linear_index_cache",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ]
+      },
+      "attr_asts": {
+        "prepare_cycle1": "42b6b0f425113b8b",
+        "functional": "57adb84647eac297",
+        "forward": "fd71d7f2b2543fb6"
+      }
+    },
+    "hyperflare_recipes.recipes.glm54.moe:PreparedGlm54Moe": {
+      "resolved_symbol": "PreparedGlm54Moe",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "module",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "source",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "weights",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "scratch",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "session",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "name",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "workspace",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "prefill",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "reserve_sms",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "0"
+        },
+        {
+          "name": "num_valid_tokens",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "combine_output",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "True"
+        }
+      ],
+      "ast_sha256_16": "b42874d51aee4119",
+      "required_attrs": [
+        "__call__"
+      ],
+      "attr_signatures": {
+        "__call__": [
+          {
+            "name": "source",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "num_valid_tokens",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "combine_output",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "True"
+          }
+        ]
+      },
+      "attr_asts": {
+        "__call__": "1f5553363841fa51"
+      }
+    },
+    "hyperflare_recipes.recipes.glm54.speculative:PreparedSpeculativeDecode": {
+      "resolved_symbol": "PreparedSpeculativeDecode",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "owner",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "batch",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "width",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "name",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        }
+      ],
+      "ast_sha256_16": "1984a5dd55a21eab",
+      "required_attrs": [
+        "prepare",
+        "commit_state",
+        "_verify",
+        "forward"
+      ],
+      "attr_signatures": {
+        "prepare": [],
+        "commit_state": [
+          {
+            "name": "slots",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "counts",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "swa_records",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "hidden",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          }
+        ],
+        "_verify": [
+          {
+            "name": "slots",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "limits",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "active",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "before",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "candidates",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "drafts",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "probabilities",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "valid",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "scratch",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "draft_tile_masses",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ],
+        "forward": []
+      },
+      "attr_asts": {
+        "prepare": "b059bd7b24b466e2",
+        "commit_state": "a8df25fd9be0119b",
+        "_verify": "2990aff6663168f9",
+        "forward": "de73d204328326f7"
+      }
+    },
+    "hyperflare_recipes.recipes.glm54.recipe:Glm54Parameters": {
+      "resolved_symbol": "Glm54Parameters",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "max_concurrency",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "4"
+        },
+        {
+          "name": "prefill_chunk",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "4096"
+        },
+        {
+          "name": "autotune_effort",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "'default'"
+        },
+        {
+          "name": "compile_workers",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "lock_gpu_clocks",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "compiled_forwards",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "True"
+        },
+        {
+          "name": "roce_ring",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "roce_chain",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "tensor_parallel",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "multi_host",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "reserve_bytes",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "0"
+        },
+        {
+          "name": "max_concurrency_limit",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "64"
+        },
+        {
+          "name": "speculation",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "vision",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "prompt_logprobs",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "mixed_prefill",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "native_dense_activations",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "<hyperflare_recipes.parameters.NativeDenseActivationsParameters>"
+        },
+        {
+          "name": "online_mxfp8",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "<hyperflare_recipes.recipes.glm54.recipe._Glm54OnlineMXFP8Parameters>"
+        },
+        {
+          "name": "draft_quantization",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "<hyperflare_recipes.recipes.glm54.recipe._Glm54DraftQuantizationParameters>"
+        },
+        {
+          "name": "tiered_moe_offload",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "<hyperflare_recipes.parameters.TieredMoeOffloadParameters>"
+        },
+        {
+          "name": "stream_overlap",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "<hyperflare_recipes.parameters.StreamOverlapParameters>"
+        },
+        {
+          "name": "compress_expert_scales",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "True"
+        },
+        {
+          "name": "draft_expert_quantization",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "'nvfp4_w4a16'"
+        },
+        {
+          "name": "draft_projection_quantization",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "'nvfp4'"
+        },
+        {
+          "name": "host_embedding",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "paged_swa",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "dcp",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "False"
+        }
+      ],
+      "ast_sha256_16": "d86360a90604a210",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {}
+    },
+    "hyperflare_recipes.recipes.glm54.dcp:PreparedGlm54DcpReconstruct": {
+      "resolved_symbol": "PreparedGlm54DcpReconstruct",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "max_superpages",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "device",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "session",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "coordinator",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "examples",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "name",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "'glm54.dcp_kv_reconstruct'"
+        }
+      ],
+      "ast_sha256_16": "ae12beadbdf11a02",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {}
+    },
+    "hyperflare_recipes.recipes.glm54.weights:ModelWeights": {
+      "resolved_symbol": "ModelWeights",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "tree",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "config",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "shard",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "embedding",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "norm",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "head",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "layers",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "loop_gates",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "expert_scale_scratch",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "allocated_bytes",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "mtp",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "vision",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "host_embedding",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "host_embedding_owner",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "fde516a147732595",
+      "required_attrs": [
+        "load",
+        "embedding_gather"
+      ],
+      "attr_signatures": {
+        "load": [
+          {
+            "name": "manifest",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "device",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "shard",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "progress",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "mtp",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "expert_activation",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "'auto'"
+          },
+          {
+            "name": "compress_expert_scales",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "True"
+          },
+          {
+            "name": "expand_expert_scales",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "online_mxfp8",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "True"
+          },
+          {
+            "name": "host_embedding",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "host_allocator",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "draft_expert_quantization",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "'nvfp4_w4a16'"
+          },
+          {
+            "name": "draft_projection_quantization",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "'nvfp4'"
+          },
+          {
+            "name": "draft_head_quantization",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "'nvfp4'"
+          },
+          {
+            "name": "language_model_only",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "tiered_packer",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "peers",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ],
+        "embedding_gather": [
+          {
+            "name": "rows",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "max_ctas",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ]
+      },
+      "attr_asts": {
+        "load": "6c44312722254056",
+        "embedding_gather": "5170a1bbc451eeb5"
+      }
+    },
+    "hyperflare_recipes.recipes.glm54.contract:prepare": {
+      "resolved_symbol": "prepare",
+      "kind": "hook_or_override",
+      "type": "function",
+      "signature": [
+        {
+          "name": "signatures",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "buffers",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "pool",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "page_tokens",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "draft_lag",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "rows",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "1"
+        },
+        {
+          "name": "embedding_tables",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "()"
+        },
+        {
+          "name": "regions",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "()"
+        },
+        {
+          "name": "image_slots",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "4"
+        },
+        {
+          "name": "steering",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        }
+      ],
+      "ast_sha256_16": "87bcf7eb46265761",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {},
+      "required_params": [
+        "signatures",
+        "buffers",
+        "pool",
+        "draft_lag"
+      ]
+    },
+    "hyperflare_recipes.recipes.glm54.pool:page_bytes": {
+      "resolved_symbol": "page_bytes",
+      "kind": "hook_or_override",
+      "type": "function",
+      "signature": [
+        {
+          "name": "config",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "page_tokens",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "64"
+        },
+        {
+          "name": "mtp",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "paged_swa",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "dcp_size",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "1"
+        }
+      ],
+      "ast_sha256_16": "e39bf305e7d75a04",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {},
+      "required_params": [
+        "page_tokens",
+        "mtp",
+        "paged_swa",
+        "dcp_size"
+      ]
+    },
+    "hyperflare_recipes.recipes.glm54.generation:PreparedGeneration": {
+      "resolved_symbol": "PreparedGeneration",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "decoder",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "batch",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "completion",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "frame_index",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "submission_sequence",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "pool",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "coordinator",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "session",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "name",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "sample",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "True"
+        }
+      ],
+      "ast_sha256_16": "940a2ed03cde50e6",
+      "required_attrs": [
+        "forward",
+        "rebind_pages"
+      ],
+      "attr_signatures": {
+        "forward": [],
+        "rebind_pages": [
+          {
+            "name": "pages",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ]
+      },
+      "attr_asts": {
+        "forward": "a66c348de4235f4b",
+        "rebind_pages": "4db59111117892bd"
+      }
+    },
+    "hyperflare_recipes.recipes.glm54.speculative:SpeculativePreparation": {
+      "resolved_symbol": "SpeculativePreparation",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "weights",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "pool",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "requests",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "inputs",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "scratch",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "prefill_scratch",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "session",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "workspace",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "completion",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "frame",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "sequence",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "vocabulary_runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "coordinator",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "max_cache_pages",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "prefill_tokens",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "decode_tokens",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "sampling_runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "logprob_runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "sampling_defaults",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "dcp",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "cae2fae1a15f8d13",
+      "required_attrs": [
+        "release_examples"
+      ],
+      "attr_signatures": {
+        "release_examples": []
+      },
+      "attr_asts": {
+        "release_examples": "a098c3028649d997"
+      }
+    },
+    "hyperflare_recipes.recipes.glm54.speculative:PreparedPrefill": {
+      "resolved_symbol": "PreparedPrefill",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "owner",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "generation",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "name",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        }
+      ],
+      "ast_sha256_16": "300507832c049571",
+      "required_attrs": [
+        "forward",
+        "rebind_pages"
+      ],
+      "attr_signatures": {
+        "forward": [],
+        "rebind_pages": [
+          {
+            "name": "pages",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ]
+      },
+      "attr_asts": {
+        "forward": "ccf9660388c60535",
+        "rebind_pages": "9014773c24533472"
+      }
+    },
+    "hyperflare_recipes.components.dflash2_geometry:DFlash2Config": {
+      "resolved_symbol": "DFlash2Config",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "text",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        }
+      ],
+      "ast_sha256_16": "c58cc9b0f178fb03",
+      "required_attrs": [
+        "from_dict"
+      ],
+      "attr_signatures": {
+        "from_dict": [
+          {
+            "name": "text",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "target_hidden",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "target_vocabulary",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "target_layers",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "expected",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "allow_final_norm_tap",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          }
+        ]
+      },
+      "attr_asts": {
+        "from_dict": "834eab88b86a34eb"
+      }
+    },
+    "hyperflare_recipes.components.dflash2_geometry:draft_context_specs": {
+      "resolved_symbol": "draft_context_specs",
+      "kind": "hook_or_override",
+      "type": "function",
+      "signature": [
+        {
+          "name": "config",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "shard",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        }
+      ],
+      "ast_sha256_16": "05126ae633c02947",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {},
+      "required_params": [
+        "config",
+        "shard"
+      ]
+    },
+    "hyperflare_recipes.components.dflash2_weights:DraftWeights": {
+      "resolved_symbol": "DraftWeights",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "projection",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "hidden_norm",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "context_kv",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "norm",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "layers",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "selector",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        }
+      ],
+      "ast_sha256_16": "42a95d793c377b34",
+      "required_attrs": [
+        "load"
+      ],
+      "attr_signatures": {
+        "load": [
+          {
+            "name": "snapshot",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "config",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "device",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "shard",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "progress",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "online_mxfp8",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          }
+        ]
+      },
+      "attr_asts": {
+        "load": "384e0615a339fd97"
+      }
+    },
+    "hyperflare_recipes.components.dflash2:PreparedContextCapture": {
+      "resolved_symbol": "PreparedContextCapture",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "metadata",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "columns",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "window",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "compact_prefill",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        }
+      ],
+      "ast_sha256_16": "394110ac4f1cfeca",
+      "required_attrs": [
+        "begin",
+        "functional",
+        "write_selected",
+        "__call__"
+      ],
+      "attr_signatures": {
+        "begin": [
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ],
+        "functional": [],
+        "write_selected": [
+          {
+            "name": "state",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "values",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "column",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          }
+        ],
+        "__call__": [
+          {
+            "name": "state",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "hidden",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "column",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          }
+        ]
+      },
+      "attr_asts": {
+        "begin": "2aa44d961f08f6a9",
+        "functional": "77689c3b4643d2a1",
+        "write_selected": "0b5e1ed1fdb3f092",
+        "__call__": "31f6ee5c451384c9"
+      }
+    },
+    "hyperflare_recipes.components.dflash2:PreparedContext": {
+      "resolved_symbol": "PreparedContext",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "weights",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "auxiliary",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "metadata",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "pool",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "session",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "name",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "workspace",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "coordinator",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "compact_prefill",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "examples",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "6b7b57fee86d2991",
+      "required_attrs": [
+        "functional",
+        "__call__"
+      ],
+      "attr_signatures": {
+        "functional": [],
+        "__call__": [
+          {
+            "name": "auxiliary",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "counts",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          }
+        ]
+      },
+      "attr_asts": {
+        "functional": "77689c3b4643d2a1",
+        "__call__": "0d3ddac62062481e"
+      }
+    },
+    "ignition.preparation.examples:declaration_tensor": {
+      "resolved_symbol": "declaration_tensor",
+      "kind": "api",
+      "type": "function",
+      "signature": [
+        {
+          "name": "examples",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "role",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "shape",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "dtype",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "device",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        }
+      ],
+      "ast_sha256_16": "4ac0dd6474fd611f",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {}
+    },
+    "ignition.preparation.aot:CompiledStage": {
+      "resolved_symbol": "CompiledStage",
+      "kind": "api",
+      "type": "type",
+      "signature": [
+        {
+          "name": "key",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "forward",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "example_args",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "variant",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "'shared'"
+        },
+        {
+          "name": "namespace_exclude",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "()"
+        },
+        {
+          "name": "signature",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "reads",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "writes",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "drop_slots",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "()"
+        }
+      ],
+      "ast_sha256_16": "580d340b133d1a55",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {}
+    },
+    "ignition.preparation.aot:StageTensorSpec": {
+      "resolved_symbol": "StageTensorSpec",
+      "kind": "api",
+      "type": "type",
+      "signature": [
+        {
+          "name": "shape",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "dtype",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "device",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "stride",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "requires_grad",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "False"
+        }
+      ],
+      "ast_sha256_16": "964f70cd3af12561",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {}
+    },
+    "ignition.components.grammar_delivery:publish_single_token_grammar_proposals": {
+      "resolved_symbol": "publish_single_token_grammar_proposals",
+      "kind": "api",
+      "type": "function",
+      "signature": [
+        {
+          "name": "requests",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "lane_slots",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "lane_generations",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "live_lanes",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "sequence",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "grammar_delivery",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "c9ebff535c099911",
+      "required_attrs": [],
+      "attr_signatures": {},
+      "attr_asts": {}
+    },
+    "hyperflare_recipes.components.dflash2:PreparedDraft": {
+      "resolved_symbol": "PreparedDraft",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "weights",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "scratch",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "metadata",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "pool",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "vocabulary_runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "embedding_runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "coordinator",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "session",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "name",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "workspace",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "embedding",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "head",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "output_multiplier",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "final_logit_softcapping",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "examples",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "convolution_runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "templates",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "attention_factory",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "<builtins.type>"
+        },
+        {
+          "name": "shortlist_only",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "shortlist_runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "logit_slice",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "selector_softcap_mode",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "'before_correction'"
+        },
+        {
+          "name": "valid_vocabulary",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "embedding_norm_weight",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "head_activation_mode",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "'a16'"
+        }
+      ],
+      "ast_sha256_16": "d14bfd13ffc1c51b",
+      "required_attrs": [
+        "forward",
+        "__call__"
+      ],
+      "attr_signatures": {
+        "forward": [
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          }
+        ],
+        "__call__": [
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          }
+        ]
+      },
+      "attr_asts": {
+        "forward": "12173f71d880265a",
+        "__call__": "b71b6233622d74bc"
+      }
+    },
+    "hyperflare_recipes.components.dflash2:DraftScratch": {
+      "resolved_symbol": "DraftScratch",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "tokens",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "hidden_size",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "local_hidden_size",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "local_vocabulary_size",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "vocabulary_size",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "block_size",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "window",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        }
+      ],
+      "ast_sha256_16": "90a0e893f7d0e111",
+      "required_attrs": [
+        "allocate",
+        "rows"
+      ],
+      "attr_signatures": {
+        "allocate": [
+          {
+            "name": "config",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "shard",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "tokens",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "device",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "block_size",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ],
+        "rows": [
+          {
+            "name": "tokens",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "samples",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          }
+        ]
+      },
+      "attr_asts": {
+        "allocate": "02b03bc354721dc3",
+        "rows": "c54425bd643708f8"
+      }
+    },
+    "hyperflare_recipes.components.dflash2:PreparedCandidateSelector": {
+      "resolved_symbol": "PreparedCandidateSelector",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "hidden",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "weights",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "top_k",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "session",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "name",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "post_softcap",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "valid_vocabulary",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "c04abe8d0bfe0019",
+      "required_attrs": [
+        "prepare_shortlists",
+        "apply_shortlist"
+      ],
+      "attr_signatures": {
+        "prepare_shortlists": [
+          {
+            "name": "logits",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "features",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ],
+        "apply_shortlist": [
+          {
+            "name": "logits",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "predecessor",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "position",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "selector_features",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "unary",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "ids",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ]
+      },
+      "attr_asts": {
+        "prepare_shortlists": "c10811a17e53b705",
+        "apply_shortlist": "c126f61614a72614"
+      }
+    },
+    "hyperflare_recipes.components.paged_batch:Metadata": {
+      "resolved_symbol": "Metadata",
+      "kind": "api",
+      "type": "type",
+      "signature": [
+        {
+          "name": "token_ids",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "sample_indices",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "query_start_loc",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "state_rows",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "starts",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "lengths",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "requests",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "positions",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "page_table",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "token_page_table",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "live_counts",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "max_query_tokens",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "rotary_positions",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "mixed_prompt_row",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "mixed_decode_width",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "steering_scale",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        }
+      ],
+      "ast_sha256_16": "e3016885d83e8aa9",
+      "required_attrs": [
+        "allocate"
+      ],
+      "attr_signatures": {
+        "allocate": [
+          {
+            "name": "tokens",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "rows",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "blocks",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "device",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "samples",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "buffers",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "max_query_tokens",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "mixed_decode_width",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "steering",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          }
+        ]
+      },
+      "attr_asts": {
+        "allocate": "49b9993fb71cd272"
+      }
+    },
     "hyperflare_recipes.components.moe:PreparedRoutedExperts": {
       "resolved_symbol": "PreparedRoutedExperts",
       "kind": "hook_or_override",
@@ -3539,158 +7122,6 @@
       "attr_signatures": {},
       "attr_asts": {}
     },
-    "hyperflare_recipes.components.paged_batch:Metadata": {
-      "resolved_symbol": "Metadata",
-      "kind": "api",
-      "type": "type",
-      "signature": [
-        {
-          "name": "token_ids",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": false
-        },
-        {
-          "name": "sample_indices",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": false
-        },
-        {
-          "name": "query_start_loc",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": false
-        },
-        {
-          "name": "state_rows",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": false
-        },
-        {
-          "name": "starts",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": false
-        },
-        {
-          "name": "lengths",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": false
-        },
-        {
-          "name": "requests",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": false
-        },
-        {
-          "name": "positions",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": false
-        },
-        {
-          "name": "page_table",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": false
-        },
-        {
-          "name": "token_page_table",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": false
-        },
-        {
-          "name": "live_counts",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": false
-        },
-        {
-          "name": "max_query_tokens",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": false
-        },
-        {
-          "name": "rotary_positions",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true,
-          "default_repr": "None"
-        },
-        {
-          "name": "mixed_prompt_row",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true,
-          "default_repr": "None"
-        },
-        {
-          "name": "mixed_decode_width",
-          "kind": "POSITIONAL_OR_KEYWORD",
-          "has_default": true,
-          "default_repr": "None"
-        },
-        {
-          "name": "steering_scale",
-          "kind": "KEYWORD_ONLY",
-          "has_default": true,
-          "default_repr": "None"
-        }
-      ],
-      "ast_sha256_16": "e3016885d83e8aa9",
-      "required_attrs": [
-        "allocate"
-      ],
-      "attr_signatures": {
-        "allocate": [
-          {
-            "name": "tokens",
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "has_default": false
-          },
-          {
-            "name": "rows",
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "has_default": false
-          },
-          {
-            "name": "blocks",
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "has_default": false
-          },
-          {
-            "name": "device",
-            "kind": "POSITIONAL_OR_KEYWORD",
-            "has_default": false
-          },
-          {
-            "name": "samples",
-            "kind": "KEYWORD_ONLY",
-            "has_default": true,
-            "default_repr": "None"
-          },
-          {
-            "name": "buffers",
-            "kind": "KEYWORD_ONLY",
-            "has_default": true,
-            "default_repr": "None"
-          },
-          {
-            "name": "max_query_tokens",
-            "kind": "KEYWORD_ONLY",
-            "has_default": true,
-            "default_repr": "None"
-          },
-          {
-            "name": "mixed_decode_width",
-            "kind": "KEYWORD_ONLY",
-            "has_default": true,
-            "default_repr": "None"
-          },
-          {
-            "name": "steering",
-            "kind": "KEYWORD_ONLY",
-            "has_default": true,
-            "default_repr": "False"
-          }
-        ]
-      },
-      "attr_asts": {
-        "allocate": "49b9993fb71cd272"
-      }
-    },
     "hyperflare_recipes.components.paged_generation:PreparedGeneration": {
       "resolved_symbol": "PreparedGeneration",
       "kind": "hook_or_override",
@@ -3835,7 +7266,7 @@
     },
     "hyperflare_recipes.components.prompt_logprobs:PreparedScoredPrefill": {
       "resolved_symbol": "PreparedScoredPrefill",
-      "kind": "api",
+      "kind": "hook_or_override",
       "type": "type",
       "signature": [
         {
@@ -3855,9 +7286,18 @@
         }
       ],
       "ast_sha256_16": "33fdb2a08968105c",
-      "required_attrs": [],
-      "attr_signatures": {},
-      "attr_asts": {}
+      "required_attrs": [
+        "compiled_stages",
+        "__call__"
+      ],
+      "attr_signatures": {
+        "compiled_stages": [],
+        "__call__": []
+      },
+      "attr_asts": {
+        "compiled_stages": "92276b0f66658bf4",
+        "__call__": "da92ad187f27eefa"
+      }
     },
     "hyperflare_recipes.components.side_streams:Task": {
       "resolved_symbol": "Task",
