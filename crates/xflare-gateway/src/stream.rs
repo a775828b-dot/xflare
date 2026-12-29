@@ -11,6 +11,7 @@
 //! structured reasoning, text, and immediate zero-buffer tool argument deltas.
 
 use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
 
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
@@ -547,6 +548,147 @@ pub enum NormalizedChunkEvent {
     Usage(UsageSummary),
 }
 
+/// Unambiguous tool-name canonicalizer built from the request's declared `tools[]`.
+/// Maps bare/namespaced/separator variants (e.g. `read_file` -> `mcp__fs__read_file`,
+/// `fs.read_file` -> `mcp__fs__read_file`, `read-file` -> `read_file`) back to the exact
+/// declared tool name only when the mapping is 1-to-1 unambiguous.
+#[derive(Clone, Debug, Default)]
+pub struct ToolNameResolver {
+    exact: HashSet<String>,
+    aliases: HashMap<String, Option<String>>,
+    lower_aliases: HashMap<String, Option<String>>,
+}
+
+impl ToolNameResolver {
+    pub fn from_openai_payload(payload: &Value) -> Self {
+        let Some(tools) = payload.get("tools").and_then(Value::as_array) else {
+            return Self::default();
+        };
+        let mut names = Vec::with_capacity(tools.len());
+        for t in tools {
+            let name = t
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| t.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(n) = name {
+                names.push(n.to_string());
+            }
+        }
+        Self::from_names(&names)
+    }
+
+    pub fn from_names(names: &[String]) -> Self {
+        let mut resolver = Self::default();
+        for name in names {
+            if name.is_empty() {
+                continue;
+            }
+            resolver.exact.insert(name.clone());
+        }
+        let exact_snapshot: Vec<String> = resolver.exact.iter().cloned().collect();
+        for name in &exact_snapshot {
+            let mut cands: Vec<String> = Vec::new();
+            cands.push(name.clone());
+            cands.push(name.replace('-', "_"));
+            cands.push(name.replace('_', "-"));
+
+            // MCP style: `mcp__<server>__<tool>` -> `<tool>`, `<server>.<tool>`, `<server>_<tool>`
+            if let Some(rest) = name.strip_prefix("mcp__") {
+                if let Some((server, tool)) = rest.split_once("__") {
+                    if !tool.is_empty() {
+                        cands.push(tool.to_string());
+                        cands.push(tool.replace('-', "_"));
+                        cands.push(tool.replace('_', "-"));
+                        if !server.is_empty() {
+                            cands.push(format!("{server}.{tool}"));
+                            cands.push(format!("{server}_{tool}"));
+                            cands.push(format!("{server}:{tool}"));
+                            cands.push(format!("{server}/{tool}"));
+                        }
+                    }
+                }
+            }
+            // Generic namespace separators: `ns.tool`, `ns/tool`, `ns:tool`
+            for sep in ['.', '/', ':'] {
+                if let Some((_, tail)) = name.rsplit_once(sep) {
+                    if !tail.is_empty() {
+                        cands.push(tail.to_string());
+                        cands.push(tail.replace('-', "_"));
+                        cands.push(tail.replace('_', "-"));
+                    }
+                }
+            }
+
+            let mut seen_for_tool = HashSet::new();
+            for cand in cands {
+                if cand.is_empty() || !seen_for_tool.insert(cand.clone()) {
+                    continue;
+                }
+                Self::insert_unique(&mut resolver.aliases, cand.clone(), name);
+                Self::insert_unique(&mut resolver.lower_aliases, cand.to_ascii_lowercase(), name);
+            }
+        }
+        resolver
+    }
+
+    fn insert_unique(map: &mut HashMap<String, Option<String>>, key: String, target: &str) {
+        match map.get_mut(&key) {
+            None => {
+                map.insert(key, Some(target.to_string()));
+            }
+            Some(slot) => {
+                if slot.as_deref() != Some(target) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+
+    pub fn resolve<'a>(&'a self, emitted: &str) -> Option<&'a str> {
+        if self.exact.is_empty() || emitted.is_empty() || self.exact.contains(emitted) {
+            return None;
+        }
+        if let Some(Some(full)) = self.aliases.get(emitted) {
+            return Some(full.as_str());
+        }
+        let lower = emitted.to_ascii_lowercase();
+        if let Some(Some(full)) = self.lower_aliases.get(&lower) {
+            return Some(full.as_str());
+        }
+        None
+    }
+
+    pub fn rewrite_name(&self, emitted: String) -> String {
+        if let Some(full) = self.resolve(&emitted) {
+            full.to_string()
+        } else {
+            emitted
+        }
+    }
+
+    pub fn rewrite_tool_calls_array(&self, tcs: &mut [Value]) {
+        if self.is_empty() {
+            return;
+        }
+        for tc in tcs.iter_mut() {
+            if let Some(func) = tc.get_mut("function").and_then(Value::as_object_mut) {
+                if let Some(name) = func.get("name").and_then(Value::as_str) {
+                    if let Some(resolved) = self.resolve(name) {
+                        func.insert("name".to_string(), json!(resolved));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Double-Parse-Guarded SSE processor for upstream OpenAI Chat chunks.
 pub struct SseDeltaProcessor {
     #[allow(dead_code)]
@@ -554,16 +696,27 @@ pub struct SseDeltaProcessor {
     bypass_fsm: bool,
     fsm: Option<DsmlStreamFsm>,
     req_id: String,
+    tool_resolver: ToolNameResolver,
     pub usage: UsageSummary,
 }
 
 impl SseDeltaProcessor {
+    #[allow(dead_code)]
     pub fn new(req_id: String, profile: ModelStreamProfile) -> Self {
+        Self::with_tool_resolver(req_id, profile, ToolNameResolver::default())
+    }
+
+    pub fn with_tool_resolver(
+        req_id: String,
+        profile: ModelStreamProfile,
+        tool_resolver: ToolNameResolver,
+    ) -> Self {
         Self {
             profile,
             bypass_fsm: profile != ModelStreamProfile::DeepSeekV41,
             fsm: None,
             req_id,
+            tool_resolver,
             usage: UsageSummary::default(),
         }
     }
@@ -596,6 +749,18 @@ impl SseDeltaProcessor {
         // Double-Parse Guard: upstream already emitted structured tool_calls or reasoning_content!
         if has_native_tc || has_native_rc {
             self.bypass_fsm = true;
+            if has_native_tc && !self.tool_resolver.is_empty() {
+                if let Some(tcs) = chunk
+                    .get_mut("choices")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|a| a.first_mut())
+                    .and_then(|c| c.get_mut("delta"))
+                    .and_then(|d| d.get_mut("tool_calls"))
+                    .and_then(Value::as_array_mut)
+                {
+                    self.tool_resolver.rewrite_tool_calls_array(tcs);
+                }
+            }
             return vec![chunk];
         }
         if self.bypass_fsm {
@@ -653,13 +818,14 @@ impl SseDeltaProcessor {
                         new_delta.insert("content".to_string(), json!(t));
                     }
                     StreamEvent::ToolCallStart { index, id, name } => {
+                        let resolved = self.tool_resolver.rewrite_name(name);
                         new_delta.insert(
                             "tool_calls".to_string(),
                             json!([{
                                 "index": index,
                                 "id": id,
                                 "type": "function",
-                                "function": {"name": name, "arguments": ""}
+                                "function": {"name": resolved, "arguments": ""}
                             }]),
                         );
                     }
@@ -781,13 +947,14 @@ impl SseDeltaProcessor {
                     new_delta.insert("content".to_string(), json!(t));
                 }
                 StreamEvent::ToolCallStart { index, id, name } => {
+                    let resolved = self.tool_resolver.rewrite_name(name);
                     new_delta.insert(
                         "tool_calls".to_string(),
                         json!([{
                             "index": index,
                             "id": id,
                             "type": "function",
-                            "function": {"name": name, "arguments": ""}
+                            "function": {"name": resolved, "arguments": ""}
                         }]),
                     );
                 }
@@ -825,10 +992,11 @@ impl SseDeltaProcessor {
                 StreamEvent::Reasoning(r) => out.push(NormalizedChunkEvent::Reasoning(r)),
                 StreamEvent::Content(t) => out.push(NormalizedChunkEvent::Content(t)),
                 StreamEvent::ToolCallStart { index, id, name } => {
+                    let resolved = self.tool_resolver.rewrite_name(name);
                     out.push(NormalizedChunkEvent::ToolCallDelta {
                         index,
                         id: Some(id),
-                        name: Some(name),
+                        name: Some(resolved),
                         arguments_delta: None,
                     });
                 }
@@ -849,15 +1017,17 @@ impl SseDeltaProcessor {
     }
 }
 
-/// Apply Double-Parse-Guarded cleanup to a non-streaming OpenAI Chat Completions JSON response.
-pub fn normalize_non_stream_chat_response(resp: &mut Value, profile: ModelStreamProfile) {
+/// Apply Double-Parse-Guarded cleanup + optional MCP/namespaced tool-name canonicalization
+/// to a non-streaming OpenAI Chat Completions JSON response.
+pub fn normalize_non_stream_chat_response(
+    resp: &mut Value,
+    profile: ModelStreamProfile,
+    tool_resolver: Option<&ToolNameResolver>,
+) {
     if let Some(u) = resp.get_mut("usage") {
         if !u.is_null() {
             normalize_usage_value(u);
         }
-    }
-    if profile != ModelStreamProfile::DeepSeekV41 {
-        return;
     }
     let Some(ch0) = resp
         .get_mut("choices")
@@ -869,6 +1039,14 @@ pub fn normalize_non_stream_chat_response(resp: &mut Value, profile: ModelStream
     let Some(msg) = ch0.get_mut("message").and_then(Value::as_object_mut) else {
         return;
     };
+    if let Some(tr) = tool_resolver {
+        if let Some(tcs) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            tr.rewrite_tool_calls_array(tcs);
+        }
+    }
+    if profile != ModelStreamProfile::DeepSeekV41 {
+        return;
+    }
     // Double-Parse Guard: if backend already produced structured tool_calls or reasoning_content, skip!
     if msg
         .get("tool_calls")
@@ -923,10 +1101,13 @@ pub fn normalize_non_stream_chat_response(resp: &mut Value, profile: ModelStream
         let tc_json: Vec<Value> = calls
             .into_iter()
             .map(|(id, name, arguments)| {
+                let resolved = tool_resolver
+                    .map(|tr| tr.rewrite_name(name.clone()))
+                    .unwrap_or(name);
                 json!({
                     "id": id,
                     "type": "function",
-                    "function": {"name": name, "arguments": arguments}
+                    "function": {"name": resolved, "arguments": arguments}
                 })
             })
             .collect();
@@ -997,6 +1178,44 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0], native_chunk);
         assert!(proc.bypass_fsm, "native tool_calls MUST latch bypass_fsm=true");
+    }
+
+    #[test]
+    fn tool_name_resolver_handles_mcp_and_ambiguity() {
+        let req = json!({
+            "tools": [
+                {"type": "function", "function": {"name": "mcp__filesystem__read_file"}},
+                {"type": "function", "function": {"name": "mcp__git__status"}},
+                {"type": "function", "function": {"name": "mcp__db__query"}},
+                {"type": "function", "function": {"name": "mcp__search__query"}},
+                {"type": "function", "function": {"name": "browser.open_tab"}}
+            ]
+        });
+        let r = ToolNameResolver::from_openai_payload(&req);
+        assert_eq!(r.resolve("read_file"), Some("mcp__filesystem__read_file"));
+        assert_eq!(r.resolve("read-file"), Some("mcp__filesystem__read_file"));
+        assert_eq!(r.resolve("filesystem.read_file"), Some("mcp__filesystem__read_file"));
+        assert_eq!(r.resolve("open_tab"), Some("browser.open_tab"));
+        assert_eq!(r.resolve("mcp__filesystem__read_file"), None);
+        assert_eq!(r.resolve("query"), None);
+        assert_eq!(r.resolve("db.query"), Some("mcp__db__query"));
+
+        let mut proc = SseDeltaProcessor::with_tool_resolver(
+            "c1".into(),
+            ModelStreamProfile::DeepSeekV41,
+            r.clone(),
+        );
+        let out = proc.process_chat_chunk(json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                "finish_reason": null
+            }]
+        }));
+        assert_eq!(
+            out[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+            "mcp__filesystem__read_file"
+        );
     }
 
     #[test]

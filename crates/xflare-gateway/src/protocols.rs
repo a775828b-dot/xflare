@@ -53,11 +53,19 @@ pub fn anthropic_to_openai_chat(
             }
             Some(Value::Array(blocks)) => {
                 if role == "assistant" {
+                    let mut thinking_parts = Vec::new();
                     let mut text_parts = Vec::new();
                     let mut tool_calls = Vec::new();
                     for b in blocks {
                         let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
                         match btype {
+                            "thinking" => {
+                                if let Some(t) = b.get("thinking").and_then(Value::as_str) {
+                                    if !t.is_empty() {
+                                        thinking_parts.push(t.to_string());
+                                    }
+                                }
+                            }
                             "text" => {
                                 if let Some(t) = b.get("text").and_then(Value::as_str) {
                                     text_parts.push(t.to_string());
@@ -88,23 +96,28 @@ pub fn anthropic_to_openai_chat(
                     }
                     let mut msg_obj = Map::new();
                     msg_obj.insert("role".to_string(), json!("assistant"));
+                    if !thinking_parts.is_empty() {
+                        msg_obj.insert(
+                            "reasoning_content".to_string(),
+                            json!(thinking_parts.join("")),
+                        );
+                    }
                     msg_obj.insert("content".to_string(), json!(text_parts.join("")));
                     if !tool_calls.is_empty() {
                         msg_obj.insert("tool_calls".to_string(), Value::Array(tool_calls));
                     }
                     oai_msgs.push(Value::Object(msg_obj));
                 } else {
-                    // User message: may mix `tool_result`, `text`, and `image` blocks
+                    // User message: may mix `tool_result`, `text` (e.g. `<system-reminder>`), and `image` blocks.
+                    // Keep all `tool_result` blocks contiguous right after `assistant.tool_calls` and flush
+                    // any trailing user text/image parts afterwards so interleaved reminders never split tool groups.
+                    let mut tool_msgs: Vec<Value> = Vec::new();
                     let mut user_parts: Vec<Value> = Vec::new();
                     let mut has_image = false;
                     for b in blocks {
                         let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
                         match btype {
                             "tool_result" => {
-                                if !user_parts.is_empty() {
-                                    flush_user_parts(&mut oai_msgs, &mut user_parts, has_image);
-                                    has_image = false;
-                                }
                                 let tcid = b
                                     .get("tool_use_id")
                                     .and_then(Value::as_str)
@@ -114,11 +127,14 @@ pub fn anthropic_to_openai_chat(
                                     Some(other) => flatten_anthropic_text_blocks(other),
                                     None => String::new(),
                                 };
-                                oai_msgs.push(json!({
-                                    "role": "tool",
-                                    "tool_call_id": tcid,
-                                    "content": content_str,
-                                }));
+                                let mut tmsg = Map::new();
+                                tmsg.insert("role".to_string(), json!("tool"));
+                                tmsg.insert("tool_call_id".to_string(), json!(tcid));
+                                tmsg.insert("content".to_string(), json!(content_str));
+                                if b.get("is_error").and_then(Value::as_bool) == Some(true) {
+                                    tmsg.insert("is_error".to_string(), json!(true));
+                                }
+                                tool_msgs.push(Value::Object(tmsg));
                             }
                             "text" => {
                                 if let Some(t) = b.get("text").and_then(Value::as_str) {
@@ -159,6 +175,7 @@ pub fn anthropic_to_openai_chat(
                             _ => {}
                         }
                     }
+                    oai_msgs.extend(tool_msgs);
                     if !user_parts.is_empty() {
                         flush_user_parts(&mut oai_msgs, &mut user_parts, has_image);
                     }
@@ -347,7 +364,7 @@ pub fn openai_chat_to_anthropic_json(oai: &Value, resp_model: &str, msg_id: &str
         "stop_reason": map_anthropic_stop_reason(finish_reason, saw_tools),
         "stop_sequence": null,
         "usage": {
-            "input_tokens": usage.prompt_tokens,
+            "input_tokens": usage.prompt_tokens.saturating_sub(usage.cached_tokens),
             "output_tokens": usage.completion_tokens,
             "cache_read_input_tokens": usage.cached_tokens,
         }
@@ -563,7 +580,7 @@ impl AnthropicStreamTranslator {
                 "type": "message_delta",
                 "delta": {"stop_reason": sr, "stop_sequence": null},
                 "usage": {
-                    "input_tokens": self.usage.prompt_tokens,
+                    "input_tokens": self.usage.prompt_tokens.saturating_sub(self.usage.cached_tokens),
                     "output_tokens": self.usage.completion_tokens,
                     "cache_read_input_tokens": self.usage.cached_tokens,
                 }
@@ -607,8 +624,13 @@ pub fn responses_to_openai_chat(
             oai_msgs.push(json!({"role": "user", "content": s}));
         }
         Value::Array(items) => {
+            // Buffer assistant reasoning items so they merge cleanly onto the following
+            // assistant message or coalesced parallel `function_call` group (matching native
+            // Helios `/v1/responses` decoding and never injecting phantom empty `user` turns!).
+            let mut pending_reasoning: Option<String> = None;
             for item in items {
                 if let Some(s) = item.as_str() {
+                    pending_reasoning = None;
                     oai_msgs.push(json!({"role": "user", "content": s}));
                     continue;
                 }
@@ -617,7 +639,16 @@ pub fn responses_to_openai_chat(
                 };
                 let itype = iobj.get("type").and_then(Value::as_str).unwrap_or("");
                 match itype {
-                    "function_call" => {
+                    "reasoning" => {
+                        let rtxt = extract_responses_reasoning_text(iobj);
+                        if !rtxt.is_empty() {
+                            match pending_reasoning.as_mut() {
+                                Some(existing) => existing.push_str(&rtxt),
+                                None => pending_reasoning = Some(rtxt),
+                            }
+                        }
+                    }
+                    "function_call" | "custom_tool_call" => {
                         let call_id = iobj
                             .get("call_id")
                             .or_else(|| iobj.get("id"))
@@ -626,41 +657,106 @@ pub fn responses_to_openai_chat(
                         let name = iobj.get("name").and_then(Value::as_str).unwrap_or("");
                         let arguments = iobj
                             .get("arguments")
-                            .and_then(Value::as_str)
-                            .unwrap_or("{}");
-                        oai_msgs.push(json!({
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [{
-                                "id": call_id,
-                                "type": "function",
-                                "function": {"name": name, "arguments": arguments}
-                            }]
-                        }));
+                            .or_else(|| iobj.get("input"))
+                            .map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                other => serde_json::to_string(other)
+                                    .unwrap_or_else(|_| "{}".to_string()),
+                            })
+                            .unwrap_or_else(|| "{}".to_string());
+                        let tc = json!({
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": arguments}
+                        });
+                        // Coalesce consecutive parallel `function_call` items (and preceding
+                        // assistant text/reasoning) into a single `assistant` message.
+                        let can_merge = oai_msgs.last().is_some_and(|m| {
+                            m.get("role").and_then(Value::as_str) == Some("assistant")
+                        });
+                        if can_merge {
+                            if let Some(last) = oai_msgs.last_mut().and_then(Value::as_object_mut) {
+                                if let Some(r) = pending_reasoning.take() {
+                                    let merged = match last
+                                        .get("reasoning_content")
+                                        .and_then(Value::as_str)
+                                    {
+                                        Some(prev) if !prev.is_empty() => format!("{prev}{r}"),
+                                        _ => r,
+                                    };
+                                    last.insert("reasoning_content".to_string(), json!(merged));
+                                }
+                                last.entry("tool_calls".to_string())
+                                    .or_insert_with(|| Value::Array(Vec::new()))
+                                    .as_array_mut()
+                                    .unwrap()
+                                    .push(tc);
+                            }
+                        } else {
+                            let mut amsg = Map::new();
+                            amsg.insert("role".to_string(), json!("assistant"));
+                            if let Some(r) = pending_reasoning.take() {
+                                amsg.insert("reasoning_content".to_string(), json!(r));
+                            }
+                            amsg.insert("content".to_string(), json!(""));
+                            amsg.insert("tool_calls".to_string(), Value::Array(vec![tc]));
+                            oai_msgs.push(Value::Object(amsg));
+                        }
                     }
-                    "function_call_output" => {
+                    "function_call_output" | "custom_tool_call_output" => {
+                        pending_reasoning = None;
                         let call_id = iobj
                             .get("call_id")
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         let output = match iobj.get("output") {
                             Some(Value::String(s)) => s.clone(),
+                            Some(Value::Array(parts)) => {
+                                let texts: Vec<&str> = parts
+                                    .iter()
+                                    .filter_map(|p| {
+                                        p.get("text")
+                                            .or_else(|| p.get("output_text"))
+                                            .and_then(Value::as_str)
+                                    })
+                                    .collect();
+                                if !texts.is_empty() {
+                                    texts.join("\n")
+                                } else {
+                                    serde_json::to_string(parts).unwrap_or_default()
+                                }
+                            }
                             Some(v) => serde_json::to_string(v).unwrap_or_default(),
                             None => String::new(),
                         };
-                        oai_msgs.push(json!({
-                            "role": "tool",
-                            "tool_call_id": call_id,
-                            "content": output
-                        }));
+                        let mut tmsg = Map::new();
+                        tmsg.insert("role".to_string(), json!("tool"));
+                        tmsg.insert("tool_call_id".to_string(), json!(call_id));
+                        tmsg.insert("content".to_string(), json!(output));
+                        if iobj.get("is_error").and_then(Value::as_bool) == Some(true) {
+                            tmsg.insert("is_error".to_string(), json!(true));
+                        }
+                        oai_msgs.push(Value::Object(tmsg));
                     }
                     _ => {
-                        let role = iobj.get("role").and_then(Value::as_str).unwrap_or("user");
-                        let norm_role = if role == "developer" { "system" } else { role };
-                        match iobj.get("content") {
-                            Some(Value::String(s)) => {
-                                oai_msgs.push(json!({"role": norm_role, "content": s}));
+                        // Ignore non-message protocol items (e.g. `item_reference`, metadata)
+                        // that carry neither `"role"` nor `"type": "message"` instead of injecting
+                        // phantom empty `{"role":"user","content":""}` turns.
+                        let Some(role) = iobj.get("role").and_then(Value::as_str).or_else(|| {
+                            if itype == "message" {
+                                Some("user")
+                            } else {
+                                None
                             }
+                        }) else {
+                            continue;
+                        };
+                        let norm_role = if role == "developer" { "system" } else { role };
+                        if norm_role != "assistant" {
+                            pending_reasoning = None;
+                        }
+                        let mut msg_val = match iobj.get("content") {
+                            Some(Value::String(s)) => json!({"role": norm_role, "content": s}),
                             Some(Value::Array(parts)) => {
                                 let mut out_parts = Vec::new();
                                 let mut has_img = false;
@@ -701,19 +797,26 @@ pub fn responses_to_openai_chat(
                                         _ => {}
                                     }
                                 }
-                                if !has_img && out_parts.len() == 1 {
-                                    if let Some(t) = out_parts[0].get("text").and_then(Value::as_str)
-                                    {
-                                        oai_msgs.push(json!({"role": norm_role, "content": t}));
-                                        continue;
-                                    }
+                                if !has_img {
+                                    let joined: Vec<&str> = out_parts
+                                        .iter()
+                                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                        .collect();
+                                    json!({"role": norm_role, "content": joined.join("\n")})
+                                } else {
+                                    json!({"role": norm_role, "content": out_parts})
                                 }
-                                oai_msgs.push(json!({"role": norm_role, "content": out_parts}));
                             }
-                            _ => {
-                                oai_msgs.push(json!({"role": norm_role, "content": ""}));
+                            _ => json!({"role": norm_role, "content": ""}),
+                        };
+                        if norm_role == "assistant" {
+                            if let Some(r) = pending_reasoning.take() {
+                                if let Some(m) = msg_val.as_object_mut() {
+                                    m.insert("reasoning_content".to_string(), json!(r));
+                                }
                             }
                         }
+                        oai_msgs.push(msg_val);
                     }
                 }
             }
@@ -772,10 +875,56 @@ pub fn responses_to_openai_chat(
         }
     }
     if let Some(tc) = obj.get("tool_choice") {
-        out.insert("tool_choice".to_string(), tc.clone());
+        out.insert("tool_choice".to_string(), normalize_responses_tool_choice(tc));
     }
 
     Ok((Value::Object(out), uri_to_rgb, stream, model))
+}
+
+/// Extract plaintext reasoning from a Responses API `{"type": "reasoning", ...}` item.
+/// Encrypted-only items (no plaintext `summary` / `content` text) return an empty string.
+fn extract_responses_reasoning_text(item: &Map<String, Value>) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for key in ["content", "summary"] {
+        if let Some(arr) = item.get(key).and_then(Value::as_array) {
+            for p in arr {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        parts.push(t);
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                break;
+            }
+        } else if let Some(s) = item.get(key).and_then(Value::as_str) {
+            if !s.is_empty() {
+                parts.push(s);
+                break;
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+/// Normalize Responses-style flat `tool_choice` into OpenAI Chat Completions format:
+/// - `{"type": "auto"|"none"|"required"}` -> `"auto"|"none"|"required"`
+/// - `{"type": "function", "name": "foo"}` -> `{"type": "function", "function": {"name": "foo"}}`
+pub fn normalize_responses_tool_choice(tc: &Value) -> Value {
+    let Some(obj) = tc.as_object() else {
+        return tc.clone();
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some(mode @ ("auto" | "none" | "required")) => json!(mode),
+        Some("function") if obj.get("function").is_none() => {
+            if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                json!({"type": "function", "function": {"name": name}})
+            } else {
+                tc.clone()
+            }
+        }
+        _ => tc.clone(),
+    }
 }
 
 /// Non-streaming OpenAI Chat Completions JSON -> OpenAI Responses JSON.
@@ -1333,5 +1482,100 @@ mod tests {
         assert!(resp_types.contains(&"response.output_text.delta".to_string()));
         assert!(resp_types.contains(&"response.function_call_arguments.delta".to_string()));
         assert!(resp_types.contains(&"response.completed".to_string()));
+    }
+
+    #[test]
+    fn responses_coalesces_reasoning_and_parallel_calls_without_empty_user_turn() {
+        let lru = CanonicalImageLru::new(16, 16 * 1024 * 1024);
+        let req = json!({
+            "model": "DeepSeek-V4.1-Flash",
+            "instructions": "Be concise.",
+            "tool_choice": {"type": "function", "name": "read_file"},
+            "input": [
+                {"role": "user", "content": "Read a.py and b.py"},
+                {"type": "reasoning", "id": "rs_1", "status": "completed", "summary": [{"type": "summary_text", "text": "Need both files"}]},
+                {"type": "function_call", "call_id": "c1", "name": "read_file", "arguments": "{\"path\":\"a.py\"}"},
+                {"type": "function_call", "call_id": "c2", "name": "read_file", "arguments": "{\"path\":\"b.py\"}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "A=1"},
+                {"type": "function_call_output", "call_id": "c2", "output": "B=2"},
+                {"type": "item_reference", "id": "ir_unknown"}
+            ]
+        });
+        let (oai, _, _, _) = responses_to_openai_chat(&req, &lru).unwrap();
+        let msgs = oai["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5, "msgs={msgs:?}");
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["reasoning_content"], "Need both files");
+        assert_eq!(msgs[2]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(msgs[2]["tool_calls"][0]["id"], "c1");
+        assert_eq!(msgs[2]["tool_calls"][1]["id"], "c2");
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["tool_call_id"], "c1");
+        assert_eq!(msgs[4]["role"], "tool");
+        assert_eq!(msgs[4]["tool_call_id"], "c2");
+        assert_eq!(
+            oai["tool_choice"],
+            json!({"type": "function", "function": {"name": "read_file"}})
+        );
+    }
+
+    #[test]
+    fn anthropic_preserves_thinking_is_error_contiguous_tools_and_uncached_usage() {
+        let lru = CanonicalImageLru::new(16, 16 * 1024 * 1024);
+        let req = json!({
+            "model": "DeepSeek-V4.1-Flash",
+            "max_tokens": 128,
+            "messages": [
+                {"role": "user", "content": "Run two tools"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "step 1"},
+                        {"type": "tool_use", "id": "tu_1", "name": "t1", "input": {}},
+                        {"type": "tool_use", "id": "tu_2", "name": "t2", "input": {}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "tu_1", "is_error": true, "content": "boom"},
+                        {"type": "text", "text": "<system-reminder>hi</system-reminder>"},
+                        {"type": "tool_result", "tool_use_id": "tu_2", "content": "ok"}
+                    ]
+                }
+            ]
+        });
+        let (oai, _, _, _) = anthropic_to_openai_chat(&req, &lru).unwrap();
+        let msgs = oai["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5, "msgs={msgs:?}");
+        assert_eq!(msgs[1]["reasoning_content"], "step 1");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "tu_1");
+        assert_eq!(msgs[2]["is_error"], true);
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["tool_call_id"], "tu_2");
+        assert_eq!(msgs[4]["role"], "user");
+        assert_eq!(msgs[4]["content"], "<system-reminder>hi</system-reminder>");
+
+        let oai_resp = json!({
+            "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3216, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": 3200}}
+        });
+        let anth_resp = openai_chat_to_anthropic_json(&oai_resp, "m", "msg_1");
+        assert_eq!(anth_resp["usage"]["input_tokens"], 16);
+        assert_eq!(anth_resp["usage"]["cache_read_input_tokens"], 3200);
+
+        let mut tr = AnthropicStreamTranslator::new("msg_1".into(), "m".into());
+        tr.push_event(NormalizedChunkEvent::Usage(UsageSummary {
+            prompt_tokens: 3216,
+            completion_tokens: 12,
+            cached_tokens: 3200,
+        }));
+        let fin = tr.finish_frames();
+        let md = fin.iter().find(|(k, _)| k == "message_delta").unwrap();
+        assert_eq!(md.1["usage"]["input_tokens"], 16);
+        assert_eq!(md.1["usage"]["cache_read_input_tokens"], 3200);
     }
 }

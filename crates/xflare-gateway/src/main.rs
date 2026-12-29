@@ -19,13 +19,14 @@ mod stream;
 mod vision_cache;
 
 use crate::protocols::{
-    anthropic_to_openai_chat, openai_chat_to_anthropic_json, openai_chat_to_responses_json,
-    responses_to_openai_chat, AnthropicStreamTranslator, ResponsesStreamTranslator,
+    anthropic_to_openai_chat, normalize_responses_tool_choice, openai_chat_to_anthropic_json,
+    openai_chat_to_responses_json, responses_to_openai_chat, AnthropicStreamTranslator,
+    ResponsesStreamTranslator,
 };
 use crate::router::{extract_routing_keys, PrefixStickyRouter, RouteLease};
 use crate::security::{normalize_v1_path, validate_cl_te_headers, ApiKeyAuthorizer};
 use crate::stream::{
-    normalize_non_stream_chat_response, ModelStreamProfile, SseDeltaProcessor,
+    normalize_non_stream_chat_response, ModelStreamProfile, SseDeltaProcessor, ToolNameResolver,
 };
 use crate::vision_cache::CanonicalImageLru;
 use axum::body::Bytes;
@@ -253,6 +254,100 @@ impl GatewayState {
             return Err(api_error(status, msg, "auth_error"));
         }
         Ok(())
+    }
+}
+
+/// Normalize third-party OpenAI `/v1/chat/completions` client quirks in-place without
+/// altering valid multimodal or structured requests:
+/// - `role: "developer"` -> `"system"`
+/// - Flatten pure-text `role: "tool"` content arrays / JSON objects into strings (preserving images & `tool_error`)
+/// - Backfill missing `tool_call_id` on `role: "tool"` from preceding `assistant.tool_calls`
+/// - Normalize flat `tool_choice` objects
+/// - Ensure `stream_options.include_usage = true` when `stream: true` and `stream_options` is omitted
+fn normalize_openai_chat_request(payload: &mut Value) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    if obj.get("stream").and_then(Value::as_bool) == Some(true)
+        && obj.get("stream_options").map_or(true, Value::is_null)
+    {
+        obj.insert("stream_options".to_string(), json!({"include_usage": true}));
+    }
+    if let Some(tc) = obj.get("tool_choice").cloned() {
+        let norm = normalize_responses_tool_choice(&tc);
+        if norm != tc {
+            obj.insert("tool_choice".to_string(), norm);
+        }
+    }
+    let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut last_call_ids: Vec<String> = Vec::new();
+    let mut tool_idx: usize = 0;
+    for msg in msgs.iter_mut() {
+        let Some(m) = msg.as_object_mut() else {
+            continue;
+        };
+        let role = m
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if role == "developer" {
+            m.insert("role".to_string(), json!("system"));
+        } else if role == "assistant" {
+            last_call_ids.clear();
+            tool_idx = 0;
+            if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                        last_call_ids.push(id.to_string());
+                    }
+                }
+            }
+        } else if role == "tool" {
+            let missing_id = m
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map_or(true, str::is_empty);
+            if missing_id {
+                if let Some(inferred) = last_call_ids.get(tool_idx) {
+                    m.insert("tool_call_id".to_string(), json!(inferred));
+                }
+            }
+            tool_idx += 1;
+
+            if let Some(c) = m.get("content") {
+                match c {
+                    Value::Array(parts) => {
+                        let all_plain_text = !parts.is_empty()
+                            && parts.iter().all(|p| {
+                                p.get("type").and_then(Value::as_str) == Some("text")
+                                    && p.get("text").and_then(Value::as_str).is_some()
+                            });
+                        if all_plain_text {
+                            let joined: Vec<&str> = parts
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                .collect();
+                            m.insert("content".to_string(), json!(joined.join("\n")));
+                        }
+                    }
+                    Value::Object(_) => {
+                        let s = serde_json::to_string(c).unwrap_or_default();
+                        m.insert("content".to_string(), json!(s));
+                    }
+                    Value::Null => {
+                        m.insert("content".to_string(), json!(""));
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            last_call_ids.clear();
+            tool_idx = 0;
+        }
     }
 }
 
@@ -630,8 +725,10 @@ async fn handle_chat_completions(
         Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}"), "bad_json"),
     };
 
-    // 1. Canonicalize all inbound image Data-URIs in-place (PNG lvl=1 -> lvl=9 => 100% backend KV hit!)
+    // 1. Normalize third-party OpenAI Chat client quirks & canonicalize images in-place.
+    normalize_openai_chat_request(&mut payload);
     let uri_to_rgb = state.vision.canonicalize_openai_payload(&mut payload);
+    let tool_resolver = ToolNameResolver::from_openai_payload(&payload);
 
     let req_model = payload
         .get("model")
@@ -685,7 +782,7 @@ async fn handle_chat_completions(
         state.router.release(&lease, status.is_success(), None);
         if status.is_success() {
             if let Ok(mut parsed) = serde_json::from_slice::<Value>(&raw) {
-                normalize_non_stream_chat_response(&mut parsed, profile);
+                normalize_non_stream_chat_response(&mut parsed, profile, Some(&tool_resolver));
                 return (status, Json(parsed)).into_response();
             }
         }
@@ -702,7 +799,7 @@ async fn handle_chat_completions(
     let req_id = state.next_id("chat");
     let st_clone = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut proc = SseDeltaProcessor::new(req_id, profile);
+        let mut proc = SseDeltaProcessor::with_tool_resolver(req_id, profile, tool_resolver);
         let mut body = up_body;
         let mut line_buf = Vec::<u8>::new();
         let mut completed_ok = false;
@@ -930,6 +1027,7 @@ async fn handle_anthropic_messages(
         req_model.clone()
     };
     let profile = state.model_profile.resolve_for_model(&effective_model);
+    let tool_resolver = ToolNameResolver::from_openai_payload(&oai_payload);
     let (pinned, hashes, session) = extract_routing_keys(&oai_payload, &headers, &uri_to_rgb);
     let out_bytes = Bytes::from(serde_json::to_vec(&oai_payload).unwrap_or_default());
 
@@ -977,7 +1075,7 @@ async fn handle_anthropic_messages(
                 )
             }
         };
-        normalize_non_stream_chat_response(&mut parsed, profile);
+        normalize_non_stream_chat_response(&mut parsed, profile, Some(&tool_resolver));
         let anth_json = openai_chat_to_anthropic_json(&parsed, &resp_model, &msg_id);
         return (StatusCode::OK, Json(anth_json)).into_response();
     }
@@ -986,7 +1084,7 @@ async fn handle_anthropic_messages(
     let (tx, rx) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
     let st_clone = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut proc = SseDeltaProcessor::new(msg_id.clone(), profile);
+        let mut proc = SseDeltaProcessor::with_tool_resolver(msg_id.clone(), profile, tool_resolver);
         let mut trans = AnthropicStreamTranslator::new(msg_id, resp_model);
         let mut body = up_body;
         let mut line_buf = Vec::<u8>::new();
@@ -1114,6 +1212,7 @@ async fn handle_responses(
         req_model.clone()
     };
     let profile = state.model_profile.resolve_for_model(&effective_model);
+    let tool_resolver = ToolNameResolver::from_openai_payload(&oai_payload);
     let (pinned, hashes, session) = extract_routing_keys(&req_val, &headers, &uri_to_rgb);
     let out_bytes = Bytes::from(serde_json::to_vec(&oai_payload).unwrap_or_default());
 
@@ -1166,7 +1265,7 @@ async fn handle_responses(
                 )
             }
         };
-        normalize_non_stream_chat_response(&mut parsed, profile);
+        normalize_non_stream_chat_response(&mut parsed, profile, Some(&tool_resolver));
         let resp_json = openai_chat_to_responses_json(&parsed, &resp_model, &resp_id, created_at);
         return (StatusCode::OK, Json(resp_json)).into_response();
     }
@@ -1175,7 +1274,7 @@ async fn handle_responses(
     let (tx, rx) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
     let st_clone = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut proc = SseDeltaProcessor::new(resp_id.clone(), profile);
+        let mut proc = SseDeltaProcessor::with_tool_resolver(resp_id.clone(), profile, tool_resolver);
         let mut trans = ResponsesStreamTranslator::new(resp_id.clone(), resp_model, created_at);
         let mut body = up_body;
         let mut line_buf = Vec::<u8>::new();
@@ -1390,5 +1489,46 @@ async fn main() {
     {
         eprintln!("[xflare-gateway] server error: {e}");
         std::process::exit(1);
+    }
+}
+
+
+#[cfg(test)]
+mod chat_norm_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_developer_role_missing_tool_call_id_text_arrays_and_stream_usage() {
+        let mut req = json!({
+            "model": "DeepSeek-V4.1-Flash",
+            "stream": true,
+            "tool_choice": {"type": "function", "name": "read_file"},
+            "messages": [
+                {"role": "developer", "content": "Be strict."},
+                {"role": "user", "content": "Read a.py"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "call_a", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                        {"id": "call_b", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "content": [{"type": "text", "text": "line 1"}, {"type": "text", "text": "line 2"}]},
+                {"role": "tool", "tool_call_id": "", "content": {"ok": true}}
+            ]
+        });
+        normalize_openai_chat_request(&mut req);
+        assert_eq!(req["stream_options"]["include_usage"], true);
+        assert_eq!(
+            req["tool_choice"],
+            json!({"type": "function", "function": {"name": "read_file"}})
+        );
+        let msgs = req["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[3]["tool_call_id"], "call_a");
+        assert_eq!(msgs[3]["content"], "line 1\nline 2");
+        assert_eq!(msgs[4]["tool_call_id"], "call_b");
+        assert_eq!(msgs[4]["content"], "{\"ok\":true}");
     }
 }
