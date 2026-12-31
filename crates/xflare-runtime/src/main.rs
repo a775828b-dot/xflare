@@ -836,6 +836,116 @@ impl Drop for NumaInterleaveGuard {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_stage_reserve_bytes(raw: Option<&str>) -> Option<usize> {
+    let gib: f64 = raw?.trim().parse::<f64>().ok()?;
+    if !(gib > 0.0 && gib.is_finite()) {
+        return None;
+    }
+    let scaled = gib * (1u64 << 30) as f64;
+    if !(scaled.is_finite() && scaled >= 1.0 && scaled < (usize::MAX - 4096) as f64) {
+        return None;
+    }
+    let raw_bytes = scaled as usize;
+    let aligned = raw_bytes.checked_add(4095)? & !4095usize;
+    if aligned == 0 { None } else { Some(aligned) }
+}
+
+/// Temporary anonymous NUMA cushion held across `NativeModel::load()` when
+/// `XFLARE_STAGE_RESERVE_GIB` is set.
+///
+/// On multi-socket hosts running `numactl --preferred=<node>` with large `--host-kv-gib`,
+/// Helios populates its pinned Host-KV slab inside `NativeModel::load()` *before* `xflare-cpu`
+/// allocates its per-rank pinned `Stage-DMA` slabs. Holding an anonymous preferred-node cushion
+/// during `NativeModel::load()` forces excess Host-KV pages to spill cleanly to the peer NUMA
+/// node, then `Drop` unmaps the cushion right before `Stage-DMA` initializes so `Stage-DMA`
+/// lands 100% locally on the GPU's NUMA socket.
+#[cfg(target_os = "linux")]
+struct NumaStageReserve {
+    ptr: *mut libc::c_void,
+    len: usize,
+    node: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl NumaStageReserve {
+    fn from_env(default_node: Option<usize>) -> Option<Self> {
+        const MPOL_PREFERRED: i32 = 1;
+        const MADV_POPULATE_WRITE: i32 = 23;
+        let raw_env = std::env::var("XFLARE_STAGE_RESERVE_GIB").ok();
+        let len = parse_stage_reserve_bytes(raw_env.as_deref())?;
+        let node = std::env::var("XFLARE_NUMA_NODE")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .or(default_node)
+            .unwrap_or(0);
+        unsafe {
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if ptr == libc::MAP_FAILED {
+                eprintln!(
+                    "[xflare-serve] WARNING: XFLARE_STAGE_RESERVE_GIB ({:.2} GiB) mmap failed; skipping cushion",
+                    len as f64 / (1u64 << 30) as f64
+                );
+                return None;
+            }
+            if node < 64 {
+                let nodemask: libc::c_ulong = 1u64 << node;
+                let _ = libc::syscall(
+                    libc::SYS_mbind,
+                    ptr,
+                    len,
+                    MPOL_PREFERRED,
+                    &nodemask as *const libc::c_ulong,
+                    64usize,
+                    0u32,
+                );
+            }
+            if std::env::var("XFLARE_STAGE_NO_THP").ok().as_deref() == Some("1") {
+                let _ = libc::madvise(ptr, len, libc::MADV_NOHUGEPAGE);
+            }
+            let t0 = Instant::now();
+            if libc::madvise(ptr, len, MADV_POPULATE_WRITE) != 0 {
+                let p = ptr as *mut u8;
+                for off in (0..len).step_by(4096) {
+                    std::ptr::write_volatile(p.add(off), 0);
+                }
+            }
+            eprintln!(
+                "[xflare-serve] Reserved {:.2} GiB temporary NUMA-{} cushion for Stage-DMA in {:.2}s (will release after NativeModel::load)",
+                len as f64 / (1u64 << 30) as f64,
+                node,
+                t0.elapsed().as_secs_f64(),
+            );
+            Some(Self { ptr, len, node })
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NumaStageReserve {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+            eprintln!(
+                "[xflare-serve] Released {:.2} GiB temporary NUMA-{} cushion for Stage-DMA",
+                self.len as f64 / (1u64 << 30) as f64,
+                self.node,
+            );
+            self.ptr = std::ptr::null_mut();
+            self.len = 0;
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let cli = match CliArgs::parse(&args) {
@@ -1255,6 +1365,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    let mut stage_numa_reserve = if !inspect_only && pool_manifest.is_some() {
+        let default_node = if world_size > 1 {
+            gpu_numa_node_hint(devices[0], &host_topo)
+        } else {
+            host_topo.phys_node_ids.first().copied()
+        };
+        NumaStageReserve::from_env(default_node)
+    } else {
+        None
+    };
+
     let progress = StartupProgress::stderr();
     let devices_i32: Vec<i32> = devices.iter().map(|&d| d as i32).collect();
     let owner = unsafe { NativeModel::load(authorized, &devices_i32, &load_options, &progress)? };
@@ -1432,6 +1554,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "[xflare-serve] Configured Context Recall tier='{}' (rest_repo_mounted={})",
             core_recall_tier, rest_repo_mounted
         );
+        #[cfg(target_os = "linux")]
+        drop(stage_numa_reserve.take());
         mb_addr_slot.store(mb_desc.address, Ordering::Release);
         // Wait for eager CUDA stream + Socket-0 DMA slab registration while GPU is 100% idle!
         while !cuda_ready_flag.load(Ordering::Acquire) && !cpu_stop.load(Ordering::Acquire) {
@@ -1980,5 +2104,18 @@ mod tests {
             drop(g1);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn test_parse_stage_reserve_bytes() {
+        assert_eq!(parse_stage_reserve_bytes(None), None);
+        assert_eq!(parse_stage_reserve_bytes(Some("")), None);
+        assert_eq!(parse_stage_reserve_bytes(Some("0")), None);
+        assert_eq!(parse_stage_reserve_bytes(Some("-12")), None);
+        assert_eq!(parse_stage_reserve_bytes(Some("NaN")), None);
+        assert_eq!(parse_stage_reserve_bytes(Some("inf")), None);
+        assert_eq!(parse_stage_reserve_bytes(Some("abc")), None);
+        assert_eq!(parse_stage_reserve_bytes(Some("73")), Some(73usize << 30));
+        assert_eq!(parse_stage_reserve_bytes(Some(" 0.5 ")), Some(512usize << 20));
     }
 }
