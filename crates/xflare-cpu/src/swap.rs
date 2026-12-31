@@ -43,7 +43,112 @@ const CU_STREAM_NON_BLOCKING: u32 = 1;
 const CU_EVENT_DISABLE_TIMING: u32 = 2;
 const CU_MEMHOSTREGISTER_PORTABLE: u32 = 1;
 const CU_POINTER_ATTRIBUTE_CONTEXT: u32 = 1;
+const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: i32 = 38;
+const CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE: i32 = 108;
 const CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1: i32 = 115;
+const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: u32 = 0x06;
+
+type CuCtxGetCurrent = unsafe extern "C" fn(*mut *mut c_void) -> i32;
+type CuCtxSetLimit = unsafe extern "C" fn(u32, usize) -> i32;
+
+/// Idempotently activate SM120 Persisting L2 cache reservation (`CU_LIMIT_PERSISTING_L2_CACHE_SIZE`)
+/// on `explicit_ctx` (or the current `CUcontext` when `explicit_ctx == 0`).
+///
+/// Controlled by `XFLARE_PERSISTING_L2_MIB` (default `"auto"` -> full hardware
+/// `CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`: `60.0 MiB` on RTX PRO 5000, `80+ MiB` on
+/// RTX PRO 6000; `"0"` / `"off"` / `"false"` disables). Zero external `.so` dependencies.
+pub fn configure_persisting_l2_for_ctx(explicit_ctx: usize) -> Option<usize> {
+    let raw_env = std::env::var("XFLARE_PERSISTING_L2_MIB").ok();
+    let want_bytes: usize = match raw_env.as_deref().map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => {
+            return None;
+        }
+        None | Some("") => usize::MAX,
+        Some(v) if v.eq_ignore_ascii_case("auto") => usize::MAX,
+        Some(v) => match v.parse::<f64>() {
+            Ok(mib) if mib > 0.0 => (mib * 1024.0 * 1024.0).round() as usize,
+            _ => return None,
+        },
+    };
+    unsafe {
+        let lib = libc::dlopen(b"libcuda.so.1\0".as_ptr() as *const i8, libc::RTLD_LAZY);
+        if lib.is_null() {
+            return None;
+        }
+        let p_get_cur = libc::dlsym(lib, b"cuCtxGetCurrent\0".as_ptr() as *const i8);
+        let p_set_cur = libc::dlsym(lib, b"cuCtxSetCurrent\0".as_ptr() as *const i8);
+        let p_get_dev = libc::dlsym(lib, b"cuCtxGetDevice\0".as_ptr() as *const i8);
+        let p_dev_attr = libc::dlsym(lib, b"cuDeviceGetAttribute\0".as_ptr() as *const i8);
+        let p_set_lim = libc::dlsym(lib, b"cuCtxSetLimit\0".as_ptr() as *const i8);
+        if p_get_cur.is_null()
+            || p_set_cur.is_null()
+            || p_get_dev.is_null()
+            || p_dev_attr.is_null()
+            || p_set_lim.is_null()
+        {
+            return None;
+        }
+        let cu_ctx_get_current: CuCtxGetCurrent = std::mem::transmute(p_get_cur);
+        let cu_ctx_set_current: CuCtxSetCurrent = std::mem::transmute(p_set_cur);
+        let cu_ctx_get_device: CuCtxGetDevice = std::mem::transmute(p_get_dev);
+        let cu_dev_get_attr: CuDeviceGetAttribute = std::mem::transmute(p_dev_attr);
+        let cu_ctx_set_limit: CuCtxSetLimit = std::mem::transmute(p_set_lim);
+
+        let mut prev_ctx: *mut c_void = std::ptr::null_mut();
+        let _ = cu_ctx_get_current(&mut prev_ctx);
+        let target_ctx = if explicit_ctx != 0 {
+            explicit_ctx as *mut c_void
+        } else {
+            prev_ctx
+        };
+        if target_ctx.is_null() {
+            return None;
+        }
+        let switched = !target_ctx.is_null() && target_ctx != prev_ctx;
+        if switched && cu_ctx_set_current(target_ctx) != CUDA_SUCCESS {
+            return None;
+        }
+
+        let mut dev: i32 = 0;
+        let mut max_persist: i32 = 0;
+        let mut total_l2: i32 = 0;
+        let result = if cu_ctx_get_device(&mut dev) == CUDA_SUCCESS
+            && cu_dev_get_attr(&mut max_persist, CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE, dev)
+                == CUDA_SUCCESS
+            && max_persist > 0
+        {
+            let _ = cu_dev_get_attr(&mut total_l2, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, dev);
+            let clamped = want_bytes.min(max_persist as usize);
+            if clamped > 0 && cu_ctx_set_limit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, clamped) == CUDA_SUCCESS {
+                static LOGGED_CTXS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(usize, usize)>>> =
+                    std::sync::OnceLock::new();
+                let set = LOGGED_CTXS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+                if let Ok(mut g) = set.lock() {
+                    if g.insert((target_ctx as usize, clamped)) {
+                        eprintln!(
+                            "[xflare-l2] Activated SM120 Persisting L2 cache limit: {:.1} MiB on GPU {} ctx=0x{:x} (max={:.1} MiB, total_l2={:.1} MiB)",
+                            clamped as f64 / (1024.0 * 1024.0),
+                            dev,
+                            target_ctx as usize,
+                            max_persist as f64 / (1024.0 * 1024.0),
+                            total_l2 as f64 / (1024.0 * 1024.0),
+                        );
+                    }
+                }
+                Some(clamped)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if switched {
+            let _ = cu_ctx_set_current(prev_ctx);
+        }
+        result
+    }
+}
 
 #[inline]
 fn probe_stream_mem_ops_v1_attr(
@@ -444,6 +549,7 @@ impl CudaDriver {
             if rc != CUDA_SUCCESS {
                 return Err(format!("cuCtxSetCurrent failed: rc={rc}"));
             }
+            let _ = configure_persisting_l2_for_ctx(ctx as usize);
             let stream_mem_ops_env = std::env::var("XFLARE_STREAM_MEM_OPS")
                 .ok()
                 .map(|s| s.trim() != "0" && !s.trim().eq_ignore_ascii_case("false"))
@@ -3309,6 +3415,7 @@ impl StageDmaEngine {
             if rc != CUDA_SUCCESS {
                 return Err(format!("cuCtxSetCurrent failed: rc={rc}"));
             }
+            let _ = configure_persisting_l2_for_ctx(ctx as usize);
             let mut stream: *mut c_void = std::ptr::null_mut();
             let rc = cu_stream_create(&mut stream, CU_STREAM_NON_BLOCKING);
             if rc != CUDA_SUCCESS || stream.is_null() {
@@ -5354,6 +5461,7 @@ impl CpuShareEngine {
             if rc != CUDA_SUCCESS {
                 return Err(format!("cuCtxSetCurrent failed: rc={rc}"));
             }
+            let _ = configure_persisting_l2_for_ctx(ctx as usize);
             let mut d2h_stream: *mut c_void = std::ptr::null_mut();
             let mut h2d_stream: *mut c_void = std::ptr::null_mut();
             if cu_stream_create(&mut d2h_stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS
@@ -6065,6 +6173,7 @@ impl BatchPrefillDma {
             if rc != CUDA_SUCCESS {
                 return Err(format!("cuCtxSetCurrent failed: rc={rc}"));
             }
+            let _ = configure_persisting_l2_for_ctx(ctx as usize);
             let mut d2h_stream: *mut c_void = std::ptr::null_mut();
             let mut h2d_stream: *mut c_void = std::ptr::null_mut();
             if cu_stream_create(&mut d2h_stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS

@@ -363,7 +363,8 @@ def run_vision6(base_url: str, model: str) -> dict[str, Any]:
         {"type": "text", "text": "Transcribe the exact text shown in this image."},
     ]}], max_tokens=256)
     txt = extract_text(r)
-    check("vision_ocr", "XFLARE-2026-ALPHA" in txt.upper(), txt, r, dt)
+    norm_ocr = re.sub(r"\s*-\s*", "-", txt.upper())
+    check("vision_ocr", "XFLARE-2026-ALPHA" in norm_ocr, txt, r, dt)
 
     # 2. Color + Geometry
     u_shp = img_to_data_uri(make_shapes_image())

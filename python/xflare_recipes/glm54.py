@@ -3389,6 +3389,7 @@ def _install_glm54_hooks(
     from hyperflare_recipes.recipes.glm54 import (
         decoder as glm54_decoder,
         pool as glm54_pool,
+        stack as glm54_stack,
         state as glm54_state,
         weights as glm54_weights,
     )
@@ -3402,6 +3403,7 @@ def _install_glm54_hooks(
     orig_cont_layout_pool = glm54_pool.continuation_layout
     orig_cont_layout_state = glm54_state.continuation_layout
     orig_stack_cls = glm54_bootstrap.PreparedGlm54Stack
+    orig_stack_functional = glm54_stack.PreparedGlm54Stack.functional
     orig_scratch_alloc = glm54_bootstrap.DecoderScratch.allocate
     orig_spec_prep_cls = glm54_bootstrap.SpeculativePreparation
     orig_prefill_cls = glm54_bootstrap.PreparedPrefill
@@ -3525,6 +3527,39 @@ def _install_glm54_hooks(
             kwargs["draft_projection_quantization"] = None
             kwargs["draft_head_quantization"] = None
         weights = orig_model_weights_load.__func__(cls, *args, **kwargs)
+        # [P2-1]/[P2-2]: Extract continuous uint8 MLA weight views (qkv_a_proj + q_b_proj + kv_b_proj = 53.2 MiB)
+        # and BF16 router weights for all routed layers directly at load time (zero copies!).
+        n_phys = len(weights.layers)
+        loop_start_l = int(weights.config.text_config.loop_prelude_layers)
+        for l_idx, lw in enumerate(weights.layers):
+            attn = lw.attention
+            if isinstance(attn, dict):
+                runtime.register_layer_attn_l2_weights(
+                    l_idx,
+                    (attn.get("qkv_a_proj"), attn.get("q_b_proj"), attn.get("kv_b_proj")),
+                )
+            mlp_w = lw.mlp
+            if isinstance(mlp_w, glm54_weights.MoEWeights):
+                runtime.register_layer_router(l_idx, mlp_w.router)
+        next_attn_l_map: dict[int, int] = {}
+        for l_idx in range(n_phys):
+            if l_idx == loop_end - 1:
+                # Cycle-0 L53 jumps back to Cycle-1 L26 (Cycle-1 L53 -> L54 overridden after stack.functional!)
+                next_attn_l_map[l_idx] = loop_start_l
+            elif l_idx + 1 < n_phys:
+                next_attn_l_map[l_idx] = l_idx + 1
+            else:
+                next_attn_l_map[l_idx] = 0
+        runtime.bind_next_layer_attn_l2(next_attn_l_map)
+        if runtime.layer_next_attn_l2:
+            sample_views = runtime.layer_next_attn_l2.get(first_routed_layer, (None, None, None))
+            sample_mib = sum(v.numel() for v in sample_views if v is not None) / (1024.0 * 1024.0)
+            prog = kwargs.get("progress")
+            if prog is not None:
+                prog(
+                    f"Registered GLM-5.4 P2-1/P2-2 decode fusions: {len(runtime.layer_router_weights)} Pre-Gate routers, "
+                    f"{len(runtime.layer_next_attn_l2)} L2 MLA prefetch maps ({sample_mib:.1f} MiB/layer)"
+                )
         if use_dflash2:
             from hyperflare_recipes.components.dflash2_weights import DraftWeights
 
@@ -3673,6 +3708,46 @@ def _install_glm54_hooks(
             self._xflare_cycle1_stage_next = None
         return res
 
+    def _xflare_stack_functional(self, *, session):
+        res = orig_stack_functional(self, session=session)
+        # Exact v2.2 §2.2: after stack.functional() finishes, shallow-copy from c1_l53.mlp itself
+        # (100% preserving _xflare_layer_functional's Stage-DMA next_layer_flag = 154!) and route
+        # Cycle-0 L53 -> L26 and Cycle-1 L53 -> L54 for [P2-2] L2 MLA prefetch.
+        loop_start_l = getattr(self, "loop_start", 26)
+        c1_idx = (loop_end - 1) - loop_start_l
+        if (
+            hasattr(self, "layers")
+            and hasattr(self, "cycle1_layers")
+            and len(self.layers) > (loop_end - 1)
+            and 0 <= c1_idx < len(self.cycle1_layers)
+        ):
+            c0_l53 = self.layers[loop_end - 1]
+            c1_l53 = self.cycle1_layers[c1_idx]
+            c0_exp = getattr(getattr(c0_l53, "mlp", None), "experts", None)
+            c1_mlp = getattr(c1_l53, "mlp", None)
+            c1_exp = getattr(c1_mlp, "experts", None)
+            if (
+                c0_exp is not None
+                and hasattr(c0_exp, "next_attn_tensors")
+                and c1_mlp is not None
+                and c1_exp is not None
+                and hasattr(c1_exp, "next_attn_tensors")
+            ):
+                c1_l53.mlp = _copy.copy(c1_l53.mlp)
+                c1_l53.mlp.experts = _copy.copy(c1_l53.mlp.experts)
+                if getattr(c0_exp, "tokens", 0) <= 32:
+                    c0_exp.next_attn_tensors = runtime.layer_attn_l2_self.get(
+                        loop_start_l, (None, None, None)
+                    )
+                if getattr(c1_l53.mlp.experts, "tokens", 0) <= 32:
+                    c1_l53.mlp.experts.next_attn_tensors = runtime.layer_attn_l2_self.get(
+                        loop_end, (None, None, None)
+                    )
+            for lyr in (*self.layers, *self.cycle1_layers):
+                if getattr(lyr, "is_moe", False) and getattr(lyr, "attention", None) is not None:
+                    lyr.attention._xflare_pregate_owner = lyr
+        return res
+
     glm54_weights.Glm54WeightLoader._selected_names = _xflare_selected_names  # type: ignore[method-assign]
     glm54_weights.Glm54WeightLoader.load_experts = _xflare_load_experts  # type: ignore[method-assign]
     glm54_weights.ModelWeights.load = _xflare_model_weights_load  # type: ignore[method-assign]
@@ -3683,6 +3758,7 @@ def _install_glm54_hooks(
     glm54_state.continuation_layout = _xflare_continuation_layout  # type: ignore[assignment]
     glm54_bootstrap.DecoderScratch.allocate = _xflare_scratch_allocate  # type: ignore[method-assign]
     glm54_bootstrap.PreparedGlm54Stack = _xflare_stack_factory  # type: ignore[assignment]
+    glm54_stack.PreparedGlm54Stack.functional = _xflare_stack_functional  # type: ignore[method-assign]
     glm54_bootstrap.SpeculativePreparation = _xflare_spec_prep_factory  # type: ignore[assignment]
     glm54_bootstrap.PreparedPrefill = _xflare_prefill_factory  # type: ignore[assignment]
     glm54_bootstrap.PreparedSpeculativeDecode = _xflare_spec_dec_factory  # type: ignore[assignment]
@@ -3703,6 +3779,7 @@ def _install_glm54_hooks(
         glm54_state.continuation_layout = orig_cont_layout_state  # type: ignore[assignment]
         glm54_bootstrap.DecoderScratch.allocate = orig_scratch_alloc  # type: ignore[method-assign]
         glm54_bootstrap.PreparedGlm54Stack = orig_stack_cls  # type: ignore[assignment]
+        glm54_stack.PreparedGlm54Stack.functional = orig_stack_functional  # type: ignore[method-assign]
         lm_examples.clear()
         glm54_bootstrap.SpeculativePreparation = orig_spec_prep_cls  # type: ignore[assignment]
         glm54_bootstrap.PreparedPrefill = orig_prefill_cls  # type: ignore[assignment]
@@ -3817,7 +3894,10 @@ def prepare_rank_tp1(
 
     dense_prefix = [[] for _ in range(first_routed)]
     install_prepared_routed_experts_hook()
-    from .ops import ensure_custom_ops_registered
+    from .hybrid_moe import install_pregate_hooks
+    from .ops import configure_persisting_l2, ensure_custom_ops_registered
+    install_pregate_hooks()
+    configure_persisting_l2(device)
     install_op2_ingraph_hooks(ensure_custom_ops_registered)
 
     recall_tier = resolve_recall_tier(
@@ -3862,6 +3942,7 @@ def prepare_rank_tp1(
                 core_storage=core_storage,
             )
 
+    runtime.reset_for_export()
     if recall_state is not None:
         recall_state.reset_for_export()
 

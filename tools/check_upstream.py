@@ -83,7 +83,15 @@ PYTHON_SYMBOL_SPECS: list[dict[str, Any]] = [
     {
         "module": "hyperflare_recipes.recipes.deepseek41.decoder",
         "symbol": "PreparedLayer",
-        "kind": "api",
+        "kind": "hook_or_override",
+        "required_attrs": ["__init__", "__call__", "_run"],
+        "required_params": ["index", "weights", "mode", "pipelined_ffn"],
+    },
+    {
+        "module": "hyperflare_recipes.recipes.deepseek41.attention",
+        "symbol": "PreparedAttention",
+        "kind": "hook_or_override",
+        "required_attrs": ["__init__", "__call__", "_run"],
     },
     {
         "module": "hyperflare_recipes.recipes.deepseek41.decoder",
@@ -187,19 +195,20 @@ PYTHON_SYMBOL_SPECS: list[dict[str, Any]] = [
         "module": "hyperflare_recipes.recipes.glm54.stack",
         "symbol": "PreparedGlm54Stack",
         "kind": "hook_or_override",
-        "required_attrs": ["forward", "commit_swa_records", "_run_cycle1_ring_staged"],
+        "required_attrs": ["forward", "functional", "commit_swa_records", "_run_cycle1_ring_staged"],
     },
     {
         "module": "hyperflare_recipes.recipes.glm54.mla",
         "symbol": "PreparedGlm54MLA",
         "kind": "hook_or_override",
-        "required_attrs": ["_init_attention", "prepare_cycle1"],
+        "required_attrs": ["_init_attention", "prepare_cycle1", "__call__"],
     },
     {
         "module": "hyperflare_recipes.recipes.glm54.decoder",
         "symbol": "PreparedGlm54DecoderLayer",
         "kind": "hook_or_override",
-        "required_attrs": ["prepare_cycle1", "functional", "forward"],
+        "required_attrs": ["prepare_cycle1", "functional", "forward", "__call__"],
+        "required_params": ["layer_weights", "mode", "dual_bank"],
     },
     {
         "module": "hyperflare_recipes.recipes.glm54.moe",

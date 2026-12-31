@@ -1,0 +1,179 @@
+{
+  "version": "0.10.0",
+  "date": "2026-12-31",
+  "hardware": {
+    "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell (SM120, PCIe 5.0 x16 direct root port, NUMA 0, 96 MiB L2 / 60 MiB Persisting L2)",
+    "cpu": "2x AMD EPYC 9334 (64C/128T, 8-NUMA NPS4, AVX-512F+BW+VL+VBMI+BF16)",
+    "memory_gib": 384,
+    "storage": "4x Samsung 9100 PRO PCIe 5.0 NVMe + 2x Intel Optane P5800X (RO Engram) + 1x Samsung 990 PRO"
+  },
+  "modules": {
+    "P1_1_cross_topology_engram_pin": "Auto-pin Helios Engram reader threads to spare SMT CPUs across arbitrary host topologies (`XFLARE_ENGRAM_PIN_BASE=auto` -> CPUs 70,71,78,79 on 128T 8-NUMA)",
+    "P1_2_zero_rfo_stage_repack": "AVX-512 128-row tiled `_mm512_stream_si512` non-temporal CUTLASS scale swizzle in `stage.rs`",
+    "P1_3_persisting_l2_cache": "SM120 60.0 MiB hardware Persisting L2 reservation via `cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE)` (`XFLARE_PERSISTING_L2_MIB=auto`)",
+    "P1_4_dual_flock_page_cache_guard": "Pre-load and post-load exclusive `flock(LOCK_EX|LOCK_NB)` `POSIX_FADV_DONTNEED` guard on `core_dir` and `cold_tier_pool` with Optane/Engram hard-skip",
+    "P2_1_pregate_stream_overlap": "Fused `op1_pregate_start` on priority=-1 CUDA stream publishing predicted cold-expert routes during Attention; `decode_cpu_enabled(mb)` gated on single last-arriving CTA `lane==0` thread (cuts PCIe Mapped-Host `ld.acquire.sys` storm from 3072 -> 2 loads, 1518.3 us -> 18.01 us = 84.3x faster)",
+    "P2_2_combine_l2_prefetch": "Fused `hybrid_moe_combine_l2_prefetch` streaming next-layer MLA weights into SM120 Persisting L2 (`evict_last`) at 15.17 us/call with 0 B stack / 0 B spill"
+  },
+  "microbench_pcie_mapped_host": {
+    "op1_pregate_start_ds41_e384_us": {
+      "pre_fix": 1518.3,
+      "post_fix": 18.01,
+      "speedup_x": 84.3
+    },
+    "op1_pregate_start_glm54_e256_us": {
+      "pre_fix": 1014.2,
+      "post_fix": 19.14,
+      "speedup_x": 53.0
+    },
+    "op1_combine_l2_prefetch_us": 15.17,
+    "kernel_stack_spill_bytes": 0,
+    "pytest_v0100_p2_fusions": "18/18 PASSED"
+  },
+  "glm54_nvfp4": {
+    "core": "v0100-glm54-nvfp4-vl-512k-kv368-dflash2-r4",
+    "baseline_version": "0.9.0",
+    "export": {
+      "graphs": 40,
+      "kernels": 8873,
+      "max_stack_bytes": 64,
+      "weights_gib": 44.933,
+      "extra_vram_bytes": 0,
+      "vram_kv_tokens": 581248,
+      "host_kv_gib": 12.0,
+      "inspect_ok": true
+    },
+    "boot": {
+      "ready_s": 51.0,
+      "persisting_l2_mib": 60.0,
+      "auto_pinned_engram_cpus": "70,71,78,79",
+      "pre_post_flock_core_files": 85,
+      "pre_post_flock_cold_tier_files": 3,
+      "vmlck_kb": 0,
+      "vmswap_ready_kb": 368,
+      "mem_available_gib": 21.86
+    },
+    "precision_and_gates": {
+      "nll_12k_tokens": 12282,
+      "nll_v0100": 2.155951,
+      "nll_v090": 2.158522,
+      "nll_stage1_ref": 2.153997,
+      "delta_nll_vs_stage1": 0.001954,
+      "nll_gate_pass": true,
+      "quality9": "9/9 PASS",
+      "unbiased_swa": "PASS",
+      "vision6": "6/6 accurate (vision_ocr='XFLARE - 2026 - ALPHA')",
+      "pngkv_lvl1_to_lvl9": "291/291 (100.0% KV hit, 6.35s -> 1.27s) PASS",
+      "gateway3_oai_anth_responses": "PASS"
+    },
+    "performance_vs_v090": {
+      "quick_decode_ct256_tps": {"v090": 14.15, "v0100": 15.21, "delta_pct": 7.5},
+      "text_decode_512_tps": {"v090": 15.44, "v0100": 17.25, "delta_pct": 11.7},
+      "code_refactor_512_tps": {"v090": 11.85, "v0100": 12.14, "delta_pct": 2.4},
+      "stream_prose_512_tps": {"v090": 18.4, "v0100": 18.3, "delta_pct": -0.5},
+      "stream_code16k_decode_tps": {"v090": 20.02, "v0100": 21.21, "delta_pct": 5.9},
+      "cold_prefill_31k_tps": 778.5,
+      "cold_prefill_64k_tps": 781.2,
+      "real_agent_gate_quick_with_images": {
+        "turns": "5/5 PASS",
+        "prefix_hit_pct": 100.0,
+        "fatals": 0,
+        "pure_decode_tps": {"v090": 18.0, "v0100": 19.4, "delta_pct": 7.8},
+        "mean_turn_decode_tps": {"v090": 17.6, "v0100": 18.4, "delta_pct": 4.5},
+        "mid_band_ttft_p50_s": {"v090": 11.432, "v0100": 9.401, "delta_pct": -17.8},
+        "mid_band_ttft_p90_s": {"v090": 12.62, "v0100": 11.143, "delta_pct": -11.7}
+      },
+      "cpu_summary": {
+        "gpu_inter_layer_us": {"v090": 286.2, "v0100": 247.7, "delta_pct": -13.5},
+        "avg_cpu_us": {"v090": 1016.3, "v0100": 964.4, "delta_pct": -5.1},
+        "gpu_wait_cpu_us": {"v090": 876.0, "v0100": 841.9, "delta_pct": -3.9},
+        "est_step_ms": {"v090": 108.28, "v0100": 101.14, "delta_pct": -6.6},
+        "timeouts": 0
+      }
+    }
+  },
+  "ds41_1214u": {
+    "core": "v0100-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3",
+    "baseline_version": "0.8.0",
+    "export": {
+      "graphs": 74,
+      "kernels": 2411,
+      "weights_gib": 61.826,
+      "loaded_gib": 67.96,
+      "extra_vram_bytes": 0,
+      "vram_kv_tokens": 2708736,
+      "host_kv_gib": 16.0,
+      "optane_writes_bytes": 0,
+      "inspect_ok": true
+    },
+    "boot": {
+      "ready_s": 30.57,
+      "ready_v080_s": 31.55,
+      "persisting_l2_mib": 60.0,
+      "auto_pinned_engram_cpus": "70,71,78,79",
+      "pre_post_flock_core_files": 47,
+      "pre_post_flock_cold_tier_files": 3,
+      "vmlck_kb": 0,
+      "vmswap_ready_kb": 0,
+      "vmswap_post_kb": 0,
+      "swap_delta_kb": 0
+    },
+    "precision_and_gates": {
+      "nll_53k_tokens": 53235,
+      "nll_v0100": 1.20985,
+      "ppl_v0100": 3.353,
+      "nll_v080": 1.21044,
+      "nll_v210": 1.20967,
+      "delta_nll_vs_v080": -0.000592,
+      "delta_nll_vs_v210": 0.000181,
+      "kl_mean_vs_v080": 0.00684,
+      "nll_elapsed_s": {"v080": 96.67, "v0100": 89.16, "delta_pct": -7.8},
+      "nll_gate_pass": true,
+      "copy_test": "0/28 differ (c1 0/8, c2 0/8, c4 0/8, c1-t001 0/4) PASS",
+      "multimodal_32l_vit": "6/6 PASS",
+      "gateway_png_lvl1_to_lvl9": "ratio=1.0087 (100% KV hit), anth=True, resp=True PASS",
+      "niah_3of3": "3/3 PASS (64K 11159 / 256K 11604 / 512K 11223 tok/s)",
+      "quality_9of9": "8/9 (q05_code_expr empty-int edge case)"
+    },
+    "performance_vs_v080": {
+      "decode_c1_5domain_mean_net_tps": {"v080": 113.37, "v0100": 112.98, "delta_pct": -0.3},
+      "decode_c1_domains_net_tps": {
+        "code_py": {"v080": 127.65, "v0100": 133.53, "delta_pct": 4.6},
+        "code_json": {"v080": 149.81, "v0100": 141.78, "delta_pct": -5.4},
+        "math": {"v080": 119.0, "v0100": 118.15, "delta_pct": -0.7},
+        "prose": {"v080": 76.21, "v0100": 79.97, "delta_pct": 4.9},
+        "systems": {"v080": 94.2, "v0100": 91.45, "delta_pct": -2.9}
+      },
+      "decode_c2_agg_wall_tps": {"v080": 136.76, "v0100": 147.12, "delta_pct": 7.6},
+      "decode_c2_sum_net_tps": {"v080": 140.05, "v0100": 153.64, "delta_pct": 9.7},
+      "decode_c4_agg_wall_tps": {"v080": 171.01, "v0100": 183.45, "delta_pct": 7.3},
+      "decode_c4_sum_net_tps": {"v080": 185.43, "v0100": 198.57, "delta_pct": 7.1},
+      "deep_sam_20k_v3_net_tps": {"v080": 158.84, "v0100": 160.63, "delta_pct": 1.1, "alpha_ok": true},
+      "recall_v4_c1_prose_net_tps": {"v080": 76.21, "v0100": 84.84, "delta_pct": 11.3},
+      "recall_v4_c1_deep_sam_20k_net_tps": {"v080": 115.59, "v0100": 154.24, "delta_pct": 33.4, "alpha_ok": true},
+      "prefill_matrix_tps": {
+        "512": {"v080": 722.7, "v0100": 720.8, "delta_pct": -0.3},
+        "1024": {"v080": 849.8, "v0100": 896.8, "delta_pct": 5.5},
+        "1536": {"v080": 914.9, "v0100": 969.4, "delta_pct": 6.0},
+        "2048": {"v080": 962.3, "v0100": 1021.9, "delta_pct": 6.2},
+        "16384": {"v0100": 4408.4},
+        "65536": {"v080": 8773.6, "v0100": 11397.9, "delta_pct": 29.9},
+        "131072": {"v080": 10308.0, "v0100": 11799.0, "delta_pct": 14.5}
+      },
+      "stage_dma_summary": {
+        "total_bytes_gb": 2680.69,
+        "bandwidth_gb_s": 53.0,
+        "lookahead_hit_pct": 98.7
+      },
+      "cpu_summary": {
+        "gpu_inter_layer_us": 250.3,
+        "avg_cpu_us": 594.6,
+        "gpu_wait_cpu_us": 314.6,
+        "cpu_early_pct": 20.9,
+        "est_step_ms": 37.18,
+        "gpu_hit_pct": 65.5,
+        "timeouts": 0
+      }
+    }
+  }
+}

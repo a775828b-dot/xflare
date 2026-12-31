@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 XFlare contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Launch pure-Rust XFlare (`xflare-serve` v0.9.0) for GLM-5.4-NVFP4 (`GlmLoopForConditionalGeneration`,
+# Launch pure-Rust XFlare (`xflare-serve` v0.10.0) for GLM-5.4-NVFP4 (`GlmLoopForConditionalGeneration`,
 # 78 physical layers / 106 logical layers with L26..L53 Dual-Cycle Loop, 256 routed experts,
 # native 24L BF16 Vision encoder, 368 B NVFP4 MLA KV + 12 GiB Host-RAM L2 KV, 1.88 GiB MXFP8
 # DFlash2 d=7 parallel drafter, Context Recall v4, W4A16_NATIVE Stage-DMA).
@@ -50,7 +50,13 @@ fi
 BIN="${XFLARE_BIN:-${ENV_ROOT}/target/release/xflare-serve}"
 PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-GLM-5.4-NVFP4}"
-CORE="${XFLARE_CORE:-${ENV_ROOT}/cores/v090-glm54-nvfp4-vl-512k-kv368-dflash2-r4}"
+if [[ -n "${XFLARE_CORE:-}" ]]; then
+  CORE="${XFLARE_CORE}"
+elif [[ -d "${ENV_ROOT}/cores/v0100-glm54-nvfp4-vl-512k-kv368-dflash2-r4" ]]; then
+  CORE="${ENV_ROOT}/cores/v0100-glm54-nvfp4-vl-512k-kv368-dflash2-r4"
+else
+  CORE="${ENV_ROOT}/cores/v090-glm54-nvfp4-vl-512k-kv368-dflash2-r4"
+fi
 if [[ -n "${XFLARE_POOL:-}" ]]; then
   POOL="${XFLARE_POOL}"
 elif [[ -f "/data/fast/cold1/xflare-pools/GLM-5.4-NVFP4/manifest.json" ]]; then
@@ -147,7 +153,7 @@ if [[ "${XFLARE_NO_WARMUP:-0}" == "1" ]]; then
   EXTRA_ARGS+=(--no-warmup)
 fi
 
-echo "[xflare] Starting GLM-5.4-NVFP4 (v0.9.0) on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}/node, prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}, vram_excl=${VRAM_EXCL}, host_kv=${HOST_KV_GIB}GiB, cold_tail=${COLD_TAIL_PCT}%, miss_gpu=${XFLARE_DECODE_MISS_GPU:-0}, draft=${DRAFT_TOKENS:-dflash2-d7})"
+echo "[xflare] Starting GLM-5.4-NVFP4 (v0.10.0) on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}/node, prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}, vram_excl=${VRAM_EXCL}, host_kv=${HOST_KV_GIB}GiB, cold_tail=${COLD_TAIL_PCT}%, miss_gpu=${XFLARE_DECODE_MISS_GPU:-0}, draft=${DRAFT_TOKENS:-dflash2-d7})"
 SERVE_CMD=(
   "${BIN}"
   --core "${CORE}"
@@ -164,7 +170,7 @@ SERVE_CMD=(
   "${EXTRA_ARGS[@]}"
 )
 
-if [[ -z "${XFLARE_GATEWAY_PORT:-}" ]]; then
+if [[ -z "${XFLARE_GATEWAY_PORT:-}" || "${XFLARE_GATEWAY_PORT}" == "0" ]]; then
   exec "${SERVE_CMD[@]}"
 fi
 

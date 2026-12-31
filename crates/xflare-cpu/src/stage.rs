@@ -420,19 +420,19 @@ unsafe fn repack_expert_node_range_mxfp4_b12x_avx512(
 
                 let tile_u_kt = w1_dst.add((nt_u * kt1 + kt) * 4096 + w_blk_u);
                 let tile_g_kt = w1_dst.add((nt_g * kt1 + kt) * 4096 + w_blk_g);
-                for r8 in 0..8usize {
-                    let p0 = gu_base.add((rb + r8) * gu_rb + gu_w_off + kt * 128);
-                    let p1 = gu_base.add((rb + r8 + 8) * gu_rb + gu_w_off + kt * 128);
-                    let p2 = gu_base.add((rb + r8 + 16) * gu_rb + gu_w_off + kt * 128);
-                    let p3 = gu_base.add((rb + r8 + 24) * gu_rb + gu_w_off + kt * 128);
-                    let row_off = r8 << 4;
-                    for k32 in 0..4usize {
-                        let bo = k32 * 32;
-                        let k_off = (k32 << 10) + row_off;
-                        let v0 = _mm256_loadu_si256(p0.add(bo) as *const __m256i);
-                        let v1 = _mm256_loadu_si256(p1.add(bo) as *const __m256i);
-                        let v2 = _mm256_loadu_si256(p2.add(bo) as *const __m256i);
-                        let v3 = _mm256_loadu_si256(p3.add(bo) as *const __m256i);
+                for k32 in 0..4usize {
+                    let bo = k32 * 32;
+                    let k_base = k32 << 10;
+                    for r8 in 0..8usize {
+                        let p0 = gu_base.add((rb + r8) * gu_rb + gu_w_off + kt * 128 + bo);
+                        let p1 = gu_base.add((rb + r8 + 8) * gu_rb + gu_w_off + kt * 128 + bo);
+                        let p2 = gu_base.add((rb + r8 + 16) * gu_rb + gu_w_off + kt * 128 + bo);
+                        let p3 = gu_base.add((rb + r8 + 24) * gu_rb + gu_w_off + kt * 128 + bo);
+                        let k_off = k_base + (r8 << 4);
+                        let v0 = _mm256_loadu_si256(p0 as *const __m256i);
+                        let v1 = _mm256_loadu_si256(p1 as *const __m256i);
+                        let v2 = _mm256_loadu_si256(p2 as *const __m256i);
+                        let v3 = _mm256_loadu_si256(p3 as *const __m256i);
                         let t0 = _mm256_unpacklo_epi32(v0, v1);
                         let t1 = _mm256_unpacklo_epi32(v2, v3);
                         let t2 = _mm256_unpackhi_epi32(v0, v1);
@@ -534,19 +534,19 @@ unsafe fn repack_expert_node_range_mxfp4_b12x_avx512(
                 stream_u32x16(s_dst.add(16), &sd_hi);
 
                 let tile_kt = w2_dst.add((nt * kt2 + kt) * 4096 + w_blk);
-                for r8 in 0..8usize {
-                    let p0 = dn_base.add((rb + r8) * dn_rb + dn_w_off + kt * 64);
-                    let p1 = dn_base.add((rb + r8 + 8) * dn_rb + dn_w_off + kt * 64);
-                    let p2 = dn_base.add((rb + r8 + 16) * dn_rb + dn_w_off + kt * 64);
-                    let p3 = dn_base.add((rb + r8 + 24) * dn_rb + dn_w_off + kt * 64);
-                    let row_off = r8 << 4;
-                    for k32 in 0..4usize {
-                        let bo = k32 * 16;
-                        let k_off = (k32 << 10) + row_off;
-                        let v0 = _mm_loadu_si128(p0.add(bo) as *const __m128i);
-                        let v1 = _mm_loadu_si128(p1.add(bo) as *const __m128i);
-                        let v2 = _mm_loadu_si128(p2.add(bo) as *const __m128i);
-                        let v3 = _mm_loadu_si128(p3.add(bo) as *const __m128i);
+                for k32 in 0..4usize {
+                    let bo = k32 * 16;
+                    let k_base = k32 << 10;
+                    for r8 in 0..8usize {
+                        let p0 = dn_base.add((rb + r8) * dn_rb + dn_w_off + kt * 64 + bo);
+                        let p1 = dn_base.add((rb + r8 + 8) * dn_rb + dn_w_off + kt * 64 + bo);
+                        let p2 = dn_base.add((rb + r8 + 16) * dn_rb + dn_w_off + kt * 64 + bo);
+                        let p3 = dn_base.add((rb + r8 + 24) * dn_rb + dn_w_off + kt * 64 + bo);
+                        let k_off = k_base + (r8 << 4);
+                        let v0 = _mm_loadu_si128(p0 as *const __m128i);
+                        let v1 = _mm_loadu_si128(p1 as *const __m128i);
+                        let v2 = _mm_loadu_si128(p2 as *const __m128i);
+                        let v3 = _mm_loadu_si128(p3 as *const __m128i);
                         let t0 = _mm_unpacklo_epi32(v0, v1);
                         let t1 = _mm_unpacklo_epi32(v2, v3);
                         let t2 = _mm_unpackhi_epi32(v0, v1);
@@ -1856,19 +1856,19 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_256_avx512(
 
                         let tile_u_kt = w1_dst.add((nt_u * kt1 + kt) * 4096 + w_blk_u);
                         let tile_g_kt = w1_dst.add((nt_g * kt1 + kt) * 4096 + w_blk_g);
-                        for r8 in 0..8usize {
-                            let p0 = gu_base.add((rb + r8) * gu_rb + gu_w_off + kt * 128);
-                            let p1 = gu_base.add((rb + r8 + 8) * gu_rb + gu_w_off + kt * 128);
-                            let p2 = gu_base.add((rb + r8 + 16) * gu_rb + gu_w_off + kt * 128);
-                            let p3 = gu_base.add((rb + r8 + 24) * gu_rb + gu_w_off + kt * 128);
-                            let row_off = r8 << 4;
-                            for k32 in 0..4usize {
-                                let bo = k32 * 32;
-                                let k_off = (k32 << 10) + row_off;
-                                let v0 = _mm256_loadu_si256(p0.add(bo) as *const __m256i);
-                                let v1 = _mm256_loadu_si256(p1.add(bo) as *const __m256i);
-                                let v2 = _mm256_loadu_si256(p2.add(bo) as *const __m256i);
-                                let v3 = _mm256_loadu_si256(p3.add(bo) as *const __m256i);
+                        for k32 in 0..4usize {
+                            let bo = k32 * 32;
+                            let k_base = k32 << 10;
+                            for r8 in 0..8usize {
+                                let p0 = gu_base.add((rb + r8) * gu_rb + gu_w_off + kt * 128 + bo);
+                                let p1 = gu_base.add((rb + r8 + 8) * gu_rb + gu_w_off + kt * 128 + bo);
+                                let p2 = gu_base.add((rb + r8 + 16) * gu_rb + gu_w_off + kt * 128 + bo);
+                                let p3 = gu_base.add((rb + r8 + 24) * gu_rb + gu_w_off + kt * 128 + bo);
+                                let k_off = k_base + (r8 << 4);
+                                let v0 = _mm256_loadu_si256(p0 as *const __m256i);
+                                let v1 = _mm256_loadu_si256(p1 as *const __m256i);
+                                let v2 = _mm256_loadu_si256(p2 as *const __m256i);
+                                let v3 = _mm256_loadu_si256(p3 as *const __m256i);
                                 let t0 = _mm256_unpacklo_epi32(v0, v1);
                                 let t1 = _mm256_unpacklo_epi32(v2, v3);
                                 let t2 = _mm256_unpackhi_epi32(v0, v1);
@@ -1971,19 +1971,19 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_256_avx512(
 
                     let tile_kt = w2_dst.add((nt * kt2 + kt) * 4096 + w_blk);
                     let w_base_off = dn_w_off + i_col_byte_off + kt * 64;
-                    for r8 in 0..8usize {
-                        let p0 = dn_base.add((rb + r8) * dn_rb + w_base_off);
-                        let p1 = dn_base.add((rb + r8 + 8) * dn_rb + w_base_off);
-                        let p2 = dn_base.add((rb + r8 + 16) * dn_rb + w_base_off);
-                        let p3 = dn_base.add((rb + r8 + 24) * dn_rb + w_base_off);
-                        let row_off = r8 << 4;
-                        for k32 in 0..4usize {
-                            let bo = k32 * 16;
-                            let k_off = (k32 << 10) + row_off;
-                            let v0 = _mm_loadu_si128(p0.add(bo) as *const __m128i);
-                            let v1 = _mm_loadu_si128(p1.add(bo) as *const __m128i);
-                            let v2 = _mm_loadu_si128(p2.add(bo) as *const __m128i);
-                            let v3 = _mm_loadu_si128(p3.add(bo) as *const __m128i);
+                    for k32 in 0..4usize {
+                        let bo = k32 * 16;
+                        let k_base = k32 << 10;
+                        for r8 in 0..8usize {
+                            let p0 = dn_base.add((rb + r8) * dn_rb + w_base_off + bo);
+                            let p1 = dn_base.add((rb + r8 + 8) * dn_rb + w_base_off + bo);
+                            let p2 = dn_base.add((rb + r8 + 16) * dn_rb + w_base_off + bo);
+                            let p3 = dn_base.add((rb + r8 + 24) * dn_rb + w_base_off + bo);
+                            let k_off = k_base + (r8 << 4);
+                            let v0 = _mm_loadu_si128(p0 as *const __m128i);
+                            let v1 = _mm_loadu_si128(p1 as *const __m128i);
+                            let v2 = _mm_loadu_si128(p2 as *const __m128i);
+                            let v3 = _mm_loadu_si128(p3 as *const __m128i);
                             let t0 = _mm_unpacklo_epi32(v0, v1);
                             let t1 = _mm_unpacklo_epi32(v2, v3);
                             let t2 = _mm_unpackhi_epi32(v0, v1);
@@ -2209,19 +2209,19 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_n64_avx512(
                         let tile_off = nt_w_base + kt * n_rows * 16;
                         let tile_u_kt = w1_dst.add(tile_off);
                         let tile_g_kt = w1_dst.add(group_w1_words + tile_off);
-                        for r8 in 0..8usize {
-                            let p0 = gu_base.add((rb + r8) * gu_rb + gu_w_off + kt * 128);
-                            let p1 = gu_base.add((rb + r8 + 8) * gu_rb + gu_w_off + kt * 128);
-                            let p2 = gu_base.add((rb + r8 + 16) * gu_rb + gu_w_off + kt * 128);
-                            let p3 = gu_base.add((rb + r8 + 24) * gu_rb + gu_w_off + kt * 128);
-                            let row_off = r8 << 4;
-                            for k32 in 0..4usize {
-                                let bo = k32 * 32;
-                                let k_off = k32 * (n_rows * 4) + (n32 << 7) + row_off;
-                                let v0 = _mm256_loadu_si256(p0.add(bo) as *const __m256i);
-                                let v1 = _mm256_loadu_si256(p1.add(bo) as *const __m256i);
-                                let v2 = _mm256_loadu_si256(p2.add(bo) as *const __m256i);
-                                let v3 = _mm256_loadu_si256(p3.add(bo) as *const __m256i);
+                        for k32 in 0..4usize {
+                            let bo = k32 * 32;
+                            let k_base = k32 * (n_rows * 4) + (n32 << 7);
+                            for r8 in 0..8usize {
+                                let p0 = gu_base.add((rb + r8) * gu_rb + gu_w_off + kt * 128 + bo);
+                                let p1 = gu_base.add((rb + r8 + 8) * gu_rb + gu_w_off + kt * 128 + bo);
+                                let p2 = gu_base.add((rb + r8 + 16) * gu_rb + gu_w_off + kt * 128 + bo);
+                                let p3 = gu_base.add((rb + r8 + 24) * gu_rb + gu_w_off + kt * 128 + bo);
+                                let k_off = k_base + (r8 << 4);
+                                let v0 = _mm256_loadu_si256(p0 as *const __m256i);
+                                let v1 = _mm256_loadu_si256(p1 as *const __m256i);
+                                let v2 = _mm256_loadu_si256(p2 as *const __m256i);
+                                let v3 = _mm256_loadu_si256(p3 as *const __m256i);
                                 let t0 = _mm256_unpacklo_epi32(v0, v1);
                                 let t1 = _mm256_unpacklo_epi32(v2, v3);
                                 let t2 = _mm256_unpackhi_epi32(v0, v1);
@@ -2356,19 +2356,19 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_n64_avx512(
 
                     let tile_kt = w2_dst.add(nt_w_base + kt * n_rows * 16);
                     let w_base_off = dn_w_off + i_col_byte_off + kt * 64;
-                    for r8 in 0..8usize {
-                        let p0 = dn_base.add((rb + r8) * dn_rb + w_base_off);
-                        let p1 = dn_base.add((rb + r8 + 8) * dn_rb + w_base_off);
-                        let p2 = dn_base.add((rb + r8 + 16) * dn_rb + w_base_off);
-                        let p3 = dn_base.add((rb + r8 + 24) * dn_rb + w_base_off);
-                        let row_off = r8 << 4;
-                        for k32 in 0..4usize {
-                            let bo = k32 * 16;
-                            let k_off = k32 * (n_rows * 4) + (n32 << 7) + row_off;
-                            let v0 = _mm_loadu_si128(p0.add(bo) as *const __m128i);
-                            let v1 = _mm_loadu_si128(p1.add(bo) as *const __m128i);
-                            let v2 = _mm_loadu_si128(p2.add(bo) as *const __m128i);
-                            let v3 = _mm_loadu_si128(p3.add(bo) as *const __m128i);
+                    for k32 in 0..4usize {
+                        let bo = k32 * 16;
+                        let k_base = k32 * (n_rows * 4) + (n32 << 7);
+                        for r8 in 0..8usize {
+                            let p0 = dn_base.add((rb + r8) * dn_rb + w_base_off + bo);
+                            let p1 = dn_base.add((rb + r8 + 8) * dn_rb + w_base_off + bo);
+                            let p2 = dn_base.add((rb + r8 + 16) * dn_rb + w_base_off + bo);
+                            let p3 = dn_base.add((rb + r8 + 24) * dn_rb + w_base_off + bo);
+                            let k_off = k_base + (r8 << 4);
+                            let v0 = _mm_loadu_si128(p0 as *const __m128i);
+                            let v1 = _mm_loadu_si128(p1 as *const __m128i);
+                            let v2 = _mm_loadu_si128(p2 as *const __m128i);
+                            let v3 = _mm_loadu_si128(p3 as *const __m128i);
                             let t0 = _mm_unpacklo_epi32(v0, v1);
                             let t1 = _mm_unpacklo_epi32(v2, v3);
                             let t2 = _mm_unpackhi_epi32(v0, v1);
@@ -2400,19 +2400,19 @@ unsafe fn repack_expert_tp_slice_mxfp4_b12x_n64_avx512(
                     let tile_kt = w2_dst.add(nt_w_base + full_kt2 * n_rows * 16);
                     let w_base_off = dn_w_off + i_col_byte_off + full_kt2 * 64;
                     let k32_cnt = rem_k_words2 / 4;
-                    for r8 in 0..8usize {
-                        let p0 = dn_base.add((rb + r8) * dn_rb + w_base_off);
-                        let p1 = dn_base.add((rb + r8 + 8) * dn_rb + w_base_off);
-                        let p2 = dn_base.add((rb + r8 + 16) * dn_rb + w_base_off);
-                        let p3 = dn_base.add((rb + r8 + 24) * dn_rb + w_base_off);
-                        let row_off = r8 << 4;
-                        for k32 in 0..k32_cnt {
-                            let bo = k32 * 16;
-                            let k_off = k32 * (n_rows * 4) + (n32 << 7) + row_off;
-                            let v0 = _mm_loadu_si128(p0.add(bo) as *const __m128i);
-                            let v1 = _mm_loadu_si128(p1.add(bo) as *const __m128i);
-                            let v2 = _mm_loadu_si128(p2.add(bo) as *const __m128i);
-                            let v3 = _mm_loadu_si128(p3.add(bo) as *const __m128i);
+                    for k32 in 0..k32_cnt {
+                        let bo = k32 * 16;
+                        let k_base = k32 * (n_rows * 4) + (n32 << 7);
+                        for r8 in 0..8usize {
+                            let p0 = dn_base.add((rb + r8) * dn_rb + w_base_off + bo);
+                            let p1 = dn_base.add((rb + r8 + 8) * dn_rb + w_base_off + bo);
+                            let p2 = dn_base.add((rb + r8 + 16) * dn_rb + w_base_off + bo);
+                            let p3 = dn_base.add((rb + r8 + 24) * dn_rb + w_base_off + bo);
+                            let k_off = k_base + (r8 << 4);
+                            let v0 = _mm_loadu_si128(p0 as *const __m128i);
+                            let v1 = _mm_loadu_si128(p1 as *const __m128i);
+                            let v2 = _mm_loadu_si128(p2 as *const __m128i);
+                            let v3 = _mm_loadu_si128(p3 as *const __m128i);
                             let t0 = _mm_unpacklo_epi32(v0, v1);
                             let t1 = _mm_unpacklo_epi32(v2, v3);
                             let t2 = _mm_unpackhi_epi32(v0, v1);
@@ -2791,6 +2791,94 @@ mod tp_slice_tests {
                     &ref_tp[ro..ro + lay.slab_bytes],
                     "Misaligned + non-32-row split TP{tp_world} rank={rank} mismatch"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_p1_2_mxfp4_b12x_tp1_tp2_tp4_tail_0ulp() {
+        // Explicit 0-ULP parity test for all 7 flipped k32-outer/r8-inner loops across:
+        // - TP1 (inter=2304, h=5120 -> 256x128 swizzle)
+        // - TP2 (inter_s=1152 -> 256x128 swizzle)
+        // - TP4 (inter_s=576 -> n64_repack with rem_k_words2 = (576/8) % 16 = 8 > 0 tail!)
+        let (shards, w1, s1, w3, s3, w2, s2) = build_synthetic_shards(8, 5120, 2304);
+        let geom = MoeGeometry { hidden: 5120, inter: 2304, num_experts: 1, act: GatedAct::SwiGlu };
+
+        // 1. TP1 full 8-node repack vs exact scalar reference
+        let lay1 = StageSlabLayout::for_mxfp4_b12x_slice(geom.hidden, geom.inter, 1);
+        let mut slab1 = vec![0u8; lay1.slab_bytes + 64];
+        let o1 = (64 - (slab1.as_ptr() as usize % 64)) % 64;
+        unsafe {
+            for (n, sh) in shards.iter().enumerate() {
+                repack_expert_node_to_b12x(sh, geom, &lay1, n, 0, 0, slab1.as_mut_ptr().add(o1));
+            }
+        }
+        let mut w_ug_full = Vec::with_capacity(2 * geom.inter * (geom.hidden / 2));
+        w_ug_full.extend_from_slice(&w3);
+        w_ug_full.extend_from_slice(&w1);
+        let ref_w1_tp1 = ref_256_w(&w_ug_full, 2 * geom.inter, geom.hidden);
+        let ref_w2_tp1 = ref_256_w(&w2, geom.hidden, geom.inter);
+        let got_w1_tp1 = unsafe {
+            std::slice::from_raw_parts(slab1.as_ptr().add(o1 + lay1.w1_fp4_off) as *const u32, ref_w1_tp1.len())
+        };
+        let got_w2_tp1 = unsafe {
+            std::slice::from_raw_parts(slab1.as_ptr().add(o1 + lay1.w2_fp4_off) as *const u32, ref_w2_tp1.len())
+        };
+        assert_eq!(got_w1_tp1, &ref_w1_tp1[..], "P1-2 TP1 w1 0-ULP mismatch");
+        assert_eq!(got_w2_tp1, &ref_w2_tp1[..], "P1-2 TP1 w2 0-ULP mismatch");
+
+        // 2. TP2 (256x128) & TP4 (n64 with rem_k_words2 = 8 > 0 tail) across all ranks on 8-node shards
+        for &tp_world in &[2usize, 4usize] {
+            let inter_s = geom.inter / tp_world;
+            let lay = StageSlabLayout::for_mxfp4_b12x_slice(geom.hidden, inter_s, 1);
+            let mut slab = vec![0u8; lay.slab_bytes + 64];
+            let off = (64 - (slab.as_ptr() as usize % 64)) % 64;
+            for r in 0..tp_world {
+                unsafe {
+                    repack_expert_tp_slice_mxfp4_b12x(&shards, geom, &lay, 0, 0, slab.as_mut_ptr().add(off), r, tp_world);
+                }
+                let a = r * inter_s;
+                let b = a + inter_s;
+                let mut w_ug = Vec::with_capacity(2 * inter_s * (geom.hidden / 2));
+                w_ug.extend_from_slice(&w3[a * (geom.hidden / 2)..b * (geom.hidden / 2)]);
+                w_ug.extend_from_slice(&w1[a * (geom.hidden / 2)..b * (geom.hidden / 2)]);
+                let mut s_ug = Vec::with_capacity(2 * inter_s * (geom.hidden / 32));
+                s_ug.extend_from_slice(&s3[a * (geom.hidden / 32)..b * (geom.hidden / 32)]);
+                s_ug.extend_from_slice(&s1[a * (geom.hidden / 32)..b * (geom.hidden / 32)]);
+                let mut w2_s = Vec::with_capacity(geom.hidden * (inter_s / 2));
+                let mut s2_s = Vec::with_capacity(geom.hidden * (inter_s / 32));
+                for hr in 0..geom.hidden {
+                    w2_s.extend_from_slice(&w2[hr * (geom.inter / 2) + a / 2..hr * (geom.inter / 2) + b / 2]);
+                    s2_s.extend_from_slice(&s2[hr * (geom.inter / 32) + a / 32..hr * (geom.inter / 32) + b / 32]);
+                }
+                let (ref_w1, ref_s1, ref_w2, ref_s2) = if tp_world == 2 {
+                    (
+                        ref_256_w(&w_ug, 2 * inter_s, geom.hidden),
+                        ref_256_s(&s_ug, 2 * inter_s, geom.hidden),
+                        ref_256_w(&w2_s, geom.hidden, inter_s),
+                        ref_256_s(&s2_s, geom.hidden, inter_s),
+                    )
+                } else {
+                    assert_eq!((inter_s / 8) % 16, 8, "TP4 DS4.1 must exercise rem_k_words2 > 0 tail");
+                    (
+                        ref_n64_w(&w_ug, 2 * inter_s, geom.hidden, inter_s),
+                        ref_n64_s(&s_ug, 2 * inter_s, geom.hidden, inter_s),
+                        ref_n64_w(&w2_s, geom.hidden, inter_s, geom.hidden),
+                        ref_n64_s(&s2_s, geom.hidden, inter_s, geom.hidden),
+                    )
+                };
+                let got_w1 = unsafe {
+                    std::slice::from_raw_parts(slab.as_ptr().add(off + lay.w1_fp4_off) as *const u32, ref_w1.len())
+                };
+                let got_s1 = &slab[off + lay.w1_bs_off..off + lay.w1_bs_off + ref_s1.len()];
+                let got_w2 = unsafe {
+                    std::slice::from_raw_parts(slab.as_ptr().add(off + lay.w2_fp4_off) as *const u32, ref_w2.len())
+                };
+                let got_s2 = &slab[off + lay.w2_bs_off..off + lay.w2_bs_off + ref_s2.len()];
+                assert_eq!(got_w1, &ref_w1[..], "P1-2 TP{tp_world} rank={r} w1 0-ULP mismatch");
+                assert_eq!(got_s1, &ref_s1[..], "P1-2 TP{tp_world} rank={r} s1 0-ULP mismatch");
+                assert_eq!(got_w2, &ref_w2[..], "P1-2 TP{tp_world} rank={r} w2 0-ULP mismatch");
+                assert_eq!(got_s2, &ref_s2[..], "P1-2 TP{tp_world} rank={r} s2 0-ULP mismatch");
             }
         }
     }

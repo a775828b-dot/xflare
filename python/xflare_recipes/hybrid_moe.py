@@ -259,10 +259,37 @@ class HybridMoeRuntime:
             self.mailbox.name = "xflare_mailbox"
         except AttributeError:
             pass
-        # Persistent GPU-side monotonic sequence state: [0]=monotonic seq, [1]=active seq (0=skip)
-        seq_init = torch.zeros((2,), dtype=torch.int64, device=device)
+        # Persistent GPU-side monotonic sequence state (16 x i64):
+        # [0]=monotonic seq, [1]=active seq (0=skip), [2]=gpu_l2_done_seq,
+        # [3]=ok, [4]=mask_valid, [5..8]=active_tok_mask[0..3]
+        seq_init = torch.zeros((16,), dtype=torch.int64, device=device)
         self.dev_seq_state = persistent_copy(seq_init)
         record_numeric_tensor(self.dev_seq_state)
+        # [P2-1]/[P2-2] Persistent <2.1 KiB Pre-Gate + Persisting L2 Prefetch state (zeroed in reset_for_export)
+        pregate_cap = max(int(config.num_experts), 512)
+        self.pregate_scores_f32 = persistent_copy(
+            torch.zeros((pregate_cap,), dtype=torch.float32, device=device)
+        )
+        record_numeric_tensor(self.pregate_scores_f32)
+        self.pregate_arrive_ctr = persistent_copy(
+            torch.zeros((1,), dtype=torch.int32, device=device)
+        )
+        record_numeric_tensor(self.pregate_arrive_ctr)
+        self.pregate_seq_state = persistent_copy(
+            torch.zeros((1,), dtype=torch.int32, device=device)
+        )
+        record_numeric_tensor(self.pregate_seq_state)
+        self.l2_prefetch_sink = persistent_copy(
+            torch.zeros((1,), dtype=torch.int32, device=device)
+        )
+        record_numeric_tensor(self.l2_prefetch_sink)
+        self.layer_router_weights: dict[int, torch.Tensor] = {}
+        self.layer_attn_l2_self: dict[
+            int, tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
+        ] = {}
+        self.layer_next_attn_l2: dict[
+            int, tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
+        ] = {}
         self.layer_maps: dict[int, torch.Tensor] = {}
         self.layer_hot_tensors: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self.layer_hot_tensors_v9: dict[
@@ -1011,8 +1038,125 @@ class HybridMoeRuntime:
                 out.extend(storage_ranges(t))
         return tuple(out)
 
+    def register_layer_router(self, layer: int, w_gate: Any) -> None:
+        """Register contiguous 2D BF16 router weight `[E, H]` for `[P2-1]` side-stream Pre-Gate."""
+        if (
+            isinstance(w_gate, torch.Tensor)
+            and w_gate.is_cuda
+            and w_gate.ndim == 2
+            and w_gate.dtype == torch.bfloat16
+            and w_gate.is_contiguous()
+            and int(w_gate.shape[1]) % 8 == 0
+        ):
+            self.layer_router_weights[int(layer)] = w_gate
+
+    @staticmethod
+    def extract_contiguous_u8_view(obj: Any, max_bytes: int | None = None) -> torch.Tensor | None:
+        """Extract a zero-copy 1D contiguous `uint8` CUDA view of a weight tensor/container for L2 prefetch."""
+        cur = obj
+        for _ in range(4):
+            if cur is None or isinstance(cur, torch.Tensor):
+                break
+            if hasattr(cur, "wo_a"):
+                cur = cur.wo_a
+            elif hasattr(cur, "weight") and not isinstance(cur.weight, torch.Tensor):
+                cur = cur.weight
+            elif hasattr(cur, "values") and isinstance(cur.values, torch.Tensor):
+                cur = cur.values
+            elif hasattr(cur, "weight") and isinstance(cur.weight, torch.Tensor):
+                cur = cur.weight
+            elif hasattr(cur, "parts") and len(cur.parts) > 0:
+                cur = cur.parts[0]
+            else:
+                return None
+        if not isinstance(cur, torch.Tensor) or not cur.is_cuda or not cur.is_contiguous():
+            return None
+        if cur.nbytes < 32:
+            return None
+        u8 = cur.reshape(-1).view(torch.uint8)
+        if max_bytes is not None:
+            if max_bytes < 32:
+                return None
+            cap = int(max_bytes) & ~31
+            if u8.numel() > cap:
+                u8 = u8[:cap]
+        return u8
+
+    def resolve_l2_prefetch_budget_bytes(self, default_bytes: int = 60 * 1024 * 1024) -> int:
+        """Determine per-layer L2 prefetch clamp matching hardware Persisting L2 limit (60 MiB on PRO 5000)."""
+        raw = os.environ.get("XFLARE_PERSISTING_L2_MIB", "auto").strip().lower()
+        if raw in ("0", "off", "false", "none"):
+            return 0
+        max_hw = default_bytes
+        try:
+            import ctypes
+
+            cudart = None
+            for libname in ("libcudart.so.13", "libcudart.so.12", "libcudart.so"):
+                try:
+                    cudart = ctypes.CDLL(libname)
+                    break
+                except OSError:
+                    continue
+            if cudart is not None:
+                val = ctypes.c_int(0)
+                idx = int(self.device.index if self.device.index is not None else 0)
+                if cudart.cudaDeviceGetAttribute(ctypes.byref(val), ctypes.c_int(108), ctypes.c_int(idx)) == 0 and val.value > 0:
+                    max_hw = int(val.value)
+        except Exception:
+            pass
+        if raw not in ("", "auto"):
+            try:
+                req = int(float(raw) * 1024.0 * 1024.0)
+                return max(0, min(req, max_hw))
+            except ValueError:
+                pass
+        return max_hw
+
+    def register_layer_attn_l2_weights(
+        self,
+        layer: int,
+        objs: tuple[Any, ...] | list[Any],
+        *,
+        budget_bytes: int | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Extract up to 3 contiguous `uint8` CUDA views for layer `layer` clamped to Persisting L2 budget."""
+        rem = self.resolve_l2_prefetch_budget_bytes() if budget_bytes is None else int(budget_bytes)
+        views: list[torch.Tensor | None] = []
+        for obj in objs:
+            if len(views) >= 3:
+                break
+            if rem < 32:
+                views.append(None)
+                continue
+            v = self.extract_contiguous_u8_view(obj, max_bytes=rem)
+            if v is not None:
+                rem = max(0, rem - int(v.numel()))
+            views.append(v)
+        while len(views) < 3:
+            views.append(None)
+        tup = (views[0], views[1], views[2])
+        self.layer_attn_l2_self[int(layer)] = tup
+        return tup
+
+    def bind_next_layer_attn_l2(self, next_layer_map: dict[int, int]) -> None:
+        """Populate `layer_next_attn_l2[l]` from `layer_attn_l2_self[next_layer_map[l]]`."""
+        for layer, nxt in next_layer_map.items():
+            views = self.layer_attn_l2_self.get(int(nxt))
+            if views is not None:
+                self.layer_next_attn_l2[int(layer)] = views
+
     def reset_for_export(self) -> None:
-        for t in (self.shared_arena_u8, self.stage_arena_u8, self.lm_arena_u8):
+        for t in (
+            self.shared_arena_u8,
+            self.stage_arena_u8,
+            self.lm_arena_u8,
+            self.dev_seq_state,
+            self.pregate_scores_f32,
+            self.pregate_arrive_ctr,
+            self.pregate_seq_state,
+            self.l2_prefetch_sink,
+        ):
             if t is not None:
                 t.zero_()
 
@@ -1154,8 +1298,24 @@ class PreparedHybridRoutedExperts:
         self.reduces_into_shared = False
         self.scale_plan = None
         self._is_noop = False
+        self._xflare_functionalized = False
+        self._pregate_in_flight = False
+        self.pregate_w_gate: torch.Tensor | None = self.runtime.layer_router_weights.get(self.layer)
+        self.pregate_eligible: bool = bool(
+            self.host_mode == "mailbox"
+            and 0 < self.tokens <= 32
+            and self.pregate_w_gate is not None
+            and os.environ.get("XFLARE_PREGATE", "1") != "0"
+        )
+        self.next_attn_tensors: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] = (
+            self.runtime.layer_next_attn_l2.get(self.layer, (None, None, None))
+            if (self.host_mode == "mailbox" and 0 < self.tokens <= 32)
+            else (None, None, None)
+        )
         if getattr(layer_experts.runtime, "skip_prepare", False):
             self._is_noop = True
+            self.pregate_eligible = False
+            self.next_attn_tensors = (None, None, None)
             self.hot = None
             self.elastic_hot = None
             self.miss_gpu_moe = None
@@ -1723,8 +1883,9 @@ class PreparedHybridRoutedExperts:
         return ok
 
     def functional(self, *, session: PreparationSession):
-        if self._is_noop:
+        if self._is_noop or getattr(self, "_xflare_functionalized", False):
             return self
+        self._xflare_functionalized = True
         self.hot.functional(session=session)
         if self.elastic_hot is not None:
             self.elastic_hot.functional(session=session)
@@ -1756,6 +1917,94 @@ class PreparedHybridRoutedExperts:
         return self
 
     supports_shared_overlap: ClassVar[bool] = True
+
+    def maybe_start_pregate(
+        self,
+        x_norm: torch.Tensor,
+        *,
+        qkv_encoded_bases: tuple[torch.Tensor, ...] | None = None,
+    ) -> None:
+        """[P2-1] Launch side-stream Pre-Gate and pin it before Attention via zero-copy `order_barrier`."""
+        if (
+            not self.pregate_eligible
+            or self.pregate_w_gate is None
+            or x_norm.ndim != 2
+            or x_norm.dtype != torch.bfloat16
+            or not x_norm.is_contiguous()
+        ):
+            return
+        assert not self._pregate_in_flight, f"layer {self.layer}: duplicate pregate_start without join"
+        from hyperflare_recipes.components.collectives import order_barrier
+
+        torch.ops.xflare.op1_pregate_start(
+            self.mailbox_view,
+            x_norm,
+            self.pregate_w_gate,
+            self.hot_slot_map,
+            self.runtime.pregate_scores_f32,
+            self.runtime.pregate_arrive_ctr,
+            self.runtime.pregate_seq_state,
+            self.layer,
+        )
+        # anchor(1st arg=writes)=Attention input, dependencies(2nd arg=reads)=[pregate_seq_state]: 0 clone / 0 snapshot!
+        order_barrier(x_norm, [self.runtime.pregate_seq_state])
+        if (
+            qkv_encoded_bases is not None
+            and len(qkv_encoded_bases) > 0
+            and isinstance(qkv_encoded_bases[0], torch.Tensor)
+        ):
+            order_barrier(qkv_encoded_bases[0], [self.runtime.pregate_seq_state])
+        self._pregate_in_flight = True
+
+    def maybe_join_pregate(self, anchor: torch.Tensor | None = None) -> None:
+        """[P2-1] Close the in-flight side-stream Pre-Gate 1:1 before MoE dispatch (zero dangling forks)."""
+        if self._pregate_in_flight:
+            self._pregate_in_flight = False
+            if anchor is not None:
+                from hyperflare_recipes.components.collectives import order_barrier
+
+                order_barrier(self.runtime.pregate_seq_state, [anchor])
+            torch.ops.xflare.op1_pregate_join(self.runtime.pregate_seq_state)
+            if anchor is not None:
+                from hyperflare_recipes.components.collectives import order_barrier
+
+                order_barrier(anchor, [self.runtime.pregate_seq_state])
+
+    def _invoke_combine(
+        self,
+        out: torch.Tensor,
+        extra_out: torch.Tensor | None,
+        timeout_ns: int,
+    ) -> None:
+        """[P2-2] Unified combine across all 3 decode exits with 32B Persisting L2 prefetch (env-rollbackable)."""
+        if os.environ.get("XFLARE_COMBINE_L2_PREFETCH", "1") != "0" and self.tokens <= 32:
+            w0, w1, w2 = self.next_attn_tensors
+            torch.ops.xflare.hybrid_moe_combine_l2_prefetch(
+                self.mailbox_view,
+                self.dev_seq_state,
+                out,
+                extra_out,
+                w0,
+                w1,
+                w2,
+                self.runtime.l2_prefetch_sink,
+                timeout_ns,
+            )
+        elif extra_out is not None:
+            torch.ops.xflare.hybrid_moe_combine_elastic(
+                self.mailbox_view,
+                self.dev_seq_state,
+                out,
+                extra_out,
+                timeout_ns,
+            )
+        else:
+            torch.ops.xflare.hybrid_moe_combine(
+                self.mailbox_view,
+                self.dev_seq_state,
+                out,
+                timeout_ns,
+            )
 
     def start_stage_ring_prefetch(self, *, has_cpushare_chunks: bool = True) -> bool:
         """Pre-launch Layer 0's autonomous K-tile Stage-DMA ring before Step B Attention."""
@@ -1853,6 +2102,7 @@ class PreparedHybridRoutedExperts:
         ring_prestarted: bool = False,
     ) -> torch.Tensor:
         del router_logits, selected_logits, image_mask, num_valid_tokens
+        self.maybe_join_pregate(source)
         if shared_fn is not None and out_chunks is not None and len(out_chunks) == self.moe_split:
             # Chunked accumulation has no shared-expert fusion point; the shared
             # output would be dropped silently, so refuse the combination.
@@ -1990,15 +2240,9 @@ class PreparedHybridRoutedExperts:
                         a_scales=a_scales,
                     )
                 shared_out = shared_fn() if shared_fn is not None else None
-                # 3. Wait for CPU completion + fuse `out += out_e + cpu_out` in ONE single kernel!
+                # 3. Wait for CPU completion + fuse `out += out_e + cpu_out` (+ L2 prefetch next MLA)!
                 timeout_ns = DECODE_TIMEOUT_NS if self.tokens <= 32 else PREFILL_TIMEOUT_NS
-                torch.ops.xflare.hybrid_moe_combine_elastic(
-                    self.mailbox_view,
-                    self.dev_seq_state,
-                    out,
-                    out_e,
-                    timeout_ns,
-                )
+                self._invoke_combine(out, out_e, timeout_ns)
                 return out + shared_out if shared_out is not None else out
             if (
                 self.miss_gpu_moe is not None
@@ -2073,13 +2317,7 @@ class PreparedHybridRoutedExperts:
                     a_scales=a_scales,
                 )
                 timeout_ns = DECODE_TIMEOUT_NS if self.tokens <= 32 else PREFILL_TIMEOUT_NS
-                torch.ops.xflare.hybrid_moe_combine_elastic(
-                    self.mailbox_view,
-                    self.dev_seq_state,
-                    out,
-                    out_m,
-                    timeout_ns,
-                )
+                self._invoke_combine(out, out_m, timeout_ns)
                 return out + shared_out if shared_out is not None else out
             route_count = self.tokens * self.top_k
             if route_count > 1536 or self.hot_slots > 128 or getattr(self.runtime.config, "tp_world_size", 1) > 1 or (self.hot_tensors_v9 is not None and self.expert_format == EXPERT_FMT_B12X_NVFP4):
@@ -2176,14 +2414,9 @@ class PreparedHybridRoutedExperts:
                 a_scales=a_scales,
             )
             shared_out = shared_fn() if shared_fn is not None else None
-            # 3. Wait for CPU completion (with hardware %globaltimer timeout guard) & fuse out += cpu_out!
+            # 3. Wait for CPU completion (with hardware %globaltimer timeout guard) & fuse out += cpu_out (+ L2 prefetch)!
             timeout_ns = DECODE_TIMEOUT_NS if self.tokens <= 32 else PREFILL_TIMEOUT_NS
-            torch.ops.xflare.hybrid_moe_combine(
-                self.mailbox_view,
-                self.dev_seq_state,
-                out,
-                timeout_ns,
-            )
+            self._invoke_combine(out, None, timeout_ns)
             return out + shared_out if shared_out is not None else out
 
         # Phase 3.6 ABI v6 + v2.3 ABI v7: Direct Hardware Copy Engine double-buffered DMA overlapped
@@ -4693,5 +4926,123 @@ def install_prepared_situ_experts_hook() -> None:
     _SITU_HOOK_INSTALLED = True
 
 
+_PREGATE_HOOKS_INSTALLED = False
+
+
+def install_pregate_hooks() -> None:
+    """Idempotently install compile-worker-safe `[P2-1]` Pre-Gate hooks on DS4.1 & GLM-5.4 layers.
+
+    Zero-overhead & zero side-effect unless an instance explicitly opts in via
+    `_xflare_pregate_experts` (DS4.1) or `_xflare_pregate_owner` (GLM-5.4).
+    """
+    global _PREGATE_HOOKS_INSTALLED
+    if _PREGATE_HOOKS_INSTALLED:
+        return
+    # 1. DeepSeek-V4.1 (`PreparedLayer` + `PreparedAttention`)
+    try:
+        from hyperflare_recipes.recipes.deepseek41 import attention as _ds41_attn, decoder as _ds41_dec
+
+        if not getattr(_ds41_dec.PreparedLayer, "_xflare_pregate_hooked", False):
+            orig_layer_init = _ds41_dec.PreparedLayer.__init__
+            orig_layer_run = _ds41_dec.PreparedLayer._run
+            orig_layer_call = _ds41_dec.PreparedLayer.__call__
+
+            def _xflare_ds41_layer_init(self, *args, **kwargs):
+                orig_layer_init(self, *args, **kwargs)
+                exp = getattr(self, "experts", None)
+                attn = getattr(self, "attention", None)
+                if isinstance(exp, PreparedHybridRoutedExperts) and attn is not None:
+                    attn._xflare_pregate_experts = exp
+
+            def _xflare_ds41_layer_run(self, *args, **kwargs):
+                exp = getattr(self, "experts", None)
+                attn = getattr(self, "attention", None)
+                if isinstance(exp, PreparedHybridRoutedExperts) and attn is not None:
+                    attn._xflare_pregate_experts = exp
+                try:
+                    return orig_layer_run(self, *args, **kwargs)
+                finally:
+                    if isinstance(exp, PreparedHybridRoutedExperts):
+                        exp.maybe_join_pregate()
+
+            def _xflare_ds41_layer_call(self, *args, **kwargs):
+                exp = getattr(self, "experts", None)
+                attn = getattr(self, "attention", None)
+                if isinstance(exp, PreparedHybridRoutedExperts) and attn is not None:
+                    attn._xflare_pregate_experts = exp
+                try:
+                    return orig_layer_call(self, *args, **kwargs)
+                finally:
+                    if isinstance(exp, PreparedHybridRoutedExperts):
+                        exp.maybe_join_pregate()
+
+            _ds41_dec.PreparedLayer.__init__ = _xflare_ds41_layer_init  # type: ignore[method-assign]
+            _ds41_dec.PreparedLayer._run = _xflare_ds41_layer_run  # type: ignore[method-assign]
+            _ds41_dec.PreparedLayer.__call__ = _xflare_ds41_layer_call  # type: ignore[method-assign]
+            _ds41_dec.PreparedLayer._xflare_pregate_hooked = True  # type: ignore[attr-defined]
+
+        if not getattr(_ds41_attn.PreparedAttention, "_xflare_pregate_hooked", False):
+            orig_attn_run = _ds41_attn.PreparedAttention._run
+
+            def _xflare_ds41_attn_run(self, source, metadata, selection, *args, **kwargs):
+                exp = getattr(self, "_xflare_pregate_experts", None)
+                if isinstance(exp, PreparedHybridRoutedExperts) and exp.pregate_eligible and not exp._pregate_in_flight:
+                    enc_bases = kwargs.get("prequant_qkv_bases")
+                    if enc_bases is None:
+                        enc_bases = kwargs.get("qkv_encoded_bases")
+                    exp.maybe_start_pregate(source, qkv_encoded_bases=enc_bases)
+                return orig_attn_run(self, source, metadata, selection, *args, **kwargs)
+
+            _ds41_attn.PreparedAttention._run = _xflare_ds41_attn_run  # type: ignore[method-assign]
+            _ds41_attn.PreparedAttention._xflare_pregate_hooked = True  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+    # 2. GLM-5.4 (`PreparedGlm54DecoderLayer` + `PreparedGlm54MLA`)
+    try:
+        from hyperflare_recipes.recipes.glm54 import decoder as _glm_dec, mla as _glm_mla
+
+        if not getattr(_glm_dec.PreparedGlm54DecoderLayer, "_xflare_pregate_hooked", False):
+            orig_glm_func = _glm_dec.PreparedGlm54DecoderLayer.functional
+            orig_glm_fwd = _glm_dec.PreparedGlm54DecoderLayer.forward
+
+            def _xflare_glm_layer_functional(self, *args, **kwargs):
+                res = orig_glm_func(self, *args, **kwargs)
+                if getattr(self, "is_moe", False) and getattr(self, "attention", None) is not None:
+                    self.attention._xflare_pregate_owner = self
+                return res
+
+            def _xflare_glm_layer_forward(self, *args, **kwargs):
+                try:
+                    return orig_glm_fwd(self, *args, **kwargs)
+                finally:
+                    exp = getattr(getattr(self, "mlp", None), "experts", None)
+                    if isinstance(exp, PreparedHybridRoutedExperts):
+                        exp.maybe_join_pregate()
+
+            _glm_dec.PreparedGlm54DecoderLayer.functional = _xflare_glm_layer_functional  # type: ignore[method-assign]
+            _glm_dec.PreparedGlm54DecoderLayer.forward = _xflare_glm_layer_forward  # type: ignore[method-assign]
+            _glm_dec.PreparedGlm54DecoderLayer._xflare_pregate_hooked = True  # type: ignore[attr-defined]
+
+        if not getattr(_glm_mla.PreparedGlm54MLA, "_xflare_pregate_hooked", False):
+            orig_mla_call = _glm_mla.PreparedGlm54MLA.__call__
+
+            def _xflare_glm_mla_call(self, source, *args, **kwargs):
+                owner = getattr(self, "_xflare_pregate_owner", None)
+                if owner is not None:
+                    exp = getattr(getattr(owner, "mlp", None), "experts", None)
+                    if isinstance(exp, PreparedHybridRoutedExperts) and exp.pregate_eligible and not exp._pregate_in_flight:
+                        exp.maybe_start_pregate(source)
+                return orig_mla_call(self, source, *args, **kwargs)
+
+            _glm_mla.PreparedGlm54MLA.__call__ = _xflare_glm_mla_call  # type: ignore[method-assign]
+            _glm_mla.PreparedGlm54MLA._xflare_pregate_hooked = True  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+    _PREGATE_HOOKS_INSTALLED = True
+
+
 _install_b12x_sm110_split_lagged_fix()
 _install_side_stream_compile_guard()
+install_pregate_hooks()

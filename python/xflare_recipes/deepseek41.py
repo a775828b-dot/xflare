@@ -373,8 +373,13 @@ class XFlareDeepSeekWeightLoader(SelectiveExpertLoaderMixin, DeepSeekWeightLoade
             ),
             shared_down,
         )
+        gate_w = self.load_tensor(ffn + ".gate.weight")
+        self.hybrid_runtime.register_layer_router(layer, gate_w)
+        self.hybrid_runtime.register_layer_attn_l2_weights(
+            layer, (result["qkv_a"], result["q_b"], result["output"])
+        )
         routed = ExpertWeights(
-            self.load_tensor(ffn + ".gate.weight"),
+            gate_w,
             self.load_tensor(ffn + ".gate.bias"),
             experts,
             shared,
@@ -438,6 +443,16 @@ def load_tp1_model_weights(
         embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
         head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
         layers = tuple(loader.load_layer(i) for i in range(config.layers))
+        hybrid_runtime.bind_next_layer_attn_l2(
+            {i: (i + 1) % config.layers for i in range(config.layers)}
+        )
+        if progress is not None and hybrid_runtime.layer_next_attn_l2:
+            sample_views = hybrid_runtime.layer_next_attn_l2.get(0, (None, None, None))
+            sample_mib = sum(v.numel() for v in sample_views if v is not None) / (1024.0 * 1024.0)
+            progress(
+                f"Registered P2-1/P2-2 decode fusions: {len(hybrid_runtime.layer_router_weights)} Pre-Gate routers, "
+                f"{len(hybrid_runtime.layer_next_attn_l2)} L2 MLA prefetch maps ({sample_mib:.1f} MiB/layer)"
+            )
         if weight_overlay_path is not None:
             if loader._overlay_applied != len(loader._overlay_keys):
                 raise RuntimeError(
@@ -707,6 +722,9 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
     _install_b12x_sm110_split_lagged_fix()
     _install_side_stream_compile_guard()
     install_prepared_routed_experts_hook()
+    from .hybrid_moe import install_pregate_hooks
+    from .ops import configure_persisting_l2
+    install_pregate_hooks()
     install_fast_ngram_copy_hook()
     if core_storage is None:
         raise ValueError("XFlare TP1 preparation requires core_storage")
@@ -718,6 +736,7 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
     shard = TensorParallelShard(0, 1)
     device = torch.device("cuda", config.devices[0])
     torch.cuda.set_device(device)
+    configure_persisting_l2(device)
     cap = torch.cuda.get_device_capability(device)
     if cap == (10, 3):
         raise ValueError("XFlare SM120 TP1 path targets SM120/SM121 (b12x), not SM103")

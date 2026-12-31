@@ -94,7 +94,9 @@ pub struct AbortLine {
     pub gpu_wait_ns: AtomicU64,
     pub combine_calls: AtomicU32,
     pub cpu_early_calls: AtomicU32,
-    pub _pad: [u32; 8],
+    /// ABI v10.4+ lock-free Pre-Gate L3 prestash channel (`_pad[0..4]` packed top-8 u16 eids,
+    /// `_pad[4]` layer_id, `_pad[5]` count, `_pad[6]` reserved, `_pad[7]` release-published seq).
+    pub _pad: [AtomicU32; 8],
 }
 
 /// Per-layer GPU hot-slot device descriptors published once on step 0 by `hybrid_moe_dispatch_v4`
@@ -484,6 +486,12 @@ impl XFlareMailbox {
         self.abort.abort_flag.store(0, Ordering::Relaxed);
         self.abort.timeout_count.store(0, Ordering::Relaxed);
         self.abort.abi_version.store(MAILBOX_ABI_VERSION, Ordering::Relaxed);
+        self.abort.gpu_wait_ns.store(0, Ordering::Relaxed);
+        self.abort.combine_calls.store(0, Ordering::Relaxed);
+        self.abort.cpu_early_calls.store(0, Ordering::Relaxed);
+        for slot in &self.abort._pad {
+            slot.store(0, Ordering::Relaxed);
+        }
         self.elastic_ctrl.elastic_epoch.store(0, Ordering::Relaxed);
         self.elastic_ctrl.active_elastic_count.store(0, Ordering::Relaxed);
         unsafe {

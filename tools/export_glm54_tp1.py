@@ -186,12 +186,22 @@ def main() -> int:
     def progress(msg: str) -> None:
         print(f"  [{time.monotonic() - t0:6.1f}s] {msg}", flush=True)
 
+    from ignition.preparation.source_identity import current_source_roots, source_roots
+
+    xflare_py_root = Path(__file__).resolve().parents[1] / "python" / "xflare_recipes"
+    xflare_csrc_root = Path(__file__).resolve().parents[1] / "csrc" / "hybrid_moe"
+    extra_roots = list(current_source_roots())
+    extra_roots.append(("xflare_recipes", xflare_py_root))
+    if xflare_csrc_root.is_dir():
+        extra_roots.append(("xflare_csrc", xflare_csrc_root))
+
     recorder = ModuleImages()
     torch.cuda.set_device(0)
     storage = CoreStorage(world=1, local_ranks=1)
-    with recorder:
-        with storage:
-            prepared = prepare_rank_tp1(args.model, cfg, progress=progress, core_storage=storage)
+    with source_roots(extra_roots):
+        with recorder:
+            with storage:
+                prepared = prepare_rank_tp1(args.model, cfg, progress=progress, core_storage=storage)
 
     prep_s = round(time.monotonic() - t0, 2)
     report = dict(prepared.memory_report)

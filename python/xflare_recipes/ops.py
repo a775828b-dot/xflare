@@ -21,6 +21,8 @@ except ImportError:  # pragma: no cover
 _EXT: Any = None
 _OPS_REGISTERED = False
 _ELASTIC_STREAMS: dict[int, torch.cuda.Stream] = {}
+_PREGATE_STREAMS: dict[int, torch.cuda.Stream] = {}
+_PERSISTING_L2_CONFIGURED: set[int] = set()
 
 
 def get_elastic_stream(device: torch.device | int = 0) -> torch.cuda.Stream:
@@ -37,6 +39,101 @@ def get_elastic_stream(device: torch.device | int = 0) -> torch.cuda.Stream:
         _ELASTIC_STREAMS[idx] = st
     return st
 
+
+def get_pregate_stream(device: torch.device | int = 0) -> torch.cuda.Stream:
+    """Return a pre-created high-priority per-device Pre-Gate CUDA stream (capture-safe)."""
+    idx = device if isinstance(device, int) else int(device.index if device.index is not None else torch.cuda.current_device())
+    st = _PREGATE_STREAMS.get(idx)
+    if st is None:
+        st = torch.cuda.Stream(device=torch.device("cuda", idx), priority=-1)
+        _PREGATE_STREAMS[idx] = st
+    return st
+
+
+def _ensure_sm120_cuda_home() -> None:
+    """Locate bundled `nvidia/cu13` toolkit when default `/usr` nvcc predates SM120a."""
+    import site
+    import torch.utils.cpp_extension as ce
+
+    cur = os.environ.get("CUDA_HOME") or getattr(ce, "CUDA_HOME", None) or ""
+    if not cur or cur == "/usr":
+        for sp in site.getsitepackages():
+            cu13 = Path(sp) / "nvidia" / "cu13"
+            if (cu13 / "bin" / "nvcc").is_file():
+                os.environ["CUDA_HOME"] = str(cu13)
+                ce.CUDA_HOME = str(cu13)
+                os.environ["PATH"] = f"{cu13 / 'bin'}:{os.environ.get('PATH', '')}"
+                break
+
+
+def configure_persisting_l2(device: torch.device | int | None = None) -> int:
+    """Idempotently reserve SM120 hardware Persisting L2 cache (`XFLARE_PERSISTING_L2_MIB=auto`).
+
+    Queries `cudaDevAttrMaxPersistingL2CacheSize (108)` and configures
+    `cudaLimitPersistingL2CacheSize (0x06)` directly via `libcudart` (zero `libds41_asm.so`
+    dependency). Auto-clamps to device hardware limit (60.0 MiB on RTX PRO 5000, 80+ MiB on PRO 6000).
+    """
+    if torch is None or not torch.cuda.is_available():
+        return 0
+    if device is None:
+        idx = int(torch.cuda.current_device())
+    elif isinstance(device, int):
+        idx = device
+    else:
+        idx = int(device.index if device.index is not None else torch.cuda.current_device())
+    if idx in _PERSISTING_L2_CONFIGURED:
+        return 0
+    raw = os.environ.get("XFLARE_PERSISTING_L2_MIB", "auto").strip().lower()
+    if raw in ("0", "off", "false", "none"):
+        _PERSISTING_L2_CONFIGURED.add(idx)
+        return 0
+    import ctypes
+
+    try:
+        cudart = None
+        for libname in ("libcudart.so.13", "libcudart.so.12", "libcudart.so"):
+            try:
+                cudart = ctypes.CDLL(libname)
+                break
+            except OSError:
+                continue
+        if cudart is None:
+            import site
+
+            for sp in site.getsitepackages():
+                cand = Path(sp) / "nvidia" / "cu13" / "lib" / "libcudart.so.13"
+                if cand.is_file():
+                    cudart = ctypes.CDLL(str(cand))
+                    break
+        if cudart is None:
+            return 0
+        torch.cuda.set_device(idx)
+        max_bytes = ctypes.c_int(0)
+        rc_attr = cudart.cudaDeviceGetAttribute(ctypes.byref(max_bytes), ctypes.c_int(108), ctypes.c_int(idx))
+        if rc_attr != 0 or max_bytes.value <= 0:
+            return 0
+        if raw in ("", "auto"):
+            target_bytes = int(max_bytes.value)
+        else:
+            req_mib = float(raw)
+            if req_mib <= 0.0:
+                _PERSISTING_L2_CONFIGURED.add(idx)
+                return 0
+            target_bytes = min(int(req_mib * 1024.0 * 1024.0), int(max_bytes.value))
+        rc_set = cudart.cudaDeviceSetLimit(ctypes.c_int(6), ctypes.c_size_t(target_bytes))
+        if rc_set == 0:
+            _PERSISTING_L2_CONFIGURED.add(idx)
+            print(
+                f"[xflare-l2] Reserved Persisting L2 on cuda:{idx}: "
+                f"{target_bytes / (1024 * 1024):.1f} MiB (max={max_bytes.value / (1024 * 1024):.1f} MiB)",
+                flush=True,
+            )
+            return target_bytes
+    except Exception:
+        pass
+    return 0
+
+
 _DEFAULT_EXT_BUILD = Path(os.environ.get("XFLARE_EXT_BUILD_DIR", str(Path(os.environ.get("XFLARE_ENV_ROOT", "/data/fast/nvme1/xflare-env")) / "ext" / "hybrid_moe")))
 _CU_SOURCE = Path(__file__).resolve().parent.parent.parent / "csrc" / "hybrid_moe" / "xflare_hybrid_ops.cu"
 
@@ -46,11 +143,13 @@ def load_hybrid_ops() -> Any:
     global _EXT
     if _EXT is not None:
         return _EXT
+    _ensure_sm120_cuda_home()
     _DEFAULT_EXT_BUILD.mkdir(parents=True, exist_ok=True)
     _EXT = load_cpp_ext(
         name="xflare_hybrid_ops",
         sources=[str(_CU_SOURCE)],
         build_directory=str(_DEFAULT_EXT_BUILD),
+        extra_include_paths=[str(_CU_SOURCE.parent)],
         extra_cuda_cflags=[
             "-O3",
             "--use_fast_math",
@@ -60,7 +159,10 @@ def load_hybrid_ops() -> Any:
     )
     ensure_custom_ops_registered()
     if torch.cuda.is_available():
-        get_elastic_stream(torch.cuda.current_device())
+        dev = torch.cuda.current_device()
+        get_elastic_stream(dev)
+        get_pregate_stream(dev)
+        configure_persisting_l2(dev)
     return _EXT
 
 
@@ -2706,6 +2808,108 @@ def ensure_custom_ops_registered() -> None:
         slots_i32: torch.Tensor,
         draft_logits: torch.Tensor,
         prior_scale: float,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::op1_pregate_start",
+        mutates_args=("mailbox_u8", "scores_f32", "arrive_ctr", "pregate_seq_state"),
+    )
+    def _op1_pregate_start(
+        mailbox_u8: torch.Tensor,
+        x_bf16: torch.Tensor,
+        w_gate_bf16: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        scores_f32: torch.Tensor,
+        arrive_ctr: torch.Tensor,
+        pregate_seq_state: torch.Tensor,
+        layer_id: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        main = torch.cuda.current_stream(x_bf16.device)
+        aux = get_pregate_stream(x_bf16.device)
+        aux.wait_stream(main)
+        with torch.cuda.stream(aux):
+            ext.op1_pregate_start(
+                mailbox_u8,
+                x_bf16.contiguous(),
+                w_gate_bf16.contiguous(),
+                hot_slot_map,
+                scores_f32,
+                arrive_ctr,
+                pregate_seq_state,
+                int(layer_id),
+            )
+
+    @_op1_pregate_start.register_fake
+    def _op1_pregate_start_fake(
+        mailbox_u8: torch.Tensor,
+        x_bf16: torch.Tensor,
+        w_gate_bf16: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        scores_f32: torch.Tensor,
+        arrive_ctr: torch.Tensor,
+        pregate_seq_state: torch.Tensor,
+        layer_id: int,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::op1_pregate_join",
+        mutates_args=("pregate_seq_state",),
+    )
+    def _op1_pregate_join(
+        pregate_seq_state: torch.Tensor,
+    ) -> None:
+        main = torch.cuda.current_stream(pregate_seq_state.device)
+        aux = get_pregate_stream(pregate_seq_state.device)
+        main.wait_stream(aux)
+
+    @_op1_pregate_join.register_fake
+    def _op1_pregate_join_fake(
+        pregate_seq_state: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.custom_op(
+        "xflare::hybrid_moe_combine_l2_prefetch",
+        mutates_args=("mailbox_u8", "dev_seq_state", "out_bf16", "l2_sink_i32"),
+    )
+    def _hybrid_moe_combine_l2_prefetch(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        out_bf16: torch.Tensor,
+        extra_out_bf16: Optional[torch.Tensor],
+        next_w0: Optional[torch.Tensor],
+        next_w1: Optional[torch.Tensor],
+        next_w2: Optional[torch.Tensor],
+        l2_sink_i32: torch.Tensor,
+        timeout_ns: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_moe_combine_l2_prefetch(
+            mailbox_u8,
+            dev_seq_state,
+            out_bf16,
+            extra_out_bf16,
+            next_w0,
+            next_w1,
+            next_w2,
+            l2_sink_i32,
+            int(timeout_ns),
+        )
+
+    @_hybrid_moe_combine_l2_prefetch.register_fake
+    def _hybrid_moe_combine_l2_prefetch_fake(
+        mailbox_u8: torch.Tensor,
+        dev_seq_state: torch.Tensor,
+        out_bf16: torch.Tensor,
+        extra_out_bf16: Optional[torch.Tensor],
+        next_w0: Optional[torch.Tensor],
+        next_w1: Optional[torch.Tensor],
+        next_w2: Optional[torch.Tensor],
+        l2_sink_i32: torch.Tensor,
+        timeout_ns: int,
     ) -> None:
         return None
 

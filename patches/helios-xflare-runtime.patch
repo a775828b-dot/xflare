@@ -251,7 +251,7 @@ index 4b22030..d7e19c6 100644
                  let decode_max_rows = 128usize.saturating_mul(table.heads).max(128);
                  let worker = thread::Builder::new()
 diff --git a/helios/src/runtime_core/model.rs b/helios/src/runtime_core/model.rs
-index e0c93be..3502089 100644
+index e0c93be..052084c 100644
 --- a/helios/src/runtime_core/model.rs
 +++ b/helios/src/runtime_core/model.rs
 @@ -2451,20 +2451,48 @@ impl NativeModel {
@@ -263,7 +263,7 @@ index e0c93be..3502089 100644
 +                let mut engram_pin_list: Option<Vec<usize>> = None;
 +                let mut engram_pin_idx = 0usize;
 +                let mut next_engram_cpu: Option<usize> = match engram_pin_override.as_deref().map(str::trim) {
-+                    Some("none") | Some("off") | Some("-1") => None,
++                    Some("none") | Some("off") | Some("-1") | Some("auto") => None,
 +                    Some(v) if v.contains(',') => {
 +                        let parsed: Vec<usize> = v
 +                            .split(',')
@@ -309,7 +309,7 @@ index e0c93be..3502089 100644
                          bindings.push((local, shared.clone(), delivery_rank));
                      }
 diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
-index 9e4e557..6b489a1 100644
+index 9e4e557..4813f65 100644
 --- a/helios/src/scheduler.rs
 +++ b/helios/src/scheduler.rs
 @@ -997,6 +997,7 @@ pub struct RequestScheduler {
@@ -328,7 +328,31 @@ index 9e4e557..6b489a1 100644
              submissions: BTreeMap::new(),
              completed: Fence(0),
              submitted: Fence(0),
-@@ -3164,6 +3166,7 @@ impl RequestScheduler {
+@@ -1847,6 +1849,23 @@ impl RequestScheduler {
+     /// Both exceptions block following work until completion and exclude probes,
+     /// completion inputs, and synchronous grammar constraints on the incoming lanes.
+     pub fn plan_requires_empty_queue(&self, plan: &ScheduledPlan) -> bool {
++        static ALLOW_PREFILL_CHAIN_ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
++        let env_ov = *ALLOW_PREFILL_CHAIN_ENV.get_or_init(|| {
++            std::env::var("XFLARE_ALLOW_PREFILL_CHAIN")
++                .ok()
++                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
++        });
++        let default_allow = cfg!(test) || self.limits.max_active <= 1;
++        if !env_ov.unwrap_or(default_allow)
++            && (plan.kind.is_prefill()
++                || matches!(plan.kind, GraphKind::Mixed)
++                || self
++                    .submissions
++                    .values()
++                    .any(|sub| sub.as_text().is_some_and(|step| step.kind.is_prefill() || step.kind == GraphKind::Mixed)))
++        {
++            return true;
++        }
+         if !self.plan_requires_feedback(plan) {
+             return false;
+         }
+@@ -3164,6 +3183,7 @@ impl RequestScheduler {
                  .is_some_and(|diff| diff.rgb_buf_owner.is_some())
              || !self.cache.pending_retirement().is_empty()
              || !self.retired.is_empty()
@@ -336,7 +360,7 @@ index 9e4e557..6b489a1 100644
              || !self.tickets.is_empty()
              || self.cache.has_pins()
      }
-@@ -4637,7 +4640,8 @@ impl RequestScheduler {
+@@ -4637,7 +4657,8 @@ impl RequestScheduler {
                      && self.slots.iter().filter(|slot| slot.request.is_some()).count() == 1
                      && self.tickets.is_empty()
                      && self.submissions.is_empty()
@@ -346,7 +370,7 @@ index 9e4e557..6b489a1 100644
                  if quiescent {
                      return Err(crate::Error::admission(
                          crate::AdmissionError::Context,
-@@ -5531,6 +5535,7 @@ impl RequestScheduler {
+@@ -5531,6 +5552,7 @@ impl RequestScheduler {
          let mut generated = Vec::new();
          let mut boundaries = Vec::new();
          let mut captures = Vec::new();
@@ -354,7 +378,7 @@ index 9e4e557..6b489a1 100644
          let mut window_snapshots = Vec::new();
          for (row, lane) in step.lanes.iter().enumerate() {
              let kind = step.lane_kind(row);
-@@ -5719,6 +5724,15 @@ impl RequestScheduler {
+@@ -5719,6 +5741,15 @@ impl RequestScheduler {
                  if !finished && request.consumed_tokens < request.prompt_tokens as u64 {
                      request.phase = request.prompt_phase();
                  }
@@ -370,7 +394,7 @@ index 9e4e557..6b489a1 100644
                  if !request.deferred_prefill
                      && let Some(capture) = request.checkpoint_capture
                      && capture.fence == fence
-@@ -5751,6 +5765,7 @@ impl RequestScheduler {
+@@ -5751,6 +5782,7 @@ impl RequestScheduler {
                  request.scheduled_consumed = request.consumed_tokens.saturating_add(pending);
              }
          }
@@ -378,7 +402,7 @@ index 9e4e557..6b489a1 100644
          self.advance_retirement(fence)?;
          for snapshot in window_snapshots {
              self.release_snapshot(snapshot);
-@@ -5982,6 +5997,15 @@ impl RequestScheduler {
+@@ -5982,6 +6014,15 @@ impl RequestScheduler {
              }
          }
          self.retired = waiting;

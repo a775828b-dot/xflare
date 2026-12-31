@@ -2,6 +2,24 @@
 
 All notable changes to **XFlare** are documented in this file.
 
+## [v0.10.0] - 2026-12-31
+
+### Highlights — 0-ULP Lossless Speedup (`P1-1..P1-4`, `P2-1`, `P2-2`) & Cross-Topology Upgrade
+- **P2-1 Fused Pre-Gate Stream Overlap (`csrc/hybrid_moe/op1_backend_fusions.cuh`, `python/xflare_recipes/{hybrid_moe,ops}.py`)**:
+  - Launches `op1_pregate_start` on a dedicated `priority=-1` CUDA stream in parallel with Attention to publish top-8 predicted cold-expert routes into `XFlareMailbox` ahead of MoE dispatch (with `order_barrier` dependency anchoring, zero tensor clones, and `XFLARE_PREGATE=0` orthogonal rollback).
+  - Hardened `decode_cpu_enabled(mb)` `TP>1` follower guard to run ONLY on the single last-arriving CTA `lane == 0` thread before publication (eliminating the `E×128` PCIe Mapped-Host `ld.acquire.sys` read storm: `1,518.3 us -> 18.01 us` [`84.3×`] on DS4.1 `E=384` and `1,014.2 us -> 19.14 us` [`53.0×`] on GLM-5.4 `E=256`, `0 B` stack/spill, guarded by real `cudaHostAllocMapped` latency test in `tests/test_v0100_p2_fusions.py`).
+- **P2-2 Combine-Fused SM120 Persisting L2 MLA Prefetch (`P1-3` + `P2-2`)**:
+  - Automatically reserves `60.0 MiB` hardware Persisting L2 cache (`CU_LIMIT_PERSISTING_L2_CACHE_SIZE`, `XFLARE_PERSISTING_L2_MIB=auto`) on Blackwell SM120 in both export (`ops.py`) and pure-Rust runtime (`crates/xflare-runtime/src/main.rs`).
+  - Fuses `hybrid_moe_combine_l2_prefetch` (`15.17 us/call`, `0 B` stack/spill, `XFLARE_COMBINE_L2_PREFETCH=0` rollback) across all decode combine exits to stream next-layer MLA weights (`qkv_a / q_b / output`) into Persisting L2 (`evict_last`).
+- **P1-1 Cross-Topology Auto-Pinned Helios Engram Readers & P1-2 Zero-RFO Stage-DMA Repack**:
+  - `XFLARE_ENGRAM_PIN_BASE=auto` dynamically selects spare SMT CPUs disjoint from MoE lanes, poll thread, Stage-DMA `r0`, and `xflare-sam` across arbitrary host topologies (`70,71,78,79` on 128T 8-NUMA).
+  - Zero-RFO AVX-512 128-row tiled `_mm512_stream_si512` CUTLASS scale swizzle in `crates/xflare-cpu/src/stage.rs` sustains `53.0 GB/s` (`98.7%` lookahead hit) on DS4.1 Stage-DMA cold prefill.
+- **P1-4 Dual `flock` `0-VmSwap` Page-Cache Guard**:
+  - Pre-load and post-load exclusive `flock(LOCK_EX|LOCK_NB)` `POSIX_FADV_DONTNEED` eviction on `core_dir` and `cold_tier_pool` (hard-skipping Optane/Engram mounts and multi-instance shared locks).
+- **Dual-Flagship Real Hardware Verification (`bench/v0100_empirical_results.json`)**:
+  - **GLM-5.4-NVFP4 (`v0100-glm54-nvfp4-vl-512k-kv368-dflash2-r4`) vs `v0.9.0`**: `12.3K NLL = 2.155951` (`Δ = +0.001954 <= 0.015`, better than `v0.9.0` `2.158522`), `quality9 9/9`, `unbiased_swa PASS`, `vision6 6/6`, `PNG lvl1->9 100% KV (1.27s)`, `gateway3 PASS`; `text_decode` **`17.25 tok/s (+11.7%)`**, `code_refactor` **`12.14 (+2.4%)`**, `stream_code16k` **`21.21 (+5.9%)`**, `real_agent_gate` `5/5 PASS` (`pure_decode 19.4 [+7.8%]`, `mid_band p50 9.40s [-17.8%] / p90 11.14s [-11.7%]`, `prefix_hit 100%`); `gpu_inter_layer` `286.2 -> 247.7 us (-13.5%)`, `est_step` `108.28 -> 101.14 ms (-6.6%)`, `timeouts = 0`.
+  - **DeepSeek-V4.1-Flash-1214 (`v0100-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3`) vs `v0.8.0`**: `53,235-tok NLL = 1.20985` (`|ΔNLL vs v0.8.0| = 0.000592 <= 0.001`, `|ΔNLL vs v2.10| = 0.000181 <= 0.001`), `copy_test 0/28`, `32L ViT 6/6`, `Gateway PNG 100% KV + 3-proto PASS`, `NIAH 3/3 (64K 11,159 / 256K 11,604 / 512K 11,223 tok/s)`; **`c=2` `147.12 agg_wall (+7.6%) / 153.64 sum_net (+9.7%)`**, **`c=4` `183.45 agg_wall (+7.3%) / 198.57 sum_net (+7.1%)`**, **`Recall v4 20K SAM 154.24 (+33.4%)`**, **`64K` cold prefill `11,397.9 (+29.9%)`**, **`128K` `11,799.0 (+14.5%)`**, `1K..2K +5.5%..+6.2%`, `VmLck = 0 kB`, `VmSwap = 0 kB`, `timeouts = 0`.
+
 ## [v0.9.0] - 2026-12-30
 
 ### Highlights — GLM-5.4-NVFP4 24L Vision + 512K + DFlash2 + Concurrent Hybrid Split Prefill + PR #6 & PR #7

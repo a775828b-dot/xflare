@@ -7049,7 +7049,11 @@ void recall_v4_query_debug(
 
 } // namespace xflare
 
+#include "op1_backend_fusions.cuh"
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("op1_pregate_start", &xflare::op1_pregate_start, "XFlare v0.10.0 SM120 Model-Agnostic Side-Stream Pre-Gate Predictor");
+    m.def("hybrid_moe_combine_l2_prefetch", &xflare::hybrid_moe_combine_l2_prefetch, "XFlare v0.10.0 SM120 Cooperative Combine + 32B Persisting L2 MLA Prefetch");
     m.def("hybrid_moe_dispatch", &xflare::hybrid_moe_dispatch, "XFlare SM120 Hybrid MoE Dispatch (T<=256)");
     m.def("hybrid_moe_dispatch_v4", &xflare::hybrid_moe_dispatch_v4, "XFlare SM120 Hybrid MoE Dispatch v4 (Dynamic Hot-Slot Pointers + Hit Telemetry)");
     m.def("hybrid_moe_dispatch_v5", &xflare::hybrid_moe_dispatch_v5, "XFlare SM120 Hybrid MoE Dispatch v5 (Unified 16K Stage Prefill + Dynamic Hot-Slot Swap)");

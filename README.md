@@ -36,7 +36,7 @@ CARGO_TARGET_DIR=target cargo build --release --manifest-path crates/xflare-gate
 ### 2. DeepSeek-V4.1-Flash（`TP1` / `TP2` / `TP4`，复用单份 `XFW1` 专家池）
 导出前请先 `unset PYTORCH_CUDA_ALLOC_CONF`：
 ```bash
-# TP1（单卡 72 GB，DeepSeek-V4.1-Flash-1214 v0.8.0：S=61 + Op-2A/2B/2C + W4A16TopKSum + split_256 + Recall v3/v4 双档 + Vision + 四盘均衡导图）
+# TP1（单卡 72 GB，DeepSeek-V4.1-Flash-1214 v0.10.0：S=61 + P2-1 Pre-Gate + P2-2 Combine L2 Prefetch + 60 MiB Persisting L2 + Op-2A/2B/2C + W4A16TopKSum + split_256 + Recall v3/v4 双档 + Vision + 四盘均衡导图）
 python tools/t06a_sm120_tp1_spike.py \
   --mode full --model /path/to/DeepSeek-V4.1-Flash-1214 \
   --weight-overlay /path/to/wo_b_overlay.safetensors \
@@ -49,7 +49,7 @@ python tools/t06a_sm120_tp1_spike.py \
   --native-dense --stage-prefill --layer-major-prefill \
   --dynamic-hot-swap --context-recall --recall-tier auto --vision --image-concurrency 2 \
   --snapshot-budget-mib 256 --reserve-mib 512 \
-  --export-dir /path/to/cores/v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3
+  --export-dir /path/to/cores/v0100-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3
 
 # TP2（2 卡 72 GB，S=114 + 64K Layer-Major ring2 + 10.84M 显存 KV + c=12 + Vision）
 python tools/export_ds41_tp.py \
@@ -95,7 +95,7 @@ python tools/export_glm54_tp1.py \
   --stage-prefill --stage-min-tokens 4096 --stage-ring-bufs 2 \
   --nvfp4-kv --dflash2 --draft-tokens 7 --context-recall --recall-tier auto \
   --vision --image-concurrency 2 --host-embedding \
-  --export-dir /path/to/cores/v090-glm54-nvfp4-vl-512k-kv368-dflash2-r4
+  --export-dir /path/to/cores/v0100-glm54-nvfp4-vl-512k-kv368-dflash2-r4
 
 # 3) 一键启动（384 GiB 主机默认 COLD_TAIL_PCT=8.5 + HOST_KV_GIB=12，保留 >=20 GiB MemAvailable、0 Swap）
 ./scripts/run-xflare-glm54.sh
@@ -139,22 +139,22 @@ XFLARE_GATEWAY_PORT=8000 ./scripts/run-xflare-glm54.sh
 
 | 形态 | 配置（热槽 / 纯显存 KV + ZKV1） | `64K` 冷预填 | `128K` 冷预填 | `512K` 冷预填 | `1M` 冷预填 | 单流 `c=1` | 中高并发聚合（重叠 `D_ov`） | 精度 / 稳定性 |
 |---|---|---:|---:|---:|---:|---:|---|---|
+| **`TP1`**（1 卡双 CPU **`v0.10.0`**） | `S=61` · **`2.71M`** + `16G` DDR5 · **`P2-1 Pre-Gate` + `P2-2 L2 Prefetch (60 MiB)` + 零 RFO Stage-DMA** + `Recall v3/v4` | **`11,398`** (`+29.9%` vs v0.8) | **`11,799`** (`+14.5%` vs v0.8) | **`11,223`** (NIAH) | **`11,018`** (`933K`) | **`113.0`**（`code_py 133.5`, `Recall v4 SAM 154.2 [+33.4%]`） | `c=2` **`147.1 / 153.6`** (`+7.6%`) · `c=4` **`183.5 / 198.6`** (`+7.3%`) | `53K NLL 1.20985 (|ΔNLL| 0.00059)` · 照抄 `0/28` · 6/6 视觉 · 3/3 NIAH · `VmSwap=0 / VmLck=0` |
 | **`TP1`**（1 卡双 CPU `v0.8.0` / `v0.9.0`） | `S=61` · **`2.67M`** + `16G` DDR5 · `Op-2A/2B/2C` + `Recall v3/v4` + `split_256` | **`11,245`** (NIAH) | **`11,748`** (`256K`) | **`11,314`** (NIAH) | **`11,018`** (`933K`) | **`113.4`**（SAM **`115.6`**, `v0.9.0` 回归 `99.1` prose） | `c=2` **`136.8`** · `c=4` **`171.6–189.4`** | `53K |ΔNLL| 0.00077` · 照抄 `0/28` · 9/9 · 6/6 · 3/3 NIAH · 10min Agent `62/62` PASS |
 | **`TP1`**（1 卡双 CPU `v0.7.0` / `v2.10`） | `S=61` · **`2.71M`** (`2.75M` 纯显存) + `16G` DDR5 · `512–2K` 批预填 (`946–1,233`) | **`11,705`** (`v0.6.0` `11.2–11.9K`) | **`11,732`** (`v0.6.0` `11.9–12.0K`) | **`11,294`** (NIAH) | **`10,717–10,942`** | **`97.9–124.9`**（SAM **`177.1`**） | `c=2` **`159.7`** · `c=4` **`207.9–218.9`** | `53K NLL 1.20967` · 照抄 `0/28` · 9/9 智力+工具 · 6/6 多模态 · 3/3 NIAH · 10 分钟 Agent Gate `63/63` PASS · `0` 超时 |
 | **`TP2`**（2 卡 Row-Shard `v0.5.0`） | `S=114` · **`12.61M`** + `200G` ZKV1 | **`21,188–21,430`**（NIAH **`21,931`**） | **`20,022–20,361`** | **`20,709–20,890`** | **`19,027–19,103`** | **`178.5–197.8`**（1024t `184.3`） | `c=4` **`340–397`** · `c=6` **`409–551`** · `c=12` **`697–766`**（`1M×12 D_wall 558.6`, `+91%`） | 20/20 格 PASS · `120s` 并发压测 `0` 错 · `miss=0` |
 | **`TP4` 20M 档**（4 卡 `64K LM`） | `S=186` · `20.53M` + `400G` ZKV1 | **`21,391–23,622`** | **`22,316–23,527`** | **`21,132–21,393`** | **`18,742–19,108`** | **`288.6–327.5`** | `c=6` **`833–937`** · `c=12` **`1,066–1,253`** · `c=24` **`1,549–1,641`**（`1M×24 2,711.1`） | 20/20 格 PASS · `hit=100%` · `0` 错 |
 | **`TP4` 12M 高预填档**（4 卡单路 Row-Shard `v0.8.0`） | `Enc256/Dec216` · **`11.94M`** (`1.0G`预留) + `200G` ZKV1 · `XFW2 s2b` | **`29,757–30,254`** | **`26,946–28,323`** | **`28,123–28,287`** | **`25,062–25,290`** | **`280.5–318.1`**（1024t `326.7`） | `c=8` **`988–1,137`** · `c=16` **`1,426–1,791`** · `c=24` **`1,774–1,957`**（`1M×24 1,957.0`, `hit=100%`） | 20/20 格 PASS · `hit=100%` · `0` 错 · `0` 超时 |
 
-### 2. GLM-5.4-NVFP4（`v0.9.0` · 106 逻辑层双循环 · 24L Vision + 512K 368B KV + DFlash2 `d=7` + 并发混合预填）
+### 2. GLM-5.4-NVFP4（`v0.10.0` · 106 逻辑层双循环 · 24L Vision + 512K 368B KV + DFlash2 `d=7` + Pre-Gate & 60 MiB Persisting L2）
 
-72 GB SM120 单卡 + 384 GiB DDR5（`S=16` 加权 `L26..53 S=29.4`、`581K` 纯显存 368B NVFP4 KV + `12 GiB` Host-KV、`8.5%` O_DIRECT 冷尾、零 RFO AVX-512 重排 + `5/3 -> 8/0` 物理核硬隔离交接）：
+72 GB SM120 单卡 + 384 GiB DDR5（`S=16` 加权 `L26..53 S=29.4`、`581K` 纯显存 368B NVFP4 KV + `12 GiB` Host-KV、`8.5%` O_DIRECT 冷尾、`P2-1 Pre-Gate` + `P2-2 Combine L2 Prefetch` + 60 MiB Persisting L2 + 零 RFO AVX-512 重排 + 双 `flock` 页缓存守护），完整实测账本见 [bench/v0100_empirical_results.json](bench/v0100_empirical_results.json)：
 
-| 评测维度 | 指标（`v0.9.0` 终版 `5/3 -> 8/0`） | 对比优化前 / 门禁阈值 | 状态 |
+| 评测维度 | `v0.10.0` 实测 | 对比 `v0.9.0` / 门禁阈值 | 状态 |
 |---|---|---|---|
-| **精度与多模态** | `12.3K` 6 段 `ΔNLL = +0.004524` · Quality+Tools **`9/9`** · Copy **`28/28`** · Vision **`6/6`** · PNG `lvl1→9` **`100%`** KV 命中 | `|ΔNLL| <= 0.015`（相对 656B 基线） | **PASS** |
-| **长上下文 NIAH & Host-KV** | **`64K: 838.7 tok/s`** · **`256K: 783.2 tok/s`** · **`500K: 730.0 tok/s`**（`3/3` 全对）· Host-KV 回载 **`0.415s`（`59.4×`, `99.91%` 命中）** | `512K` 纯显存 + `0 B` Swap | **PASS** |
-| **增量预填 TTFT（`256..2048` 并发混合分流）** | `256t: 4.18s` · `503t: 4.91s` · **`732t: 6.14s`** · **`1003t: 6.79s`** · **`1513t: 9.62s`** · **`1993t: 10.15s`**（`Stage-DMA 51.9 GB/s`） | 优化前 `732..1993t` 为 `13.9–20.2s`（**提速 `2.0×–3.0×`**） | **PASS** |
-| **流式 Decode & 10 分钟真实 Agent 压测** | `stream_prose 18.4` / `stream_code16k 20.0 tok/s` · Agent **`14/14` HTTP 200** · 前缀命中 **`100.0%`** · 均解 **`21.6 tok/s`**（峰 **`45.0`**）· `mid_band` P90 **`11.91s`** | `mid_band` P90 `20.97s -> 11.91s` · `fatals=0` · `VmSwap=0` · `MemAvail=20.3 GiB > 16 GiB` | **PASS** |
+| **精度与多模态** | `12.3K` `NLL = 2.155951`（`Δ = +0.001954`）· Quality+Tools **`9/9`** · `unbiased_swa` **PASS** · Vision **`6/6`** · PNG `lvl1→9` **`100%`** KV 命中（`1.27s`）· 3 协议网关 **PASS** | 优于 `v0.9.0`（`2.158522 / +0.004524`），`<= 0.015` | **PASS** |
+| **Decode 吞吐（0-ULP 提速）** | `text_decode` **`17.25 tok/s`** · `code_refactor` **`12.14 tok/s`** · `stream_code16k` **`21.21 tok/s`** · `est_step` **`101.14 ms`** · `gpu_inter_layer` **`247.7 µs`** | vs `v0.9.0`: **`+11.7%`** / **`+2.4%`** / **`+5.9%`** / **`-6.6%`** / **`-13.5%`** | **PASS** |
+| **冷预填 & 真实 Agent 流（`:18000` 网关）** | 冷预填 `31K: 778.5` / `64K: 781.2 tok/s` · Agent **`5/5`** HTTP 200 · 前缀命中 **`100.0%`** · `pure_decode` **`19.4 tok/s`** · `mid_band` **`p50 9.40s / p90 11.14s`** | vs `v0.9.0`: `pure_decode` **`+7.8%`**, `mid_band` **`p50 -17.8% / p90 -11.7%`**, `fatals=0`, `VmLck=0` | **PASS** |
 
 ### 3. Inkling-2-Small（594B 混合精度 `NVFP4 + MXFP8` · 4×NVMe `io_uring`）
 

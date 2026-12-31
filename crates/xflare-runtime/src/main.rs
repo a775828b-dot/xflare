@@ -16,6 +16,8 @@ use flare_helios::startup::StartupProgress;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -243,6 +245,178 @@ fn gpu_numa_node_hint(dev_id: usize, topo: &xflare_cpu::NumaTopology) -> Option<
         return Some(if dev_id >= 4 { topo.phys_node_ids[4] } else { topo.phys_node_ids[0] });
     }
     Some(topo.phys_node_ids[dev_id % topo.num_nodes])
+}
+
+/// Hard-skip guard for `POSIX_FADV_DONTNEED`: NEVER evict Optane `/data/fast/p5800x*`
+/// or any Engram file/symlink so Optane page caches & read-only bind mounts stay untouched.
+fn is_protected_optane_or_engram_path(path: &Path) -> bool {
+    let check_str = |p: &Path| -> bool {
+        let s = p.to_string_lossy();
+        let lower = s.to_ascii_lowercase();
+        lower.contains("engram") || lower.starts_with("/data/fast/p5800x") || lower.contains("/p5800x")
+    };
+    if check_str(path) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if check_str(&canon) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn fadvise_dontneed_file(path: &Path) -> bool {
+    if is_protected_optane_or_engram_path(path) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) == 0 }
+}
+
+#[cfg(unix)]
+fn evict_tree_page_cache(root: &Path, extra_files: &[PathBuf]) -> usize {
+    let mut evicted = 0usize;
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        if is_protected_optane_or_engram_path(&cur) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&cur) {
+                for ent in rd.flatten() {
+                    stack.push(ent.path());
+                }
+            }
+        } else if meta.file_type().is_file() && fadvise_dontneed_file(&cur) {
+            evicted += 1;
+        }
+    }
+    for ef in extra_files {
+        if fadvise_dontneed_file(ef) {
+            evicted += 1;
+        }
+    }
+    evicted
+}
+
+fn collect_xfw_pool_shard_paths(manifest_path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(txt) = std::fs::read_to_string(manifest_path) else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
+        return out;
+    };
+    if let Some(arr) = val.get("shards").and_then(|v| v.as_array()) {
+        let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+        for entry in arr {
+            let p_str = entry
+                .as_str()
+                .or_else(|| entry.get("path").and_then(|v| v.as_str()));
+            if let Some(s) = p_str {
+                let p = PathBuf::from(s);
+                let full = if p.is_absolute() { p } else { base_dir.join(p) };
+                if !is_protected_optane_or_engram_path(&full) {
+                    out.push(full);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Top-level `flock` guard held alive for the entire lifetime of `xflare-serve`.
+/// Probing `LOCK_EX | LOCK_NB` guarantees `POSIX_FADV_DONTNEED` ONLY executes when this process
+/// is the sole active user of `dir`, preventing cross-instance page-cache thrashing on 8-GPU 4x2!
+#[cfg(unix)]
+struct DirCacheLockGuard {
+    file: File,
+    dir: PathBuf,
+    extra_files: Vec<PathBuf>,
+    label: &'static str,
+}
+
+#[cfg(unix)]
+impl DirCacheLockGuard {
+    fn acquire_and_evict_pre(
+        dir: PathBuf,
+        extra_files: Vec<PathBuf>,
+        label: &'static str,
+        allow_evict: bool,
+    ) -> Option<Self> {
+        let file = File::open(&dir).ok()?;
+        let fd = file.as_raw_fd();
+        let ex_rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if ex_rc == 0 {
+            if allow_evict {
+                let n = evict_tree_page_cache(&dir, &extra_files);
+                eprintln!(
+                    "[xflare-serve] Pre-load exclusive flock ({label}): evicted page cache on {n} file(s)"
+                );
+            }
+            unsafe {
+                let _ = libc::flock(fd, libc::LOCK_SH);
+            }
+        } else {
+            unsafe {
+                let _ = libc::flock(fd, libc::LOCK_SH);
+            }
+            eprintln!(
+                "[xflare-serve] Shared flock ({label}): peer instance active; skipping pre-load POSIX_FADV_DONTNEED"
+            );
+        }
+        Some(Self {
+            file,
+            dir,
+            extra_files,
+            label,
+        })
+    }
+
+    fn evict_post_load(&self, allow_evict: bool) -> usize {
+        if !allow_evict {
+            return 0;
+        }
+        let fd = self.file.as_raw_fd();
+        let ex_rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if ex_rc == 0 {
+            let n = evict_tree_page_cache(&self.dir, &self.extra_files);
+            unsafe {
+                let _ = libc::flock(fd, libc::LOCK_SH);
+            }
+            eprintln!(
+                "[xflare-serve] Post-load exclusive flock ({}): evicted page cache on {n} file(s) (0-VmSwap guard)",
+                self.label
+            );
+            n
+        } else {
+            // Re-establish LOCK_SH because a failed LOCK_SH -> LOCK_EX upgrade on Linux may drop the prior lock.
+            unsafe {
+                let _ = libc::flock(fd, libc::LOCK_SH);
+            }
+            eprintln!(
+                "[xflare-serve] Shared flock ({}): peer instance active; skipping post-load POSIX_FADV_DONTNEED",
+                self.label
+            );
+            0
+        }
+    }
 }
 
 fn validate_cli_compatibility(vram_exclusive: bool, devices: &[usize]) -> Result<(), String> {
@@ -723,6 +897,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     validate_cli_compatibility(vram_exclusive, &devices)?;
     let core_path = core_path.ok_or("Missing required --core <PATH>")?;
     let t_boot = Instant::now();
+    let allow_fadv_dontneed = std::env::var("XFLARE_FADV_DONTNEED")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    #[cfg(unix)]
+    let core_cache_lock = if !inspect_only {
+        DirCacheLockGuard::acquire_and_evict_pre(
+            core_path.clone(),
+            Vec::new(),
+            "core_dir",
+            allow_fadv_dontneed,
+        )
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let pool_cache_lock = if !inspect_only {
+        pool_manifest.as_ref().and_then(|pm| {
+            let pool_dir = pm.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+            let extra = collect_xfw_pool_shard_paths(pm);
+            DirCacheLockGuard::acquire_and_evict_pre(
+                pool_dir,
+                extra,
+                "cold_tier_pool",
+                allow_fadv_dontneed,
+            )
+        })
+    } else {
+        None
+    };
     let publishers = load_publishers(&publisher_keys)?;
     eprintln!(
         "[xflare-serve] Opening Core {:?} ({} publisher profiles loaded)",
@@ -1024,9 +1227,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         eprintln!("[{}] Load weight begin (GPU Core + XFW pool)", local_timestamp());
     }
+    // Pre-resolve `XFLARE_ENGRAM_PIN_BASE=auto` BEFORE `NativeModel::load` so Helios pins
+    // Engram delivery threads strictly to topology-detected spare SMT CPUs (avoiding CPU 0,
+    // active MoE lanes, main poll CPU, stage-ring-r0, and xflare-sam across 128T/256T/384T hosts).
+    let raw_engram_pin = std::env::var("XFLARE_ENGRAM_PIN_BASE").ok();
+    if raw_engram_pin
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("auto")
+        .eq_ignore_ascii_case("auto")
+    {
+        let want = engram_workers
+            .unwrap_or(4)
+            .max(1)
+            .max(world_size.saturating_mul(2));
+        let spare = xflare_cpu::pick_engram_spare_cpus(&host_topo, lanes_per_node, want);
+        if !spare.is_empty() {
+            let csv = spare
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            eprintln!("[xflare-serve] Auto-pinned Helios Engram readers to spare SMT CPUs: {csv}");
+            unsafe {
+                std::env::set_var("XFLARE_ENGRAM_PIN_BASE", &csv);
+            }
+        }
+    }
+
     let progress = StartupProgress::stderr();
     let devices_i32: Vec<i32> = devices.iter().map(|&d| d as i32).collect();
     let owner = unsafe { NativeModel::load(authorized, &devices_i32, &load_options, &progress)? };
+    #[cfg(unix)]
+    if let Some(ref lock) = core_cache_lock {
+        let _ = lock.evict_post_load(allow_fadv_dontneed);
+    }
     if console_telemetry {
         eprintln!("[{}] Load weight begin (MTP draft + CUDA graphs ready)", local_timestamp());
         eprintln!("[{}] KV Cache is allocated (native paged KV)", local_timestamp());
@@ -1068,6 +1303,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut manifest = manifests.remove(0);
     let peer_manifests = manifests;
+
+    // P1-3: Idempotently activate SM120 Persisting L2 cache limit on Helios Native/Green context(s).
+    let _ = xflare_cpu::swap::configure_persisting_l2_for_ctx(manifest.context);
+    for pm in &peer_manifests {
+        let _ = xflare_cpu::swap::configure_persisting_l2_for_ctx(pm.context);
+    }
 
     let buffer_refs: Vec<(&str, usize)> = manifest
         .buffers
@@ -1118,6 +1359,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("XFW1 CPU pool load failed".into());
             }
             thread::sleep(Duration::from_millis(20));
+        }
+        #[cfg(unix)]
+        if let Some(ref lock) = pool_cache_lock {
+            let _ = lock.evict_post_load(allow_fadv_dontneed);
         }
         // Publish optional Phase 3 `xflare_stage_slab` Mapped-Host UVA before waking CPU responder
         if let Some(stg_idx) = find_stage_slab_buffer_index(&buffer_refs, mailbox_used_fallback) {
@@ -1502,6 +1747,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let shutdown = server.close();
     cpu_guard.stop_and_join();
+    #[cfg(unix)]
+    {
+        drop(pool_cache_lock);
+        drop(core_cache_lock);
+    }
     if !shutdown.drained {
         eprintln!("[xflare-serve] Warning: GPU drain incomplete; exiting without freeing GPU owner");
         std::mem::forget(owner);
@@ -1697,5 +1947,38 @@ mod tests {
         assert_eq!(mb.sam_ctrl.enabled.load(Ordering::Acquire), 1);
 
         unsafe { std::alloc::dealloc(raw as *mut u8, layout) };
+    }
+
+    #[test]
+    fn test_p1_4_protected_paths_and_dual_flock_exclusivity() {
+        assert!(is_protected_optane_or_engram_path(Path::new("/data/fast/p5800x1/dsv41-1214-engram/shard.safetensors")));
+        assert!(is_protected_optane_or_engram_path(Path::new("/data/fast/p5800x2/anything.bin")));
+        assert!(is_protected_optane_or_engram_path(Path::new("/data/fast/nvme1/core/weights/engram-0-weights.safetensors")));
+        assert!(is_protected_optane_or_engram_path(Path::new("/tmp/foo/ENGRAM_scales.bin")));
+        assert!(!is_protected_optane_or_engram_path(Path::new("/data/fast/cold1/xflare-pools/GLM-5.4-NVFP4/node0.xfw")));
+
+        #[cfg(unix)]
+        {
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let dir = std::env::temp_dir().join(format!("xflare_flock_test_{}_{}", std::process::id(), stamp));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("weights.bin"), vec![1u8; 4096]).unwrap();
+            fs::write(dir.join("engram-0-weights.safetensors"), vec![2u8; 4096]).unwrap();
+
+            // Sole owner: pre & post evict should touch weights.bin ONLY (skipping engram-0-weights.safetensors)
+            let g1 = DirCacheLockGuard::acquire_and_evict_pre(dir.clone(), Vec::new(), "test", true).unwrap();
+            assert_eq!(g1.evict_post_load(true), 1);
+
+            // Second concurrent process/open-file-description holding LOCK_SH must block post-load eviction
+            let peer_fd = File::open(&dir).unwrap();
+            assert_eq!(unsafe { libc::flock(peer_fd.as_raw_fd(), libc::LOCK_SH) }, 0);
+            assert_eq!(g1.evict_post_load(true), 0, "peer LOCK_SH must suppress POSIX_FADV_DONTNEED");
+
+            // After peer drops LOCK_SH, g1 regains sole ownership and evicts cleanly
+            drop(peer_fd);
+            assert_eq!(g1.evict_post_load(true), 1, "sole LOCK_SH must allow POSIX_FADV_DONTNEED after peer exit");
+            drop(g1);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

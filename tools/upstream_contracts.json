@@ -626,7 +626,7 @@
     },
     "hyperflare_recipes.recipes.deepseek41.decoder:PreparedLayer": {
       "resolved_symbol": "PreparedLayer",
-      "kind": "api",
+      "kind": "hook_or_override",
       "type": "type",
       "signature": [
         {
@@ -933,9 +933,1494 @@
         }
       ],
       "ast_sha256_16": "5f61f0e30eabaff7",
-      "required_attrs": [],
-      "attr_signatures": {},
-      "attr_asts": {}
+      "required_attrs": [
+        "__init__",
+        "__call__",
+        "_run"
+      ],
+      "attr_signatures": {
+        "__init__": [
+          {
+            "name": "index",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "weights",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "tables",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "scratch",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "pool",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "rotary",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "shard",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "mode",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "runtime",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "coordinator",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "session",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "name",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "workspace",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "carry",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "defer_post",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "boundary",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "replay_start",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "window_staging",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "mla_compute_mode",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "'auto'"
+          },
+          {
+            "name": "window_metadata",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "examples",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "pipelined_ffn",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "pipelined_attn_hc",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "defer_mlp_b",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "defer_engram_reduce",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "pipelined_attn",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "row_shard_dma",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "row_shard_roce",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "row_shard_attn",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "shard_rows",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "replicated_attention",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "rank_row_splits",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "rank_row_offsets",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "runtime_weights",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "reserve_sms",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "kv_runtime",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_min_gather_chunks",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "1"
+          },
+          {
+            "name": "incoming_post",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dfly_target_layer",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "shard_attention_scratch",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "window_target",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "steering",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "policy",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_gather_runtime",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "pace_mlp_b",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "encoder_only",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "next_is_engram",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "ffn_overlaps_roce",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "prev_persistent_fused",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "defer_persistent_link",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "dcp_context",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dcp_gather_slot",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "0"
+          }
+        ],
+        "__call__": [
+          {
+            "name": "incoming",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "pre_mix",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "indices",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "selection",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "boundary",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "window_cache",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "image_mask",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_projected",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_gathered",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_proj_weight_chunks",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_prefetched_blk0",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_prefetched_blk1",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_overlap",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_project",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "ffn_engram_overlaps",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "ffn_proj_weight_overlaps",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "ffn_engram_blk0_prefetches",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "shard_inputs",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_handoff",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_partial",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_stage1_handoff",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "mma_pads",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "token_scale",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "weight_gather",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "attn_weights",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "pending_attn_weights",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "next_layer_index",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "weight_channel_token",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "weight_handoff",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "out_next_qb",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "out_next_woa",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "out_mlp_a",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "out_mlp_b_src",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "out_mlp_b_dst",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "deferred_src_b",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "prelaunched_engram_side",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "residual_handoff",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "stream_mean_handoff",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "persistent_out",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "has_draft_ctx",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "packed_engram_blk0_prefetch",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dcp_recon_kv",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dcp_recon_index",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ],
+        "_run": [
+          {
+            "name": "incoming",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "pre_mix",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "indices",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "selection",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "boundary",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "window_cache",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "image_mask",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_projected",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_gathered",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_proj_weight_chunks",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_prefetched_blk0",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_prefetched_blk1",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_overlap",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_project",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "ffn_engram_overlaps",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "ffn_proj_weight_overlaps",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "ffn_engram_blk0_prefetches",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "shard_inputs",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_handoff",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_partial",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "engram_stage1_handoff",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "mma_pads",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "token_scale",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "weight_gather",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "attn_weights",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "pending_attn_weights",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "next_layer_index",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "weight_channel_token",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "weight_handoff",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "out_next_qb",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "out_next_woa",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "out_mlp_a",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "out_mlp_b_src",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "out_mlp_b_dst",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "deferred_src_b",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "prelaunched_engram_side",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "residual_handoff",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "stream_mean_handoff",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "persistent_out",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "has_draft_ctx",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "packed_engram_blk0_prefetch",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dcp_recon_kv",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dcp_recon_index",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ]
+      },
+      "attr_asts": {
+        "__init__": "88fe98435d8da5f4",
+        "__call__": "ad62a29e903c66b1",
+        "_run": "5b3e339961307c27"
+      },
+      "required_params": [
+        "index",
+        "weights",
+        "mode",
+        "pipelined_ffn"
+      ]
+    },
+    "hyperflare_recipes.recipes.deepseek41.attention:PreparedAttention": {
+      "resolved_symbol": "PreparedAttention",
+      "kind": "hook_or_override",
+      "type": "type",
+      "signature": [
+        {
+          "name": "layer",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "weights",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "source",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "scratch",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "metadata",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "pool",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "rotary",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false
+        },
+        {
+          "name": "mode",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "world",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "session",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "name",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "workspace",
+          "kind": "KEYWORD_ONLY",
+          "has_default": false
+        },
+        {
+          "name": "replay_start",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "window_staging",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "mla_compute_mode",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "'auto'"
+        },
+        {
+          "name": "window_metadata",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "examples",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "pipelined_mode",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "qkv_encoded",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "shard_tokens",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "replicated_weights",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "dfly_target_layer",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "shard_rows",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "window_target",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "runtime",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "coordinator",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "rank_row_splits",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "runtime_weights",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "policy",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "index_side_stream",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "index_side_prefill",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "row_shard_index_overlap",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "glue_pass2",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "pin_small_qproj",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "pin_mid_qkv_norm",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "a16_qkv",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "external_tail",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "False"
+        },
+        {
+          "name": "staged_rebase_window",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "dcp_context",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "None"
+        },
+        {
+          "name": "dcp_gather_slot",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_repr": "0"
+        }
+      ],
+      "ast_sha256_16": "3ecbc03cedddf783",
+      "required_attrs": [
+        "__init__",
+        "__call__",
+        "_run"
+      ],
+      "attr_signatures": {
+        "__init__": [
+          {
+            "name": "layer",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "weights",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "source",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "scratch",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "pool",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "rotary",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "mode",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "world",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "session",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "name",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "workspace",
+            "kind": "KEYWORD_ONLY",
+            "has_default": false
+          },
+          {
+            "name": "replay_start",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "window_staging",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "mla_compute_mode",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "'auto'"
+          },
+          {
+            "name": "window_metadata",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "examples",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "pipelined_mode",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "qkv_encoded",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "shard_tokens",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "replicated_weights",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dfly_target_layer",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "shard_rows",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "window_target",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "runtime",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "coordinator",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "rank_row_splits",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "runtime_weights",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "policy",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "index_side_stream",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "index_side_prefill",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "row_shard_index_overlap",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "glue_pass2",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "pin_small_qproj",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "pin_mid_qkv_norm",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "a16_qkv",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "external_tail",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          },
+          {
+            "name": "staged_rebase_window",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dcp_context",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dcp_gather_slot",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "0"
+          }
+        ],
+        "__call__": [
+          {
+            "name": "source",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "selection",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "indices",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "replay_start",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "window_cache",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "mma_pads",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "pad_rows",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "after_q_b",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "qkv_encoded_bases",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "prequant_qkv_bases",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "shard_inputs",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dcp_recon_kv",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dcp_recon_index",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ],
+        "_run": [
+          {
+            "name": "source",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "selection",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "indices",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "replay_start",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "window_cache",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "mma_pads",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "pad_rows",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "after_q_b",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "qkv_encoded_bases",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "prequant_qkv_bases",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "shard_inputs",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dcp_recon_kv",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "dcp_recon_index",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
+        ]
+      },
+      "attr_asts": {
+        "__init__": "12cbaeeb7d570d70",
+        "__call__": "7a51032b1f63ca6a",
+        "_run": "61b71327b57b715a"
+      }
     },
     "hyperflare_recipes.recipes.deepseek41.decoder:Scratch": {
       "resolved_symbol": "Scratch",
@@ -2406,6 +3891,7 @@
       "ast_sha256_16": "82ccdbb6d02b7ab6",
       "required_attrs": [
         "forward",
+        "functional",
         "commit_swa_records",
         "_run_cycle1_ring_staged"
       ],
@@ -2414,6 +3900,13 @@
           {
             "name": "metadata",
             "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          }
+        ],
+        "functional": [
+          {
+            "name": "session",
+            "kind": "KEYWORD_ONLY",
             "has_default": false
           }
         ],
@@ -2476,6 +3969,7 @@
       },
       "attr_asts": {
         "forward": "c9a9908f8925613b",
+        "functional": "a6d1901a575a40e7",
         "commit_swa_records": "23a11dd3e7f08ec1",
         "_run_cycle1_ring_staged": "e6f9e22c0c73fddb"
       }
@@ -2599,7 +4093,8 @@
       "ast_sha256_16": "9747d2bd69e1a214",
       "required_attrs": [
         "_init_attention",
-        "prepare_cycle1"
+        "prepare_cycle1",
+        "__call__"
       ],
       "attr_signatures": {
         "_init_attention": [
@@ -2689,11 +4184,84 @@
             "has_default": true,
             "default_repr": "None"
           }
+        ],
+        "__call__": [
+          {
+            "name": "source",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "prev_topk_indices",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "prev_selected_lengths",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "swa_selected_indices",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "swa_selected_lengths",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "reuse_topk",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "extra_cache",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "extra_slots",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "linear_latent_cache",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "linear_index_cache",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "return_global_topk",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "False"
+          }
         ]
       },
       "attr_asts": {
         "_init_attention": "4f33e098e73e1e21",
-        "prepare_cycle1": "ce9f7bf5993c9212"
+        "prepare_cycle1": "ce9f7bf5993c9212",
+        "__call__": "d4ade43e5677d14c"
       }
     },
     "hyperflare_recipes.recipes.glm54.decoder:PreparedGlm54DecoderLayer": {
@@ -2826,7 +4394,8 @@
       "required_attrs": [
         "prepare_cycle1",
         "functional",
-        "forward"
+        "forward",
+        "__call__"
       ],
       "attr_signatures": {
         "prepare_cycle1": [
@@ -2954,13 +4523,97 @@
             "has_default": true,
             "default_repr": "None"
           }
+        ],
+        "__call__": [
+          {
+            "name": "hidden",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "metadata",
+            "kind": "POSITIONAL_OR_KEYWORD",
+            "has_default": false
+          },
+          {
+            "name": "prev_topk_indices",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "prev_selected_lengths",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "swa_selected_indices",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "swa_selected_lengths",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "reuse_topk",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "extra_cache",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "extra_slots",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "num_valid_tokens",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "token_scale",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "linear_latent_cache",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          },
+          {
+            "name": "linear_index_cache",
+            "kind": "KEYWORD_ONLY",
+            "has_default": true,
+            "default_repr": "None"
+          }
         ]
       },
       "attr_asts": {
         "prepare_cycle1": "42b6b0f425113b8b",
         "functional": "57adb84647eac297",
-        "forward": "fd71d7f2b2543fb6"
-      }
+        "forward": "fd71d7f2b2543fb6",
+        "__call__": "f008705173c712b6"
+      },
+      "required_params": [
+        "layer_weights",
+        "mode",
+        "dual_bank"
+      ]
     },
     "hyperflare_recipes.recipes.glm54.moe:PreparedGlm54Moe": {
       "resolved_symbol": "PreparedGlm54Moe",

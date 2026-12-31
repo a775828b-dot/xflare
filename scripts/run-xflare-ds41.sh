@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch pure-Rust XFlare (`xflare-serve` v0.8.0 / v2.10 / v2.9b / v2.9) for DeepSeek-V4.1-Flash-1214 (v080 / v210 / v29b / v29) under WebUI / xtier-dev.scope.
+# Launch pure-Rust XFlare (`xflare-serve` v0.10.0 / v0.8.0 / v2.10 / v2.9b / v2.9) for DeepSeek-V4.1-Flash-1214 under WebUI / xtier-dev.scope.
 #
 # Environment variables (set by deploy/xflare_console_models.py or caller):
 #   PORT                     Listening port (default 39504, matching :8000 Usage Proxy backend)
@@ -33,6 +33,8 @@ PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1214}"
 if [[ -n "${XFLARE_CORE:-}" ]]; then
   CORE="${XFLARE_CORE}"
+elif [[ -d "${ENV_ROOT}/cores/v0100-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3" ]]; then
+  CORE="${ENV_ROOT}/cores/v0100-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3"
 elif [[ -d "${ENV_ROOT}/cores/v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3" ]]; then
   CORE="${ENV_ROOT}/cores/v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3"
 elif [[ -d "${ENV_ROOT}/cores/v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3" ]]; then
@@ -67,10 +69,9 @@ export XFLARE_SWAP_GPU_GUARD_US="${XFLARE_SWAP_GPU_GUARD_US:-0}"
 ADAPTIVE_ALPHA="${XFLARE_ADAPTIVE_ALPHA:-}"
 ENGRAM_GIB="${XFLARE_ENGRAM_CACHE_GIB:-16}"
 ENGRAM_WORKERS="${XFLARE_ENGRAM_WORKERS:-4}"
-# Pin persistent Engram delivery threads strictly to idle SMT cores `[64+8k+6, 64+8k+7]`
-# (`70,71,78,79,86,87,94,95`) so neither TP1 (`70,71`) nor TP2/TP4 (`70..95`) ever collide
-# with `lanes=14` MoE workers (`[8k..8k+7] + [64+8k..64+8k+5]`).
-export XFLARE_ENGRAM_PIN_BASE="${XFLARE_ENGRAM_PIN_BASE:-70,71,78,79,86,87,94,95}"
+# Auto-pin Helios Engram delivery threads to spare SMT cores avoiding active MoE lanes, main poll CPU,
+# stage-ring-r0, and xflare-sam across any host topology (128T / 256T / 384T). Override with CSV if desired.
+export XFLARE_ENGRAM_PIN_BASE="${XFLARE_ENGRAM_PIN_BASE:-auto}"
 export XFLARE_EAGER_CPUSHARE="${XFLARE_EAGER_CPUSHARE:-1}"
 ENGRAM_SHARD0="${XFLARE_ENGRAM_SHARD0:-/data/fast/p5800x1/dsv41-1214-engram/model-00047-of-00048.safetensors}"
 ENGRAM_SHARD1="${XFLARE_ENGRAM_SHARD1:-/data/fast/p5800x2/dsv41-1214-engram/model-00048-of-00048.safetensors}"
@@ -154,7 +155,7 @@ SERVE_CMD=(
   "${EXTRA_ARGS[@]}"
 )
 
-if [[ -z "${XFLARE_GATEWAY_PORT:-}" ]]; then
+if [[ -z "${XFLARE_GATEWAY_PORT:-}" || "${XFLARE_GATEWAY_PORT}" == "0" ]]; then
   exec "${SERVE_CMD[@]}"
 fi
 
