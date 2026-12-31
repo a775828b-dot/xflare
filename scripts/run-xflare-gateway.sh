@@ -19,8 +19,12 @@
 #   XFLARE_GATEWAY_ALIASES       Optional comma-separated extra aliases on /v1/models
 #   XFLARE_GATEWAY_API_KEY       Optional inline master API key
 #   XFLARE_GATEWAY_API_KEY_FILE  Optional path to master API key file
-#   XFLARE_GATEWAY_KEYS_FILE     Optional path to proxy-keys.json
-#   XFLARE_GATEWAY_BIN           Override xflare-gateway binary path
+#   XFLARE_GATEWAY_KEYS_FILE        Optional path to proxy-keys.json
+#   XFLARE_GATEWAY_IMAGE_CACHE_MIB  Optional CanonicalImageLru MiB budget (e.g. 1024)
+#   XFLARE_GATEWAY_IMAGE_CACHE_MAX  Optional CanonicalImageLru max entries (e.g. 512 or 1024)
+#   XFLARE_GATEWAY_MAX_INFLIGHT     Optional per-backend inflight spill threshold (e.g. 24)
+#   XFLARE_GATEWAY_MAX_SKEW         Optional cross-backend inflight skew threshold (e.g. 10)
+#   XFLARE_GATEWAY_BIN              Override xflare-gateway binary path
 #   XFLARE_ENV_ROOT              Toolchain/runtime root (default: /opt/llm/xflare-env or /data/fast/nvme1/xflare-env)
 
 set -euo pipefail
@@ -73,6 +77,18 @@ if [[ -n "${XFLARE_GATEWAY_API_KEY_FILE:-}" ]]; then
 fi
 if [[ -n "${XFLARE_GATEWAY_KEYS_FILE:-}" ]]; then
   ARGS+=(--keys-file "${XFLARE_GATEWAY_KEYS_FILE}")
+fi
+if [[ -n "${XFLARE_GATEWAY_IMAGE_CACHE_MIB:-}" ]]; then
+  ARGS+=(--image-cache-mib "${XFLARE_GATEWAY_IMAGE_CACHE_MIB}")
+fi
+if [[ -n "${XFLARE_GATEWAY_IMAGE_CACHE_MAX:-}" ]]; then
+  ARGS+=(--image-cache-max "${XFLARE_GATEWAY_IMAGE_CACHE_MAX}")
+fi
+if [[ -n "${XFLARE_GATEWAY_MAX_INFLIGHT:-}" ]]; then
+  ARGS+=(--max-inflight "${XFLARE_GATEWAY_MAX_INFLIGHT}")
+fi
+if [[ -n "${XFLARE_GATEWAY_MAX_SKEW:-}" ]]; then
+  ARGS+=(--max-skew "${XFLARE_GATEWAY_MAX_SKEW}")
 fi
 
 echo "[xflare-gateway] Starting ${BIN} on http://${HOST}:${PORT} -> backends=${BACKENDS} (profile=${PROFILE})"
