@@ -45,7 +45,9 @@ const CU_MEMHOSTREGISTER_PORTABLE: u32 = 1;
 const CU_POINTER_ATTRIBUTE_CONTEXT: u32 = 1;
 const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: i32 = 38;
 const CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE: i32 = 108;
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
 const CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1: i32 = 115;
+const DEFAULT_DMA_QUERY_TIMEOUT_MS: u64 = 5_000;
 const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: u32 = 0x06;
 
 type CuCtxGetCurrent = unsafe extern "C" fn(*mut *mut c_void) -> i32;
@@ -168,6 +170,98 @@ fn probe_stream_mem_ops_v1_attr(
                 dev,
             ) == CUDA_SUCCESS
             && attr_val != 0
+    }
+}
+
+#[inline]
+fn probe_device_compute_capability_major(
+    cu_ctx_get_dev: Option<CuCtxGetDevice>,
+    cu_dev_get_attr: Option<CuDeviceGetAttribute>,
+) -> Option<i32> {
+    let (Some(get_dev), Some(get_attr)) = (cu_ctx_get_dev, cu_dev_get_attr) else {
+        return None;
+    };
+    unsafe {
+        let mut dev: i32 = 0;
+        let mut major: i32 = 0;
+        if get_dev(&mut dev) == CUDA_SUCCESS
+            && get_attr(
+                &mut major,
+                CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                dev,
+            ) == CUDA_SUCCESS
+            && major > 0
+        {
+            Some(major)
+        } else {
+            None
+        }
+    }
+}
+
+/// Decide whether `DynamicHotSwapper` may emit `cuStreamWriteValue32_v2`.
+///
+/// On SM120 (Blackwell, `cc_major == 12`) with R580 drivers, overlapping
+/// `cuMemcpyHtoDAsync_v2` + `cuStreamWriteValue*` across multiple non-blocking H2D streams
+/// (e.g. `DynamicHotSwapper` + `StageDmaEngine` + Helios `async_transfer` / `engram` /
+/// `grammar_delivery`) can deadlock a copy stream at `CUDA_ERROR_NOT_READY (600)`.
+///
+/// - Explicit `XFLARE_STREAM_MEM_OPS=0/false` -> disabled.
+/// - Explicit `XFLARE_STREAM_MEM_OPS=1/true` -> enabled (when symbol + attr 115 exist).
+/// - Unset -> disabled on SM120 (`cc_major == 12`), enabled on other supported GPUs.
+#[inline]
+fn should_enable_stream_mem_ops(
+    env_val: Option<&str>,
+    cc_major: Option<i32>,
+    has_symbol: bool,
+    supports_attr115: bool,
+) -> bool {
+    if !has_symbol || !supports_attr115 {
+        return false;
+    }
+    match env_val.map(|s| s.trim()) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
+        Some(v) if !v.is_empty() => true,
+        _ => !matches!(cc_major, Some(12)),
+    }
+}
+
+#[inline]
+fn dma_query_timeout() -> std::time::Duration {
+    let ms = std::env::var("XFLARE_DMA_QUERY_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_DMA_QUERY_TIMEOUT_MS)
+        .clamp(1_000, 60_000);
+    std::time::Duration::from_millis(ms)
+}
+
+#[inline]
+fn wait_cuda_stream_bounded(
+    cu_stream_query: CuStreamQuery,
+    stream: *mut c_void,
+    timeout: std::time::Duration,
+    tag: &str,
+    layer_id: usize,
+) -> bool {
+    let t0 = std::time::Instant::now();
+    loop {
+        let qrc = unsafe { cu_stream_query(stream) };
+        if qrc == CUDA_SUCCESS {
+            return true;
+        }
+        if qrc != CUDA_ERROR_NOT_READY {
+            eprintln!("[{tag}] ERROR: cuStreamQuery failed qrc={qrc} layer={layer_id}");
+            return false;
+        }
+        if t0.elapsed() >= timeout {
+            eprintln!(
+                "[{tag}] ERROR: cuStreamQuery timed out after {}ms (qrc=600 CUDA_ERROR_NOT_READY) layer={layer_id}",
+                t0.elapsed().as_millis()
+            );
+            return false;
+        }
+        std::hint::spin_loop();
     }
 }
 const MPOL_INTERLEAVE: i32 = 3;
@@ -550,10 +644,7 @@ impl CudaDriver {
                 return Err(format!("cuCtxSetCurrent failed: rc={rc}"));
             }
             let _ = configure_persisting_l2_for_ctx(ctx as usize);
-            let stream_mem_ops_env = std::env::var("XFLARE_STREAM_MEM_OPS")
-                .ok()
-                .map(|s| s.trim() != "0" && !s.trim().eq_ignore_ascii_case("false"))
-                .unwrap_or(true);
+            let stream_mem_ops_env_raw = std::env::var("XFLARE_STREAM_MEM_OPS").ok();
             let cu_ctx_get_dev_opt: Option<CuCtxGetDevice> = if p_ctx_dev.is_null() {
                 None
             } else {
@@ -564,9 +655,29 @@ impl CudaDriver {
             } else {
                 Some(std::mem::transmute(p_dev_attr))
             };
-            let can_use_stream_mem_ops = stream_mem_ops_env
+            let cc_major =
+                probe_device_compute_capability_major(cu_ctx_get_dev_opt, cu_dev_get_attr_opt);
+            let supports_attr115 =
+                probe_stream_mem_ops_v1_attr(cu_ctx_get_dev_opt, cu_dev_get_attr_opt);
+            let can_use_stream_mem_ops = should_enable_stream_mem_ops(
+                stream_mem_ops_env_raw.as_deref(),
+                cc_major,
+                !p_wv.is_null(),
+                supports_attr115,
+            );
+            if !can_use_stream_mem_ops
+                && stream_mem_ops_env_raw.is_none()
+                && matches!(cc_major, Some(12))
                 && !p_wv.is_null()
-                && probe_stream_mem_ops_v1_attr(cu_ctx_get_dev_opt, cu_dev_get_attr_opt);
+                && supports_attr115
+            {
+                static LOGGED_SM120_STREAM_MEM_OPS_OFF: AtomicBool = AtomicBool::new(false);
+                if !LOGGED_SM120_STREAM_MEM_OPS_OFF.swap(true, Ordering::AcqRel) {
+                    eprintln!(
+                        "[xflare-swap] SM120 detected: defaulting XFLARE_STREAM_MEM_OPS=0 (pure cuMemcpyHtoDAsync_v2) to prevent multi-H2D-stream cuStreamWriteValue32 deadlock; set XFLARE_STREAM_MEM_OPS=1 to override"
+                    );
+                }
+            }
             let cu_stream_write_value32 = if can_use_stream_mem_ops {
                 Some(std::mem::transmute::<*mut c_void, CuStreamWriteValue32>(p_wv))
             } else {
@@ -3337,6 +3448,7 @@ pub struct StageDmaEngine {
     chunk_gpu_gap_ns: u64,
     last_ready_at: Option<std::time::Instant>,
     chunk_aborts: u64,
+    stream_wedged: bool,
 }
 
 unsafe impl Send for StageDmaEngine {}
@@ -3569,6 +3681,7 @@ impl StageDmaEngine {
                 chunk_gpu_gap_ns: 0,
                 last_ready_at: None,
                 chunk_aborts: 0,
+                stream_wedged: false,
             })
         }
     }
@@ -3727,6 +3840,23 @@ impl StageDmaEngine {
 
     pub fn set_host_layer_tiles(&mut self, tiles: SharedLayerTiles) {
         self.host_layer_tiles = Some(tiles);
+    }
+
+    #[inline]
+    fn check_stream_not_wedged(&mut self, ctx_label: &str, layer_id: usize) -> bool {
+        if !self.stream_wedged {
+            return true;
+        }
+        let qrc = unsafe { (self.cu_stream_query)(self.stream) };
+        if qrc == CUDA_SUCCESS {
+            self.stream_wedged = false;
+            eprintln!(
+                "[xflare-stage-dma] INFO: {ctx_label} stream recovered at layer={layer_id}"
+            );
+            true
+        } else {
+            false
+        }
     }
 
     #[inline(always)]
@@ -3962,6 +4092,9 @@ impl StageDmaEngine {
         if dst.w1_ptr == 0 {
             return false;
         }
+        if !self.check_stream_not_wedged("execute_tile_planes", layer_id) {
+            return false;
+        }
         self.ensure_cache_format(dst.fmt, dst.eff_g1_cols());
         let mut valid_slots = 0usize;
         for i in 0..STAGE_TILE_EXPERTS {
@@ -4098,16 +4231,39 @@ impl StageDmaEngine {
         }
 
         if !signaled {
+            let timeout = dma_query_timeout();
+            let t_wait = std::time::Instant::now();
+            let mut dma_ok = false;
             unsafe {
                 loop {
                     let qrc = (self.cu_stream_query)(self.stream);
-                    if qrc == CUDA_SUCCESS || qrc != 600 {
+                    if qrc == CUDA_SUCCESS {
+                        dma_ok = true;
+                        break;
+                    }
+                    if qrc != CUDA_ERROR_NOT_READY {
+                        eprintln!(
+                            "[xflare-stage-dma] ERROR: execute_tile_planes cuStreamQuery failed qrc={qrc} layer={layer_id} tiles={}",
+                            self.total_tiles
+                        );
+                        break;
+                    }
+                    if t_wait.elapsed() >= timeout {
+                        self.stream_wedged = true;
+                        eprintln!(
+                            "[xflare-stage-dma] ERROR: execute_tile_planes cuStreamQuery timed out after {}ms (qrc=600 CUDA_ERROR_NOT_READY) layer={layer_id} tiles={}",
+                            t_wait.elapsed().as_millis(),
+                            self.total_tiles
+                        );
                         break;
                     }
                     if !on_dma_wait_step() {
                         std::hint::spin_loop();
                     }
                 }
+            }
+            if !dma_ok {
+                return false;
             }
             on_dma_ready();
         }
@@ -4322,6 +4478,9 @@ impl StageDmaEngine {
             return true;
         }
         let _ = self.bind_context_to_current_thread();
+        if !self.check_stream_not_wedged("execute_prefetch_ring_v9", layer_id) {
+            return false;
+        }
         let fmt = ExpertFormat::from_code(ring_desc.expert_format as u8);
         let g1_cols = if ring_desc.g1_cols == 1 { 1 } else { 2 };
         self.ensure_cache_format(fmt, g1_cols);
@@ -4438,7 +4597,30 @@ impl StageDmaEngine {
                 ps
             } else {
                 if in_flight_slabs >= self.num_slabs {
-                    while unsafe { (self.cu_stream_query)(self.stream) } != CUDA_SUCCESS {
+                    let timeout = dma_query_timeout();
+                    let t_wait = std::time::Instant::now();
+                    loop {
+                        let qrc = unsafe { (self.cu_stream_query)(self.stream) };
+                        if qrc == CUDA_SUCCESS {
+                            break;
+                        }
+                        if qrc != CUDA_ERROR_NOT_READY {
+                            eprintln!(
+                                "[xflare-stage-dma] ERROR: execute_prefetch_ring_v9 slab-drain cuStreamQuery failed qrc={qrc} layer={layer_id}"
+                            );
+                            return false;
+                        }
+                        if abort_flag.load(Ordering::Acquire) != 0 {
+                            return false;
+                        }
+                        if t_wait.elapsed() >= timeout {
+                            self.stream_wedged = true;
+                            eprintln!(
+                                "[xflare-stage-dma] ERROR: execute_prefetch_ring_v9 slab-drain cuStreamQuery timed out after {}ms (qrc=600 CUDA_ERROR_NOT_READY) layer={layer_id}",
+                                t_wait.elapsed().as_millis()
+                            );
+                            return false;
+                        }
                         poll_publish_pref!(b);
                         std::hint::spin_loop();
                     }
@@ -4453,7 +4635,30 @@ impl StageDmaEngine {
                     &upcoming_pref,
                 );
                 if s_opt.is_none() && in_flight_slabs > 0 {
-                    while unsafe { (self.cu_stream_query)(self.stream) } != CUDA_SUCCESS {
+                    let timeout = dma_query_timeout();
+                    let t_wait = std::time::Instant::now();
+                    loop {
+                        let qrc = unsafe { (self.cu_stream_query)(self.stream) };
+                        if qrc == CUDA_SUCCESS {
+                            break;
+                        }
+                        if qrc != CUDA_ERROR_NOT_READY {
+                            eprintln!(
+                                "[xflare-stage-dma] ERROR: execute_prefetch_ring_v9 evict-drain cuStreamQuery failed qrc={qrc} layer={layer_id}"
+                            );
+                            return false;
+                        }
+                        if abort_flag.load(Ordering::Acquire) != 0 {
+                            return false;
+                        }
+                        if t_wait.elapsed() >= timeout {
+                            self.stream_wedged = true;
+                            eprintln!(
+                                "[xflare-stage-dma] ERROR: execute_prefetch_ring_v9 evict-drain cuStreamQuery timed out after {}ms (qrc=600 CUDA_ERROR_NOT_READY) layer={layer_id}",
+                                t_wait.elapsed().as_millis()
+                            );
+                            return false;
+                        }
                         poll_publish_pref!(b);
                         std::hint::spin_loop();
                     }
@@ -5675,10 +5880,13 @@ impl CpuShareEngine {
                     self.d2h_stream,
                 );
                 if rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && rc3 == CUDA_SUCCESS {
-                    while (self.cu_stream_query)(self.d2h_stream) != CUDA_SUCCESS {
-                        std::hint::spin_loop();
-                    }
-                    true
+                    wait_cuda_stream_bounded(
+                        self.cu_stream_query,
+                        self.d2h_stream,
+                        dma_query_timeout(),
+                        "xflare-cpushare-d2h",
+                        self.layer_id,
+                    )
                 } else {
                     false
                 }
@@ -6049,8 +6257,17 @@ impl CpuShareEngine {
                 (*mb_mut).cpushare.more_batches = 0;
                 return false;
             }
-            while (self.cu_stream_query)(self.h2d_stream) != CUDA_SUCCESS {
-                std::hint::spin_loop();
+            if !wait_cuda_stream_bounded(
+                self.cu_stream_query,
+                self.h2d_stream,
+                dma_query_timeout(),
+                "xflare-cpushare-h2d",
+                self.layer_id,
+            ) {
+                (*mb_mut).cpushare.batch_rows = 0;
+                (*mb_mut).cpushare.more_batches = 0;
+                self.phase = CpuSharePhase::Idle;
+                return false;
             }
             (*mb_mut).cpushare.batch_rows = n as u32;
             (*mb_mut).cpushare.more_batches = if end < total_rows { 1 } else { 0 };
@@ -7081,5 +7298,82 @@ mod tests {
         }
         assert!(!probe_stream_mem_ops_v1_attr(Some(mock_get_dev), Some(mock_attr_zero)));
         assert!(probe_stream_mem_ops_v1_attr(Some(mock_get_dev), Some(mock_attr_one)));
+    }
+
+    #[test]
+    fn test_sm120_stream_mem_ops_default_gate() {
+        unsafe extern "C" fn mock_get_dev(dev: *mut i32) -> i32 {
+            unsafe { *dev = 0; }
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn mock_cc12(pi: *mut i32, attr: i32, _dev: i32) -> i32 {
+            assert_eq!(attr, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
+            unsafe { *pi = 12; }
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn mock_cc9(pi: *mut i32, attr: i32, _dev: i32) -> i32 {
+            assert_eq!(attr, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
+            unsafe { *pi = 9; }
+            CUDA_SUCCESS
+        }
+        assert_eq!(probe_device_compute_capability_major(None, None), None);
+        assert_eq!(
+            probe_device_compute_capability_major(Some(mock_get_dev), Some(mock_cc12)),
+            Some(12)
+        );
+        assert_eq!(
+            probe_device_compute_capability_major(Some(mock_get_dev), Some(mock_cc9)),
+            Some(9)
+        );
+        // Unset env: disabled on SM120 (cc_major == 12), enabled on SM90/unknown.
+        assert!(!should_enable_stream_mem_ops(None, Some(12), true, true));
+        assert!(should_enable_stream_mem_ops(None, Some(9), true, true));
+        assert!(should_enable_stream_mem_ops(None, None, true, true));
+        // Explicit overrides honored when symbol & attr115 exist.
+        assert!(should_enable_stream_mem_ops(Some("1"), Some(12), true, true));
+        assert!(should_enable_stream_mem_ops(Some("true"), Some(12), true, true));
+        assert!(!should_enable_stream_mem_ops(Some("0"), Some(9), true, true));
+        assert!(!should_enable_stream_mem_ops(Some("false"), Some(9), true, true));
+        // Missing symbol or attr115 always disables.
+        assert!(!should_enable_stream_mem_ops(Some("1"), Some(9), false, true));
+        assert!(!should_enable_stream_mem_ops(Some("1"), Some(9), true, false));
+    }
+
+    #[test]
+    fn test_wait_cuda_stream_bounded_handles_success_error_and_timeout() {
+        use std::sync::atomic::AtomicU32;
+        static POLLS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn mock_ok_after_3(_s: *mut c_void) -> i32 {
+            let n = POLLS.fetch_add(1, Ordering::Relaxed);
+            if n < 3 { CUDA_ERROR_NOT_READY } else { CUDA_SUCCESS }
+        }
+        unsafe extern "C" fn mock_fatal_err(_s: *mut c_void) -> i32 {
+            700 // CUDA_ERROR_ILLEGAL_ADDRESS
+        }
+        unsafe extern "C" fn mock_stuck_600(_s: *mut c_void) -> i32 {
+            CUDA_ERROR_NOT_READY
+        }
+        POLLS.store(0, Ordering::Relaxed);
+        assert!(wait_cuda_stream_bounded(
+            mock_ok_after_3,
+            std::ptr::null_mut(),
+            std::time::Duration::from_millis(50),
+            "test-ok",
+            0
+        ));
+        assert!(!wait_cuda_stream_bounded(
+            mock_fatal_err,
+            std::ptr::null_mut(),
+            std::time::Duration::from_millis(50),
+            "test-err",
+            0
+        ));
+        assert!(!wait_cuda_stream_bounded(
+            mock_stuck_600,
+            std::ptr::null_mut(),
+            std::time::Duration::from_millis(5),
+            "test-timeout",
+            0
+        ));
     }
 }

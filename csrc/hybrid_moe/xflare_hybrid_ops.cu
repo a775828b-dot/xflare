@@ -964,7 +964,11 @@ __global__ void hybrid_stage_wait_kernel(
     if (expected == 0ULL) return;
     const uint64_t t_start = read_globaltimer_ns();
     while (ld_acq_sys_u64(&mb->done.done_seq) < expected) {
-        if ((read_globaltimer_ns() - t_start) > timeout_ns) {
+        const uint64_t eff_timeout_ns =
+            (ld_acq_sys_u32(&mb->abort.abort_flag) != 0u && timeout_ns > 20000000ULL)
+                ? 20000000ULL
+                : timeout_ns;
+        if ((read_globaltimer_ns() - t_start) > eff_timeout_ns) {
             st_rel_sys_u32(&mb->abort.abort_flag, 1u);
             st_rel_sys_u32(&mb->done.status, 1u);
             return;
@@ -5351,7 +5355,11 @@ __global__ void hybrid_stage_ring_wait_tile_v9_kernel(
     if (!mailbox_is_ready(mb)) return;
     const uint64_t t0 = read_globaltimer_ns();
     while (ld_acq_sys_u32(&mb->stage_ring_v9.cpu_ready_tiles) < target_ready_tiles) {
-        if ((read_globaltimer_ns() - t0) > timeout_ns) {
+        const uint64_t eff_timeout_ns =
+            (ld_acq_sys_u32(&mb->abort.abort_flag) != 0u && timeout_ns > 20000000ULL)
+                ? 20000000ULL
+                : timeout_ns;
+        if ((read_globaltimer_ns() - t0) > eff_timeout_ns) {
             st_rel_sys_u32(&mb->abort.abort_flag, 1u);
             break;
         }
