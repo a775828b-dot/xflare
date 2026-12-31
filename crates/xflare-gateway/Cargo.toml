@@ -2,7 +2,7 @@
 
 [package]
 name = "xflare-gateway"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Pure-Rust out-of-process HTTP/SSE gateway & prefix-sticky router for XFlare (OpenAI Chat/Responses + Anthropic Messages + CanonicalImageLru)"

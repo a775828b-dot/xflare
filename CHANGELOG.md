@@ -2,6 +2,17 @@
 
 All notable changes to **XFlare** are documented in this file.
 
+## [v0.10.1] - 2026-12-31
+
+### Highlights — Multi-GPU SM120 Production Hardening (PR #9 & PR #10)
+- **SM120 Copy-Engine Deadlock Prevention & Bounded Non-Blocking DMA Query (`PR #9`, `crates/xflare-cpu/src/swap.rs`, `csrc/hybrid_moe/xflare_hybrid_ops.cu`)**:
+  - Auto-detects Blackwell SM120 (`cc_major == 12`) to default `XFLARE_STREAM_MEM_OPS=0` when unset, preventing multi-H2D-stream `cuStreamWriteValue32_v2` + `cuMemcpyHtoDAsync` hardware copy-engine circular stalls under multi-instance `TP4` prefill/hot-swap overlap (explicit `XFLARE_STREAM_MEM_OPS=0|1` overrides remain honored).
+  - Bounds all 5 `cuStreamQuery` wait loops across `StageDmaEngine` (`wait_slot_stream`, `flush_all_streams`) and `CpuShareEngine` (`wait_slot`, `flush`) with `XFLARE_DMA_QUERY_TIMEOUT_MS` (default `5000 ms`), raising `abort_flag` and latching a self-healing `stream_wedged` flag instead of spinning indefinitely on wedged streams.
+  - Adds a `20 ms` (`20,000,000 ns`) `abort_flag` grace short-circuit in `hybrid_stage_wait_kernel` and `hybrid_stage_ring_wait_tile_v9_kernel` so GPU stage-wait kernels exit promptly instead of waiting out the full `5000 ms` safety timeout once host DMA aborts.
+- **Preferred-NUMA `Stage-DMA` Cushion & `4x2` / `xflare-gateway` Production Launch Flags (`PR #10`, `crates/xflare-runtime/src/main.rs`, `scripts/run-xflare-ds41-4x2-ultra.sh`, `scripts/run-xflare-gateway.sh`)**:
+  - Adds `XFLARE_STAGE_RESERVE_GIB` (`NumaStageReserve`) to hold a temporary `MPOL_PREFERRED` anonymous mapping on the rank's GPU-local NUMA node across `NativeModel::load()` and release it right before `StageDmaEngine` pinned allocation, guaranteeing local-NUMA `Stage-DMA` buffers under `numactl --preferred=<node>` without risking `OOM` under `--membind`.
+  - Wires `NUMA_POLICY_MODE=preferred`, automatic `STAGE_RESERVE_GIB=44`, `XFLARE_STREAM_MEM_OPS=0`, `XFLARE_DMA_QUERY_TIMEOUT_MS=5000`, and `xflare-gateway` `--upstream-connect-timeout-ms` / `--max-inflight-per-backend` / `--ewma-decay-ms` / `--overload-retry-ms` tuning in `scripts/run-xflare-ds41-4x2-ultra.sh` and `scripts/run-xflare-gateway.sh`.
+
 ## [v0.10.0] - 2026-12-31
 
 ### Highlights — 0-ULP Lossless Speedup (`P1-1..P1-4`, `P2-1`, `P2-2`) & Cross-Topology Upgrade
