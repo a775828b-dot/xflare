@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "xflare-gateway"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "axum",
  "base64",

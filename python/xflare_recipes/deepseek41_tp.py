@@ -856,7 +856,7 @@ def enable_ds41_tp_hybrid_hook_global(
     eff_profile = hot_profile_path if hot_profile_path is not None else os.environ.get("XFLARE_DS41_TP_HOT_PROFILE")
     eff_stage = stage_prefill if stage_prefill is not None else (os.environ.get("XFLARE_DS41_TP_STAGE_PREFILL", "1") != "0")
     eff_tile = int(stage_tile_experts if stage_tile_experts is not None else os.environ.get("XFLARE_DS41_TP_STAGE_TILE", "32"))
-    eff_min_tok = int(stage_min_tokens if stage_min_tokens is not None else os.environ.get("XFLARE_DS41_TP_STAGE_MIN_TOKENS", "1024"))
+    eff_min_tok = int(stage_min_tokens if stage_min_tokens is not None else os.environ.get("XFLARE_DS41_TP_STAGE_MIN_TOKENS", "8192"))
     if stage_layer_end is ...:
         raw_end = os.environ.get("XFLARE_DS41_TP_STAGE_LAYER_END", str(DS41_DECODER_START))
         eff_stage_end: int | None = None if raw_end.lower() in ("none", "", "0", "all") else int(raw_end)
@@ -1008,6 +1008,7 @@ def write_ds41_tp_hot_init_manifest(
     world_size: int,
     hot_ids_per_layer: Sequence[Sequence[int]],
     stage_tile_experts: int = 32,
+    stage_min_tokens: int | None = None,
     devices: Sequence[int] | None = None,
     context_recall: bool = True,
     recall_tier: str = "v3",
@@ -1031,6 +1032,7 @@ def write_ds41_tp_hot_init_manifest(
         "dec_hot_slots": len(hot_ids_per_layer[-1]) if hot_ids_per_layer else 0,
         "elastic_hot_slots": 0,
         "stage_tile_experts": int(stage_tile_experts),
+        **({"stage_min_tokens": int(stage_min_tokens)} if stage_min_tokens is not None and int(stage_min_tokens) > 0 else {}),
         "context_recall": bool(context_recall),
         "recall_tier": str(recall_tier).strip().lower() if recall_tier else "v3",
         "layer_major_prefill": bool(layer_major_prefill),

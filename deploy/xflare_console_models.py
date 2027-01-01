@@ -1,8 +1,8 @@
 """Private WebUI console wiring for XFlare pure-Rust SM120 Hybrid MoE (zero modifications to /data/fast/workspaces/xtier).
 
 Registers XFlare's pure-Rust SM120 hybrid MoE launch card inside the RTX PRO 5000 launchpad console (`xtier_launcher.py`):
-  - `XFLARE-GLM54-NVFP4-VL` (`:39504`, `GLM-5.4-NVFP4` v0.9.0 · 78L/106 逻辑层 GlmLoop · 原生 24L ViT · 512K 368B NVFP4 KV + 12G Host-KV · MXFP8 DFlash2 d=7 · Recall v4, `order=30`)
-  - `XFLARE-DS41-1214-U` (`:39504`, `DeepSeek-V4.1-Flash-1214` Native Uncensored v0.8.0 / v2.10 / v2.9b / v2.9 · 1M, `order=29`; default Core `v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3` + rollback `v29b-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl` & `v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl`, `16 GiB` DDR5 Host-KV default, zero-copy dual-Optane `1214` Engram)
+  - `XFLARE-GLM54-NVFP4-VL` (`:39504`, `GLM-5.4-NVFP4` v0.11.0 · c=4 · 78L/106 逻辑层 GlmLoop · 原生 24L ViT · 512K 368B NVFP4 KV + 12G Host-KV · MXFP8 DFlash2 d=7 · Recall v3, `order=30`)
+  - `XFLARE-DS41-1214-U` (`:39504`, `DeepSeek-V4.1-Flash-1214` Native Uncensored v0.11.0 · c=4 PD 根治 · 1M, `order=29`; default Core `v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl`, `16 GiB` DDR5 Host-KV + `--vram-exclusive` 150-Slab 防 Bélády 锁页池, zero-copy dual-Optane `1214` Engram)
   - Note (2026-12-15): Production switched to `1214`; `1017` weights/Engram archived to FX700 (`/data/fast/ds41/models/DeepSeek-V4.1-Flash-1017*`) and `XFLARE-DS41` / `XFLARE-DS41-U` retired so WebUI keeps only one XFlare DS4.1 card (`XFLARE-DS41-1214-U`).
   - Note (2026-12-14): `XFLARE-GLM53` hidden from WebUI launchpad per user request (keep XTier `glm53`; code retained).
   - Note (2026-12-08): `Inkling-2-Small` archived to FX700 (`/data/fast/ds41/models/Inkling-2-Small*`); retired from both XTier & XFlare WebUI.
@@ -60,25 +60,10 @@ UNCENSORED_CORES = {
 }
 
 UNCENSORED_1214_CORES = {
-    "v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3": (
-        ENV_ROOT / "cores" / "v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3",
+    "v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl": (
+        ENV_ROOT / "cores" / "v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl",
         "61",
-        "1214 单会话 1M 旗舰主力档（v0.8.0 · DS41-ASM 无损通用移植）· Op-2A/2B/2C + W4A16TopKSum + cuStreamWriteValue32_v2 零CE0阻塞 + 拓扑自适应19:10 + MPOL_INTERLEAVE + 1M+256 split_256 + Recall v3/v4 双档 + 纯 Rust xflare-gateway · 常驻 67.95 GiB · 2.67M 纯显存 + 16G DDR5 KV · 5域c=1均解 113.4 (code_py 127.7 +12.1%) · c=4 185.4–189.4 · 4K 1,563 (+8.6%) · 512K NIAH 11,314 · 53K |ΔNLL|=0.000773 · 10分钟 Agent Gate 62/62 (max mid-TTFT 1.644s) PASS",
-    ),
-    "v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3": (
-        ENV_ROOT / "cores" / "v210-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3",
-        "61",
-        "1214 单会话 1M 旗舰主力档（v2.10 · v0.7.0 · 上游 73a95ac+2bbdfb3+ac3f26c2a）· ABI v10.4 512–2K 批预填 DMA + 1536 独立桶 + Zen4 L1D 4×6 微核 + S=61 + ring2 16K + s2b 压缩 + 4-Ring 傲腾 Engram · 常驻 67.92 GiB · 2.71M 纯显存 (2.75M 无 Host-KV) + 16G DDR5 KV (~16.95M 总池) · 1.5K/2K 1,189/1,233 · 64K/128K 11,705/11,732 · 512K NIAH 11,294 · 53K NLL 1.20967 · 10 分钟 Agent Gate + 全量无损门禁 PASS",
-    ),
-    "v29b-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl": (
-        ENV_ROOT / "cores" / "v29b-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl",
-        "61",
-        "1214 单会话 1M 回滚档（v2.9b · ABI v10.4 · 4b29d05）· 512/1K/1.5K/2K 单发批预填 DMA + Zen4 L1D 4×6 微核 + L2 Phase B（1.5K +56% / 1K +34% / 512 +27% / 2K 稳态 1,001 tok/s）· 4K–128K (12.3K) & Decode 零回归 · 常驻 67.92 GiB · 2.71M 纯显存 + 16G DDR5 KV",
-    ),
-    "v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl": (
-        ENV_ROOT / "cores" / "v29-ds41-1214u-s61-1m-gb32-lm2k-d7-nvfp4-vl",
-        "61",
-        "1214 单会话 1M 封板回滚档（v2.9 · v0.6.0 封板 · 0-ULP / TVD=0）· S=61 + ring2 16K (4178/4180 零 miss) + s2b Scale 压缩 (-11.1 GiB RAM) + 4-Ring 傲腾 Engram 隔离核 + 宿主 SAM & 因果停时 · 常驻 67.91 GiB · 2.72M 纯显存 KV (+28.6%) + 16G DDR5 KV (~16.95M 总池) · Tier 0–3 PASS",
+        "1214 无审查单会话 1M 旗舰主力档（v0.11.0 · c=4 PD 互卡根治 + Selective Top-K）· stage_min_tokens=8192 + T=4096 Selective Top-K (64,28) 2.185× + G0 分段单调抗割线调度 + 150-Slab 2 MiB THP 防 Bélády 13/20 层钉住 + 动态子集 Pin Zone 全隔离 + Pre-Gate & 60M Persisting L2 · S=61 · 2.67M 纯显存 + 16G DDR5 KV · 53K P60 NLL=1.20831 (优于 v0.10.0) · Copy 0/28 · 10m Agent 64/64 PASS · 零拷贝双傲腾 Engram",
     ),
 }
 
@@ -110,10 +95,10 @@ GLM53_CORES = {
 
 
 GLM54_CORES = {
-    "v090-glm54-nvfp4-vl-512k-kv368-dflash2-r4": (
-        ENV_ROOT / "cores" / "v090-glm54-nvfp4-vl-512k-kv368-dflash2-r4",
+    "v0110-glm54-nvfp4-vl-512k-kv368-dflash2-c4-bp8k-r2": (
+        ENV_ROOT / "cores" / "v0110-glm54-nvfp4-vl-512k-kv368-dflash2-c4-bp8k-r2",
         "16",
-        "GLM-5.4-NVFP4 视觉多模态旗舰（v0.9.0 · 78L/106 逻辑层 GlmLoop · 原生 24L ViT · 512K 368B NVFP4 KV + 12G DDR5 KV · L26..53 2× 加权热槽 S=29.4 · W4A16_NATIVE Stage-DMA · 1.88G MXFP8 DFlash2 d=7 · 81 MiB Recall v4）",
+        "GLM-5.4-NVFP4 视觉多模态 c=4 旗舰（v0.11.0 · c=4 65图含 prefill128 · stage_min_tokens=8192 + Selective Top-K 16/48/80/112/160 + 动态 Stage-Ring 除泡 · 569K 368B NVFP4 KV + 12G DDR5 KV · c=4 Decode 27.39 tok/s [+116%] · T=64/128 888/1401ms · T=4096 13.58s [-23%] · Quality 9/9 + Vision 6/6 + Agent 5/5 + 12.3K ΔNLL=+0.00117 PASS）",
     ),
 }
 
@@ -175,7 +160,7 @@ def _build_xflare(
         "XFLARE_ELASTIC_SMT_LANES": str(o.get("smt_lanes", "0")),
         "XFLARE_SMT_ROUTE_THRESH": "24",
         "XFLARE_SMT_PARK_MS": "15",
-        "XFLARE_ENGRAM_PIN_BASE": "70,71,78,79,86,87,94,95",
+        "XFLARE_ENGRAM_PIN_BASE": "auto",
         "XFLARE_EAGER_CPUSHARE": "1",
         "XFLARE_PRIOR_MODEL": "v2",
         "XFLARE_PRESTASH_K": str(o.get("prestash", "6")),
@@ -183,7 +168,8 @@ def _build_xflare(
         "XFLARE_SWAP_BURST_MAX": burst_max,
         "XFLARE_SWAP_BURST_MAX_TOKENS": "12",
         "XFLARE_SWAP_DOORKEEPER": "1",
-        "XFLARE_SWAP_GPU_GUARD_US": "170",
+        "XFLARE_SWAP_GPU_GUARD_US": "0",
+        "XFLARE_VRAM_EXCLUSIVE": str(o.get("vram_excl", "1")),
         "XFLARE_HOST_KV_GIB": str(o.get("hostkv", "16")),
         "XFLARE_ENGRAM_CACHE_GIB": str(o.get("engram", "16")),
         "XFLARE_ENGRAM_WORKERS": "4",
@@ -202,12 +188,12 @@ def _tags_xflare(o: dict, variant: str = "1017u") -> list[str]:
     core_key = o.get("core", "")
     is_v27 = variant == "1214u" or core_key.startswith("v27-") or (variant == "1017u" and not core_key)
     if variant == "1214u":
-        is_v080 = core_key.startswith("v080-") or not core_key
+        is_v080 = core_key.startswith(("v0110-", "v0100-", "v080-")) or not core_key
         is_v210 = core_key.startswith("v210-")
         is_v29b = core_key.startswith("v29b-")
         is_v29 = core_key.startswith("v29-")
         ver_tag = (
-            "纯 Rust Helios v0.8.0 · DS41-ASM 无损移植 · 单会话 1M"
+            "纯 Rust Helios v0.11.0 · c=4 PD 互卡根治 · 单会话 1M" if (core_key.startswith("v0110-") or not core_key) else ("纯 Rust Helios v0.10.1 · Pre-Gate & 60M L2 · 单会话 1M" if core_key.startswith("v0100-") else "纯 Rust Helios v0.8.0 · DS41-ASM 无损移植 · 单会话 1M")
             if is_v080
             else (
                 "纯 Rust Helios v2.10 · v0.7.0 · 单会话 1M"
@@ -367,21 +353,20 @@ def _make_card(
     engram_shards: tuple[str, str] | None = None,
 ) -> dict:
     if variant == "1214u":
-        arch = "40 层 · 384 专家 · 1214 单会话 1M · 纯 Rust Helios v0.8.0 (DS41-ASM 无损通用移植 · Op-2A/2B/2C + W4A16TopKSum + cuStreamWriteValue32_v2 零CE0阻塞 + 拓扑自适应19:10 + MPOL_INTERLEAVE + 1M+256 split_256 + Recall v3/v4 双档 + 纯 Rust xflare-gateway) + 原生 Vision + 16.9M 分级 KV (2.67M+16G)"
+        arch = "40 层 · 384 专家 · 1214 单会话 1M · 纯 Rust Helios v0.11.0 (c=4 PD 互卡根治 · stage_min_tokens=8192 + Selective Top-K (64,28) + G0 抗割线分段单调自校准 + 150-Slab 防 Bélády 2 MiB THP 整层钉住 + Pre-Gate & 60M Persisting L2 + 纯 Rust xflare-gateway) + 原生 Vision + 16.9M 分级 KV (2.67M+16G)"
         core_hint = (
-            "DeepSeek-V4.1-Flash-1214 单会话 1M 旗舰主力档（XFlare v0.8.0，默认 v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3，保留 v210 / v29b / v29 三代回滚档）："
-            "零上游源码改动完成 DS41-ASM 无损通用移植（Op-2A/2B/2C + W4A16TopKSum + cuStreamWriteValue32_v2 零CE0阻塞 + 拓扑自适应19:10 + MPOL_INTERLEAVE + 1M+256 split_256 + Recall v3/v4 双档 + 纯 Rust xflare-gateway），"
-            "通过全量 6 道无损发版门禁：Copy 0/28、T15 PASS (c=1 104.11 +6.3%)、Quality 9/9、Multimodal 6/6、NIAH 3/3 (512K 11,314 tok/s)、53K |ΔNLL|=0.000773 (NLL 1.21044)、nsys Op-2A/2B/2C & W4A16TopKSum 实锤命中、Live xflare-gateway PNG 重编码 100% KV 命中、10 分钟经 xflare-gateway 转发 Agent Gate 62/62 PASS (mid-band max 1.644s)。"
+            "DeepSeek-V4.1-Flash-1214 单会话 1M 旗舰主力档（XFlare v0.11.0，默认 v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl）："
+            "面向 c=4 滚动 Prefill+Decode PD 互卡深度根治（stage_min_tokens=8192 + SM120 Selective Top-K (64,28) + G0 平衡抗割线分段单调自校准 + 150-Slab 2 MiB THP 防 Bélády 13/20 层钉住 + 动态子集与 Pin Zone 全隔离 + Pre-Gate & 60M Persisting L2 + 纯 Rust xflare-gateway），"
+            "实测 c=4 纯解 186.85 tok/s、3D+1P 冷预填 4K/8K/16K 2.32s/3.25s/3.58s（较 v0.10.1 提速 9.5×/13.5×/30.4×）、c=1 64K 冷预填 11,580.5 tok/s（57.08 GB/s）、Copy 0/28 与全套发版无损门禁 PASS。"
         )
         bench = {
             "kind": "agent",
-            "dec": "104.1–127.7 / 140.4–146.7 / 185.4–189.4",
-            "pre": "1563 (4K) / 10308 (128K) / 11314 (512K) / 11019 (933K)",
+            "dec": "114.6 / 145+ / 186.9 (Exp-5 66.6)",
+            "pre": "1768 (3D+1P 4K) / 11581 (c=1 64K) / 57.1 GB/s",
             "title": (
-                "2026-12-29 XFlare v0.8.0（DS41-ASM 无损通用移植）· DeepSeek-V4.1-Flash-1214 单会话 1M 全量 6 门禁与 v210 同口径 A/B 实测："
-                "Core `v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3`（74 图，常驻 67.95 GiB，2.67M 纯显存 + 16 GiB DDR5 KV，冷启 31.5s，est_step 36.82ms vs v210 37.73ms [10分钟实战 26.58ms]，avg_cpu 346.4us，timeouts=0，Swap +0 B）："
-                "5 域 c=1 均解 113.37 tok/s vs v210 110.01 (+3.1%，code_py 127.65 +12.1%，code_json 149.81 +8.1%)，c=4 185.43–189.42，T15 c=1 104.11 (+6.3%)，4K 预填 1,563 (+8.6%)，933K 冷预填 11,018.5 (+1.6%)；"
-                "c=1 Recall v4 (81.01 MiB GPU SAM, 0-VmLck) 20K 代码重构 115.59 tok/s；全套无损门禁 Copy 0/28、Quality 9/9、Multimodal 6/6、NIAH 3/3 (512K 11,314)、53K |ΔNLL|=0.000773 (NLL 1.21044)、nsys Op-2A/2B/2C & W4A16TopKSum 实锤命中、Live xflare-gateway PNG 重编码 100% KV 命中、10 分钟经 xflare-gateway 转发 Agent Gate 62/62 (mid-band max 1.644s) 与 WebUI :8090→:8000 E2E 全 PASS。"
+                "2027-01-01 XFlare v0.11.0（c=4 PD 互卡根治 + Selective Top-K）· DeepSeek-V4.1-Flash-1214 单会话 1M 实测："
+                "Core `v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl`（--vram-exclusive + 150-Slab 2 MiB THP 防 Bélády 13/20 层钉住 + stage_min_tokens=8192 + Selective Top-K (64,28) + G0 分段单调抗割线自校准，2.67M 纯显存 + 16 GiB DDR5 KV，0 B Swap）："
+                "c=4 纯 Decode 186.85 tok/s，3D+1P 冷预填 4K/8K/16K 2.316s/3.247s/3.577s（较 v0.10.1 提速 9.5×/13.5×/30.4×），Exp-5 滚动混合吞吐 1,252.8 pf / 66.6 dec tok/s（19 轮），c=1 64K 11,580.5 tok/s（峰值 11,675.3，57.08 GB/s），Copy 0/28 与全套 v0.11.0 无损发版门禁 PASS。"
             ),
         }
     elif variant == "1017":
@@ -842,7 +827,7 @@ def _build_xflare_glm54(o: dict, port: int, core_map: dict, pool_name: str = GLM
 def _tags_xflare_glm54(o: dict) -> list[str]:
     hkv = str(o.get("hostkv", "12"))
     tags = [
-        "纯 Rust Helios v0.9.0 · GlmLoop 106 逻辑层",
+        "纯 Rust Helios v0.11.0 · GlmLoop 106 逻辑层 · 真 c=4 + Selective Top-K",
         "原生 24L BF16 ViT 视觉多模态",
         "512K 纯显存 368B NVFP4 KV",
     ]
@@ -851,7 +836,7 @@ def _tags_xflare_glm54(o: dict) -> list[str]:
     else:
         tags.append("纯显存 512K 极速")
     tags.append("L26..53 2× 热槽 (S=29.4) + W4A16_NATIVE Stage-DMA")
-    tags.append("1.88G MXFP8 DFlash2 (d=7) + 81M Recall v4")
+    tags.append("1.88G MXFP8 DFlash2 (d=7) + Recall v3")
     pk = o.get("prestash", "6")
     tags.append(f"L3 预取 K={pk}" if pk != "0" else "L3 预取关")
     lanes = int(o.get("lanes", "14"))
@@ -869,7 +854,7 @@ def _glm54_options(core_map: dict):
             "default": default_core,
             "choices": choices,
             "unavailable": _core_unavailable(core_map),
-            "hint": "GLM-5.4-NVFP4 (GlmLoop 78物理/106逻辑层 · 256E) 单卡 72 GB SM120 旗舰：原生 24L ViT + 512K 368B NVFP4 KV + L26..53 2.0× 加权背包热槽 (S=29.4) + W4A16_NATIVE 无损 Stage-DMA + 1.88 GiB MXFP8 DFlash2 (d=7) + 81 MiB Recall v4。",
+            "hint": "GLM-5.4-NVFP4 (GlmLoop 78物理/106逻辑层 · 256E · v0.11.0 c=4) 单卡 72 GB SM120 旗舰：原生 24L ViT + 512K 368B NVFP4 KV + L26..53 2.0× 加权背包热槽 (S=29.4) + W4A16_NATIVE Selective Top-K Stage-DMA + 1.88 GiB MXFP8 DFlash2 (d=7) + Recall v3。",
         },
         {
             "key": "hostkv",
@@ -925,15 +910,15 @@ def _make_glm54_card(model_id: str, name: str, code: str, order: int, core_map: 
         "port": 39504,
         "served": GLM54_SERVED_MODEL,
         "spec": "DFlash2",
-        "arch": "78 物理 / 106 逻辑层 GlmLoop · 256E Native-NVFP4 (L26..53 2× 热槽 S=29.4) · 原生 24L BF16 ViT · 512K 368B NVFP4 KV + 12G Host-KV · W4A16_NATIVE Stage-DMA · 1.88G MXFP8 DFlash2 (d=7) · 81M Recall v4",
+        "arch": "78 物理 / 106 逻辑层 GlmLoop · 256E Native-NVFP4 (L26..53 2× 热槽 S=29.4) · 原生 24L BF16 ViT · 512K 368B NVFP4 KV + 12G Host-KV · W4A16_NATIVE Selective Top-K Stage-DMA · 1.88G MXFP8 DFlash2 (d=7) · Recall v3",
         "hardware": "RTX PRO 5000 72 GB · 2×EPYC 9334 NPS4 · :39504",
         "ready_timeout": 240,
         "guard_gib": 16,
         "bench": {
             "kind": "agent",
-            "dec": "18.4–21.6 tok/s（工具峰 45.0 · 500K 19.4）",
-            "pre": "613–839 tok/s（Stage-DMA 52 GB/s · 增量 512–1K 4.9–6.8s · L2 59×）",
-            "title": "XFlare v0.9.0 · GLM-5.4-NVFP4 (24L Vision + 512K 368B NVFP4 KV + 1.88G MXFP8 DFlash2 d=7 + Recall v4 + W4A16_NATIVE Stage-DMA)",
+            "dec": "19.2–21.6 (c=1) / 27.4 (c=4 +116%)",
+            "pre": "T=64/128 0.89/1.40s · T=4096 13.6s (-23%) · Stage-DMA 52 GB/s",
+            "title": "XFlare v0.11.0 · GLM-5.4-NVFP4 (c=4 + 24L Vision + 512K 368B NVFP4 KV + 1.88G MXFP8 DFlash2 d=7 + Recall v3 + Selective Top-K Stage-DMA)",
         },
         "options": _glm54_options(core_map),
         "notes": [
@@ -954,7 +939,7 @@ def configure(models: dict) -> dict:
     if any(p.is_dir() for p, _, _ in UNCENSORED_1214_CORES.values()):
         models["xflare_ds41_1214_uncensored"] = _make_card(
             "xflare_ds41_1214_uncensored",
-            "XFlare v0.8.0 · DeepSeek V4.1 Flash 1214（单会话 1M · DS41-ASM 无损移植 · 2.67M+16G KV · S=61）",
+            "XFlare v0.11.0 · DeepSeek V4.1 Flash 1214（单会话 1M · c=4 PD 根治 · 2.67M+16G KV · S=61）",
             "XFLARE-DS41-1214-U",
             29,
             UNCENSORED_1214_CORES,
@@ -968,7 +953,7 @@ def configure(models: dict) -> dict:
     if any(cp.is_dir() for cp, _, _ in GLM54_CORES.values()):
         models["xflare_glm54_nvfp4_vl"] = _make_glm54_card(
             "xflare_glm54_nvfp4_vl",
-            "XFlare v0.9.0 · GLM-5.4-NVFP4 视觉多模态旗舰（512K · 24L ViT · 368B KV · DFlash2 d=7 · Recall v4）",
+            "XFlare v0.11.0 · GLM-5.4-NVFP4 视觉多模态旗舰（512K · c=4 · 24L ViT · 368B KV · DFlash2 d=7 · Recall v3）",
             "XFLARE-GLM54-NVFP4-VL",
             30,
             GLM54_CORES,

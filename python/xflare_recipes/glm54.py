@@ -92,6 +92,14 @@ GLM54_DFLASH2_EXPECTED: dict[str, Any] = {
 }
 
 
+@dataclass
+class _RecallProposalBox:
+    """TorchDynamo fullgraph-safe container replacing `types.SimpleNamespace` for Recall v3 override."""
+    candidates: torch.Tensor
+    drafts: torch.Tensor
+    valid: torch.Tensor
+
+
 @dataclass(frozen=True)
 class XFlareGlm54TP1Config(glm54_bootstrap.PreparationConfig):
     """SM120 TP1 preparation config for GLM-5.4 with routed experts on XFlare CPU/GPU HybridMoE."""
@@ -114,8 +122,16 @@ class XFlareGlm54TP1Config(glm54_bootstrap.PreparationConfig):
     dflash2_checkpoint: str | None = None
     stage_a4_token: bool = False
     max_moe_chunk_tokens: int = 8192
+    stage_min_tokens: int = 8192
     layer_major_prefill: bool = False
     lm_sub_chunk: int = 4096
+
+    @property
+    def prefill_capacities(self) -> tuple[int, ...]:
+        caps = super().prefill_capacities
+        if 128 < self.prefill_chunk_size and 128 not in caps:
+            return (128, *caps)
+        return caps
 
 
 def load_glm54_dflash2_config(
@@ -3094,7 +3110,6 @@ class Glm54DFlash2SpeculativeDecode:
         return self.forward()
 
     def forward(self):
-        from types import SimpleNamespace
         from hyperflare_recipes.components.paged_batch import Metadata as PagedBatchMetadata
         from hyperflare_recipes.components.speculation import DRAFT_RNG_DOMAIN
         from hyperflare_recipes.recipes.glm54.batch import pack_speculative_metadata
@@ -3234,7 +3249,7 @@ class Glm54DFlash2SpeculativeDecode:
                     limits,
                 ).contiguous()
             else:
-                proposal_box = SimpleNamespace(candidates=candidates, drafts=drafts, valid=valid)
+                proposal_box = _RecallProposalBox(candidates=candidates, drafts=drafts, valid=valid)
                 _apply_recall_v3_override(
                     r,
                     source=self,
@@ -3851,7 +3866,7 @@ def prepare_rank_tp1(
         host_mode=config.host_mode,
         stage_prefill=bool(config.stage_prefill),
         stage_dma=bool(config.stage_dma),
-        stage_min_tokens=4096,
+        stage_min_tokens=int(config.stage_min_tokens),
         stage_layer_end=int(text_cfg.num_hidden_layers),
         layer_formats=(EXPERT_FMT_B12X_NVFP4,) * pool_num_layers,
         dynamic_hot_swap=bool(config.dynamic_hot_swap),
@@ -3988,6 +4003,7 @@ def write_glm54_hot_init_manifest(
     model_name: str = "GLM-5.4-NVFP4",
     hot_slots: int | None = None,
     cold_rank_order: list[list[int]] | None = None,
+    stage_min_tokens: int | None = None,
     recall_tier: str = "v3",
 ) -> Path:
     """Write `xflare_hot_init.json` for GLM-5.4 with `[[], [], []]` dense prefix and `b12x_nvfp4` formats."""
@@ -3998,5 +4014,6 @@ def write_glm54_hot_init_manifest(
         layer_formats=["b12x_nvfp4"] * len(hot_ids_per_layer),
         hot_slots=hot_slots,
         cold_rank_order=cold_rank_order,
+        stage_min_tokens=stage_min_tokens,
         recall_tier=recall_tier,
     )

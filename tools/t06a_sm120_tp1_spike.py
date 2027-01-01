@@ -169,7 +169,7 @@ def main() -> int:
     ap.add_argument("--mla-compute-mode", choices=("bf16", "auto"), default="bf16")
     ap.add_argument("--stage-prefill", action="store_true", help="Enable Phase 3 double-buffered GPU PCIe 5.0 H2D cold-expert streaming for T>=1024 prefill")
     ap.add_argument("--stage-tile-experts", type=int, default=32, help="Experts per double-buffered Stage-DMA tile (32=1.12 GiB arena; 16=0.56 GiB arena, saves 574 MiB VRAM)")
-    ap.add_argument("--stage-min-tokens", type=int, default=4096, help="Min tokens to engage Stage-DMA (default 4096: 512..2048 use ABI v10.4 single-shot batched CPU, >=4096 keeps Layer-Major Stage-DMA)")
+    ap.add_argument("--stage-min-tokens", type=int, default=8192, help="Min tokens to engage Stage-DMA (default 4096: 512..2048 use ABI v10.4 single-shot batched CPU, >=4096 keeps Layer-Major Stage-DMA)")
     ap.add_argument("--extra-mid-buckets", default="1536", help="Comma-separated extra mid-size prefill buckets (default '1536', empty string disables)")
     ap.add_argument("--stage-ring-bufs", type=int, default=2, help="Number of contiguous GPU Stage-DMA ring buffers (2=1.12 GiB double-buf, 3=1.68 GiB ring3 inter-layer prefetch)")
     ap.add_argument("--max-moe-chunk", type=int, default=16384, help="Max tokens per Stage-DMA MoE sub-chunk (16384 default; 8192 saves ~144-416 MiB scratch VRAM)")
@@ -384,6 +384,7 @@ def main() -> int:
                 cold_rank_order=cold_order_export,
                 cpushare_prefill=bool(args.cpushare_prefill),
                 stage_tile_experts=int(args.stage_tile_experts),
+                stage_min_tokens=int(args.stage_min_tokens),
                 recall_tier=getattr(prepared, "xflare_recall_tier", None) or "v3",
             )
         exp_s = round(time.monotonic() - t_exp, 2)

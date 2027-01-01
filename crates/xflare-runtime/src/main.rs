@@ -9,7 +9,8 @@
 //! 4. Starts the native Helios OpenAI-compatible HTTP server (`Server::start`) and drains cleanly
 //!    on `SIGINT` / `SIGTERM`.
 
-use flare_helios::execution::RankPeers;
+use flare_helios::execution::{GraphKind, RankPeers};
+use std::collections::BTreeMap;
 use flare_helios::runtime_core::{LoadOptions, NativeModel, Publisher, VerifiedCore};
 use flare_helios::server::{Bootstrap, Server};
 use flare_helios::startup::StartupProgress;
@@ -81,7 +82,7 @@ fn send_warmup_chat(addr: &str, model: &str, api_key: Option<&str>, prompt: &str
         _ => String::new(),
     };
     let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
     if stream.write_all(req.as_bytes()).is_err() {
@@ -116,6 +117,533 @@ fn run_boot_warmup(addr: &str, model: &str, api_key: Option<&str>) -> Option<f64
             && h4.join().unwrap_or(false)
     });
     Some(t0.elapsed().as_secs_f64())
+}
+
+fn send_warmup_chat_measured(
+    addr: &str,
+    model: &str,
+    api_key: Option<&str>,
+    prompt: &str,
+    max_tokens: u32,
+    timeout_secs: u64,
+) -> Option<(usize, u64)> {
+    let mut stream = TcpStream::connect(addr).ok()?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let payload = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "stream": false
+    })
+    .to_string();
+    let auth = match api_key {
+        Some(k) if !k.is_empty() => format!("Authorization: Bearer {k}\r\n"),
+        _ => String::new(),
+    };
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let t0 = Instant::now();
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    let elapsed_ns = t0.elapsed().as_nanos() as u64;
+    if !(raw.starts_with("HTTP/1.1 200") || raw.starts_with("HTTP/1.0 200")) {
+        return None;
+    }
+    let body = raw.split_once("\r\n\r\n")?.1;
+    // Handle chunked encoding if present
+    let json_str = if let Some(brace) = body.find('{') {
+        if let Some(rbrace) = body.rfind('}') {
+            &body[brace..=rbrace]
+        } else {
+            body
+        }
+    } else {
+        body
+    };
+    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let ptok = val.get("usage")?.get("prompt_tokens")?.as_u64()? as usize;
+    Some((ptok, elapsed_ns))
+}
+
+fn fnv1a_hex8(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:08x}", (h ^ (h >> 32)) as u32)
+}
+
+
+fn resolve_scheduler_override_env<F: Fn(&str) -> Option<String>>(
+    is_balanced_policy: bool,
+    get_env: F,
+) -> (Option<f64>, Option<f64>, Option<u64>, u32) {
+    let parse_f64 = |k: &str| -> Option<f64> {
+        get_env(k)
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
+    let parse_u64 = |k: &str| -> Option<u64> {
+        get_env(k).and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    let parse_u32 = |k: &str| -> Option<u32> {
+        get_env(k).and_then(|s| s.trim().parse::<u32>().ok())
+    };
+    let age_price = parse_f64("XFLARE_SCHED_DECODE_AGE_PRICE")
+        .or_else(|| parse_f64("XFLARE_DECODE_AGE_PRICE"))
+        .or_else(|| is_balanced_policy.then_some(0.02));
+    let ttft_target = parse_f64("XFLARE_SCHED_TTFT_TARGET_MS")
+        .or_else(|| parse_f64("XFLARE_TTFT_TARGET_MS"))
+        .or_else(|| is_balanced_policy.then_some(200.0));
+    let max_chunk = parse_u64("XFLARE_SCHED_TTFT_MAX_CHUNK")
+        .or_else(|| parse_u64("XFLARE_TTFT_MAX_CHUNK"))
+        .filter(|&v| v > 0);
+    let interleave = parse_u32("XFLARE_SCHED_TTFT_DECODE_INTERLEAVE")
+        .or_else(|| parse_u32("XFLARE_TTFT_DECODE_INTERLEAVE"))
+        .unwrap_or(2);
+    (age_price, ttft_target, max_chunk, interleave)
+}
+
+fn resolve_stage_min_tokens(core_path: &Path) -> usize {
+    if let Ok(v) = std::env::var("XFLARE_STAGE_MIN_TOKENS") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    if let Ok(txt) = std::fs::read_to_string(core_path.join("xflare_hot_init.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+            if let Some(n) = val.get("stage_min_tokens").and_then(|v| v.as_u64()) {
+                if n > 0 {
+                    return n as usize;
+                }
+            }
+        }
+    }
+    4096
+}
+
+fn cost_cache_file_path(
+    core_path: &Path,
+    publisher_fp: &str,
+    world_size: usize,
+    eff_hot_slots: usize,
+    stage_min_tokens: usize,
+) -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("XFLARE_COST_CACHE") {
+        let s = v.trim();
+        if s == "0" || s.eq_ignore_ascii_case("false") {
+            return None;
+        }
+    }
+    let dir = std::env::var("XFLARE_COST_CACHE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/tmp/xflare-cost-cache"));
+    let base = core_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("core");
+    let sanitized: String = base
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let mut fp_input = Vec::new();
+    fp_input.extend_from_slice(sanitized.as_bytes());
+    fp_input.extend_from_slice(publisher_fp.as_bytes());
+    if let Ok(meta) = std::fs::metadata(core_path.join("model.safetensors")) {
+        fp_input.extend_from_slice(&meta.len().to_le_bytes());
+    }
+    if let Ok(bytes) = std::fs::read(core_path.join("xflare_hot_init.json")) {
+        fp_input.extend_from_slice(&bytes[..bytes.len().min(4096)]);
+    }
+    let tag = fnv1a_hex8(&fp_input);
+    Some(dir.join(format!("{sanitized}_{tag}_tp{world_size}_s{eff_hot_slots}_sm{stage_min_tokens}.json")))
+}
+
+/// Piecewise-monotonic bucket enforcement (T5-4):
+/// - When `stage_min_tokens >= 8192` (Track 2 Selective Top-K Core, e.g. `v0110-ds41`), the
+///   CPU-only `BatchPrefillDma` regime (`cap < stage_min_tokens / 2`, i.e. `<= 2048`) and the
+///   GPU-accelerated Selective Top-K / Stage-DMA regime (`cap >= stage_min_tokens / 2`, i.e. `>= 4096`)
+///   are enforced monotonically *within* each regime (resetting the upper regime's safe floor to the
+///   `<= 1024` anchor) so `prefill4096` preserves its true ~1.25s cost instead of being clamped up
+///   to `prefill2048`'s ~1.98s (+58% distortion)!
+/// - When `stage_min_tokens < 8192` (legacy `v0100` Core), enforces a single monotonic curve.
+fn enforce_piecewise_monotonic_buckets(buckets: &mut BTreeMap<usize, u64>, stage_min_tokens: usize) {
+    if stage_min_tokens < 8192 {
+        let mut floor = 1_000_000u64;
+        for v in buckets.values_mut() {
+            if *v < floor {
+                *v = floor;
+            } else {
+                floor = *v;
+            }
+        }
+        return;
+    }
+    let split_cap = stage_min_tokens / 2; // 4096 when stage_min_tokens == 8192
+    let mut lo_floor = 1_000_000u64;
+    let mut upper_seed_floor = 1_000_000u64;
+    for (&cap, v) in buckets.iter_mut() {
+        if cap < split_cap {
+            if *v < lo_floor {
+                *v = lo_floor;
+            } else {
+                lo_floor = *v;
+            }
+            if cap <= 1024 {
+                upper_seed_floor = *v;
+            }
+        }
+    }
+    let mut hi_floor = upper_seed_floor.max(1_000_000);
+    for (&cap, v) in buckets.iter_mut() {
+        if cap >= split_cap {
+            if *v < hi_floor {
+                *v = hi_floor;
+            } else {
+                hi_floor = *v;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PersistedPrefillCostCache {
+    buckets: BTreeMap<usize, u64>,
+    tok_per_word: Option<f64>,
+    base_overhead: Option<usize>,
+}
+
+fn load_prefill_cost_cache(path: &Path, stage_min_tokens: usize) -> Option<PersistedPrefillCostCache> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let ver = val.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+    if ver < 3 {
+        // Invalidate pre-T5-4 version 2 cache files whose 4096 bucket was monotonically clamped to 2048.
+        return None;
+    }
+    let obj = val.get("buckets")?.as_object()?;
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let cap = k.parse::<usize>().ok()?;
+        let ns = v.as_u64()?;
+        if cap > 0 && ns >= 1_000_000 {
+            out.insert(cap, ns);
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    enforce_piecewise_monotonic_buckets(&mut out, stage_min_tokens);
+    let tok_per_word = val
+        .get("tok_per_word")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.5 && *v <= 4.0);
+    let base_overhead = val
+        .get("base_overhead")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    Some(PersistedPrefillCostCache {
+        buckets: out,
+        tok_per_word,
+        base_overhead,
+    })
+}
+
+fn save_prefill_cost_cache(
+    path: &Path,
+    buckets: &BTreeMap<usize, u64>,
+    tok_per_word: f64,
+    base_overhead: usize,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut map = serde_json::Map::new();
+    for (&cap, &ns) in buckets {
+        map.insert(cap.to_string(), serde_json::json!(ns));
+    }
+    let doc = serde_json::json!({
+        "version": 3,
+        "tok_per_word": tok_per_word,
+        "base_overhead": base_overhead,
+        "buckets": map,
+    });
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&doc).unwrap_or_default())?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn interpolate_prefill_duration_ns(cap: usize, buckets: &BTreeMap<usize, u64>) -> u64 {
+    if let Some(&exact) = buckets.get(&cap) {
+        return exact;
+    }
+    let mut lo: Option<(usize, u64)> = None;
+    let mut hi: Option<(usize, u64)> = None;
+    for (&k, &v) in buckets {
+        if k < cap {
+            lo = Some((k, v));
+        } else if hi.is_none() {
+            hi = Some((k, v));
+        }
+    }
+    match (lo, hi) {
+        (Some((c0, t0)), Some((c1, t1))) => {
+            let frac = (cap - c0) as f64 / (c1 - c0).max(1) as f64;
+            let est = (t0 as f64) + frac * ((t1 as f64) - (t0 as f64));
+            let (lo_t, hi_t) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+            (est.round().max(1_000_000.0) as u64).clamp(lo_t, hi_t)
+        }
+        (Some((c_max, t_max)), None) => {
+            // Extrapolate above largest measured bucket using top-two slope (Stage-DMA marginal slope).
+            let mut rev = buckets.iter().rev();
+            let _ = rev.next();
+            let slope_ns_per_tok = if let Some((&c_prev, &t_prev)) = rev.next() {
+                ((t_max.saturating_sub(t_prev)) as f64 / (c_max.saturating_sub(c_prev).max(1)) as f64)
+                    .clamp(15_000.0, 2_000_000.0)
+            } else {
+                35_000.0
+            };
+            t_max.saturating_add(((cap - c_max) as f64 * slope_ns_per_tok) as u64)
+        }
+        (None, Some((c_min, t_min))) => {
+            let frac = (cap as f64 / c_min.max(1) as f64).clamp(0.15, 1.0);
+            ((t_min as f64 * frac) as u64).max(40_000_000)
+        }
+        (None, None) => 500_000_000,
+    }
+}
+
+fn physics_prefill_priors(
+    graph_caps: &[usize],
+    num_layers: usize,
+    num_experts: usize,
+    eff_hot_slots: usize,
+    avg_exp_bytes: f64,
+    stage_min_tokens: usize,
+) -> BTreeMap<usize, u64> {
+    let nl = (num_layers.max(1)) as f64;
+    let cold_e = num_experts.saturating_sub(eff_hot_slots).max(1) as f64;
+    // Stage-DMA fixed weight-streaming floor across all cold experts at ~40 GB/s + marginal compute
+    let stage_base_ns = ((nl * cold_e * avg_exp_bytes.max(1.0e6)) / 38.0e9 * 1.0e9)
+        .clamp(1_200_000_000.0, 18_000_000_000.0);
+    let mut out = BTreeMap::new();
+    for &cap in graph_caps {
+        let ns = if cap < stage_min_tokens {
+            (nl * 3_500_000.0 + (cap as f64) * nl * 14_000.0) as u64
+        } else {
+            (stage_base_ns + (cap as f64) * nl * 750.0) as u64
+        };
+        out.insert(cap, ns.max(50_000_000));
+    }
+    enforce_piecewise_monotonic_buckets(&mut out, stage_min_tokens);
+    out
+}
+
+fn build_unique_probe_prompt(target_words: usize, nonce_tag: &str) -> String {
+    // Broad multi-domain vocabulary + pseudo-random numeric/punctuation entropy so
+    // MoE expert routing fanout matches real natural-language & code traffic (avoiding
+    // low-entropy repetition that under-triggers cold experts / NVMe cold-tail during calibration).
+    const WORDS: &[&str] = &[
+        "kernel", "memory", "vector", "atomic", "tensor", "stream", "matrix", "cache",
+        "buffer", "stride", "thread", "socket", "packet", "quorum", "ledger", "commit",
+        "prefix", "offset", "bucket", "window", "signal", "branch", "shadow", "stripe",
+        "region", "fabric", "domain", "layout", "worker", "router", "expert", "swizzle",
+        "pinned", "direct", "queues", "fences", "epochs", "slices", "planes", "blocks",
+        "stages", "cycles", "guards", "leases", "shards", "merges", "tables", "graphs",
+        "verify", "sample", "decode", "reduce", "gather", "expand", "repack", "upload",
+        "linear", "sparse", "curved", "smooth", "stable", "strict", "hybrid", "native",
+        "harbor", "canyon", "glacier", "nebula", "prism", "compass", "lantern", "orchard",
+        "velvet", "copper", "quartz", "basalt", "timber", "canvas", "archive", "chronicle",
+        "treaty", "voyage", "summit", "meadow", "estuary", "monsoon", "solstice", "eclipse",
+        "sonata", "fresco", "mosaic", "ballad", "theorem", "corollary", "integral", "manifold",
+        "catalyst", "isotope", "polymer", "enzyme", "genome", "cortex", "synapse", "mitosis",
+        "turbine", "flywheel", "pendulum", "caliper", "vernier", "capacitor", "inductor", "resistor",
+        "tariff", "dividend", "voucher", "invoice", "ballot", "charter", "verdict", "statute",
+        "kitchen", "saffron", "cardamom", "espresso", "sourdough", "porcelain", "terracotta", "cedar",
+        "async", "struct", "trait", "impl", "match", "Option", "Result", "unsafe",
+        "malloc", "mmap", "ioctl", "epoll", "futex", "mutex", "condvar", "rwlock",
+        "SELECT", "WHERE", "GROUP", "HAVING", "INDEX", "COMMIT", "VACUUM", "EXPLAIN",
+        "http", "grpc", "oauth", "cipher", "digest", "nonce", "header", "payload",
+        "However", "Although", "Moreover", "Therefore", "Meanwhile", "Otherwise", "Conversely", "Notably",
+        "measuring", "observing", "comparing", "estimating", "evaluating", "refining", "auditing", "balancing",
+        "rapidly", "carefully", "quietly", "precisely", "briefly", "broadly", "sharply", "steadily",
+        "between", "through", "without", "against", "beneath", "towards", "within", "beyond",
+    ];
+    const SEPS: &[&str] = &[" ", ", ", ": ", " = ", "; ", " / ", " -> ", ". "];
+    let mut s = String::with_capacity(target_words * 11 + 64);
+    s.push_str("[XFLARE-CAL-");
+    s.push_str(nonce_tag);
+    s.push_str("] ");
+    let mut x: u64 = 0x9e3779b97f4a7c15;
+    for b in nonce_tag.bytes() {
+        x = x.wrapping_mul(0xbf58476d1ce4e5b9) ^ (b as u64);
+    }
+    for i in 0..target_words {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let w = WORDS[((x >> 32) as usize + i) % WORDS.len()];
+        s.push_str(w);
+        if i % 3 == 2 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let num = (x >> 16) % 997;
+            s.push(' ');
+            s.push_str(&num.to_string());
+        }
+        if (i & 15) == 15 {
+            s.push_str(". ");
+        } else if i % 5 == 4 {
+            let sep = SEPS[((x >> 48) as usize) % SEPS.len()];
+            s.push_str(sep);
+        } else {
+            s.push(' ');
+        }
+    }
+    s.push_str("OK.");
+    s
+}
+
+fn probe_and_persist_prefill_costs(
+    addr: &str,
+    model: &str,
+    api_key: Option<&str>,
+    graph_caps: &[usize],
+    cache_path: &Path,
+    existing_cache: Option<&PersistedPrefillCostCache>,
+    anchors_only: bool,
+    stage_min_tokens: usize,
+) -> Option<BTreeMap<usize, u64>> {
+    if graph_caps.is_empty() {
+        return None;
+    }
+    let epoch_tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    let t_all = Instant::now();
+    // 1. Reuse persisted tokenizer slope on cache hit, or calibrate with 2 tiny probes on first boot.
+    let (mut tok_per_word, mut base_overhead) = match existing_cache
+        .and_then(|c| Some((c.tok_per_word?, c.base_overhead?)))
+    {
+        Some(pair) => pair,
+        None => {
+            let p0 = build_unique_probe_prompt(24, &format!("{epoch_tag}-cal0"));
+            let (tok0, _) = send_warmup_chat_measured(addr, model, api_key, &p0, 1, 60)?;
+            let p1 = build_unique_probe_prompt(88, &format!("{epoch_tag}-cal1"));
+            let (tok1, _) = send_warmup_chat_measured(addr, model, api_key, &p1, 1, 60)?;
+            let tpw = ((tok1.saturating_sub(tok0)) as f64 / 64.0).clamp(0.8, 4.5);
+            let ovh = tok0.saturating_sub((24.0 * tpw).round() as usize);
+            (tpw, ovh)
+        }
+    };
+
+
+    let max_probe_cap: usize = std::env::var("XFLARE_COST_PROBE_MAX_CAP")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(16384);
+    let budget_secs: f64 = std::env::var("XFLARE_COST_PROBE_BUDGET_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(65.0);
+
+    // 2. Full ladder on first boot; Stage-DMA anchors only on subsequent multi-concurrency restarts
+    //    (because upstream Helios `Server::start` initializes `ActionCosts::prepared` unmeasured).
+    let full_ladder: &[usize] = &[128, 256, 512, 1024, 2048, 4096, 8192, 16384];
+    let ladder: Vec<usize> = full_ladder
+        .iter()
+        .copied()
+        .filter(|&c| {
+            c <= max_probe_cap
+                && graph_caps.contains(&c)
+                && (!anchors_only || c == stage_min_tokens / 2 || c >= stage_min_tokens)
+        })
+        .collect();
+    if ladder.is_empty() {
+        return existing_cache.map(|c| c.buckets.clone());
+    }
+
+    let mut measured = existing_cache
+        .map(|c| c.buckets.clone())
+        .unwrap_or_default();
+    let mut probed_summary: Vec<String> = Vec::new();
+    for &cap in &ladder {
+        if !probed_summary.is_empty() && t_all.elapsed().as_secs_f64() >= budget_secs {
+            eprintln!(
+                "[xflare-serve] Cost probe reached {:.1}s budget before cap={}; stopping probe early",
+                budget_secs, cap
+            );
+            break;
+        }
+        // Target ~96% fill inside `(prev_cap, cap]` so `PrefillCostModel::has_near_full_observation()` is true
+        // without spilling upward into the next bucket.
+        let margin = (cap / 32).clamp(12, 96);
+        let want_body_toks = cap.saturating_sub(base_overhead + margin).max(16);
+        let mut words = ((want_body_toks as f64) / tok_per_word).round().max(12.0) as usize;
+        let prompt = build_unique_probe_prompt(words, &format!("{epoch_tag}-t{cap}"));
+        if let Some((mut actual_ptok, mut elapsed_ns)) =
+            send_warmup_chat_measured(addr, model, api_key, &prompt, 1, 180)
+        {
+            if words >= 64 && actual_ptok > base_overhead + 16 {
+                tok_per_word = ((actual_ptok - base_overhead) as f64 / words as f64).clamp(0.8, 4.5);
+            }
+            if actual_ptok > cap {
+                let adj_body = cap.saturating_sub(base_overhead + margin).max(16);
+                words = ((adj_body as f64) / tok_per_word).round().max(12.0) as usize;
+                let retry_prompt = build_unique_probe_prompt(words, &format!("{epoch_tag}-t{cap}r"));
+                if let Some((r_ptok, r_ns)) =
+                    send_warmup_chat_measured(addr, model, api_key, &retry_prompt, 1, 180)
+                {
+                    actual_ptok = r_ptok;
+                    elapsed_ns = r_ns;
+                }
+            }
+            let eff_cap = graph_caps
+                .iter()
+                .copied()
+                .find(|&c| c >= actual_ptok)
+                .unwrap_or(cap);
+            measured.insert(eff_cap, elapsed_ns);
+            probed_summary.push(format!("{eff_cap}({actual_ptok}t)={:.1}ms", elapsed_ns as f64 / 1e6));
+            if base_overhead == 0 && actual_ptok > 16 {
+                base_overhead = 8;
+            }
+        }
+    }
+    if measured.is_empty() {
+        return None;
+    }
+    enforce_piecewise_monotonic_buckets(&mut measured, stage_min_tokens);
+    if !anchors_only || existing_cache.is_none() {
+        if let Err(e) = save_prefill_cost_cache(cache_path, &measured, tok_per_word, base_overhead) {
+            eprintln!("[xflare-serve] WARNING: failed to save prefill cost cache {:?}: {e}", cache_path);
+        } else {
+            eprintln!(
+                "[xflare-serve] Persisted prefill cost cache ({:.2}s) -> {:?}: [{}]",
+                t_all.elapsed().as_secs_f64(),
+                cache_path,
+                probed_summary.join(", ")
+            );
+        }
+    } else {
+        eprintln!(
+            "[xflare-serve] Live-primed Stage-DMA cost anchors in {:.2}s (from cached slope): [{}]",
+            t_all.elapsed().as_secs_f64(),
+            probed_summary.join(", ")
+        );
+    }
+    Some(measured)
 }
 
 fn load_publishers(paths: &[PathBuf]) -> Result<Vec<Publisher>, Box<dyn std::error::Error>> {
@@ -1050,10 +1578,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         VerifiedCore::open(&core_path, &publishers, Some(0))?
     };
     let ns = verified.publisher().namespace.clone();
+    let core_publisher_fp = verified.publisher().fingerprint().to_string();
     eprintln!(
         "[xflare-serve] Verified Core publisher={} (fingerprint={}, ranks={})",
         ns,
-        verified.publisher().fingerprint(),
+        core_publisher_fp,
         verified.rank_count()
     );
     let authorized = verified.authorize(&ns, verify_weights)?;
@@ -1083,6 +1612,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prior_ezeff_slot = Arc::new(AtomicUsize::new(65));
     let prior_kmiss_x100_slot = Arc::new(AtomicUsize::new(336));
     let prior_exp_layer_ns_slot = Arc::new(AtomicUsize::new(1_800_000));
+    let prior_num_layers_slot = Arc::new(AtomicUsize::new(40));
+    let prior_num_experts_slot = Arc::new(AtomicUsize::new(256));
+    let prior_eff_hot_slot = Arc::new(AtomicUsize::new(hot_slots));
+    let prior_avg_exp_bytes_slot = Arc::new(AtomicUsize::new(18_000_000));
     let mut cpu_thread: Option<thread::JoinHandle<()>> = None;
 
     if !inspect_only {
@@ -1101,6 +1634,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let p_ezeff_slot = Arc::clone(&prior_ezeff_slot);
             let p_kmiss_slot = Arc::clone(&prior_kmiss_x100_slot);
             let p_explayer_slot = Arc::clone(&prior_exp_layer_ns_slot);
+            let p_nl_slot = Arc::clone(&prior_num_layers_slot);
+            let p_ne_slot = Arc::clone(&prior_num_experts_slot);
+            let p_hot_slot = Arc::clone(&prior_eff_hot_slot);
+            let p_expb_slot = Arc::clone(&prior_avg_exp_bytes_slot);
             let dump_p = dump_profile.clone();
             let seed_p = seed_profile.clone();
             let rest_p = effective_rest_repo.clone();
@@ -1219,6 +1756,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         p_ezeff_slot.store(e_eff.max(16), Ordering::Relaxed);
                         p_kmiss_slot.store(k_miss_x100.max(40), Ordering::Relaxed);
                         p_explayer_slot.store(exp_layer_ns.max(200_000), Ordering::Relaxed);
+                        p_nl_slot.store(xfw_manifest.num_layers.max(1), Ordering::Relaxed);
+                        p_ne_slot.store(xfw_manifest.num_experts.max(1), Ordering::Relaxed);
+                        p_hot_slot.store(eff_hot_slots, Ordering::Relaxed);
+                        p_expb_slot.store((avg_exp_bytes as usize).max(1_000_000), Ordering::Relaxed);
 
                         eprintln!(
                             "[xflare-serve] Loaded 8-NUMA {} pool '{}' ({}L x {}E, ram_slots/L={}, vram_excl={}, elastic_slots={}, cold_tail={}E, lanes={}/node, nta={}, prestash_k={}) in {:.2}s",
@@ -1703,6 +2244,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "[xflare-serve] Calibrated hybrid CPU+GPU priors on {} decode/speculative graphs ({} width-1 fallbacks demoted, {} asymmetric/tail shapes demoted)",
             calibrated_cnt, fallback_penalized_cnt, pruned_starvation_cnt
         );
+
+        // T1-1: Calibrate all prefill* / terminal_prefill* full-bucket durations BEFORE Bootstrap::load + Server::start
+        // so Helios's PrefillCostModel starts with monotonic, non-stubbed costs (eliminating slow-zone secant poisoning!).
+        let mut prefill_caps: Vec<usize> = manifest
+            .graphs
+            .iter()
+            .filter(|g| g.kind.is_prefill() && g.token_capacity > 0)
+            .map(|g| g.token_capacity)
+            .collect();
+        prefill_caps.sort_unstable();
+        prefill_caps.dedup();
+
+        let eff_hot_for_cache = prior_eff_hot_slot.load(Ordering::Acquire);
+        let stage_min_for_cache = resolve_stage_min_tokens(&core_path);
+        let ccache_path = cost_cache_file_path(
+            &core_path,
+            &core_publisher_fp,
+            world_size,
+            eff_hot_for_cache,
+            stage_min_for_cache,
+        );
+        let loaded_cost_cache = ccache_path.as_deref().and_then(|p| load_prefill_cost_cache(p, stage_min_for_cache));
+        let prefill_table = if let Some(ref cached) = loaded_cost_cache {
+            eprintln!(
+                "[xflare-serve] Loaded persisted prefill cost cache ({} buckets, stage_min_tokens={}, 0.00s) from {:?}",
+                cached.buckets.len(),
+                stage_min_for_cache,
+                ccache_path.as_ref().unwrap()
+            );
+            cached.buckets.clone()
+        } else {
+            physics_prefill_priors(
+                &prefill_caps,
+                prior_num_layers_slot.load(Ordering::Acquire),
+                prior_num_experts_slot.load(Ordering::Acquire),
+                eff_hot_for_cache,
+                prior_avg_exp_bytes_slot.load(Ordering::Acquire) as f64,
+                stage_min_for_cache,
+            )
+        };
+        let mut pf_cal_cnt = 0usize;
+        for g in &mut manifest.graphs {
+            if g.kind.is_prefill() && g.token_capacity > 0 {
+                let orig_ns = g.estimated_duration_ns;
+                let cal_ns = interpolate_prefill_duration_ns(g.token_capacity, &prefill_table);
+                g.estimated_duration_ns = cal_ns;
+                pf_cal_cnt += 1;
+                if log_graphs {
+                    eprintln!(
+                        "[xflare-graph] {:28} kind={:?} cap={} orig={:.2}ms -> cal={:.2}ms ({})",
+                        g.name,
+                        g.kind,
+                        g.token_capacity,
+                        orig_ns as f64 / 1e6,
+                        cal_ns as f64 / 1e6,
+                        if loaded_cost_cache.is_some() { "cache" } else { "physics-prior" }
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "[xflare-serve] Calibrated {} prefill/terminal-prefill graphs (source={})",
+            pf_cal_cnt,
+            if loaded_cost_cache.is_some() { "cost-cache" } else { "physics-prior" }
+        );
     } else {
         eprintln!("[xflare-serve] WARNING: no --pool specified; running GPU-hot-only (dry-run mode)");
     }
@@ -1715,8 +2321,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(ref key) = api_key {
         config["api_key"] = key.clone().into();
     }
-    if let Some(pol) = scheduler_policy {
-        config["scheduler_policy"] = pol.into();
+    let eff_policy = scheduler_policy.clone().or_else(|| {
+        std::env::var("XFLARE_SCHEDULER_POLICY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    if let Some(ref pol) = eff_policy {
+        config["scheduler_policy"] = pol.clone().into();
+    }
+    let is_balanced_policy = eff_policy
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("balanced"))
+        .unwrap_or(true);
+
+    // T1-1: Zero-patch scheduler parameter passthrough on non-zero-KV LLM cores
+    // (NEVER set `scheduler_ttft_max_chunk > 0` by default so c=1 64K prefill stays 100% Stage-DMA!).
+    let is_llm_kv_core = manifest.graphs.iter().any(|g| {
+        matches!(g.kind, GraphKind::Decode | GraphKind::Speculative | GraphKind::Prefill)
+    });
+    let mut injected_sched_keys: Vec<&'static str> = Vec::new();
+    if is_llm_kv_core && pool_manifest.is_some() {
+        let parse_env_bool = |k: &str| -> Option<bool> {
+            std::env::var(k).ok().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            })
+        };
+        let (age_v, ttft_v, max_chk_v, interleave) =
+            resolve_scheduler_override_env(is_balanced_policy, |k| std::env::var(k).ok());
+        if let Some(v) = age_v {
+            config["scheduler_decode_age_price"] = serde_json::json!(v);
+            injected_sched_keys.push("scheduler_decode_age_price");
+        }
+        if let Some(v) = ttft_v {
+            config["scheduler_ttft_target_ms"] = serde_json::json!(v);
+            injected_sched_keys.push("scheduler_ttft_target_ms");
+        }
+        if let Some(v) = max_chk_v {
+            config["scheduler_ttft_max_chunk"] = serde_json::json!(v);
+            injected_sched_keys.push("scheduler_ttft_max_chunk");
+        }
+        config["scheduler_ttft_decode_interleave"] = serde_json::json!(interleave);
+        injected_sched_keys.push("scheduler_ttft_decode_interleave");
+
+        let ttft_order = std::env::var("XFLARE_TTFT_ORDER")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s == "oldest" || s == "shortest")
+            .unwrap_or_else(|| "shortest".to_string());
+        config["scheduler_ttft_order"] = serde_json::json!(ttft_order);
+        injected_sched_keys.push("scheduler_ttft_order");
+
+        let tail_balance = parse_env_bool("XFLARE_PREFILL_TAIL_BALANCE").unwrap_or(true);
+        config["scheduler_prefill_tail_balance"] = serde_json::json!(tail_balance);
+        injected_sched_keys.push("scheduler_prefill_tail_balance");
+
+        let tail_merge = parse_env_bool("XFLARE_PREFILL_TAIL_MERGE").unwrap_or(true);
+        config["scheduler_prefill_tail_merge"] = serde_json::json!(tail_merge);
+        injected_sched_keys.push("scheduler_prefill_tail_merge");
     }
     if let Some(w) = spec_fixed_width {
         config["speculative_fixed_width"] = w.into();
@@ -1737,15 +2401,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_string()
     });
     let warmup_key = api_key.clone();
-    let mut bootstrap = Bootstrap::load(&config.to_string(), &manifest)?;
-    if let Ok(ttl_ms_s) = std::env::var("XFLARE_ESTIMATE_TTL_MS") {
-        if let Ok(ttl_ms) = ttl_ms_s.trim().parse::<u64>() {
-            if ttl_ms >= 500 {
-                bootstrap.server.scheduling_policy.estimate_ttl_ns = ttl_ms.saturating_mul(1_000_000);
-                eprintln!("[xflare-serve] Configured scheduler estimate_ttl_ms={} ms", ttl_ms);
+    let mut bootstrap = match Bootstrap::load(&config.to_string(), &manifest) {
+        Ok(b) => b,
+        Err(first_err) if !injected_sched_keys.is_empty() => {
+            eprintln!(
+                "[xflare-serve] WARNING: Bootstrap::load rejected injected scheduler keys ({first_err}); retrying without overrides"
+            );
+            if let Some(obj) = config.as_object_mut() {
+                for k in &injected_sched_keys {
+                    obj.remove(*k);
+                }
             }
+            Bootstrap::load(&config.to_string(), &manifest)?
         }
-    }
+        Err(e) => return Err(e.into()),
+    };
+    let eff_ttl_ms: u64 = std::env::var("XFLARE_ESTIMATE_TTL_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v >= 500)
+        .unwrap_or(3_600_000);
+    bootstrap.server.scheduling_policy.estimate_ttl_ns = eff_ttl_ms.saturating_mul(1_000_000);
+    eprintln!(
+        "[xflare-serve] Scheduler config: policy={} ttl_ms={} age_price={:.4} ttft_target_ms={:.1} max_chunk={} interleave={} order={:?} tail_balance={} tail_merge={}",
+        eff_policy.as_deref().unwrap_or("balanced"),
+        eff_ttl_ms,
+        bootstrap.server.scheduling_policy.decode_age_price,
+        bootstrap.server.scheduling_policy.ttft_target_ms,
+        bootstrap.server.scheduling_policy.ttft_max_chunk,
+        bootstrap.server.scheduling_policy.ttft_decode_interleave,
+        bootstrap.server.scheduling_policy.ttft_order,
+        bootstrap.server.scheduling_policy.prefill_tail_balance,
+        bootstrap.server.scheduling_policy.prefill_tail_merge,
+    );
+
+    let warmup_prefill_caps: Vec<usize> = {
+        let mut caps: Vec<usize> = manifest
+            .graphs
+            .iter()
+            .filter(|g| g.kind.is_prefill() && g.token_capacity > 0)
+            .map(|g| g.token_capacity)
+            .collect();
+        caps.sort_unstable();
+        caps.dedup();
+        caps
+    };
+    let warmup_stage_min_tokens = resolve_stage_min_tokens(&core_path);
+    let warmup_cost_cache_path = cost_cache_file_path(
+        &core_path,
+        &core_publisher_fp,
+        world_size,
+        prior_eff_hot_slot.load(Ordering::Acquire),
+        warmup_stage_min_tokens,
+    );
+    let warmup_cached_costs = warmup_cost_cache_path
+        .as_deref()
+        .and_then(|p| load_prefill_cost_cache(p, warmup_stage_min_tokens));
+    let manifest_max_active = manifest.max_active;
     let max_ctx = bootstrap.model.limits.max_sequence_tokens;
     let rank_peers = if peer_manifests.is_empty() {
         None
@@ -1781,6 +2493,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match run_boot_warmup(&addr_s, &warmup_model, warmup_key.as_deref()) {
             Some(dt) => eprintln!("[xflare-serve] Boot self-warmup complete in {:.2}s (first-request TTFT primed)", dt),
             None => eprintln!("[xflare-serve] WARNING: boot self-warmup skipped/failed (continuing)"),
+        }
+        if let Some(ref cpath) = warmup_cost_cache_path {
+            let prime_mode = std::env::var("XFLARE_COST_BOOT_PRIME")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "auto".to_string());
+            let (do_probe, anchors_only) = match prime_mode.as_str() {
+                "none" | "0" | "false" => (false, false),
+                "full" => (true, false),
+                "anchors" => (true, true),
+                _ => {
+                    if warmup_cached_costs.is_none() {
+                        (true, false)
+                    } else if manifest_max_active > 1 {
+                        (true, true)
+                    } else {
+                        (false, true)
+                    }
+                }
+            };
+            if do_probe {
+                let warmup_stage_min = resolve_stage_min_tokens(&core_path);
+                let _ = probe_and_persist_prefill_costs(
+                    &addr_s,
+                    &warmup_model,
+                    warmup_key.as_deref(),
+                    &warmup_prefill_caps,
+                    cpath,
+                    warmup_cached_costs.as_ref(),
+                    anchors_only,
+                    warmup_stage_min,
+                );
+            } else if warmup_cached_costs.is_some() {
+                eprintln!(
+                    "[xflare-serve] Cost cache hit (max_active={}, mode={}): skipped boot prefill probe (0.00s)",
+                    manifest_max_active, prime_mode
+                );
+            }
         }
     }
     drop(numa_interleave_guard);
@@ -2117,5 +2867,56 @@ mod tests {
         assert_eq!(parse_stage_reserve_bytes(Some("abc")), None);
         assert_eq!(parse_stage_reserve_bytes(Some("73")), Some(73usize << 30));
         assert_eq!(parse_stage_reserve_bytes(Some(" 0.5 ")), Some(512usize << 20));
+    }
+    #[test]
+    fn test_t3_2_scheduler_env_aliases_and_g0_defaults() {
+        // Unified G0 defaults under balanced policy; max_chunk must remain None (0)
+        let (age, ttft, max_chk, ilv) = resolve_scheduler_override_env(true, |_| None);
+        assert_eq!(age, Some(0.02));
+        assert_eq!(ttft, Some(200.0));
+        assert_eq!(max_chk, None);
+        assert_eq!(ilv, 2);
+
+        // XFLARE_SCHED_* aliases take precedence over legacy XFLARE_* vars
+        let (age2, ttft2, max_chk2, ilv2) = resolve_scheduler_override_env(true, |k| match k {
+            "XFLARE_SCHED_DECODE_AGE_PRICE" => Some("0.08".into()),
+            "XFLARE_DECODE_AGE_PRICE" => Some("0.01".into()),
+            "XFLARE_SCHED_TTFT_TARGET_MS" => Some("400.0".into()),
+            "XFLARE_SCHED_TTFT_DECODE_INTERLEAVE" => Some("8".into()),
+            "XFLARE_SCHED_TTFT_MAX_CHUNK" => Some("0".into()),
+            _ => None,
+        });
+        assert_eq!(age2, Some(0.08));
+        assert_eq!(ttft2, Some(400.0));
+        assert_eq!(max_chk2, None);
+        assert_eq!(ilv2, 8);
+    }
+
+
+    #[test]
+    fn test_t5_4_piecewise_monotonic_preserves_4096_selective_topk_dip() {
+        let mut b = BTreeMap::new();
+        b.insert(128, 303_500_000);
+        b.insert(256, 394_400_000);
+        b.insert(512, 626_700_000);
+        b.insert(1024, 1_039_200_000);
+        b.insert(2048, 1_975_200_000);
+        b.insert(4096, 1_248_200_000);
+        b.insert(8192, 2_998_700_000);
+        b.insert(16384, 3_391_300_000);
+        enforce_piecewise_monotonic_buckets(&mut b, 8192);
+        assert_eq!(b[&2048], 1_975_200_000);
+        assert_eq!(b[&4096], 1_248_200_000, "T5-4: 4096 must NOT be clamped up to 2048!");
+        assert_eq!(b[&8192], 2_998_700_000);
+        assert_eq!(b[&16384], 3_391_300_000);
+
+        // Interpolation across the non-monotonic 2048->4096 step must NOT panic
+        let mid = interpolate_prefill_duration_ns(3072, &b);
+        assert!((1_248_200_000..=1_975_200_000).contains(&mid), "got {mid}");
+
+        // Legacy stage_min_tokens=4096 stays globally monotonic
+        let mut legacy = b.clone();
+        enforce_piecewise_monotonic_buckets(&mut legacy, 4096);
+        assert_eq!(legacy[&4096], 1_975_200_000);
     }
 }

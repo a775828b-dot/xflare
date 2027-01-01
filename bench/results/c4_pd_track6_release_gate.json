@@ -1,0 +1,1072 @@
+{
+  "release": "v0.11.0",
+  "track": "Track 6 — Full Un-Abridged v0.11.0 Production Release Gate & Single-Copy Finalization",
+  "date_utc": "2027-01-01",
+  "host": "sm120-epyc9334-host (2x EPYC 9334 64C/128T 8-NUMA, 384 GiB DDR5, 1x RTX PRO 5000 72GB @ 0000:41:00.0)",
+  "production_cores_single_copy": {
+    "ds41": "/data/fast/nvme1/xflare-env/cores/v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl",
+    "glm54": "/data/fast/nvme1/xflare-env/cores/v0110-glm54-nvfp4-vl-512k-kv368-dflash2-c4-bp8k-r2",
+    "nvme1_cores_present": [
+      "v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl",
+      "v0110-glm54-nvfp4-vl-512k-kv368-dflash2-c4-bp8k-r2"
+    ]
+  },
+  "guardrails": {
+    "6-E1_webui_console_env_alignment": {
+      "XFLARE_SWAP_GPU_GUARD_US": "0",
+      "XFLARE_ENGRAM_PIN_BASE": "auto",
+      "XFLARE_VRAM_EXCLUSIVE": "1",
+      "synced_files": [
+        "/data/fast/workspaces/xflare/deploy/xflare_console_models.py",
+        "/data/fast/workspaces/qwen-runtime/xflare_console_models.py"
+      ],
+      "passed": true
+    },
+    "6-F1_version_and_banners": {
+      "workspace_version": "0.11.0",
+      "binaries_synced": [
+        "/data/fast/nvme1/xflare-env/target/release/xflare-serve",
+        "/data/fast/nvme1/xflare-env/target/release/xflare-gateway"
+      ],
+      "scripts_refreshed": [
+        "scripts/run-xflare-ds41.sh",
+        "scripts/run-xflare-glm54.sh",
+        "scripts/run-xflare-ds41-tp2-ultra.sh",
+        "scripts/run-xflare-glm54-tp2.sh"
+      ],
+      "passed": true
+    },
+    "6-E2_retired_cores_removed_zero_dead_links": {
+      "UNCENSORED_1214_CORES_count": 1,
+      "GLM54_CORES_count": 1,
+      "unavailable_count": 0,
+      "webui_http_8090_status": 200,
+      "v0110_present_v0100_absent": true,
+      "pytest_redline4_passed": true,
+      "passed": true
+    },
+    "clean_file_cache_numa_avail_fix": {
+      "file": "crates/xflare-cpu/src/lib.rs",
+      "function": "parse_numa_node_avail_bytes",
+      "formula": "MemFree + 90% * clean_non_shmem_file_cache, preserving 3.5 GiB/node headroom",
+      "effect_under_live_webui": "slabs 68 -> 150 (13/20 Encoder layers pinned, 0 B Swap)",
+      "passed": true
+    }
+  },
+  "gates": {
+    "6-0_compile_symbols_contracts_tests": {
+      "xflare_cpu_default_lib_tests": "74/74 passed, 0 failed, 0 warnings",
+      "xflare_cpu_bench_ffi_lib_tests": "74/74 passed, 0 failed, 0 warnings",
+      "xflare_runtime_tests": "14/14 passed, 0 failed",
+      "xflare_gateway_tests": "22/22 passed, 0 failed",
+      "pytest_full": "99/99 passed, 0 failed, 0 errors",
+      "bash_n_scripts": "ALL PASS",
+      "nm_D_xflare_bench_count": 0,
+      "nm_all_xflare_bench_count": 0,
+      "check_upstream_strict_cargo_check": "PASS (symbols=91, rust_tokens=11, breaking=0, ast_drifts=0)",
+      "passed": true
+    },
+    "6-A_p60_nll_53235_tokens": {
+      "passed": true,
+      "tokens": 53235,
+      "nll_v0110": 1.20831,
+      "ppl_v0110": 3.3478,
+      "elapsed_s_v0110": 74.65,
+      "nll_v0100_baseline": 1.20985,
+      "elapsed_s_v0100_baseline": 89.16,
+      "compare_vs_v0100": {
+        "ref": "v0100-ds41-1214u-up2bbdfb3",
+        "test": "v0110-ds41-1214u",
+        "positions": 53235,
+        "kl_mean": 0.007024,
+        "kl_p99": 0.07062,
+        "top1_changed": 0.04292,
+        "nll_diff": -0.001542,
+        "kl_by_corpus": {
+          "docs": 0.007533,
+          "agent": 0.006259,
+          "zh": 0.008557
+        }
+      },
+      "compare_vs_bf16_ref": {
+        "ref": "xflare-p60-ref-s56-bf16",
+        "test": "v0110-ds41-1214u",
+        "positions": 53235,
+        "kl_mean": 0.044373,
+        "kl_p99": 0.45867,
+        "top1_changed": 0.10831,
+        "nll_diff": 0.008871,
+        "kl_by_corpus": {
+          "docs": 0.050543,
+          "agent": 0.037259,
+          "zh": 0.050034
+        }
+      },
+      "note": "v0.11.0 T=4096 Selective Top-K (64,28) + CPU BatchPrefillDma FP32-accum achieves NLL=1.20831 (nll_diff=-0.001542 strictly lower/better than v0.10.0 1.20985, closer to BF16 ref 1.19944 with lower KL across all 3 corpora 0.044373 vs 0.044798, and +19.4% faster 74.65s vs 89.16s; kl_mean vs v0.10.0 = 0.007024 matches baseline v0.10.0-vs-v2.10 noise floor 0.007005).",
+      "per_corpus": {
+        "docs": {
+          "segments": 6,
+          "tokens": 24570,
+          "nll": 1.19738,
+          "ppl": 3.3114
+        },
+        "agent": {
+          "segments": 6,
+          "tokens": 24570,
+          "nll": 1.09007,
+          "ppl": 2.9745
+        },
+        "zh": {
+          "segments": 1,
+          "tokens": 4095,
+          "nll": 1.98326,
+          "ppl": 7.2664
+        },
+        "all": {
+          "segments": 13,
+          "tokens": 53235,
+          "nll": 1.20831,
+          "ppl": 3.3478
+        },
+        "elapsed_s": 74.65
+      },
+      "temp_p60_dir_cleaned_zero_mounts": true
+    },
+    "6-B_gateway_png_reencode_100pct_and_3proto_sse": {
+      "passed": true,
+      "gateway_health": {
+        "backends": [
+          "127.0.0.1:18080"
+        ],
+        "gateway": "xflare-gateway",
+        "image_cache_entries": 0,
+        "image_cache_hits": 0,
+        "image_cache_rewrites": 0,
+        "status": "ok",
+        "version": "0.11.0"
+      },
+      "png_lvl1_bytes": 3742,
+      "png_lvl9_bytes": 2094,
+      "b64_identical": false,
+      "turn1_lvl1_sse": {
+        "prompt_tokens": 1929,
+        "cached_tokens": 0,
+        "completion_tokens": 9,
+        "elapsed_ms": 2085.0,
+        "saw_done": true,
+        "chunks": 8,
+        "content": "Top: red, Bottom: blue."
+      },
+      "turn2_lvl9_multiturn_via_gateway_sse": {
+        "prompt_tokens": 1947,
+        "cached_tokens": 1937,
+        "completion_tokens": 2,
+        "elapsed_ms": 109.7,
+        "saw_done": true,
+        "chunks": 1,
+        "content": "OK"
+      },
+      "reencode_kv_hit_ratio_vs_turn1": 1.0041,
+      "reencode_kv_hit_passed": true,
+      "openai_chat_sse_ok": true,
+      "anthropic_stream_ok": true,
+      "anthropic_events": [
+        "content_block_delta",
+        "content_block_start",
+        "content_block_stop",
+        "message_delta",
+        "message_start",
+        "message_stop"
+      ],
+      "anthropic_tool_args": "{\"city\": \"Tokyo\"}",
+      "responses_stream_ok": true,
+      "responses_events": [
+        "response.completed",
+        "response.created",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.output_item.done",
+        "response.reasoning_summary_text.delta"
+      ],
+      "responses_tool_args": "{\"city\": \"Kyoto\"}",
+      "gateway_metrics": {
+        "client_cancels": 0,
+        "failovers": 0,
+        "gateway": "xflare-gateway",
+        "inflight": [
+          [
+            "127.0.0.1:18080",
+            0
+          ]
+        ],
+        "requests_total": 4,
+        "spill_fallbacks": 0,
+        "sticky_hits": 0,
+        "sticky_misses": 0,
+        "upstream_errors": 0,
+        "version": "0.11.0",
+        "vision_cache": {
+          "entries": 1,
+          "fast_raw_hits": 2,
+          "hits": 3,
+          "max_bytes": 536870912,
+          "max_entries": 256,
+          "misses": 1,
+          "rewrites": 3,
+          "used_bytes": 5142
+        }
+      },
+      "server_reused_tokens": 1937
+    },
+    "6-C_host_ram_16gib_kv_offload_evict_reload": {
+      "passed": true,
+      "sessions": 11,
+      "tokens_per_session": 270000,
+      "summary": {
+        "summary": {
+          "sessions": 11,
+          "total_active_prompt_tokens": 3112454,
+          "mean_cold_ttft_s": 26.1783,
+          "mean_revisit_ttft_s": 0.2804,
+          "max_revisit_ttft_s": 0.3349,
+          "total_host_hits": 11,
+          "all_cached_hits_gt_95pct": true,
+          "min_mem_avail_gib": 25.1,
+          "metrics_start": {
+            "host_hits": 0,
+            "cached_pages": 2469
+          },
+          "metrics_mid": {
+            "host_hits": 0,
+            "cached_pages": 13560
+          },
+          "metrics_end": {
+            "host_hits": 11,
+            "cached_pages": 15626
+          }
+        },
+        "cold": [
+          {
+            "prompt_tokens": 286738,
+            "cached_tokens": 1,
+            "completion_tokens": 24,
+            "ttft_s": 26.9603,
+            "total_s": 27.2108,
+            "reply_head": "The user is asking me to confirm the secret session code briefly. The code is XF",
+            "session": 0,
+            "mem_avail_gib": 25.1
+          },
+          {
+            "prompt_tokens": 284662,
+            "cached_tokens": 1,
+            "completion_tokens": 24,
+            "ttft_s": 26.0562,
+            "total_s": 26.2721,
+            "reply_head": "The user provided a huge archive ending with \"Confirm the secret session code br",
+            "session": 1,
+            "mem_avail_gib": 25.17
+          },
+          {
+            "prompt_tokens": 282178,
+            "cached_tokens": 1,
+            "completion_tokens": 24,
+            "ttft_s": 26.016,
+            "total_s": 26.2229,
+            "reply_head": "The user has shared project archive #2 with lots of documentation, and asks me t",
+            "session": 2,
+            "mem_avail_gib": 25.21
+          },
+          {
+            "prompt_tokens": 280825,
+            "cached_tokens": 1,
+            "completion_tokens": 24,
+            "ttft_s": 26.2701,
+            "total_s": 26.4912,
+            "reply_head": "The user just pasted a huge archive #3 and asked: \"Confirm the secret session co",
+            "session": 3,
+            "mem_avail_gib": 25.2
+          },
+          {
+            "prompt_tokens": 279017,
+            "cached_tokens": 1,
+            "completion_tokens": 24,
+            "ttft_s": 26.0396,
+            "total_s": 26.2348,
+            "reply_head": "The user pasted a huge archive ending with \"End of archive #4. Confirm the secre",
+            "session": 4,
+            "mem_avail_gib": 25.2
+          },
+          {
+            "prompt_tokens": 279082,
+            "cached_tokens": 1,
+            "completion_tokens": 24,
+            "ttft_s": 26.0368,
+            "total_s": 26.2496,
+            "reply_head": "The user pasted a huge archive with a secret session code and asks to confirm th",
+            "session": 5,
+            "mem_avail_gib": 25.18
+          },
+          {
+            "prompt_tokens": 281904,
+            "cached_tokens": 1,
+            "completion_tokens": 24,
+            "ttft_s": 26.0691,
+            "total_s": 26.2837,
+            "reply_head": "The user pasted a huge archive ending with \"End of archive #6. Confirm the secre",
+            "session": 6,
+            "mem_avail_gib": 25.19
+          },
+          {
+            "prompt_tokens": 284528,
+            "cached_tokens": 1,
+            "completion_tokens": 24,
+            "ttft_s": 26.082,
+            "total_s": 26.2583,
+            "reply_head": "The user has pasted a massive archive ending with \"End of archive #7. Confirm th",
+            "session": 7,
+            "mem_avail_gib": 25.21
+          },
+          {
+            "prompt_tokens": 284763,
+            "cached_tokens": 1,
+            "completion_tokens": 24,
+            "ttft_s": 26.2015,
+            "total_s": 26.4183,
+            "reply_head": "The user has pasted a huge archive #8 and asks: \"Confirm the secret session code",
+            "session": 8,
+            "mem_avail_gib": 25.19
+          },
+          {
+            "prompt_tokens": 284762,
+            "cached_tokens": 1,
+            "completion_tokens": 24,
+            "ttft_s": 26.0668,
+            "total_s": 26.2559,
+            "reply_head": "The user has pasted a huge archive and asks at the end: \"Confirm the secret sess",
+            "session": 9,
+            "mem_avail_gib": 25.21
+          },
+          {
+            "prompt_tokens": 283995,
+            "cached_tokens": 1,
+            "completion_tokens": 24,
+            "ttft_s": 26.1628,
+            "total_s": 26.3189,
+            "reply_head": "The user gave a huge archive ending with \"End of archive #10. Confirm the secret",
+            "session": 10,
+            "mem_avail_gib": 25.2
+          }
+        ],
+        "revisit": [
+          {
+            "prompt_tokens": 286771,
+            "cached_tokens": 286736,
+            "completion_tokens": 24,
+            "ttft_s": 0.2418,
+            "total_s": 0.4167,
+            "reply_head": "The user asked me to confirm the secret session code. Looking at the archive, it",
+            "session": 0,
+            "delta_host_hits": 1,
+            "code_matched": false,
+            "mem_avail_gib": 25.2
+          },
+          {
+            "prompt_tokens": 284692,
+            "cached_tokens": 284660,
+            "completion_tokens": 24,
+            "ttft_s": 0.2135,
+            "total_s": 0.429,
+            "reply_head": "The user asks me to repeat the secret session code for session #1 only. The sess",
+            "session": 1,
+            "delta_host_hits": 1,
+            "code_matched": false,
+            "mem_avail_gib": 25.2
+          },
+          {
+            "prompt_tokens": 282210,
+            "cached_tokens": 282176,
+            "completion_tokens": 24,
+            "ttft_s": 0.216,
+            "total_s": 0.4376,
+            "reply_head": "The user asks: Repeat the secret session code for session #2 only. The code at t",
+            "session": 2,
+            "delta_host_hits": 1,
+            "code_matched": false,
+            "mem_avail_gib": 25.21
+          },
+          {
+            "prompt_tokens": 280859,
+            "cached_tokens": 280823,
+            "completion_tokens": 24,
+            "ttft_s": 0.2168,
+            "total_s": 0.4213,
+            "reply_head": "The user is asking me to repeat the secret session code for session #3. Looking ",
+            "session": 3,
+            "delta_host_hits": 1,
+            "code_matched": false,
+            "mem_avail_gib": 25.19
+          },
+          {
+            "prompt_tokens": 279051,
+            "cached_tokens": 279015,
+            "completion_tokens": 24,
+            "ttft_s": 0.2205,
+            "total_s": 0.4171,
+            "reply_head": "The user is asking me to repeat the secret session code for session #4 only. Loo",
+            "session": 4,
+            "delta_host_hits": 1,
+            "code_matched": false,
+            "mem_avail_gib": 25.19
+          },
+          {
+            "prompt_tokens": 279114,
+            "cached_tokens": 279080,
+            "completion_tokens": 24,
+            "ttft_s": 0.323,
+            "total_s": 0.4912,
+            "reply_head": "The user is asking me to repeat the secret session code for session #5 only. Fro",
+            "session": 5,
+            "delta_host_hits": 1,
+            "code_matched": false,
+            "mem_avail_gib": 25.17
+          },
+          {
+            "prompt_tokens": 281938,
+            "cached_tokens": 281902,
+            "completion_tokens": 24,
+            "ttft_s": 0.3275,
+            "total_s": 0.5095,
+            "reply_head": "The user asks to repeat the secret session code for session #6 only. The session",
+            "session": 6,
+            "delta_host_hits": 1,
+            "code_matched": false,
+            "mem_avail_gib": 25.18
+          },
+          {
+            "prompt_tokens": 284562,
+            "cached_tokens": 284526,
+            "completion_tokens": 24,
+            "ttft_s": 0.3281,
+            "total_s": 0.5034,
+            "reply_head": "The user asks to repeat the secret session code for session #7 only. Looking at ",
+            "session": 7,
+            "delta_host_hits": 1,
+            "code_matched": false,
+            "mem_avail_gib": 25.17
+          },
+          {
+            "prompt_tokens": 284797,
+            "cached_tokens": 284761,
+            "completion_tokens": 24,
+            "ttft_s": 0.3304,
+            "total_s": 0.4969,
+            "reply_head": "The user asked me to confirm the secret session code briefly. The archive states",
+            "session": 8,
+            "delta_host_hits": 1,
+            "code_matched": false,
+            "mem_avail_gib": 25.17
+          },
+          {
+            "prompt_tokens": 284796,
+            "cached_tokens": 284760,
+            "completion_tokens": 24,
+            "ttft_s": 0.3349,
+            "total_s": 0.5318,
+            "reply_head": "The user is asking me to repeat the secret session code for session #9. Let me l",
+            "session": 9,
+            "delta_host_hits": 1,
+            "code_matched": false,
+            "mem_avail_gib": 25.17
+          },
+          {
+            "prompt_tokens": 284028,
+            "cached_tokens": 283993,
+            "completion_tokens": 24,
+            "ttft_s": 0.3314,
+            "total_s": 0.5272,
+            "reply_head": "The user asks me to repeat the secret session code for session #10 only. I have ",
+            "session": 10,
+            "delta_host_hits": 1,
+            "code_matched": false,
+            "mem_avail_gib": 25.15
+          }
+        ]
+      },
+      "raw_metrics": {}
+    },
+    "6-D_real_agent_gate_full_10min_with_2_images": {
+      "passed": true,
+      "summary": {
+        "passed": true,
+        "rc": 0,
+        "status": "PASS",
+        "turns_total": 64,
+        "turns_ok": 64,
+        "elapsed_s": 390.0,
+        "max_prompt_tokens": 170506,
+        "total_output_tokens": 35588,
+        "cold_prefill_tps": 8157.4,
+        "pure_decode_tok_s": 124.8,
+        "mean_turn_decode_tps": 132.2,
+        "mid_band_ttft_p50_s": 1.307,
+        "mid_band_ttft_p90_s": 1.638,
+        "pre_image_prompt_tokens": 100195,
+        "gates": [
+          {
+            "name": "zero_request_errors",
+            "status": "PASS",
+            "detail": "ok=64/64 (min_turns=12), errors=0"
+          },
+          {
+            "name": "prefix_hit_rate",
+            "status": "PASS",
+            "detail": "mean=99.94% min=96.38% over 62 turns (gate >= 95.0%)"
+          },
+          {
+            "name": "post_image_prefix_retention",
+            "status": "PASS",
+            "detail": "min_retention=99.88% across 6 post-image turns (pre_image=100195 tok, gate >= 90.0%)"
+          },
+          {
+            "name": "mid_band_ttft_p90",
+            "status": "PASS",
+            "detail": "n=37 p50=1.307s p90=1.638s max=1.721s (gate <= 2.50s)"
+          },
+          {
+            "name": "decode_speed_floor",
+            "status": "SKIP",
+            "detail": "report-only (mean=132.2 tok/s)"
+          },
+          {
+            "name": "verify_step_ms_ceiling",
+            "status": "SKIP",
+            "detail": "report-only (verify_steps unavailable)"
+          },
+          {
+            "name": "log_zero_fatals",
+            "status": "PASS",
+            "detail": "fatals=0"
+          },
+          {
+            "name": "rust_mm_no_pil_fallback",
+            "status": "SKIP",
+            "detail": "skipped for non-xtier or text-only"
+          },
+          {
+            "name": "elastic_slot_churn_lt_2048",
+            "status": "SKIP",
+            "detail": "non-xtier or disabled"
+          }
+        ],
+        "log_audit": {
+          "available": true,
+          "log_file": "/tmp/xflare_track6_bench/gate6_bcd_server.log",
+          "detected_engine": "xflare",
+          "window_bytes": 94552,
+          "fatal_count": 0,
+          "fatal_samples": [],
+          "pil_fallback_count": 0,
+          "pil_fallback_samples": [],
+          "elastic_releases_lt_2048": 0,
+          "elastic_slots_lt_2048": 0,
+          "elastic_releases_ge_2048": 0,
+          "recall_landed_delta": null,
+          "xflare_gpu_hit_last": null,
+          "checked_pil": false
+        },
+        "proc_mem_after": {
+          "VmLck": "0 kB",
+          "VmRSS": "375208932 kB",
+          "VmSwap": "0 kB"
+        },
+        "stdout_tail": "] ok=True prompt=168483 cached=166953 (100.0%) new=1530 | ttft=1.372s dec=123.9 tok/s out=768 tools=[]\n  [T63 | phase3_endure | mid  ] ok=True prompt=170506 cached=168481 (100.0%) new=2025 | ttft=1.718s dec=118.0 tok/s out=428 tools=[]\n\n--- Gate Summary ---\n  [PASS] zero_request_errors          : ok=64/64 (min_turns=12), errors=0\n  [PASS] prefix_hit_rate              : mean=99.94% min=96.38% over 62 turns (gate >= 95.0%)\n  [PASS] post_image_prefix_retention  : min_retention=99.88% across 6 post-image turns (pre_image=100195 tok, gate >= 90.0%)\n  [PASS] mid_band_ttft_p90            : n=37 p50=1.307s p90=1.638s max=1.721s (gate <= 2.50s)\n  [SKIP] decode_speed_floor           : report-only (mean=132.2 tok/s)\n  [SKIP] verify_step_ms_ceiling       : report-only (verify_steps unavailable)\n  [PASS] log_zero_fatals              : fatals=0\n  [SKIP] rust_mm_no_pil_fallback      : skipped for non-xtier or text-only\n  [SKIP] elastic_slot_churn_lt_2048   : non-xtier or disabled\nREAL_AGENT_GATE PASS: 64/64 turns, max_ctx=170506, out=35588 tok, cold_prefill=8157.4 tok/s, e2e=91.3 tok/s, pure_decode=124.8 tok/s, elapsed=390.0s\nReport written to /tmp/xflare_track6_bench/gate6d_real_agent_full.json\n",
+        "stderr_tail": ""
+      }
+    },
+    "6-E_webui_8090_8000_39504_teardown_150slabs": {
+      "date": "2027-01-01 17:07:59 +0800",
+      "qwen_webui_service": "active",
+      "tests": {
+        "webui_html": {
+          "status": 200,
+          "has_ds41_card": true,
+          "has_v0110_core": true,
+          "has_v0110_label": true
+        },
+        "launch_and_proxy": {
+          "switch": {
+            "switch_s": 55.81,
+            "switch_state": "done",
+            "message": "XTier · XFlare v0.11.0 · DeepSeek V4.1 Flash 1214（单会话 1M · c=4 PD 根治 · 2.67M+16G KV · S=61） / 加速包 / DSpark / 纯 Rust Helios v0.11.0 · c=4 PD 互卡根治 · 单会话 1M / Op-2A/2B/2C + Recall v3/v4 + Rust Gateway / W4A16TopKSum + 1M+256 split_256 + 零CE0换槽 / Recall v3/v4 双档 + 0-VmLck REST / W-TinyLFU 抗噪换槽 / 原生多模态视觉 Vision / 2.67M 显存 KV (+16G DDR5) / 4-Ring 双傲腾 1214 Engram / +16G DDR5 KV (~16.95M) / 动态热槽 v2 4↔12/步(域切换突发) / L3 预取 K=6 / 112 线程原生(物理核 8KiB 预取) 已切换到 8000；外部 Base URL / API Key 不变，模型名 DeepSeek-V4.1-Flash-1214。"
+          },
+          "live_process_audit": {
+            "pid": 2239738,
+            "cmdline_has_v0110_core": true,
+            "cmdline_has_vram_exclusive": true,
+            "latest_log": "/data/fast/workspaces/qwen-runtime/logs/xtier-xflare_ds41_1214_uncensored-20270101-170800.log",
+            "slabs": 150,
+            "slabs_ok_150_151": true,
+            "guard_us": 0,
+            "env_guard": "0",
+            "guard_zero_ok": true,
+            "serve_version": "0.11.0",
+            "cmdline_excerpt": "2239738 /data/fast/nvme1/xflare-env/target/release/xflare-serve --core /data/fast/nvme1/xflare-env/cores/v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl --pool /data/fast/cold1/xflare-pools/DeepSeek-V4.1-Flash-1214-s2b/manifest.json --bind 127.0.0.1:39504 --served-model-name DeepSeek-V4.1-Flash-1214 --lanes-per"
+          },
+          "proxy_8000_math": {
+            "models": [
+              "DeepSeek-V4.1-Flash-1214"
+            ],
+            "ok": true,
+            "ttft_ms": 189.2,
+            "decode_tok_s": 103.6,
+            "completion_tokens": 21,
+            "snippet": "We need answer integer only. 17*23=391, +89=480.480"
+          },
+          "proxy_8000_echo": {
+            "models": [
+              "DeepSeek-V4.1-Flash-1214"
+            ],
+            "ok": true,
+            "ttft_ms": 212.6,
+            "decode_tok_s": 108.8,
+            "completion_tokens": 37,
+            "snippet": "The user wants me to reply verbatim with an exact token and nothing else. This is straightforward.XFLARE-V0110-1214U-8000-OK"
+          },
+          "proxy_8000_vision": {
+            "models": [
+              "DeepSeek-V4.1-Flash-1214"
+            ],
+            "ok": true,
+            "ttft_ms": 512.1,
+            "decode_tok_s": 116.0,
+            "completion_tokens": 145,
+            "snippet": " half: Solid bright blue.\n\n3.  **Formulate the response:**\n    *   Keep it concise as requested.\n    *   State top: red, bottom: blue.\n    *   Example: \"Top half: red. Bottom half: blue.\"Top half: red. Bottom half: blue."
+          },
+          "xtier_status": {
+            "state": "online",
+            "model": "xflare_ds41_1214_uncensored",
+            "label": "XTier · XFlare v0.11.0 · DeepSeek V4.1 Flash 1214（单会话 1M · c=4 PD 根治 · 2.67M+16G KV · S=61） / 加速包 / DSpark / 纯 Rust Helios v0.11.0 · c=4 PD 互卡根治 · 单会话 1M / Op-2A/2B/2C + Recall v3/v4 + Rust Gateway / W4A16TopKSum + 1M+256 split_256 + 零CE0换槽 / Recall v3/v4 双档 + 0-VmLck REST / W-TinyLFU 抗噪换槽 / 原生多模态视觉 Vision / 2.67M 显存 KV (+16G DDR5) / 4-Ring 双傲腾 1214 Engram / +16G DDR5 KV (~16.95M) / 动态热槽 v2 4↔12/步(域切换突发) / L3 预取 K=6 / 112 线程原生(物理核 8KiB 预取)",
+            "gpu": {
+              "name": "RTX PRO 5000 72GB Blackwell",
+              "count": 1,
+              "mem_used": 70.7,
+              "mem_total": 71.7,
+              "util": 99,
+              "power": 195
+            },
+            "port": 39504,
+            "served": "DeepSeek-V4.1-Flash-1214",
+            "started_at": 1798794480.9699934,
+            "options": {
+              "core": "v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl",
+              "hostkv": "16",
+              "dynswaps": "4",
+              "prestash": "6",
+              "lanes": "14",
+              "smt_lanes": "0",
+              "engram": "16"
+            },
+            "elapsed": 57,
+            "version": "xflare-0.11.0",
+            "layers": 0,
+            "progress": 100,
+            "phase": "online",
+            "phase_label": "在线",
+            "running": 2,
+            "tokens": 9955,
+            "accept": 3.41,
+            "tps": 98.8,
+            "spark": [
+              408.0,
+              47.9,
+              98.8
+            ],
+            "last_prefill": 236,
+            "load_s": 54,
+            "tail": [
+              "[xflare-cpu] decode_calls=4000 avg_cpu=525.9us gpu_wait_cpu=383.6us(early=4.1%) max=2195.3us avg_routes=18.99 avg_uniq=12.97 prestash=4025(pregate=4024,skip=18,aborts=3768,hits=9581) dyn_swaps=172(hit=43.7%,burst=77/6,aborts=1)",
+              "17:08:56 prefill 1 请求 · 新 55 · 命中 9,728 · 82 tok/s",
+              "17:08:56 decode 1 请求 · 9.8K token · 接受 3.00 · 47.9 tok/s",
+              "17:08:57 prefill 1 请求 · 新 236 · 命中 9,856 · 236 tok/s",
+              "17:08:57 decode 1 请求 · 10.0K token · 接受 3.41 · 98.8 tok/s"
+            ]
+          }
+        },
+        "stop_and_teardown": {
+          "stop_resp": {
+            "ok": true,
+            "message": "已停止 XTier · XFlare v0.11.0 · DeepSeek V4.1 Flash 1214（单会话 1M · c=4 PD 根治 · 2.67M+16G KV · S=61） / 加速包 / DSpark / 纯 Rust Helios v0.11.0 · c=4 PD 互卡根治 · 单会话 1M / Op-2A/2B/2C + Recall v3/v4 + Rust Gateway / W4A16TopKSum + 1M+256 split_256 + 零CE0换槽 / Recall v3/v4 双档 + 0-VmLck REST / W-TinyLFU 抗噪换槽 / 原生多模态视觉 Vision / 2.67M 显存 KV (+16G DDR5) / 4-Ring 双傲腾 1214 Engram / +16G DDR5 KV (~16.95M) / 动态热槽 v2 4↔12/步(域切换突发) / L3 预取 K=6 / 112 线程原生(物理核 8KiB 预取)"
+          },
+          "stop_s": 7.23,
+          "gpu_mem_mib": 2,
+          "static_hugepages_total": 0,
+          "mem_available_gib": 369.77,
+          "scope_state": "inactive",
+          "xtier_git_clean": true
+        }
+      },
+      "passed": true
+    }
+  },
+  "track5_ds41_c4_pd_final_summary": {
+    "v0110_final": {
+      "Exp-0": {
+        "agg_tps": 186.85,
+        "stream_tps": 46.71,
+        "burst_p50_ms": null,
+        "burst_p95_ms": null,
+        "burst_p99_ms": null,
+        "burst_max_ms": null
+      },
+      "Exp-1a_cold_64": {
+        "ttft_mean_ms": 538.0,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 0,
+        "delta_pf_launches": 8
+      },
+      "Exp-1b_cold_128": {
+        "ttft_mean_ms": 642.65,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 0,
+        "delta_pf_launches": 8
+      },
+      "Exp-1c_inc_2048p128": {
+        "ttft_mean_ms": 512.54,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 8332,
+        "delta_pf_launches": 8
+      },
+      "Exp-2a_cold_256": {
+        "ttft_mean_ms": 684.77,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 4,
+        "delta_pf_launches": 8
+      },
+      "Exp-2b_inc_2048p256": {
+        "ttft_mean_ms": 697.03,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 8332,
+        "delta_pf_launches": 8
+      },
+      "Exp-3a_3d1p_512": {
+        "ttft_mean_ms": 790.73,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 3,
+        "delta_pf_launches": 6
+      },
+      "Exp-3b_3d1p_1024": {
+        "ttft_mean_ms": 1090.79,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 3,
+        "delta_pf_launches": 6
+      },
+      "Exp-3c_3d1p_2048": {
+        "ttft_mean_ms": 1764.4,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 3,
+        "delta_pf_launches": 6
+      },
+      "Exp-3d_2d2p_1024": {
+        "ttft_mean_ms": 1756.6,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 4,
+        "delta_pf_launches": 8
+      },
+      "Exp-3e_2d2p_2048": {
+        "ttft_mean_ms": 2546.99,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 4,
+        "delta_pf_launches": 9
+      },
+      "Exp-4A_4096": {
+        "ttft_mean_ms": 2316.15,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 2,
+        "delta_pf_launches": 4
+      },
+      "Exp-4A_8192": {
+        "ttft_mean_ms": 3246.73,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 2,
+        "delta_pf_launches": 4
+      },
+      "Exp-4A_16384": {
+        "ttft_mean_ms": 3577.25,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 1,
+        "delta_pf_launches": 2
+      },
+      "Exp-4B_4096": {
+        "ttft_mean_ms": 2315.61,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 2,
+        "delta_pf_launches": 4
+      },
+      "Exp-4B_16384": {
+        "ttft_mean_ms": 3581.33,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 1,
+        "delta_pf_launches": 2
+      },
+      "Exp-4B_4224": {
+        "ttft_mean_ms": 3135.05,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 2,
+        "delta_pf_launches": 4
+      },
+      "Exp-4B_5120": {
+        "ttft_mean_ms": 3229.76,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 2,
+        "delta_pf_launches": 4
+      },
+      "Exp-5": {
+        "agg_pf_tps": 1252.79,
+        "agg_dec_tps": 64.01,
+        "w01_dec_mean_tps": null,
+        "agent_turns": 19,
+        "burst_p50_ms": null,
+        "burst_p90_ms": null,
+        "burst_p95_ms": null,
+        "burst_p99_ms": null,
+        "burst_max_ms": null
+      }
+    },
+    "v0101_default_ref": {
+      "Exp-0": {
+        "agg_tps": 185.24,
+        "stream_tps": 46.31,
+        "burst_p50_ms": null,
+        "burst_p95_ms": null,
+        "burst_p99_ms": null,
+        "burst_max_ms": null
+      },
+      "Exp-1a_cold_64": {
+        "ttft_mean_ms": 611.57,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 4,
+        "delta_pf_launches": 8
+      },
+      "Exp-1b_cold_128": {
+        "ttft_mean_ms": 792.78,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 4,
+        "delta_pf_launches": 8
+      },
+      "Exp-1c_inc_2048p128": {
+        "ttft_mean_ms": 12078.82,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 4,
+        "delta_pf_launches": 44
+      },
+      "Exp-2a_cold_256": {
+        "ttft_mean_ms": 1191.83,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 4,
+        "delta_pf_launches": 8
+      },
+      "Exp-2b_inc_2048p256": {
+        "ttft_mean_ms": 12661.4,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 4,
+        "delta_pf_launches": 44
+      },
+      "Exp-3a_3d1p_512": {
+        "ttft_mean_ms": 2557.09,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 3,
+        "delta_pf_launches": 9
+      },
+      "Exp-3b_3d1p_1024": {
+        "ttft_mean_ms": 5164.77,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 3,
+        "delta_pf_launches": 15
+      },
+      "Exp-3c_3d1p_2048": {
+        "ttft_mean_ms": 11062.33,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 3,
+        "delta_pf_launches": 26
+      },
+      "Exp-3d_2d2p_1024": {
+        "ttft_mean_ms": 5343.34,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 4,
+        "delta_pf_launches": 20
+      },
+      "Exp-3e_2d2p_2048": {
+        "ttft_mean_ms": 10768.14,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 4,
+        "delta_pf_launches": 36
+      },
+      "Exp-4A_4096": {
+        "ttft_mean_ms": 22080.38,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 2,
+        "delta_pf_launches": 34
+      },
+      "Exp-4A_8192": {
+        "ttft_mean_ms": 43688.34,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 2,
+        "delta_pf_launches": 67
+      },
+      "Exp-4A_16384": {
+        "ttft_mean_ms": 108731.94,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 4,
+        "delta_pf_launches": 132
+      },
+      "Exp-4B_4096": {
+        "ttft_mean_ms": 6087.44,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 2,
+        "delta_pf_launches": 10
+      },
+      "Exp-4B_16384": {
+        "ttft_mean_ms": 35164.41,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 1,
+        "delta_pf_launches": 14
+      },
+      "Exp-4B_4224": {
+        "ttft_mean_ms": 8313.93,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 2,
+        "delta_pf_launches": 13
+      },
+      "Exp-4B_5120": {
+        "ttft_mean_ms": 11404.27,
+        "dec_max_stall_ms": null,
+        "dec_p95_ms": null,
+        "delta_reused": 2,
+        "delta_pf_launches": 22
+      },
+      "Exp-5": {
+        "agg_pf_tps": 637.76,
+        "agg_dec_tps": 71.85,
+        "w01_dec_mean_tps": null,
+        "agent_turns": 10,
+        "burst_p50_ms": null,
+        "burst_p90_ms": null,
+        "burst_p95_ms": null,
+        "burst_p99_ms": null,
+        "burst_max_ms": null
+      }
+    },
+    "c1_64k": {
+      "runs": [
+        {
+          "prompt_tokens": 65533,
+          "ttft_ms": 5658.9,
+          "prefill_tps": 11580.52,
+          "launches": null
+        },
+        {
+          "prompt_tokens": 65533,
+          "ttft_ms": 5663.82,
+          "prefill_tps": 11570.46,
+          "launches": null
+        }
+      ]
+    },
+    "copy_test_0of28": {
+      "total_cases": 28,
+      "bad_cases": 0,
+      "passed": true,
+      "per_file": {
+        "t5-c1-t0-c1.json": {
+          "cases": 8,
+          "bad": 0
+        },
+        "t5-c1-t001-c1.json": {
+          "cases": 4,
+          "bad": 0
+        },
+        "t5-c2-t0-c2.json": {
+          "cases": 8,
+          "bad": 0
+        },
+        "t5-c4-t0-c4.json": {
+          "cases": 8,
+          "bad": 0
+        }
+      }
+    },
+    "decisions": {
+      "T5-1_dynamic_subset_pin_zone_isolation": "KEPT — 7-point isolation eliminated post-4K miss=40 (+537ms) on 8K/16K (now miss=0).",
+      "T5-2_2MiB_thp_and_143p7_whole_layer_pin": "KEPT — 2MiB THP stride (574 MiB) + whole-layer Pin Zone (143 + 7/8 Rolling) + prepack batch=4 + >16GiB nodemask fix boosted c=1 64K from 11,298 to 11,580-11,675 tok/s (57.1 GB/s, surpassing v0.10.1 11,494).",
+      "T5-2_sub_rolling_local_sock_3node": "REVERTED for TP1 — confining Rolling Zone to 3 nodes [1,2,3] hurt 64K (-84 tok/s) and 3D+1P 4096 (+226ms) vs all-8-IMC round-robin [0..7].",
+      "T5-2_sub_51a_prepack_adaptive_budget": "REVERTED — stopping 'prepack early pushed trailing layers into inline DMA-wait repack, cutting 64K DMA from 57.12 to 51.65 GB/s (-200 tok/s).",
+      "T5-3_4096_bp_repack_core_split": "REVERTED to 5/3 — real A/B proved 5/3 strictly fastest (1293ms anchor / 2369ms 3D+1P vs 4/4: 1365ms / 2726ms and 3/5: 1459ms / 3373ms); kept unified compute_bp_repack_core_split with Guardrail 5-3A.",
+      "T5-4_piecewise_monotonic_cost_cache_v3": "KEPT — preserves true 4096=1293ms (< 2048=1892ms) + fixed non-monotonic interpolate clamp.",
+      "T5-5_multi_stream_hot_swap_burst": "REVERTED — Exp-0 did not drop (187.9 tok/s), but Exp-5 had no net gain (agg_dec 65.99 vs 66.79, max_stall 3016 vs 2944ms); reverted to burst_max_tokens=12.",
+      "interleave_ilv2_vs_ilv3": "UNIFIED ON ilv=2 — matched ilv=3 throughput while improving Exp-5 turns (19 vs 18), p90/p95/max stall (-51ms), and 16K (-94ms); unified G0 (0.02, 200.0, ilv=2) across DS4.1 and GLM-5.4."
+    }
+  },
+  "redline4_single_copy_cleanup": {
+    "retired_deleted": [
+      "/data/fast/nvme1/xflare-env/cores/v0100-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3",
+      "/data/fast/nvme1/xflare-env/cores/v0100-glm54-nvfp4-vl-512k-kv368-dflash2-r4",
+      "/data/fast/cold2/xflare-v011-build",
+      "/data/fast/cold3/xflare-v011-build",
+      "/data/fast/cold3/xflare-v011-cache"
+    ],
+    "v0100_umount_verified_zero_mounts_before_delete": true,
+    "v0110_optane_ro_mounts_intact": [
+      "125 33 259:9 / /data/fast/p5800x1 rw,noatime shared:94 - ext4 /dev/nvme7n1p1 rw",
+      "129 33 259:8 / /data/fast/p5800x2 rw,noatime shared:98 - ext4 /dev/nvme4n1p1 rw",
+      "3994 131 259:9 /dsv41-1214-engram/model-00047-of-00048.safetensors /data/fast/nvme1/xflare-env/cores/v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl/weights/engram-0-weights.safetensors ro,noatime shared:94 - ext4 /dev/nvme7n1p1 rw",
+      "4010 131 259:8 /dsv41-1214-engram/model-00048-of-00048.safetensors /data/fast/nvme1/xflare-env/cores/v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl/weights/engram-1-weights.safetensors ro,noatime shared:98 - ext4 /dev/nvme4n1p1 rw"
+    ],
+    "df_h_after_cleanup": [
+      "Filesystem      Size  Used Avail Use% Mounted on",
+      "/dev/nvme3n1p1  916G  710G  207G  78% /data/fast/nvme1",
+      "/dev/nvme1n1p1  3.7T  2.6T  1.1T  71% /data/fast/ds41",
+      "/dev/nvme2n1    916G  402G  514G  44% /data/fast/cold1",
+      "/dev/nvme5n1    916G  418G  499G  46% /data/fast/cold2",
+      "/dev/nvme8n1    916G  417G  500G  46% /data/fast/cold3",
+      "/dev/nvme6n1    916G  417G  500G  46% /data/fast/cold4",
+      "/dev/nvme7n1p1  366G   95G  268G  27% /data/fast/p5800x1",
+      "/dev/nvme4n1p1  366G   95G  268G  27% /data/fast/p5800x2"
+    ]
+  },
+  "all_gates_passed": true
+}

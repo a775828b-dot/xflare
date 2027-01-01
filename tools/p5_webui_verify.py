@@ -26,7 +26,7 @@ PROXY = "http://127.0.0.1:8000"
 SERVED = "DeepSeek-V4.1-Flash-1214"
 MODEL_CARD_ID = "xflare_ds41_1214_uncensored"
 MODEL_CARD_CODE = "XFLARE-DS41-1214-U"
-DEFAULT_CORE = "v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3"
+DEFAULT_CORE = "v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl"
 RUNTIME_DIR = Path("/data/fast/workspaces/qwen-runtime")
 OUT = Path("/data/fast/workspaces/xflare/bench/results/v080_release_20261229/v080-webui-proxy-e2e.json")
 

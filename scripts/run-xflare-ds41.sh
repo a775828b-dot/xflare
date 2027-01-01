@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch pure-Rust XFlare (`xflare-serve` v0.10.0 / v0.8.0 / v2.10 / v2.9b / v2.9) for DeepSeek-V4.1-Flash-1214 under WebUI / xtier-dev.scope.
+# Launch pure-Rust XFlare (`xflare-serve` v0.11.0) for DeepSeek-V4.1-Flash-1214 under WebUI / xtier-dev.scope.
 #
 # Environment variables (set by deploy/xflare_console_models.py or caller):
 #   PORT                     Listening port (default 39504, matching :8000 Usage Proxy backend)
@@ -25,6 +25,8 @@
 #   XFLARE_ENV_ROOT          Toolchain/runtime root on nvme1 (default /data/fast/nvme1/xflare-env)
 #   XFLARE_GATEWAY_PORT      Optional xflare-gateway sidecar port (default empty = disabled; e.g. 8000 for community standalone use)
 #   XFLARE_GATEWAY_HOST      Optional xflare-gateway listen host when XFLARE_GATEWAY_PORT is set (default 0.0.0.0)
+#   XFLARE_SCHED_*           Optional Helios scheduler overrides (unified G0 default: age=0.02, ttft_ms=200.0, ilv=2:
+#                            XFLARE_SCHED_DECODE_AGE_PRICE, XFLARE_SCHED_TTFT_TARGET_MS, XFLARE_SCHED_TTFT_DECODE_INTERLEAVE)
 
 set -euo pipefail
 
@@ -33,6 +35,8 @@ PORT="${PORT:-39504}"
 SERVED="${XFLARE_SERVED_MODEL:-DeepSeek-V4.1-Flash-1214}"
 if [[ -n "${XFLARE_CORE:-}" ]]; then
   CORE="${XFLARE_CORE}"
+elif [[ -d "${ENV_ROOT}/cores/v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl" ]]; then
+  CORE="${ENV_ROOT}/cores/v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl"
 elif [[ -d "${ENV_ROOT}/cores/v0100-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3" ]]; then
   CORE="${ENV_ROOT}/cores/v0100-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3"
 elif [[ -d "${ENV_ROOT}/cores/v080-ds41-1214u-s61-1m-gb32-lm2k-bp4k-1536-d7-nvfp4-vl-up2bbdfb3" ]]; then
@@ -76,6 +80,8 @@ export XFLARE_EAGER_CPUSHARE="${XFLARE_EAGER_CPUSHARE:-1}"
 ENGRAM_SHARD0="${XFLARE_ENGRAM_SHARD0:-/data/fast/p5800x1/dsv41-1214-engram/model-00047-of-00048.safetensors}"
 ENGRAM_SHARD1="${XFLARE_ENGRAM_SHARD1:-/data/fast/p5800x2/dsv41-1214-engram/model-00048-of-00048.safetensors}"
 HOST_KV_GIB="${XFLARE_HOST_KV_GIB:-16}"
+VRAM_EXCL="${XFLARE_VRAM_EXCLUSIVE:-1}"
+export XFLARE_SCHED_TTFT_DECODE_INTERLEAVE="${XFLARE_SCHED_TTFT_DECODE_INTERLEAVE:-2}"
 
 BIN="${ENV_ROOT}/target/release/xflare-serve"
 if [[ ! -x "${BIN}" ]]; then
@@ -137,8 +143,11 @@ fi
 if [[ -n "${ADAPTIVE_ALPHA}" ]]; then
   EXTRA_ARGS+=(--adaptive-alpha "${ADAPTIVE_ALPHA}")
 fi
+if [[ "${VRAM_EXCL}" == "1" ]]; then
+  EXTRA_ARGS+=(--vram-exclusive)
+fi
 
-echo "[xflare] Starting pure-Rust xflare-serve on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}->${XFLARE_ELASTIC_SMT_LANES}/node[th=${XFLARE_SMT_ROUTE_THRESH},park=${XFLARE_SMT_PARK_MS}ms], prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}[burst=${XFLARE_SWAP_BURST_MAX}/tok<=${XFLARE_SWAP_BURST_MAX_TOKENS},dk=${XFLARE_SWAP_DOORKEEPER},guard=${XFLARE_SWAP_GPU_GUARD_US}us], alpha=${ADAPTIVE_ALPHA:-auto(1.0)}, engram=${ENGRAM_GIB} GiB/${ENGRAM_WORKERS}w, host_kv=${HOST_KV_GIB} GiB)"
+echo "[xflare] Starting pure-Rust xflare-serve (v0.11.0) on 127.0.0.1:${PORT} (core=${CORE}, S=${HOT_SLOTS}, lanes=${LANES}->${XFLARE_ELASTIC_SMT_LANES}/node[th=${XFLARE_SMT_ROUTE_THRESH},park=${XFLARE_SMT_PARK_MS}ms], prestash_k=${PRESTASH_K}, dyn_swaps=${DYN_SWAPS}[burst=${XFLARE_SWAP_BURST_MAX}/tok<=${XFLARE_SWAP_BURST_MAX_TOKENS},dk=${XFLARE_SWAP_DOORKEEPER},guard=${XFLARE_SWAP_GPU_GUARD_US}us], alpha=${ADAPTIVE_ALPHA:-auto(1.0)}, engram=${ENGRAM_GIB} GiB/${ENGRAM_WORKERS}w, host_kv=${HOST_KV_GIB} GiB)"
 SERVE_CMD=(
   "${BIN}"
   --core "${CORE}"

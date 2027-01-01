@@ -143,6 +143,7 @@ def write_hot_init_manifest(
     cold_rank_order: list[list[int]] | None = None,
     cpushare_prefill: bool = False,
     stage_tile_experts: int = 32,
+    stage_min_tokens: int | None = None,
     recall_tier: str = "v3",
 ) -> Path:
     """Persist exact initial GPU hot-slot `[layer][slot]` expert IDs (and optional per-layer
@@ -171,6 +172,8 @@ def write_hot_init_manifest(
         payload["cold_rank_order"] = [[int(e) for e in row] for row in cold_rank_order]
     if model_name:
         payload["model_name"] = model_name
+    if stage_min_tokens is not None and int(stage_min_tokens) > 0:
+        payload["stage_min_tokens"] = int(stage_min_tokens)
     if layer_formats is not None:
         payload["layer_formats"] = list(layer_formats)
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

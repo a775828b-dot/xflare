@@ -2913,6 +2913,49 @@ def ensure_custom_ops_registered() -> None:
     ) -> None:
         return None
 
+
+    @torch.library.custom_op(
+        "xflare::hybrid_selective_topk_plan",
+        mutates_args=("dyn_eids", "dyn_tile_maps", "gpu_mask"),
+    )
+    def _hybrid_selective_topk_plan(
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        dyn_eids: torch.Tensor,
+        dyn_tile_maps: torch.Tensor,
+        gpu_mask: torch.Tensor,
+        min_me: int,
+        n_top: int,
+        hot_slots: int,
+    ) -> None:
+        ext = load_hybrid_ops()
+        ext.hybrid_selective_topk_plan(
+            route_ids.contiguous(),
+            route_weights.contiguous(),
+            hot_slot_map.contiguous(),
+            dyn_eids,
+            dyn_tile_maps,
+            gpu_mask,
+            int(min_me),
+            int(n_top),
+            int(hot_slots),
+        )
+
+    @_hybrid_selective_topk_plan.register_fake
+    def _hybrid_selective_topk_plan_fake(
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        hot_slot_map: torch.Tensor,
+        dyn_eids: torch.Tensor,
+        dyn_tile_maps: torch.Tensor,
+        gpu_mask: torch.Tensor,
+        min_me: int,
+        n_top: int,
+        hot_slots: int,
+    ) -> None:
+        return None
+
     _OPS_REGISTERED = True
     try:
         from xflare_recipes.op2_hooks import install_op2_ingraph_hooks

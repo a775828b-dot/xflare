@@ -71,20 +71,19 @@ def compute_adaptive_topk_plan(
     batch_prefill_dma: bool = True,
     profile: str | None = None,
     tail_min_me_override: int = 0,
+    tp_world_size: int = 1,
 ) -> tuple[str, int, int] | None:
-    """Model-agnostic Stage-Split / Cold-Tile Pruning planner (zero `40L` hardcoding).
+    """Model-agnostic TP1+TP2 Selective Top-K Stage-Ring || BatchPrefillDma planner (T2-3).
 
     Returns:
-      - `("split_256", want_exp, eff_min_me)` for `T == 256` (e.g. `1M + 256` incremental prefill)
-        when `XFLARE_STAGE_SPLIT_PROFILE=adaptive_topk` and `XFLARE_BATCH_PREFILL_DMA=1`:
-        streams top `want_exp` heavy cold experts (`count >= eff_min_me`, linearly scaled by
-        `single_expert_bytes / 18.80 MB`) over PCIe 5.0 while running remaining cold misses
-        in parallel via `ABI v10.4 BatchPrefillDma`.
-      - `("stage_prune", 0, 1)` for `stage_min_tokens <= T <= 8192` (`4096, 6144, 8192`) to mask
-        zero-hit cold experts in-place at Stage-DMA entry (matching `StageSlabIndex::find_superset`
-        with 0 repack penalty).
-      - `None` for `512 <= T < stage_min_tokens` when `batch_prefill_dma=True` (100% preserving
-        `ABI v10.4 BatchPrefillDma`), for `T <= 128`, or when `profile` is disabled (`off`/`0`/`none`).
+      - `None` for `T <= 128` (uses pure expert-grouped `BatchPrefillDma` on prefill graphs)
+        or when `profile` is disabled (`off`/`0`/`none`).
+      - `("split_256", want_exp, min_me)` for `256 <= T < stage_min_tokens` (256..4096 when
+        `stage_min_tokens=8192`) balancing GPU PCIe 5.0 Stage-Ring against CPU AVX-512
+        `BatchPrefillDma` on both MXFP4 (`DS4.1`) and NVFP4 (`GLM-5.4`), with automatic
+        half-width 2x PCIe scaling for `tp_world_size >= 2`.
+      - `("stage_prune", 0, 1)` for `stage_min_tokens <= T <= 8192` to mask zero-hit cold experts
+        in-place at Stage-DMA entry.
     """
     prof = (
         os.environ.get("XFLARE_STAGE_SPLIT_PROFILE", "adaptive_topk")
@@ -97,6 +96,8 @@ def compute_adaptive_topk_plan(
         return None
     if num_layers <= 0 or not (0 <= layer < num_layers):
         return None
+    if tokens <= 128:
+        return None
 
     mid_layer = num_layers // 2
     if expert_format == EXPERT_FMT_B12X_MXFP4:
@@ -107,30 +108,48 @@ def compute_adaptive_topk_plan(
         single_exp_bytes = HybridMoeRuntime.mini_experts_plane_layout(1, hidden_size, intermediate_size, False)[5]
     scale = max(0.25, float(single_exp_bytes) / float(_ADAPTIVE_TOPK_REF_EXPERT_BYTES))
 
-    if tokens == MAX_SINGLE_SHOT_TOKENS and batch_prefill_dma and expert_format == EXPERT_FMT_B12X_MXFP4:
-        base_min_me = (
-            tail_min_me_override
-            if (tail_min_me_override > 0 and layer >= mid_layer)
-            else 7
-        )
-        eff_min_me = max(1, int(round(base_min_me * scale)))
-        return ("split_256", 8, eff_min_me)
+    def _scale_tp(want_exp: int, min_me: int) -> tuple[str, int, int]:
+        if int(tp_world_size) >= 2:
+            want_exp = min(256, ((int(round(want_exp * 1.5)) + 1) // 2) * 2)
+            min_me = max(2, int(round(min_me * 0.75)))
+        return ("split_256", int(want_exp), int(min_me))
+
+    if (
+        expert_format == EXPERT_FMT_B12X_MXFP4
+        and batch_prefill_dma
+        and MAX_SINGLE_SHOT_TOKENS <= tokens < stage_min_tokens
+    ):
+        # T3-3 SM120 20L real-weight sweep on DS4.1-1214 (MXFP4, 0% NVMe cold-tail, 100% 8-NUMA DDR5):
+        # - For T <= 2048, pure 112-thread BatchPrefillDma beats Stage-Ring split by 1.10x..1.61x
+        #   because concurrent repack steals 3/8 cores/node + DDR5 read/write bandwidth.
+        # - At T = 4096 (2048 < T < stage_min_tokens=8192), k_gpu=2 (64 heavy experts, min_me>=28)
+        #   fits 100% in the 2-buf ping-pong ring and hits the global optimum: 1,674ms (2.18x vs v0100
+        #   3,649ms full Stage-DMA, and 1.10x faster than pure BatchPrefillDma 1,843ms!).
+        if tokens <= 2048:
+            return None
+        if tokens <= 4096:
+            base_min_me = (
+                tail_min_me_override
+                if (tail_min_me_override > 0 and layer >= mid_layer)
+                else 28
+            )
+            return _scale_tp(64, max(1, int(round(base_min_me * scale))))
 
     if (
         expert_format == EXPERT_FMT_B12X_NVFP4
         and batch_prefill_dma
         and MAX_SINGLE_SHOT_TOKENS <= tokens < stage_min_tokens
     ):
-        # Concurrent GPU PCIe 5.0 Stage-Ring || CPU AVX-512 BatchPrefillDma split across 256..2048:
-        # Balances PCIe 5.0 transfer (~1.33s/tile across 103L) against dual-EPYC AVX-512 ZMM compute
-        # so 512..2048 incremental prefill TTFT drops from 13-22s down to ~2.0-4.5s!
         if tokens <= 256:
-            return ("split_256", 32, 6)
+            return _scale_tp(16, 8)
         if tokens <= 512:
-            return ("split_256", 48, 12)
+            return _scale_tp(48, 10)
         if tokens <= 1024:
-            return ("split_256", 64, 12)
-        return ("split_256", 96, 16)
+            return _scale_tp(80, 10)
+        if tokens <= 2048:
+            return _scale_tp(112, 12)
+        if tokens <= 4096:
+            return _scale_tp(160, 12)
 
     if stage_min_tokens <= tokens <= 8192:
         return ("stage_prune", 0, 1)
@@ -174,6 +193,33 @@ def _out_chunks_flat_contiguous(
         + p * moe_chunk_tokens * int(out_chunks[0].shape[1]) * out_chunks[0].element_size()
         for p in range(1, len(out_chunks))
     )
+
+
+def _commit_out_chunks(
+    res: torch.Tensor,
+    out_chunks: list[torch.Tensor] | None,
+    moe_chunk_tokens: int,
+    accumulate_into_chunks: bool,
+) -> torch.Tensor:
+    """Write or accumulate `res` into `out_chunks` (Guardrail 2: prevents uninitialized VRAM on LayerMajor T=4096)."""
+    if out_chunks is None:
+        return res
+    if len(out_chunks) == 1:
+        if accumulate_into_chunks:
+            out_chunks[0].add_(res)
+        else:
+            out_chunks[0].copy_(res)
+        return res
+    offset = 0
+    for ch in out_chunks:
+        c_tok = int(ch.shape[0]) if int(ch.shape[0]) > 0 else int(moe_chunk_tokens)
+        sl = res[offset : offset + c_tok]
+        if accumulate_into_chunks:
+            ch.add_(sl)
+        else:
+            ch.copy_(sl)
+        offset += c_tok
+    return res
 
 
 @dataclass(frozen=True)
@@ -413,6 +459,26 @@ class HybridMoeRuntime:
             p1_v9 = _extract_b12x_nvfp4_6planes(stage_experts_1)
             if p0_v9 is not None and p1_v9 is not None and p0_v9[2].ndim in (1, 2):
                 self.stage_tensors_pair_v9 = (p0_v9, p1_v9)
+            else:
+                _, sf32, _ = self.get_v9_sentinels()
+                self.stage_tensors_pair_v9 = (
+                    (
+                        stage_experts.w1_fp4,
+                        stage_experts.w1_blockscale,
+                        sf32,
+                        stage_experts.w2_fp4,
+                        stage_experts.w2_blockscale,
+                        sf32,
+                    ),
+                    (
+                        stage_experts_1.w1_fp4,
+                        stage_experts_1.w1_blockscale,
+                        sf32,
+                        stage_experts_1.w2_fp4,
+                        stage_experts_1.w2_blockscale,
+                        sf32,
+                    ),
+                )
 
     def get_dyn_split_eids_buf(self, tile_sz: int) -> torch.Tensor:
         """Lazily allocate persistent `(8, tile_sz)` int32 buffer for CUDA-Graph-safe dynamic Top-K tiles."""
@@ -1275,6 +1341,12 @@ class PreparedHybridRoutedExperts:
         **_extra_kwargs: Any,
     ) -> None:
         self.layer = layer_experts.layer
+        self.is_prefill_graph: bool = str(name).startswith(
+            ("prefill", "terminal_prefill", "scored_prefill", "packed-terminal-prefill", "lm.", "glm54_lm")
+        )
+        self.is_decode_or_spec_graph: bool = str(name).startswith(
+            ("decode", "resume", "speculative", "packed-speculative")
+        )
         self.hot_slot_map = layer_experts.hot_slot_map
         self.hot_slots = layer_experts.hot_slots
         self.num_total_experts = layer_experts.num_total_experts
@@ -1743,14 +1815,15 @@ class PreparedHybridRoutedExperts:
         self.hybrid_split_ring_moes: tuple[PreparedRoutedExperts, ...] | None = None
         self.dyn_split_eids_buf: torch.Tensor | None = None
         self._adaptive_stage_prune: bool = False
-        _bp_dma_on = (
-            int(getattr(self.runtime.config, "tp_world_size", 1)) <= 1
-            and os.environ.get("XFLARE_BATCH_PREFILL_DMA", "1") != "0"
-        )
+        _bp_dma_on = os.environ.get("XFLARE_BATCH_PREFILL_DMA", "1") != "0"
         self._use_batch_prefill_dma: bool = bool(
             self.host_mode == "mailbox"
             and _bp_dma_on
-            and MAX_SINGLE_SHOT_TOKENS < self.tokens <= MAX_BATCH_PREFILL_TOKENS
+            and not self.is_decode_or_spec_graph
+            and (
+                (self.is_prefill_graph and 64 <= self.tokens <= MAX_BATCH_PREFILL_TOKENS)
+                or (MAX_SINGLE_SHOT_TOKENS < self.tokens <= MAX_BATCH_PREFILL_TOKENS)
+            )
         )
         _tail_ov = int(os.environ.get("XFLARE_ADAPTIVE_TOPK_TAIL_MIN_ME", "0") or "0")
         _plan = compute_adaptive_topk_plan(
@@ -1763,10 +1836,13 @@ class PreparedHybridRoutedExperts:
             expert_format=int(self.expert_format),
             batch_prefill_dma=_bp_dma_on,
             tail_min_me_override=_tail_ov,
+            tp_world_size=int(getattr(self.runtime.config, "tp_world_size", 1)),
         )
         if (
             _plan is not None
             and _plan[0] == "split_256"
+            and not self.is_decode_or_spec_graph
+            and self.layer < stage_end
             and self.stage_moe_pair is None
             and not self.runtime.suppress_stage
             and self.host_mode == "mailbox"
@@ -2107,9 +2183,11 @@ class PreparedHybridRoutedExperts:
             # Chunked accumulation has no shared-expert fusion point; the shared
             # output would be dropped silently, so refuse the combination.
             raise ValueError("shared experts cannot be fused with chunked outputs yet")
+        stage_end = self.runtime.config.resolved_stage_layer_end()
         use_adaptive_split_256 = (
             self.host_mode == "mailbox"
-            and int(getattr(self.runtime.config, "tp_world_size", 1)) <= 1
+            and not self.is_decode_or_spec_graph
+            and self.layer < stage_end
             and self.hybrid_split_gpu_tiles > 0
             and self.hybrid_split_ring_moes is not None
             and (self.stage_ring_layout is not None or self.stage_tensors_pair_v9 is not None or self.stage_tensors_pair is not None)
@@ -2118,7 +2196,12 @@ class PreparedHybridRoutedExperts:
             and source.dtype == torch.bfloat16
             and os.environ.get("XFLARE_BATCH_PREFILL_DMA", "1") != "0"
         )
-        if self.host_mode == "mailbox" and self.tokens <= MAX_SINGLE_SHOT_TOKENS and not use_adaptive_split_256:
+        if (
+            self.host_mode == "mailbox"
+            and self.tokens <= MAX_SINGLE_SHOT_TOKENS
+            and not use_adaptive_split_256
+            and not (self._use_batch_prefill_dma and source.dtype == torch.bfloat16)
+        ):
             if shared_into_chunks_fn is not None:
                 raise ValueError("shared_into_chunks_fn is only supported on the Stage-DMA prefill path")
             # Concurrent GPU-hot (+ optional read-only Elastic hot) + CPU-miss execution (T <= 256):
@@ -3070,41 +3153,29 @@ class PreparedHybridRoutedExperts:
             w_f32 = weights.to(torch.float32).contiguous()
             k_gpu = self.hybrid_split_gpu_tiles
             tile_sz = int(self.runtime.config.stage_tile_experts)
-            flat_ids_d = ids_i32.reshape(-1)
-            valid_m_d = (flat_ids_d >= 0).to(torch.int32)
-            safe_ids_d = flat_ids_d.clamp(0, self.num_total_experts - 1).to(torch.int64)
-            counts_d = torch.zeros((self.num_total_experts,), dtype=torch.int32, device=src_c.device)
-            counts_d.scatter_add_(0, safe_ids_d, valid_m_d)
-            cold_counts_d = torch.where(self.hot_slot_map >= 0, -1, counts_d)
             n_gpu_exp = self.hybrid_split_gpu_experts if self.hybrid_split_gpu_experts > 0 else (k_gpu * tile_sz)
             n_top = max(1, min(n_gpu_exp, k_gpu * tile_sz, self.num_total_experts))
-            _tie_key = (cold_counts_d.to(torch.int64) << 12) + (
-                self.num_total_experts - torch.arange(self.num_total_experts, dtype=torch.int64, device=src_c.device)
-            )
-            _, top_cold_d = torch.topk(_tie_key, n_top, largest=True, sorted=True)
-            top_vals_d = cold_counts_d.gather(0, top_cold_d)
-            gated_d = torch.where(top_vals_d >= int(self.hybrid_split_min_me), top_cold_d.to(torch.int32), -1)
-            full_pad_d = torch.full((k_gpu * tile_sz,), -1, dtype=torch.int32, device=src_c.device)
-            full_pad_d[:n_top].copy_(gated_d)
             dyn_eids = self.dyn_split_eids_buf[:k_gpu]
-            dyn_eids.copy_(full_pad_d.view(k_gpu, tile_sz))
-
-            dyn_tile_maps_ext = torch.full(
-                (k_gpu, self.num_total_experts + 1), -1, dtype=torch.int32, device=src_c.device
+            dyn_tile_maps = torch.empty(
+                (k_gpu, self.num_total_experts), dtype=torch.int32, device=src_c.device
             )
-            slots_ar_d = (
-                torch.arange(tile_sz, dtype=torch.int32, device=src_c.device)
-                .unsqueeze(0)
-                .expand(k_gpu, tile_sz)
+            gpu_mask = torch.empty(
+                (self.num_total_experts,), dtype=torch.int32, device=src_c.device
             )
-            safe_dyn = torch.where(dyn_eids >= 0, dyn_eids, self.num_total_experts).to(torch.int64)
-            dyn_tile_maps_ext.scatter_(1, safe_dyn, slots_ar_d)
-            dyn_tile_maps = dyn_tile_maps_ext[:, : self.num_total_experts]
-
+            torch.ops.xflare.hybrid_selective_topk_plan(
+                ids_i32,
+                w_f32,
+                self.hot_slot_map,
+                dyn_eids,
+                dyn_tile_maps,
+                gpu_mask,
+                int(self.hybrid_split_min_me),
+                int(n_top),
+                int(self.hot_slots),
+            )
             local_ids = torch.empty_like(ids_i32)
             local_weights = torch.empty_like(w_f32)
             torch.ops.xflare.hybrid_stage_remap(ids_i32, w_f32, self.hot_slot_map, local_ids, local_weights)
-            gpu_mask = torch.maximum(self.hot_slot_map, dyn_tile_maps.amax(dim=0)).contiguous()
             bp_dummy_ids = torch.empty_like(ids_i32)
             bp_dummy_w = torch.empty_like(w_f32)
             miss_ids = torch.empty_like(ids_i32)
@@ -3278,10 +3349,11 @@ class PreparedHybridRoutedExperts:
                 w_f32,
                 PREFILL_TIMEOUT_NS,
             )
+            if shared_into_chunks_fn is not None and out_chunks is not None:
+                shared_into_chunks_fn()
+                accumulate_into_chunks = True
             res_sp = out + shared_out if shared_out is not None else out
-            if out_chunks is not None and len(out_chunks) == 1:
-                out_chunks[0].copy_(res_sp)
-            return res_sp
+            return _commit_out_chunks(res_sp, out_chunks, self.moe_chunk_tokens, accumulate_into_chunks)
 
         use_batch_prefill_dma = (
             self._use_batch_prefill_dma
@@ -3332,7 +3404,11 @@ class PreparedHybridRoutedExperts:
                 w_f32,
                 PREFILL_TIMEOUT_NS,
             )
-            return out + shared_out if shared_out is not None else out
+            if shared_into_chunks_fn is not None and out_chunks is not None:
+                shared_into_chunks_fn()
+                accumulate_into_chunks = True
+            res_bp = out + shared_out if shared_out is not None else out
+            return _commit_out_chunks(res_bp, out_chunks, self.moe_chunk_tokens, accumulate_into_chunks)
 
         if self.host_mode == "mailbox" and (self.hot_tensors is not None or self.hot_tensors_v9 is not None):
             # L2-coherent `__ldcg` remap so dynamic hot-slot swaps stay 100% consistent during chunked prefill too
@@ -3385,9 +3461,12 @@ class PreparedHybridRoutedExperts:
                     self.layer,
                     PREFILL_TIMEOUT_NS,
                 )
+        if shared_into_chunks_fn is not None and out_chunks is not None:
+            shared_into_chunks_fn()
+            accumulate_into_chunks = True
         if shared_fn is not None:
             out = out + shared_fn()
-        return out
+        return _commit_out_chunks(out, out_chunks, self.moe_chunk_tokens, accumulate_into_chunks)
 
 
 _HOOK_INSTALLED = False

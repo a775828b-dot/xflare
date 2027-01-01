@@ -79,6 +79,19 @@ class _DummyRecallState:
         return t
 
 
+try:
+    import pytest as _pytest
+
+    @_pytest.fixture(scope="module")
+    def dev() -> torch.device:
+        if not torch.cuda.is_available():
+            _pytest.skip("CUDA required")
+        ensure_custom_ops_registered()
+        return torch.device("cuda:0")
+except ImportError:
+    pass
+
+
 def test_vp_tile_masses_parity(dev: torch.device) -> None:
     """Test 1: W=1 vs W=2 vs W=4 `tile_masses` mode exact 0-ULP parity across all 4 DS4.1 shards."""
     V_FULL = 129280

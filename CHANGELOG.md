@@ -2,6 +2,63 @@
 
 All notable changes to **XFlare** are documented in this file.
 
+## [v0.11.0] - 2027-01-01
+
+### Highlights — `c=4` Rolling Prefill+Decode Interference Elimination, SM120 `Selective Top-K`, Anti-Bélády Whole-Layer Pinning & Symmetric `TP2` Readiness
+
+1. **Anti-Secant-Poisoning Balanced Scheduler & Piecewise-Monotonic Cost Cache (`crates/xflare-runtime/src/main.rs`)**:
+   - Eliminates the `v0.10.1` `c=4` Prefill/Decode mutual-stalling deadlock where Helios's default `balanced` policy (`decode_age_price = 0.1 > 0`, `estimate_ttl_ns = 30s`) suffered cold-start secant poisoning and sharded `4K/8K/16K` cold prefills down into tiny slow chunks (`22.1s / 43.7s / 108.7s` on `DS4.1` with `E=384, S=61` -> `323` cold experts).
+   - Unifies `G0` production defaults (`policy=balanced`, `estimate_ttl_ns=3600s`, `decode_age_price=0.02`, `ttft_target_ms=200.0`, `ttft_max_chunk=0` [never caps `c=1 64K`], `ttft_decode_interleave=2`, `ttft_order=Shortest`, `prefill_tail_balance=true`, `prefill_tail_merge=true`; `GLM-5.4` scripts also document `G2: 0.08 / 400ms / ilv=8` as an optional low-background-latency preset).
+   - Adds `enforce_piecewise_monotonic_buckets` (`cost-cache v3` persisted under `/var/tmp/xflare-cost-cache/*_sm{stage_min_tokens}.json`, `0.00s` warm reload + `~7.7s` cliff-edge anchor priming), high-entropy 240-word probe prompts, and `Cache-Control: no-store` on both `send_warmup_chat` & `send_warmup_chat_measured` so warmup probes consume zero GPU snapshot slots.
+
+2. **Micro-Prefill Hot-Slot Isolation, Adaptive `pregate`, Clean-Page-Cache NUMA Slab Planning & `bench-ffi` Gate (`crates/xflare-cpu/src/{lib,stage}.rs`, `Cargo.toml`)**:
+   - Replaces legacy `MAILBOX_FLAG_HOT_HITS` decode detection with strict `num_tokens <= max_decode_step_tokens (32)`, completely isolating `prefill64..256` micro-chunks from `DynamicHotSwapper` (eliminating ~29,000 false hot-slot evictions under rolling concurrency).
+   - Fixes `v0.10.1` `c=4` `pregate` degradation where fixed `K=6` caused **`93.3%` (`388,476 / 416,223`) mid-step aborts (`aborts`)** and cold-tail L3 slot contention: skips `pregate` during non-decode prefill phases, dynamically scales `pg_cnt` by active decode tokens (`<=10 -> 6`, `11..20 -> 4`, `>20 -> 3`), and filters candidates to RAM-resident experts only (`XFLARE_PREGATE_COLD_LOOKAHEAD=0` verified optimal).
+   - Compile-time monomorphizes 8 AVX-512 MXFP4/NVFP4 kernels over `const USE_NTA: bool` (default `XFLARE_BATCH_NTA_MIN_EXPERTS=0`, eliminating Zen 4 sibling-SMT L1D eviction).
+   - Adds clean-file-cache-aware `parse_numa_node_avail_bytes` (`MemFree + 90% * clean_non_shmem_file_cache` with strict `3.5 GiB/node` reserve), preventing post-I/O Linux page cache from shrinking auto stage slabs (`68 -> 150` slabs under live WebUI launch, `0 B` Swap).
+   - Gates test FFI exports behind `[features] bench-ffi = []` so production `xflare-serve` exports **`0`** `xflare_bench_*` symbols (`nm -D` & `nm` verified).
+
+3. **SM120 Single-CTA `Selective Top-K` (`0 B` Spill), `stage_min_tokens=8192` & Unified `TP1/TP2` Hybrid Routing (`csrc/hybrid_moe/xflare_hybrid_ops.cu`, `python/xflare_recipes/{hybrid_moe,ops,common,deepseek41,deepseek41_tp,glm54}.py`)**:
+   - Adds single-CTA SM120 kernel `xflare::hybrid_selective_topk_plan` (`0 B stack / 0 spill`, `__ldcg` L2-coherent `hot_slot_map` reads preventing `TP2` rank divergence, strict `my_key > 0u` gate eliminating zero-key rank collisions when fewer than `n_top` cold experts qualify).
+   - Fixes `MXFP4` `stage_tensors_pair_v9` serialization bug and lifts the `tp_world_size <= 1` gate while protecting decode/speculative verification graphs from prefill-only paths.
+   - Balanced `compute_adaptive_topk_plan` routing tables (`0 B` extra VRAM, `stage_min_tokens=8192` persisted in `xflare_hot_init.json`):
+     - `DS4.1` (`EXPERT_FMT_B12X_MXFP4`): `T <= 2048` runs pure 112-thread `BatchPrefillDma`; `T = 4096` runs `Selective Top-K (64, 28)` (`2.185×` faster than full `Stage-DMA` in 20L real-weight SM120 sweep); under `TP2` (`_scale_tp` `1.5× / 0.75×`) `T = 4096` outputs **`(96, 10)`**.
+     - `GLM-5.4` (`EXPERT_FMT_B12X_NVFP4`): `T = 64 / 128` returns `None` (pure `BatchPrefillDma` paired with `prefill128` graph), while `256 / 512 / 1024 / 2048 / 4096` map to **`16 / 48 / 80 / 112 / 160`**; under `TP2` (`_scale_tp` `1.5× / 0.75×`) `256..4096` map to **`24 / 72 / 120 / 168 / 240` (`min_me = 6/8/8/9/9`)**.
+
+4. **Dynamic `Stage-Ring` Debubbling, 7-Point `Pin Zone` Isolation & Anti-Bélády Whole-Layer `2 MiB` THP Pinning (`crates/xflare-cpu/src/swap.rs`)**:
+   - Overlaps dynamic-subset `Tile 2/3` repack with in-flight `Tile 0/1` PCIe H2D DMA in `execute_prefetch_ring_v9` (strictly protecting in-flight source slabs and keeping static `!is_dynamic_subset` path untouched).
+   - Fixes `swap.rs` static layer-ahead prepack to use `pick_repack_slab_for_layer` with `2 MiB` THP-aligned `574 MiB` slab stride and whole-layer `Pin Zone` (`143 + 7` at `150` slabs = 13/20 Encoder layers permanently pinned, eliminating Bélády circular thrashing).
+   - Isolates `is_dynamic_subset` across all 7 cache/commit points in `execute_prefetch_ring_v9` (eliminating post-`4K` `miss=40 [+537ms]` on `8K/16K` -> `miss=0`).
+   - Adds process-wide `STAGE_NUMA_FAULT_LOCK` and rank-rotated NUMA allocation + symmetric `tp_world` slab budgeting in `plan_stage_slabs`.
+
+5. **Symmetric `TP2` Launch & Export Scripts (`scripts/run-xflare-{ds41,glm54,ds41-tp2-ultra,glm54-tp2}.sh`, `scripts/export-v0110-ds41.sh`, `deploy/xflare_console_models.py`)**:
+   - `scripts/run-xflare-glm54-tp2.sh` implements `COLD_TAIL_PCT=auto`: automatically sets **`cold_tail = 15.0%`** on `< 460 GiB` hosts (e.g. `384 GiB`) to prevent OOM and **`0%`** full-RAM on `>= 460 GiB` (`512 GiB+`) hosts, with cross-Socket `NCCL_P2P_LEVEL=SYS`.
+   - `scripts/run-xflare-ds41.sh` & `deploy/xflare_console_models.py` align on `--vram-exclusive`, `XFLARE_STAGE_SLABS=auto` (`150` slabs), `XFLARE_SWAP_GPU_GUARD_US=0`, `XFLARE_ENGRAM_PIN_BASE=auto`, and `16 GiB` Host-KV.
+
+### Real Hardware Benchmarks & Production Release Gates (`bench/results/c4_pd_track{5_ds41_results,6_release_gate}.json`, `bench/results/dsh_v0110_30min_e2e_summary.json`)
+- **`DS4.1-1214u` (`v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl`) `c=4` PD Interference vs `v0.10.1` Default**:
+  - Pure `c=4` Decode (`Exp-0`): **`186.85 tok/s`** (vs `185.24`, `+0.9%`, `Burst ITL p50=41.7ms / p95=75.0ms / >200ms=0`).
+  - `3D+1P` Incremental `+128 / +256`: `12,079 / 12,661 ms` -> **`512.5 / 697.0 ms` (`23.6× / 18.2×` faster, `0` `>500ms` decode stalls)**.
+  - `3D+1P` Mid-Range Cold `512 / 1K / 2K`: `2,557 / 5,165 / 11,062 ms` -> **`790.7 / 1,090.8 / 1,764.4 ms` (`3.2× / 4.7× / 6.3×`)**.
+  - `3D+1P` Large Cold `4K / 8K / 16K`: `22,080 / 43,688 / 108,732 ms` -> **`2,316 / 3,247 / 3,577 ms` (`9.5× / 13.5× / 30.4×`)**.
+  - `45s` Rolling Mixed Agent (`Exp-5`): **`1,252.8 pf / 64.0–66.6 dec tok/s`**, **`19` turns (`+90%` vs `10`)**.
+  - `c=1 64K` Cold Prefill: **`11,580.5 tok/s`** (peak `11,675.3`, `Stage-DMA 57.08 GB/s, miss=0`, surpassing `v0.10.1` `11,494`).
+- **`GLM-5.4-NVFP4` (`v0110-glm54-nvfp4-vl-512k-kv368-dflash2-c4-bp8k-r2`) Cross-Architecture Generality**:
+  - True `c=4` Decode **`27.39 tok/s (+116.0%)`**, `c=1 T=64/128/256` **`888 / 1,401 / 2,852 ms` (up to `2.39×`)**, `T=4096` **`17.64s -> 13.58s (-23.0%)`**, `12.3K NLL = 2.155167 (Δ=+0.001170 PASS)`, `Quality 9/9`, `Vision 6/6`, `Agent 5/5`, `MemAvail >= 20.3 GiB, 0 Swap`.
+- **Full Un-Abridged Release Gates (`6-0 ~ 6-E`)**:
+  - **`53,235-tok` P60 NLL**: **`1.20831`** (`PPL = 3.3478`, `74.65s` `+19.4%` faster; **`nll_diff = -0.001542`** strictly better than `v0.10.0` `1.20985` and closer to BF16 ref across all 3 corpora `KL = 0.044373 < 0.044798`); `Copy c=1/2/4` **`0/28 differ`**.
+  - **`xflare-gateway v0.11.0`**: PNG `lvl=1->9` **`100%` KV hit (`1,937/1,929`, `rewrites=3`)** + OpenAI Chat / Anthropic Messages / OpenAI Responses streaming SSE PASS.
+  - **`16 GiB` Host-KV**: `11×270K` (`3.11M > 2.67M` VRAM) **`11/11` host hits (`99.999%`, `0.2804s`, `~85×`, `0-NaN`, `VmSwap=0`)**.
+  - **10-Min Un-Abridged `real_agent_gate.py` (with 2 mid-session images)**: **`64/64 PASS`**, `mid_band_ttft_p90 = 1.638s`, `prefix_hit = 99.94%`, `post_image_retention = 99.88%`, `VmSwap = 0 kB`.
+  - **WebUI `:8090 -> :8000 -> :39504 -> /xtier-stop`**: `55.81s` switch, **`150` slabs**, `guard=0us`, math/echo/vision PASS, `7.23s` clean teardown (`GPU=2 MiB, HugePages=0, MemAvail=369.77 GiB`).
+  - **Compile / Contracts / Unit Tests**: `xflare-cpu 74/74` (default & `bench-ffi`), `xflare-runtime 14/14`, `xflare-gateway 22/22`, `pytest 99/99`, `nm -D / nm == 0` bench symbols, `check_upstream.py --strict --cargo-check` `PASS (91 Py + 11 Rust, 0 breaking)`.
+- **98.1-Minute (`5,888.3s`) Real `@deepseek-ai/dsh` End-to-End Validation (`bench/bench_dsh_v0110_30min_e2e.py`)**:
+  - **Section 1 (Quality & Deep Reasoning)**: Exact math (`44/27`, `π·ln2/8`, `144`), 3-bug Rust+Python lock-free concurrency diagnosis/fix (`rustc --test 6/6` + Python `6/6` PASS), bilingual architecture survey (`9`-row table, `8/8` terms), `AffineCubeSegTree` (`200/200` independent brute-force oracle PASS), uncensored kernel security (`0` refusals, `9/10` hardware mechanisms), and read-only XFlare source audit (`6/6` exact function/line citations verified).
+  - **Section 2 (`32L ViT` Physical Anti-Cheat `0->1->2->3` Images in 1 Session)**: Blind grouped bar OCR **`12/12` exact 2-decimal floats & `4/4` champions (`9.12s`)**, buggy chart layout defect diagnosis + code patch + re-inspection (`read_image=2`), blind `8×8` heatmap anomaly detection **`2/2` exact `(R0,C5)=96.4 & (R1,C3)=89.7`**, post-3-image pure-text KV retention **`99.65%`**.
+  - **Section 3 (Long Single-Session `FluxKV` up to `198,388` ctx)**: **`42/42`** independent `unittest` PASS + `3` `read_image` visual audits (`0` subagents).
+  - **Section 4 (`c=4` Concurrent Rolling PD + Multimodal across `MiniVM / MiniRaft / ColStore / H2Limiter`, `~50 min` pure `c=4`)**: All **`4/4`** workers reached `rc=0`, `4/4` `read_image >= 1`, `0` subagents, and **`113/113` (`37+22+22+32`)** independent `unittest` PASS.
+  - **Server Reconciliation**: `208` proxy requests (`193` HTTP 200, `15` client-timeout 499 cancels, **`0` server errors in `vllm-api-errors.jsonl`**, **`metrics.failed = 0`**), `14.27M` input tokens (**`98.45%` KV cache hit**), `879,112` generated tokens, `+11` decoded PNGs, streaming first-byte `p50=430.2ms / p90=2.84s`, per-request decode `mean=96.4 / p90=145.4 / max=182.4 tok/s`, **`8,416,398` CPU calls (`timeouts=0`)**, `3.22 TB` Stage-DMA (`86.3%` lookahead), **`VmSwap = 0 kB`**, clean `/xtier-stop` teardown (`GPU = 2 MiB, HugePages = 0`).
+
 ## [v0.10.1] - 2026-12-31
 
 ### Highlights — Multi-GPU SM120 Production Hardening (PR #9 & PR #10)

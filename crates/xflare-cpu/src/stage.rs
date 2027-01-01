@@ -175,6 +175,20 @@ impl StageSlabLayout {
             total_bytes,
         }
     }
+
+    /// Multi-format TP-sliced `b12x` slab layout (`Mxfp4Block32`/`Mxfp4Scale2b` AND `Nvfp4B12xBlock16`
+    /// with `g1_cols = 1` or `2`). `Nvfp4B12xBlock16` block scales (`H/16`, `I_shard/16`) + `g1`/`g2`
+    /// are ~3.8% larger than `Mxfp4Block32`; callers MUST size pinned slabs via this method.
+    pub fn for_tp_slice_ex(
+        fmt: ExpertFormat,
+        slice_geom: MoeGeometry,
+        tile_experts: usize,
+        g1_cols: usize,
+    ) -> Self {
+        assert!(slice_geom.hidden % 128 == 0, "hidden ({}) must be multiple of 128", slice_geom.hidden);
+        assert!(slice_geom.inter % 64 == 0, "inter_shard ({}) must be multiple of 64", slice_geom.inter);
+        Self::for_format_ex(slice_geom, fmt.gpu_wire_format(), tile_experts, g1_cols)
+    }
 }
 
 /// Write a 64-byte SIMD vector non-temporally when 64B-aligned, falling back safely to unaligned store.
@@ -1667,20 +1681,342 @@ pub unsafe fn repack_expert_tp_slice_mxfp4_b12x(
     for shard in shards {
         unsafe {
             repack_expert_tp_slice_shard_range_mxfp4_b12x(
-                shard,
-                geom,
-                layout,
-                global_eid,
-                slot,
-                slab_base,
-                tp_rank,
-                tp_world,
-                0,
-                shard.inter_per_node,
-                0,
-                shard.hidden_per_node,
+                shard, geom, layout, global_eid, slot, slab_base, tp_rank, tp_world,
+                0, shard.inter_per_node, 0, shard.hidden_per_node,
             );
         }
+    }
+}
+
+/// Multi-format TP-sharded `b12x` single-shard range repacker (`Mxfp4Block32`/`Mxfp4Scale2b` & `Nvfp4B12xBlock16`).
+pub unsafe fn repack_expert_tp_slice_shard_range_b12x_ex(
+    shard: &NodeWeightShard,
+    geom: MoeGeometry,
+    layout: &StageSlabLayout,
+    global_eid: usize,
+    slot: usize,
+    slab_base: *mut u8,
+    tp_rank: usize,
+    tp_world: usize,
+    gu_r0: usize,
+    gu_r1: usize,
+    dn_r0: usize,
+    dn_r1: usize,
+) {
+    debug_assert!(tp_world >= 1 && tp_rank < tp_world);
+    let inter_shard = geom.inter / tp_world;
+    debug_assert_eq!(inter_shard * tp_world, geom.inter);
+    let fmt = shard.expert_format(global_eid);
+    let wire_fmt = fmt.gpu_wire_format();
+    let slice_geom = MoeGeometry { inter: inter_shard, ..geom };
+    let eff_layout = if layout.fmt.gpu_wire_format() == wire_fmt && layout.inter == inter_shard {
+        *layout
+    } else {
+        StageSlabLayout::for_tp_slice_ex(fmt, slice_geom, layout.tile_experts, layout.g1_cols)
+    };
+    unsafe {
+        match fmt {
+            ExpertFormat::Mxfp4Block32 | ExpertFormat::Mxfp4Scale2b => {
+                repack_expert_tp_slice_shard_range_mxfp4_b12x(
+                    shard, geom, &eff_layout, global_eid, slot, slab_base,
+                    tp_rank, tp_world, gu_r0, gu_r1, dn_r0, dn_r1,
+                );
+            }
+            ExpertFormat::Nvfp4B12xBlock16 | ExpertFormat::Nvfp4Block16 => {
+                repack_expert_tp_slice_shard_range_nvfp4_b12x_avx512(
+                    shard, geom, &eff_layout, global_eid, slot, slab_base,
+                    tp_rank, inter_shard, gu_r0, gu_r1, dn_r0, dn_r1,
+                );
+            }
+            ExpertFormat::Mxfp8Block32 => {
+                assert_eq!(tp_world, 1, "TP > 1 slicing is not implemented for Mxfp8Block32");
+                repack_expert_node_range_to_b12x(
+                    shard, geom, &eff_layout,
+                    if shard.inter_col_offset == 0 { 0 } else { 1 },
+                    global_eid, slot, slab_base, gu_r0, gu_r1, dn_r0, dn_r1,
+                );
+            }
+        }
+    }
+}
+
+/// Multi-format TP-sharded `b12x` full-expert repacker across all NUMA `shards`.
+pub unsafe fn repack_expert_tp_slice_b12x_ex(
+    shards: &[NodeWeightShard],
+    geom: MoeGeometry,
+    layout: &StageSlabLayout,
+    global_eid: usize,
+    slot: usize,
+    slab_base: *mut u8,
+    tp_rank: usize,
+    tp_world: usize,
+) {
+    for shard in shards {
+        unsafe {
+            repack_expert_tp_slice_shard_range_b12x_ex(
+                shard, geom, layout, global_eid, slot, slab_base, tp_rank, tp_world,
+                0, shard.inter_per_node, 0, shard.hidden_per_node,
+            );
+        }
+    }
+}
+
+/// AVX-512 zero-RFO TP-sliced `Nvfp4B12xBlock16` repacker (`I_shard = I / tp_world`, `H` unsharded).
+/// Global expert outer scales `g1`/`g2` are written **verbatim** (NEVER divided by `tp_world`).
+#[inline(never)]
+#[target_feature(enable = "avx512f")]
+unsafe fn repack_expert_tp_slice_shard_range_nvfp4_b12x_avx512(
+    shard: &NodeWeightShard,
+    geom: MoeGeometry,
+    layout: &StageSlabLayout,
+    global_eid: usize,
+    slot: usize,
+    slab_base: *mut u8,
+    tp_rank: usize,
+    inter_shard: usize,
+    gu_r0: usize,
+    gu_r1: usize,
+    dn_r0: usize,
+    dn_r1: usize,
+) {
+    let h = geom.hidden;
+    let inter_full = geom.inter;
+    let h_b32 = h / 32;
+    let gu_rb = ExpertFormat::Nvfp4B12xBlock16.gate_up_row_bytes(h);
+    let dn_rb = ExpertFormat::Nvfp4B12xBlock16.down_row_bytes(inter_full);
+
+    let i_start = tp_rank * inter_shard;
+    let i_end = i_start + inter_shard;
+
+    let w1_row_bytes = h / 2;
+    let s1_row_bytes = h / 16;
+    let w2_row_bytes = inter_shard / 2;
+    let s2_row_bytes = inter_shard / 16;
+    let s2_full_bytes = inter_full / 16;
+    let s2_col_off = i_start / 16;
+    let w2_col_off = i_start / 2;
+
+    let cg_cnt1 = s1_row_bytes / 4;
+    let cg_cnt2 = s2_row_bytes / 4;
+
+    let w1_exp_bytes = (2 * inter_shard) * w1_row_bytes;
+    let s1_exp_words = ((2 * inter_shard) * s1_row_bytes) / 4;
+    let w2_exp_bytes = h * w2_row_bytes;
+    let s2_exp_words = (h * s2_row_bytes) / 4;
+
+    unsafe {
+        if shard.inter_col_offset == 0 && gu_r0 == 0 && dn_r0 == 0 {
+            let meta = shard.nvfp4_meta(global_eid);
+            let g1_p = slab_base.add(layout.g1_off) as *mut f32;
+            let g2_p = slab_base.add(layout.g2_off) as *mut f32;
+            if layout.g1_cols == 1 {
+                *g1_p.add(slot) = meta.effective_scale_up();
+            } else {
+                *g1_p.add(slot * 2) = meta.effective_scale_up();
+                *g1_p.add(slot * 2 + 1) = meta.scale_gu;
+            }
+            *g2_p.add(slot) = meta.scale_dn;
+        }
+
+        let w1_base = slab_base.add(layout.w1_fp4_off + slot * w1_exp_bytes);
+        let s1_u32 = (slab_base.add(layout.w1_bs_off) as *mut u32).add(slot * s1_exp_words);
+        let w2_base = slab_base.add(layout.w2_fp4_off + slot * w2_exp_bytes);
+        let s2_u32 = (slab_base.add(layout.w2_bs_off) as *mut u32).add(slot * s2_exp_words);
+
+        #[inline(always)]
+        unsafe fn stream_swizzle_128_tile_tp(
+            src_tile_base: *const u8, row_stride: usize, cg_cnt: usize, dst_tile_u32: *mut u32,
+        ) {
+            unsafe {
+                let mut cg = 0usize;
+                while cg + 4 <= cg_cnt {
+                    let off = cg * 4;
+                    let d0 = dst_tile_u32.add((cg + 0) * 128);
+                    let d1 = dst_tile_u32.add((cg + 1) * 128);
+                    let d2 = dst_tile_u32.add((cg + 2) * 128);
+                    let d3 = dst_tile_u32.add((cg + 3) * 128);
+                    let mut r32 = 0usize;
+                    while r32 < 32 {
+                        let mut c0 = [std::mem::zeroed::<__m128i>(); 4];
+                        let mut c1 = [std::mem::zeroed::<__m128i>(); 4];
+                        let mut c2 = [std::mem::zeroed::<__m128i>(); 4];
+                        let mut c3 = [std::mem::zeroed::<__m128i>(); 4];
+                        for k in 0..4 {
+                            let rr = r32 + k;
+                            let v0 = _mm_loadu_si128(src_tile_base.add(rr * row_stride + off) as *const __m128i);
+                            let v1 = _mm_loadu_si128(src_tile_base.add((rr + 32) * row_stride + off) as *const __m128i);
+                            let v2 = _mm_loadu_si128(src_tile_base.add((rr + 64) * row_stride + off) as *const __m128i);
+                            let v3 = _mm_loadu_si128(src_tile_base.add((rr + 96) * row_stride + off) as *const __m128i);
+                            let t0 = _mm_unpacklo_epi32(v0, v1);
+                            let t1 = _mm_unpacklo_epi32(v2, v3);
+                            let t2 = _mm_unpackhi_epi32(v0, v1);
+                            let t3 = _mm_unpackhi_epi32(v2, v3);
+                            c0[k] = _mm_unpacklo_epi64(t0, t1);
+                            c1[k] = _mm_unpackhi_epi64(t0, t1);
+                            c2[k] = _mm_unpacklo_epi64(t2, t3);
+                            c3[k] = _mm_unpackhi_epi64(t2, t3);
+                        }
+                        let pack512 = |arr: [__m128i; 4]| -> __m512i {
+                            _mm512_inserti32x4::<3>(
+                                _mm512_inserti32x4::<2>(
+                                    _mm512_inserti32x4::<1>(_mm512_castsi128_si512(arr[0]), arr[1]),
+                                    arr[2],
+                                ),
+                                arr[3],
+                            )
+                        };
+                        let (z0, z1, z2, z3) = (pack512(c0), pack512(c1), pack512(c2), pack512(c3));
+                        let (p0, p1, p2, p3) = (d0.add(r32 * 4), d1.add(r32 * 4), d2.add(r32 * 4), d3.add(r32 * 4));
+                        if ((p0 as usize) & 63) == 0 {
+                            _mm512_stream_si512(p0 as *mut __m512i, z0);
+                            _mm512_stream_si512(p1 as *mut __m512i, z1);
+                            _mm512_stream_si512(p2 as *mut __m512i, z2);
+                            _mm512_stream_si512(p3 as *mut __m512i, z3);
+                        } else {
+                            _mm512_storeu_si512(p0 as *mut __m512i, z0);
+                            _mm512_storeu_si512(p1 as *mut __m512i, z1);
+                            _mm512_storeu_si512(p2 as *mut __m512i, z2);
+                            _mm512_storeu_si512(p3 as *mut __m512i, z3);
+                        }
+                        r32 += 4;
+                    }
+                    cg += 4;
+                }
+                while cg < cg_cnt {
+                    let off = cg * 4;
+                    let d = dst_tile_u32.add(cg * 128);
+                    let mut r32 = 0usize;
+                    while r32 < 32 {
+                        let mut buf = [0u32; 16];
+                        for k in 0..4 {
+                            let rr = r32 + k;
+                            buf[k * 4 + 0] = std::ptr::read_unaligned(src_tile_base.add(rr * row_stride + off) as *const u32);
+                            buf[k * 4 + 1] = std::ptr::read_unaligned(src_tile_base.add((rr + 32) * row_stride + off) as *const u32);
+                            buf[k * 4 + 2] = std::ptr::read_unaligned(src_tile_base.add((rr + 64) * row_stride + off) as *const u32);
+                            buf[k * 4 + 3] = std::ptr::read_unaligned(src_tile_base.add((rr + 96) * row_stride + off) as *const u32);
+                        }
+                        let z = _mm512_loadu_si512(buf.as_ptr() as *const __m512i);
+                        let p = d.add(r32 * 4);
+                        if ((p as usize) & 63) == 0 {
+                            _mm512_stream_si512(p as *mut __m512i, z);
+                        } else {
+                            _mm512_storeu_si512(p as *mut __m512i, z);
+                        }
+                        r32 += 4;
+                    }
+                    cg += 1;
+                }
+            }
+        }
+
+        let idx_g512 = _mm512_set_epi64(13, 12, 9, 8, 5, 4, 1, 0);
+        let idx_u512 = _mm512_set_epi64(15, 14, 11, 10, 7, 6, 3, 2);
+
+        let sh_lo = shard.inter_col_offset;
+        let ov_lo = (sh_lo + gu_r0.min(shard.inter_per_node)).max(i_start);
+        let ov_hi = (sh_lo + gu_r1.min(shard.inter_per_node)).min(i_end);
+        if ov_lo < ov_hi {
+            let gu_src_base = shard.gate_up_ptr(global_eid);
+            let gu_fast_tiles = ((ov_lo - i_start) & 127) == 0 && ((ov_hi - ov_lo) & 127) == 0 && (inter_shard & 127) == 0;
+            if gu_fast_tiles {
+                let mut rg_tile = ov_lo;
+                while rg_tile < ov_hi {
+                    let rb0 = rg_tile - sh_lo;
+                    let up_row0 = rg_tile - i_start;
+                    let gate_row0 = inter_shard + up_row0;
+                    let src_tile = gu_src_base.add(rb0 * gu_rb);
+                    stream_swizzle_128_tile_tp(src_tile, gu_rb, cg_cnt1, s1_u32.add(((gate_row0 >> 7) * cg_cnt1) * 128));
+                    stream_swizzle_128_tile_tp(src_tile.add(s1_row_bytes), gu_rb, cg_cnt1, s1_u32.add(((up_row0 >> 7) * cg_cnt1) * 128));
+                    for dr in 0..128 {
+                        let src_w = src_tile.add(dr * gu_rb + 2 * s1_row_bytes);
+                        let dst_wu = w1_base.add((up_row0 + dr) * w1_row_bytes);
+                        let dst_wg = w1_base.add((gate_row0 + dr) * w1_row_bytes);
+                        let mut b = 0usize;
+                        while b + 4 <= h_b32 {
+                            let lo = _mm512_loadu_si512(src_w.add(b * 32) as *const __m512i);
+                            let hi = _mm512_loadu_si512(src_w.add(b * 32 + 64) as *const __m512i);
+                            let g512 = _mm512_permutex2var_epi64(lo, idx_g512, hi);
+                            let u512 = _mm512_permutex2var_epi64(lo, idx_u512, hi);
+                            let (dg, du) = (dst_wg.add(b * 16), dst_wu.add(b * 16));
+                            if ((dg as usize) & 63) == 0 { _mm512_stream_si512(dg as *mut __m512i, g512); } else { _mm512_storeu_si512(dg as *mut __m512i, g512); }
+                            if ((du as usize) & 63) == 0 { _mm512_stream_si512(du as *mut __m512i, u512); } else { _mm512_storeu_si512(du as *mut __m512i, u512); }
+                            b += 4;
+                        }
+                        while b < h_b32 {
+                            std::ptr::copy_nonoverlapping(src_w.add(b * 32), dst_wg.add(b * 16), 16);
+                            std::ptr::copy_nonoverlapping(src_w.add(b * 32 + 16), dst_wu.add(b * 16), 16);
+                            b += 1;
+                        }
+                    }
+                    rg_tile += 128;
+                }
+            } else {
+                for rg in ov_lo..ov_hi {
+                    let rb = rg - sh_lo;
+                    let up_row = rg - i_start;
+                    let gate_row = inter_shard + up_row;
+                    let src_row = gu_src_base.add(rb * gu_rb);
+                    let (src_sg, src_su) = (src_row, src_row.add(s1_row_bytes));
+                    let base_u = ((up_row >> 7) * cg_cnt1) * 128 + (up_row & 31) * 4 + ((up_row >> 5) & 3);
+                    let base_g = ((gate_row >> 7) * cg_cnt1) * 128 + (gate_row & 31) * 4 + ((gate_row >> 5) & 3);
+                    for cg in 0..cg_cnt1 {
+                        *s1_u32.add(base_g + cg * 128) = std::ptr::read_unaligned(src_sg.add(cg * 4) as *const u32);
+                        *s1_u32.add(base_u + cg * 128) = std::ptr::read_unaligned(src_su.add(cg * 4) as *const u32);
+                    }
+                    let src_w = src_row.add(2 * s1_row_bytes);
+                    let dst_wu = w1_base.add(up_row * w1_row_bytes);
+                    let dst_wg = w1_base.add(gate_row * w1_row_bytes);
+                    let mut b = 0usize;
+                    while b + 4 <= h_b32 {
+                        let lo = _mm512_loadu_si512(src_w.add(b * 32) as *const __m512i);
+                        let hi = _mm512_loadu_si512(src_w.add(b * 32 + 64) as *const __m512i);
+                        let g512 = _mm512_permutex2var_epi64(lo, idx_g512, hi);
+                        let u512 = _mm512_permutex2var_epi64(lo, idx_u512, hi);
+                        let (dg, du) = (dst_wg.add(b * 16), dst_wu.add(b * 16));
+                        if ((dg as usize) & 63) == 0 { _mm512_stream_si512(dg as *mut __m512i, g512); } else { _mm512_storeu_si512(dg as *mut __m512i, g512); }
+                        if ((du as usize) & 63) == 0 { _mm512_stream_si512(du as *mut __m512i, u512); } else { _mm512_storeu_si512(du as *mut __m512i, u512); }
+                        b += 4;
+                    }
+                    while b < h_b32 {
+                        std::ptr::copy_nonoverlapping(src_w.add(b * 32), dst_wg.add(b * 16), 16);
+                        std::ptr::copy_nonoverlapping(src_w.add(b * 32 + 16), dst_wu.add(b * 16), 16);
+                        b += 1;
+                    }
+                }
+            }
+        }
+
+        let dn_lo = dn_r0.min(shard.hidden_per_node);
+        let dn_hi = dn_r1.min(shard.hidden_per_node);
+        if dn_lo < dn_hi {
+            let dn_src_base = shard.down_ptr(global_eid);
+            let h_col_off = shard.hidden_col_offset;
+            let dn_fast_tiles = ((h_col_off + dn_lo) & 127) == 0 && ((dn_hi - dn_lo) & 127) == 0;
+            if dn_fast_tiles {
+                let mut r_tile = dn_lo;
+                while r_tile < dn_hi {
+                    let gr0 = h_col_off + r_tile;
+                    let src_tile = dn_src_base.add(r_tile * dn_rb);
+                    stream_swizzle_128_tile_tp(src_tile.add(s2_col_off), dn_rb, cg_cnt2, s2_u32.add(((gr0 >> 7) * cg_cnt2) * 128));
+                    for dr in 0..128 {
+                        let src_row = src_tile.add(dr * dn_rb);
+                        stream_copy_bytes(w2_base.add((gr0 + dr) * w2_row_bytes), src_row.add(s2_full_bytes + w2_col_off), w2_row_bytes);
+                    }
+                    r_tile += 128;
+                }
+            } else {
+                for r in dn_lo..dn_hi {
+                    let gr = h_col_off + r;
+                    let src_row = dn_src_base.add(r * dn_rb);
+                    let base_d = ((gr >> 7) * cg_cnt2) * 128 + (gr & 31) * 4 + ((gr >> 5) & 3);
+                    for cg in 0..cg_cnt2 {
+                        *s2_u32.add(base_d + cg * 128) = std::ptr::read_unaligned(src_row.add(s2_col_off + cg * 4) as *const u32);
+                    }
+                    stream_copy_bytes(w2_base.add(gr * w2_row_bytes), src_row.add(s2_full_bytes + w2_col_off), w2_row_bytes);
+                }
+            }
+        }
+        _mm_sfence();
     }
 }
 
@@ -2879,6 +3215,340 @@ mod tp_slice_tests {
                 assert_eq!(got_s1, &ref_s1[..], "P1-2 TP{tp_world} rank={r} s1 0-ULP mismatch");
                 assert_eq!(got_w2, &ref_w2[..], "P1-2 TP{tp_world} rank={r} w2 0-ULP mismatch");
                 assert_eq!(got_s2, &ref_s2[..], "P1-2 TP{tp_world} rank={r} s2 0-ULP mismatch");
+            }
+        }
+    }
+
+    fn decode_fp4_e2m1(nib: u8) -> f32 {
+        const LUT: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let v = LUT[(nib & 0x7) as usize];
+        if (nib & 0x8) != 0 { -v } else { v }
+    }
+
+    fn decode_ue8m0(b: u8) -> f32 {
+        if b == 0 { 0.0 } else { f32::from_bits((b as u32) << 23) }
+    }
+
+    fn decode_fp8_e4m3fn(b: u8) -> f32 {
+        let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+        let exp = ((b >> 3) & 0x0F) as i32;
+        let mant = (b & 0x07) as u32;
+        if exp == 0 {
+            sign * (mant as f32) * 2.0f32.powi(-9)
+        } else if exp == 15 && mant == 7 {
+            0.0
+        } else {
+            sign * (1.0 + (mant as f32) / 8.0) * 2.0f32.powi(exp - 7)
+        }
+    }
+
+    fn unswizzle_256_w(words: &[u32], rows: usize, k: usize) -> Vec<u8> {
+        let mut out = vec![0u8; rows * (k / 2)];
+        let (nt, kt) = (rows / 256, k / 128);
+        for t in 0..nt {
+            for k_idx in 0..kt {
+                let tile = &words[(t * kt + k_idx) * 4096..];
+                for r_in in 0..256 {
+                    let row = t * 256 + r_in;
+                    let (n8c, n8, r8) = (r_in >> 5, (r_in & 31) >> 3, r_in & 7);
+                    for k32 in 0..4 {
+                        for cgrp in 0..4 {
+                            let w = tile[(n8c << 7) + (k32 << 10) + (r8 << 4) + (cgrp << 2) + n8];
+                            let dst = row * (k / 2) + k_idx * 64 + k32 * 16 + cgrp * 4;
+                            out[dst..dst + 4].copy_from_slice(&w.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn unswizzle_256_s(bytes: &[u8], rows: usize, k: usize) -> Vec<u8> {
+        let mut out = vec![0u8; rows * (k / 32)];
+        let (nt, kt) = (rows / 256, k / 128);
+        for t in 0..nt {
+            for k_idx in 0..kt {
+                let tile = &bytes[(t * kt + k_idx) * 1024..];
+                for r_in in 0..256 {
+                    let row = t * 256 + r_in;
+                    let dst = row * (k / 32) + k_idx * 4;
+                    out[dst..dst + 4].copy_from_slice(&tile[r_in * 4..r_in * 4 + 4]);
+                }
+            }
+        }
+        out
+    }
+
+    fn unswizzle_cutlass_128x4(u32s: &[u32], rows: usize, s_row_bytes: usize) -> Vec<u8> {
+        let cg_cnt = s_row_bytes / 4;
+        let mut out = vec![0u8; rows * s_row_bytes];
+        for r in 0..rows {
+            let base = ((r >> 7) * cg_cnt) * 128 + (r & 31) * 4 + ((r >> 5) & 3);
+            for cg in 0..cg_cnt {
+                let dst = r * s_row_bytes + cg * 4;
+                out[dst..dst + 4].copy_from_slice(&u32s[base + cg * 128].to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_t1_5_tp2_mxfp4_b12x_slice_0ulp_identity() {
+        let (h, inter) = (5120usize, 2304usize);
+        let inter_s = inter / 2;
+        let (shards, _, _, _, _, _, _) = build_synthetic_shards(4, h, inter);
+        let geom = MoeGeometry { hidden: h, inter, num_experts: 1, act: GatedAct::SwiGlu };
+        let slice_geom = MoeGeometry { inter: inter_s, ..geom };
+
+        let lay1 = StageSlabLayout::for_tp_slice_ex(ExpertFormat::Mxfp4Block32, geom, 1, 2);
+        let mut slab1 = vec![0u8; lay1.slab_bytes + 64];
+        let o1 = (64 - (slab1.as_ptr() as usize % 64)) % 64;
+        unsafe { repack_expert_tp_slice_b12x_ex(&shards, geom, &lay1, 0, 0, slab1.as_mut_ptr().add(o1), 0, 1); }
+
+        let lay2 = StageSlabLayout::for_tp_slice_ex(ExpertFormat::Mxfp4Block32, slice_geom, 1, 2);
+        let mut slabs_full = [vec![0u8; lay2.slab_bytes + 64], vec![0u8; lay2.slab_bytes + 64]];
+        let mut slabs_chk = [vec![0u8; lay2.slab_bytes + 64], vec![0u8; lay2.slab_bytes + 64]];
+        let offs_full: [usize; 2] = std::array::from_fn(|r| (64 - (slabs_full[r].as_ptr() as usize % 64)) % 64);
+        let offs_chk: [usize; 2] = std::array::from_fn(|r| (64 - (slabs_chk[r].as_ptr() as usize % 64)) % 64);
+        for rank in 0..2 {
+            unsafe {
+                repack_expert_tp_slice_b12x_ex(&shards, geom, &lay2, 0, 0, slabs_full[rank].as_mut_ptr().add(offs_full[rank]), rank, 2);
+                for sh in &shards {
+                    for g0 in (0..sh.inter_per_node).step_by(32) {
+                        repack_expert_tp_slice_shard_range_b12x_ex(
+                            sh, geom, &lay2, 0, 0, slabs_chk[rank].as_mut_ptr().add(offs_chk[rank]),
+                            rank, 2, g0, (g0 + 32).min(sh.inter_per_node), 0, 0,
+                        );
+                    }
+                    for d0 in (0..sh.hidden_per_node).step_by(32) {
+                        repack_expert_tp_slice_shard_range_b12x_ex(
+                            sh, geom, &lay2, 0, 0, slabs_chk[rank].as_mut_ptr().add(offs_chk[rank]),
+                            rank, 2, 0, 0, d0, (d0 + 32).min(sh.hidden_per_node),
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                &slabs_full[rank][offs_full[rank]..offs_full[rank] + lay2.slab_bytes],
+                &slabs_chk[rank][offs_chk[rank]..offs_chk[rank] + lay2.slab_bytes],
+                "TP2 MXFP4 rank={rank} 32-row chunked vs full repack mismatch"
+            );
+        }
+
+        let unswizzle_slab = |slab: &[u8], off: usize, lay: &StageSlabLayout, i_dim: usize| {
+            let w1_u32 = unsafe { std::slice::from_raw_parts(slab.as_ptr().add(off + lay.w1_fp4_off) as *const u32, lay.w1_fp4_bytes / 4) };
+            let s1_u8 = &slab[off + lay.w1_bs_off..off + lay.w1_bs_off + lay.w1_bs_bytes];
+            let w2_u32 = unsafe { std::slice::from_raw_parts(slab.as_ptr().add(off + lay.w2_fp4_off) as *const u32, lay.w2_fp4_bytes / 4) };
+            let s2_u8 = &slab[off + lay.w2_bs_off..off + lay.w2_bs_off + lay.w2_bs_bytes];
+            (unswizzle_256_w(w1_u32, 2 * i_dim, h), unswizzle_256_s(s1_u8, 2 * i_dim, h),
+             unswizzle_256_w(w2_u32, h, i_dim), unswizzle_256_s(s2_u8, h, i_dim))
+        };
+        let (w1_t1, s1_t1, w2_t1, s2_t1) = unswizzle_slab(&slab1, o1, &lay1, inter);
+        let (w1_r0, s1_r0, w2_r0, s2_r0) = unswizzle_slab(&slabs_full[0], offs_full[0], &lay2, inter_s);
+        let (w1_r1, s1_r1, w2_r1, s2_r1) = unswizzle_slab(&slabs_full[1], offs_full[1], &lay2, inter_s);
+
+        let x: Vec<f32> = (0..h).map(|k| (((k * 17 + 5) % 23) as f32 - 11.0) * 0.03125).collect();
+        let dot_mx = |w: &[u8], s: &[u8], row: usize, k_len: usize, inp: &[f32]| -> f64 {
+            let mut acc = 0.0f64;
+            for blk in 0..(k_len / 32) {
+                let sc = decode_ue8m0(s[row * (k_len / 32) + blk]) as f64;
+                let woff = row * (k_len / 2) + blk * 16;
+                let mut bsum = 0.0f64;
+                for j in 0..16 {
+                    let byte = w[woff + j];
+                    bsum += (decode_fp4_e2m1(byte & 0x0F) as f64) * (inp[blk * 32 + j * 2] as f64);
+                    bsum += (decode_fp4_e2m1(byte >> 4) as f64) * (inp[blk * 32 + j * 2 + 1] as f64);
+                }
+                acc += bsum * sc;
+            }
+            acc
+        };
+        let run_mid = |w1: &[u8], s1: &[u8], i_dim: usize| -> Vec<f32> {
+            (0..i_dim).map(|r| {
+                let up = dot_mx(w1, s1, r, h, &x) as f32;
+                let gate = dot_mx(w1, s1, i_dim + r, h, &x) as f32;
+                (gate / (1.0 + (-gate).exp())) * up
+            }).collect()
+        };
+        let mid_t1 = run_mid(&w1_t1, &s1_t1, inter);
+        let mid_r0 = run_mid(&w1_r0, &s1_r0, inter_s);
+        let mid_r1 = run_mid(&w1_r1, &s1_r1, inter_s);
+        for i in 0..inter_s {
+            assert_eq!(mid_t1[i].to_bits(), mid_r0[i].to_bits(), "MXFP4 TP2 R0 mid[{i}] 0-ULP mismatch");
+            assert_eq!(mid_t1[inter_s + i].to_bits(), mid_r1[i].to_bits(), "MXFP4 TP2 R1 mid[{i}] 0-ULP mismatch");
+        }
+        for hr in (0..h).step_by(64) {
+            let y_t1 = dot_mx(&w2_t1, &s2_t1, hr, inter, &mid_t1);
+            let y_r0 = dot_mx(&w2_r0, &s2_r0, hr, inter_s, &mid_r0);
+            let y_r1 = dot_mx(&w2_r1, &s2_r1, hr, inter_s, &mid_r1);
+            assert_eq!((y_t1 as f32).to_bits(), ((y_r0 + y_r1) as f32).to_bits(), "MXFP4 TP2 down row {hr} mismatch");
+        }
+    }
+
+    #[test]
+    fn test_t1_5_tp2_nvfp4_b12x_slice_0ulp_identity() {
+        let (h, inter) = (6144usize, 2048usize);
+        let inter_s = inter / 2;
+        let geom = MoeGeometry { hidden: h, inter, num_experts: 1, act: GatedAct::SwiGlu };
+        let slice_geom = MoeGeometry { inter: inter_s, ..geom };
+
+        let mx_lay = StageSlabLayout::for_tp_slice_ex(ExpertFormat::Mxfp4Block32, slice_geom, 1, 2);
+        let nv_lay1 = StageSlabLayout::for_tp_slice_ex(ExpertFormat::Nvfp4B12xBlock16, slice_geom, 1, 1);
+        let nv_lay2 = StageSlabLayout::for_tp_slice_ex(ExpertFormat::Nvfp4B12xBlock16, slice_geom, 1, 2);
+        assert!(nv_lay1.slab_bytes > mx_lay.slab_bytes, "NVFP4(g1=1) slab must exceed MXFP4 slab");
+        assert!(nv_lay2.slab_bytes > mx_lay.slab_bytes, "NVFP4(g1=2) slab must exceed MXFP4 slab");
+
+        let (num_nodes, h_s16, i_s16) = (4usize, h / 16, inter / 16);
+        let gu_rb = ExpertFormat::Nvfp4B12xBlock16.gate_up_row_bytes(h);
+        let dn_rb = ExpertFormat::Nvfp4B12xBlock16.down_row_bytes(inter);
+        let mut w_g = vec![0u8; inter * (h / 2)];
+        let mut s_g = vec![0u8; inter * h_s16];
+        let mut w_u = vec![0u8; inter * (h / 2)];
+        let mut s_u = vec![0u8; inter * h_s16];
+        let mut w_d = vec![0u8; h * (inter / 2)];
+        let mut s_d = vec![0u8; h * i_s16];
+        for (i, b) in w_g.iter_mut().enumerate() { *b = ((i * 7 + 3) & 0xFF) as u8; }
+        for (i, b) in w_u.iter_mut().enumerate() { *b = ((i * 13 + 17) & 0xFF) as u8; }
+        for (i, b) in w_d.iter_mut().enumerate() { *b = ((i * 29 + 31) & 0xFF) as u8; }
+        let mk_e4m3 = |v: usize| -> u8 { (((4 + (v % 7)) as u8) << 3) | ((v % 8) as u8) };
+        for (i, b) in s_g.iter_mut().enumerate() { *b = mk_e4m3(i * 3 + 1); }
+        for (i, b) in s_u.iter_mut().enumerate() { *b = mk_e4m3(i * 5 + 2); }
+        for (i, b) in s_d.iter_mut().enumerate() { *b = mk_e4m3(i * 7 + 4); }
+
+        let meta = crate::Nvfp4ExpertMeta {
+            w13_amax: 12.0, w13_denom: 1.0, w2_amax: 8.0, w2_denom: 1.0,
+            scale_gu: 0.015625, scale_dn: 0.03125, scale_up: 0.0234375, _pad: [0u32; 9],
+        };
+        let mut shards = Vec::with_capacity(num_nodes);
+        for n in 0..num_nodes {
+            let sh = NodeWeightShard::alloc_synthetic_with_formats(
+                geom, num_nodes, n, &[ExpertFormat::Nvfp4B12xBlock16], 1, false,
+            ).unwrap();
+            let (i_off, h_off) = (sh.inter_col_offset, sh.hidden_col_offset);
+            unsafe {
+                *(sh.raw_slot_ptr(0) as *mut crate::Nvfp4ExpertMeta) = meta;
+                let gu_ptr = sh.gate_up_ptr(0) as *mut u8;
+                for r in 0..sh.inter_per_node {
+                    let gr = i_off + r;
+                    let dst = std::slice::from_raw_parts_mut(gu_ptr.add(r * gu_rb), gu_rb);
+                    dst[..h_s16].copy_from_slice(&s_g[gr * h_s16..(gr + 1) * h_s16]);
+                    dst[h_s16..2 * h_s16].copy_from_slice(&s_u[gr * h_s16..(gr + 1) * h_s16]);
+                    let dst_w = &mut dst[2 * h_s16..];
+                    for blk in 0..(h / 32) {
+                        dst_w[blk * 32..blk * 32 + 16].copy_from_slice(&w_g[gr * (h / 2) + blk * 16..gr * (h / 2) + blk * 16 + 16]);
+                        dst_w[blk * 32 + 16..blk * 32 + 32].copy_from_slice(&w_u[gr * (h / 2) + blk * 16..gr * (h / 2) + blk * 16 + 16]);
+                    }
+                }
+                let dn_ptr = sh.down_ptr(0) as *mut u8;
+                for r in 0..sh.hidden_per_node {
+                    let hr = h_off + r;
+                    let dst = std::slice::from_raw_parts_mut(dn_ptr.add(r * dn_rb), dn_rb);
+                    dst[..i_s16].copy_from_slice(&s_d[hr * i_s16..(hr + 1) * i_s16]);
+                    dst[i_s16..i_s16 + inter / 2].copy_from_slice(&w_d[hr * (inter / 2)..(hr + 1) * (inter / 2)]);
+                }
+            }
+            shards.push(sh);
+        }
+
+        let x: Vec<f32> = (0..h).map(|k| (((k * 19 + 7) % 29) as f32 - 14.0) * 0.015625).collect();
+        let dot_nv = |w: &[u8], s: &[u8], row: usize, k_len: usize, inp: &[f32], outer: f32| -> f64 {
+            let mut acc = 0.0f64;
+            for blk in 0..(k_len / 16) {
+                let sc = decode_fp8_e4m3fn(s[row * (k_len / 16) + blk]) as f64;
+                let woff = row * (k_len / 2) + blk * 8;
+                let mut bsum = 0.0f64;
+                for j in 0..8 {
+                    let byte = w[woff + j];
+                    bsum += (decode_fp4_e2m1(byte & 0x0F) as f64) * (inp[blk * 16 + j * 2] as f64);
+                    bsum += (decode_fp4_e2m1(byte >> 4) as f64) * (inp[blk * 16 + j * 2 + 1] as f64);
+                }
+                acc += bsum * sc;
+            }
+            acc * (outer as f64)
+        };
+
+        for &g1_cols in &[1usize, 2usize] {
+            let lay1 = StageSlabLayout::for_tp_slice_ex(ExpertFormat::Nvfp4B12xBlock16, geom, 1, g1_cols);
+            let lay2 = StageSlabLayout::for_tp_slice_ex(ExpertFormat::Nvfp4B12xBlock16, slice_geom, 1, g1_cols);
+            let mut slab1 = vec![0u8; lay1.slab_bytes + 64];
+            let o1 = (64 - (slab1.as_ptr() as usize % 64)) % 64;
+            unsafe {
+                for (n, sh) in shards.iter().enumerate() {
+                    repack_expert_node_to_b12x(sh, geom, &lay1, n, 0, 0, slab1.as_mut_ptr().add(o1));
+                }
+            }
+            let mut slabs_full = [vec![0u8; lay2.slab_bytes + 64], vec![0u8; lay2.slab_bytes + 64]];
+            let mut slabs_chk = [vec![0u8; lay2.slab_bytes + 64], vec![0u8; lay2.slab_bytes + 64]];
+            let offs_full: [usize; 2] = std::array::from_fn(|r| (64 - (slabs_full[r].as_ptr() as usize % 64)) % 64);
+            let offs_chk: [usize; 2] = std::array::from_fn(|r| (64 - (slabs_chk[r].as_ptr() as usize % 64)) % 64);
+
+            for rank in 0..2 {
+                unsafe {
+                    repack_expert_tp_slice_b12x_ex(&shards, geom, &lay2, 0, 0, slabs_full[rank].as_mut_ptr().add(offs_full[rank]), rank, 2);
+                    for sh in &shards {
+                        for g0 in (0..sh.inter_per_node).step_by(32) {
+                            repack_expert_tp_slice_shard_range_b12x_ex(
+                                sh, geom, &lay2, 0, 0, slabs_chk[rank].as_mut_ptr().add(offs_chk[rank]),
+                                rank, 2, g0, (g0 + 32).min(sh.inter_per_node), 0, 0,
+                            );
+                        }
+                        for d0 in (0..sh.hidden_per_node).step_by(32) {
+                            repack_expert_tp_slice_shard_range_b12x_ex(
+                                sh, geom, &lay2, 0, 0, slabs_chk[rank].as_mut_ptr().add(offs_chk[rank]),
+                                rank, 2, 0, 0, d0, (d0 + 32).min(sh.hidden_per_node),
+                            );
+                        }
+                    }
+                }
+                assert_eq!(
+                    &slabs_full[rank][offs_full[rank]..offs_full[rank] + lay2.slab_bytes],
+                    &slabs_chk[rank][offs_chk[rank]..offs_chk[rank] + lay2.slab_bytes],
+                    "TP2 NVFP4(g1={g1_cols}) rank={rank} 32-row chunked vs full mismatch"
+                );
+                let g1_got = unsafe { std::slice::from_raw_parts(slabs_full[rank].as_ptr().add(offs_full[rank] + lay2.g1_off) as *const f32, g1_cols) };
+                let g2_got = unsafe { *(slabs_full[rank].as_ptr().add(offs_full[rank] + lay2.g2_off) as *const f32) };
+                assert_eq!(g1_got[0].to_bits(), meta.effective_scale_up().to_bits(), "g1[0] must be verbatim");
+                if g1_cols == 2 { assert_eq!(g1_got[1].to_bits(), meta.scale_gu.to_bits(), "g1[1] must be verbatim"); }
+                assert_eq!(g2_got.to_bits(), meta.scale_dn.to_bits(), "g2 must be verbatim");
+            }
+
+            let extract_nv = |slab: &[u8], off: usize, lay: &StageSlabLayout, i_dim: usize| {
+                let w1 = slab[off + lay.w1_fp4_off..off + lay.w1_fp4_off + lay.w1_fp4_bytes].to_vec();
+                let s1_u32 = unsafe { std::slice::from_raw_parts(slab.as_ptr().add(off + lay.w1_bs_off) as *const u32, lay.w1_bs_bytes / 4) };
+                let s1 = unswizzle_cutlass_128x4(s1_u32, 2 * i_dim, h / 16);
+                let w2 = slab[off + lay.w2_fp4_off..off + lay.w2_fp4_off + lay.w2_fp4_bytes].to_vec();
+                let s2_u32 = unsafe { std::slice::from_raw_parts(slab.as_ptr().add(off + lay.w2_bs_off) as *const u32, lay.w2_bs_bytes / 4) };
+                let s2 = unswizzle_cutlass_128x4(s2_u32, h, i_dim / 16);
+                let g1_slice = unsafe { std::slice::from_raw_parts(slab.as_ptr().add(off + lay.g1_off) as *const f32, g1_cols) };
+                let g1_up = g1_slice[0];
+                let g1_gate = if g1_cols == 2 { g1_slice[1] } else { g1_slice[0] };
+                let g2 = unsafe { *(slab.as_ptr().add(off + lay.g2_off) as *const f32) };
+                (w1, s1, w2, s2, g1_up, g1_gate, g2)
+            };
+            let (w1_t1, s1_t1, w2_t1, s2_t1, g1u_1, g1g_1, g2_1) = extract_nv(&slab1, o1, &lay1, inter);
+            let (w1_r0, s1_r0, w2_r0, s2_r0, g1u_0, g1g_0, g2_0) = extract_nv(&slabs_full[0], offs_full[0], &lay2, inter_s);
+            let (w1_r1, s1_r1, w2_r1, s2_r1, g1u_r1, g1g_r1, g2_r1) = extract_nv(&slabs_full[1], offs_full[1], &lay2, inter_s);
+
+            let run_mid_nv = |w1: &[u8], s1: &[u8], i_dim: usize, su: f32, sg: f32| -> Vec<f32> {
+                (0..i_dim).map(|r| {
+                    let up = dot_nv(w1, s1, r, h, &x, su) as f32;
+                    let gate = dot_nv(w1, s1, i_dim + r, h, &x, sg) as f32;
+                    (gate / (1.0 + (-gate).exp())) * up
+                }).collect()
+            };
+            let mid_t1 = run_mid_nv(&w1_t1, &s1_t1, inter, g1u_1, g1g_1);
+            let mid_r0 = run_mid_nv(&w1_r0, &s1_r0, inter_s, g1u_0, g1g_0);
+            let mid_r1 = run_mid_nv(&w1_r1, &s1_r1, inter_s, g1u_r1, g1g_r1);
+            for i in 0..inter_s {
+                assert_eq!(mid_t1[i].to_bits(), mid_r0[i].to_bits(), "NVFP4(g1={g1_cols}) R0 mid[{i}] 0-ULP mismatch");
+                assert_eq!(mid_t1[inter_s + i].to_bits(), mid_r1[i].to_bits(), "NVFP4(g1={g1_cols}) R1 mid[{i}] 0-ULP mismatch");
+            }
+            for hr in (0..h).step_by(64) {
+                let y_t1 = dot_nv(&w2_t1, &s2_t1, hr, inter, &mid_t1, g2_1);
+                let y_r0 = dot_nv(&w2_r0, &s2_r0, hr, inter_s, &mid_r0, g2_0);
+                let y_r1 = dot_nv(&w2_r1, &s2_r1, hr, inter_s, &mid_r1, g2_r1);
+                assert_eq!((y_t1 as f32).to_bits(), ((y_r0 + y_r1) as f32).to_bits(), "NVFP4(g1={g1_cols}) down row {hr} mismatch");
             }
         }
     }

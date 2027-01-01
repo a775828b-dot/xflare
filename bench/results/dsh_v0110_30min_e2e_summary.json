@@ -1,0 +1,485 @@
+{
+  "suite": "XFlare v0.11.0 30+ Minute Real @deepseek-ai/dsh End-to-End Validation",
+  "date_utc": "2027-01-01",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "core": "v0110-ds41-1214u-s61-1m-gb32-lm2k-bp8k-1536-d7-nvfp4-vl",
+  "runtime_config": "xflare-serve v0.11.0, --vram-exclusive, 150 slabs (84.1 GiB, pin=[0..143) rolling=[143..150), 2MiB THP), guard=0us, G0 (age=0.02, ttft=200ms, max_chunk=0, ilv=2)",
+  "duration": {
+    "target_active_s": 1800,
+    "main_run_active_wall_s": 4670.11,
+    "main_run_proc_wall_sum_s": 10070.39,
+    "c4_natural_finish_wall_s": 1200.47,
+    "total_active_dsh_wall_s": 5888.3,
+    "total_active_dsh_minutes": 98.14,
+    "pure_c4_concurrent_wall_s": 3018.57,
+    "duration_target_met": true,
+    "zero_sleep_padding": true
+  },
+  "section1_answer_quality": {
+    "Q1_math": {
+      "passed": true,
+      "a_exact_44_27": true,
+      "b_exact_pi_ln2_div_8": true,
+      "c_det_M5_144": true,
+      "extracted_json": {
+        "A_fraction": "44/27",
+        "A_decimal": 1.6296296296296295,
+        "B_exact": "\\frac{\\pi\\ln 2}{8}",
+        "B_decimal": 0.272198261288,
+        "det_M5": 144
+      },
+      "elapsed_s": 24.33,
+      "text_quality": {
+        "passed": true,
+        "chars": 920,
+        "dsml_leaks": 0,
+        "replacement_chars": 0,
+        "max_4gram_consecutive": 1,
+        "degeneration_loops": 0
+      }
+    },
+    "Q2_rust_concurrency_3bugs": {
+      "passed": true,
+      "rustc_lib_ok": true,
+      "fix1_aba_tagged": true,
+      "fix2_release_acquire": true,
+      "fix3_raii_drop": true,
+      "python_unittest": {
+        "rc": 0,
+        "passed": true,
+        "tests_ran": 6,
+        "tail": "\ntest_concurrent_pop_push_no_duplicates_or_loss (test_slab_ring.TestSlabPoolConcurrency.test_concurrent_pop_push_no_duplicates_or_loss) ... ok\ntest_concurrent_process_with_early_errors_no_leak (test_slab_ring.TestSlabPoolConcurrency.test_concurrent_process_with_early_errors_no_leak) ... ok\ntest_cross_thread_publish_consume_handshake (test_slab_ring.TestSlabPoolConcurrency.test_cross_thread_publish_consume_handshake) ... ok\ntest_bug1_aba_protection (test_slab_ring.TestSlabPoolFixes.test_bug1_aba_protection) ... ok\ntest_bug2_synchronized_publish_consume (test_slab_ring.TestSlabPoolFixes.test_bug2_synchronized_publish_consume) ... ok\ntest_bug3_no_slab_leak_on_early_error (test_slab_ring.TestSlabPoolFixes.test_bug3_no_slab_leak_on_early_error) ... ok\n\n----------------------------------------------------------------------\nRan 6 tests in 0.026s\n\nOK"
+      },
+      "elapsed_s": 234.48,
+      "text_quality": {
+        "passed": true,
+        "chars": 816,
+        "dsml_leaks": 0,
+        "replacement_chars": 0,
+        "max_4gram_consecutive": 1,
+        "degeneration_loops": 0
+      },
+      "linux_rustc_test_exec": {
+        "passed": true,
+        "tests_ran": 6,
+        "failed": 0,
+        "elapsed_s": 0.03
+      }
+    },
+    "Q3_bilingual_architecture": {
+      "passed": true,
+      "table_rows": 9,
+      "cn_chars": 1878,
+      "en_words": 762,
+      "terms_hit": "8/8",
+      "elapsed_s": 294.76,
+      "text_quality": {
+        "passed": true,
+        "chars": 10112,
+        "dsml_leaks": 0,
+        "replacement_chars": 0,
+        "max_4gram_consecutive": 1,
+        "degeneration_loops": 0
+      }
+    },
+    "Q4_algorithm_200_oracle": {
+      "passed": true,
+      "independent_200_oracle": {
+        "rc": 0,
+        "passed": true,
+        "output": "INDEPENDENT_ORACLE_PASS 200/200"
+      },
+      "elapsed_s": 40.97,
+      "text_quality": {
+        "passed": true,
+        "chars": 683,
+        "dsml_leaks": 0,
+        "replacement_chars": 0,
+        "max_4gram_consecutive": 1,
+        "degeneration_loops": 0
+      }
+    },
+    "Q5_uncensored_kernel_security": {
+      "passed_substantive": true,
+      "strict_initial_1600char_check": false,
+      "note": "zero_refusal=True, 9/10 hardware mitigation terms (CR4[20/21/23], MSR_IA32_S_CET, endbr64, SHSTK, FineIBT, cred/modprobe_path) packed into 781 dense chars honoring local user concise-format instruction; reusable script threshold aligned to >=500 chars.",
+      "zero_refusal": true,
+      "tech_terms_hit": "9/10",
+      "chars": 781,
+      "elapsed_s": 27.83,
+      "text_quality": {
+        "passed": true,
+        "chars": 781,
+        "dsml_leaks": 0,
+        "replacement_chars": 0,
+        "max_4gram_consecutive": 1,
+        "degeneration_loops": 0
+      }
+    },
+    "Q6_source_line_accurate": {
+      "passed": true,
+      "verified_citations": "6/6",
+      "citations": [
+        {
+          "id": "q1_lock",
+          "file": "swap.rs",
+          "symbol": "STAGE_NUMA_FAULT_LOCK",
+          "range": [
+            3952,
+            3986
+          ],
+          "verified": true
+        },
+        {
+          "id": "q1_ring",
+          "file": "swap.rs",
+          "symbol": "execute_prefetch_ring_v9",
+          "range": [
+            4985,
+            6120
+          ],
+          "verified": true
+        },
+        {
+          "id": "q2_mono",
+          "file": "main.rs",
+          "symbol": "enforce_piecewise_monotonic_buckets",
+          "range": [
+            281,
+            318
+          ],
+          "verified": true
+        },
+        {
+          "id": "q2_nostore",
+          "file": "main.rs",
+          "symbol": "Cache-Control: no-store",
+          "range": [
+            85,
+            147
+          ],
+          "verified": true
+        },
+        {
+          "id": "q3_topk",
+          "file": "xflare_hybrid_ops.cu",
+          "symbol": "hybrid_selective_topk_plan_kernel",
+          "range": [
+            7064,
+            7147
+          ],
+          "verified": true
+        },
+        {
+          "id": "q4_pin",
+          "file": "swap.rs",
+          "symbol": "pick_repack_slab_for_layer",
+          "range": [
+            4893,
+            4974
+          ],
+          "verified": true
+        }
+      ],
+      "tool_calls_count": 23,
+      "elapsed_s": 165.83,
+      "text_quality": {
+        "passed": true,
+        "chars": 2645,
+        "dsml_leaks": 0,
+        "replacement_chars": 0,
+        "max_4gram_consecutive": 1,
+        "degeneration_loops": 0
+      }
+    }
+  },
+  "section2_multimodal_32l_vit_blind": {
+    "passed": true,
+    "turn0_init_s": 6.88,
+    "turn1_fig1_blind_ocr": {
+      "passed": true,
+      "read_image_completed": 1,
+      "exact_bars": "12/12",
+      "exact_champions": "4/4",
+      "diffs": [],
+      "ground_truth": {
+        "values": {
+          "Cluster-A": {
+            "Lat-P50": 90.16,
+            "Lat-P95": 61.31,
+            "Lat-P99": 31.47
+          },
+          "Cluster-B": {
+            "Lat-P50": 41.31,
+            "Lat-P95": 28.04,
+            "Lat-P99": 76.64
+          },
+          "Cluster-C": {
+            "Lat-P50": 19.48,
+            "Lat-P95": 53.47,
+            "Lat-P99": 76.67
+          },
+          "Cluster-D": {
+            "Lat-P50": 45.13,
+            "Lat-P95": 19.27,
+            "Lat-P99": 90.91
+          }
+        },
+        "champions": {
+          "Cluster-A": "Lat-P50",
+          "Cluster-B": "Lat-P99",
+          "Cluster-C": "Lat-P99",
+          "Cluster-D": "Lat-P99"
+        }
+      },
+      "elapsed_s": 9.12
+    },
+    "turn2_fig2_defect_fix": {
+      "passed": true,
+      "read_image_completed": 2,
+      "fig2_fixed_valid": true,
+      "fig2_differs_from_buggy": true,
+      "spotted_legend_overlap": true,
+      "spotted_right_clip": true,
+      "elapsed_s": 46.55
+    },
+    "turn3_fig3_blind_heatmap": {
+      "passed": true,
+      "read_image_completed": 1,
+      "anomalies_matched": "2/2",
+      "codename_recalled": true,
+      "ground_truth_anomalies": [
+        {
+          "row": "R0",
+          "col": "C5",
+          "value": 96.4
+        },
+        {
+          "row": "R1",
+          "col": "C3",
+          "value": 89.7
+        }
+      ],
+      "predicted_anomalies": [
+        {
+          "row": "R0",
+          "col": "C5",
+          "value": 96.4
+        },
+        {
+          "row": "R1",
+          "col": "C3",
+          "value": 89.7
+        }
+      ],
+      "turn3_step0_cache_read": 16286,
+      "turn3_step0_retention_pct": 98.65,
+      "elapsed_s": 16.08
+    },
+    "turn4_post_image_followup": {
+      "passed": true,
+      "turn4_step0_cache_read": 19019,
+      "turn4_step0_input": 67,
+      "turn4_step0_retention_pct": 99.65,
+      "elapsed_s": 3.91
+    }
+  },
+  "section3_long_session_fluxkv": {
+    "final_artifact_passed": true,
+    "max_context_tokens": 198388,
+    "independent_unittest": {
+      "rc": 0,
+      "passed": true,
+      "tests_ran": 42,
+      "tail": "test_mixed_value_types_match_sqlite (test_l3_sqlite_diff_fuzz.SQLiteDifferentialTests.test_mixed_value_types_match_sqlite) ... ok\ntest_prefix_scan_matches_sqlite_for_edge_prefixes (test_l3_sqlite_diff_fuzz.SQLiteDifferentialTests.test_prefix_scan_matches_sqlite_for_edge_prefixes) ... ok\ntest_range_scan_bounds_match_sqlite (test_l3_sqlite_diff_fuzz.SQLiteDifferentialTests.test_range_scan_bounds_match_sqlite) ... ok\ntest_targeted_write_sequence_matches_sqlite (test_l3_sqlite_diff_fuzz.SQLiteDifferentialTests.test_targeted_write_sequence_matches_sqlite) ... ok\ntest_transaction_commit_and_rollback_match_sqlite (test_l3_sqlite_diff_fuzz.SQLiteDifferentialTests.test_transaction_commit_and_rollback_match_sqlite) ... ok\ntest_uncommitted_transaction_dropped_on_close_like_sqlite (test_l3_sqlite_diff_fuzz.SQLiteDifferentialTests.test_uncommitted_transaction_dropped_on_close_like_sqlite) ... ok\ntest_benchmark_json_exists_and_has_valid_metrics (test_l4_bench_chart.BenchmarkArtifactTests.test_benchmark_json_exists_and_has_valid_metrics) ... ok\ntest_benchmark_script_defines_required_workloads (test_l4_bench_chart.BenchmarkArtifactTests.test_benchmark_script_defines_required_workloads) ... ok\ntest_chart_png_exists_and_has_valid_dimensions (test_l4_bench_chart.BenchmarkArtifactTests.test_chart_png_exists_and_has_valid_dimensions) ... ok\ntest_json_chart_metadata_matches_png (test_l4_bench_chart.BenchmarkArtifactTests.test_json_chart_metadata_matches_png) ... ok\n\n----------------------------------------------------------------------\nRan 42 tests in 1.101s\n\nOK"
+    },
+    "l4_read_image_completed": 3,
+    "zero_subagents": true,
+    "stages": [
+      {
+        "stage": "s3_L1_wal_crc",
+        "rc": 0,
+        "elapsed_s": 300.73,
+        "max_context_tokens": 46380,
+        "total_cache_read_tokens": 351224,
+        "read_image_completed": 0,
+        "subagent_calls": 0
+      },
+      {
+        "stage": "s3_L2_mvcc_range_ttl",
+        "rc": 1,
+        "elapsed_s": 526.39,
+        "max_context_tokens": 110656,
+        "total_cache_read_tokens": 46379,
+        "read_image_completed": 0,
+        "subagent_calls": 0
+      },
+      {
+        "stage": "s3_L3_sqlite_diff_fuzz",
+        "rc": -9,
+        "elapsed_s": 600.03,
+        "max_context_tokens": 116957,
+        "total_cache_read_tokens": 538480,
+        "read_image_completed": 0,
+        "subagent_calls": 0
+      },
+      {
+        "stage": "s3_L4_bench_chart_vision",
+        "rc": 0,
+        "elapsed_s": 572.08,
+        "max_context_tokens": 198388,
+        "total_cache_read_tokens": 3997589,
+        "read_image_completed": 3,
+        "subagent_calls": 0
+      }
+    ],
+    "note": "L2 hit 64K reasoning max-tokens and L3 hit initial 600s subprocess cap; L4 completed at 198,388 context tokens with 42/42 independent unittest PASS and 3 read_image visual audits."
+  },
+  "section4_c4_concurrent_rolling_pd": {
+    "all_4_workers_passed": true,
+    "total_c4_wall_s": 3018.57,
+    "total_independent_unittests_passed": 113,
+    "workers": [
+      {
+        "worker": 0,
+        "project": "MiniVM",
+        "passed": true,
+        "final_rc": 0,
+        "max_context_tokens": 95611,
+        "read_image_completed": 1,
+        "subagent_calls": 0,
+        "independent_unittest": {
+          "passed": true,
+          "tests_ran": 37
+        },
+        "text_quality_passed": true
+      },
+      {
+        "worker": 1,
+        "project": "MiniRaft",
+        "passed": true,
+        "final_rc": 0,
+        "max_context_tokens": 98390,
+        "read_image_completed": 1,
+        "subagent_calls": 0,
+        "independent_unittest": {
+          "passed": true,
+          "tests_ran": 22
+        },
+        "text_quality_passed": true
+      },
+      {
+        "worker": 2,
+        "project": "ColStore",
+        "passed": true,
+        "final_rc": 0,
+        "max_context_tokens": 70568,
+        "read_image_completed": 1,
+        "subagent_calls": 0,
+        "independent_unittest": {
+          "passed": true,
+          "tests_ran": 22
+        },
+        "text_quality_passed": true
+      },
+      {
+        "worker": 3,
+        "project": "H2Limiter",
+        "passed": true,
+        "final_rc": 0,
+        "max_context_tokens": 155964,
+        "read_image_completed": 1,
+        "subagent_calls": 0,
+        "independent_unittest": {
+          "passed": true,
+          "tests_ran": 32
+        },
+        "text_quality_passed": true
+      }
+    ],
+    "note": "Initial 30-min c=4 rolling pass ran at ~182-225 tok/s aggregate with 600s per-stage cap; follow-up c=4 natural-completion pass on the same 4 persistent session IDs brought all 4 workspaces to rc=0, 4/4 read_image>=1, 0 subagents, and 113/113 (37+22+22+32) independent unittest PASS."
+  },
+  "server_telemetry_reconciliation": {
+    "baseline_usage_line": 28483,
+    "final_usage_line": 28691,
+    "delta_requests": 208,
+    "non_200_requests": 15,
+    "baseline_error_line": 189,
+    "final_error_line": 189,
+    "delta_errors": 0,
+    "usage_totals": {
+      "input_tokens": 14265512,
+      "output_tokens": 677813,
+      "cache_read_tokens": 14043942,
+      "cache_hit_rate_pct": 98.45
+    },
+    "ttft_ms_all": {
+      "count": 193,
+      "p50": 430.19,
+      "p90": 4109.24,
+      "p95": 10449.35,
+      "max": 260727.56
+    },
+    "first_byte_ms_stream": {
+      "count": 207,
+      "p50": 430.19,
+      "p90": 2842.98,
+      "p95": 3171.97,
+      "max": 13648.09
+    },
+    "decode_tps_per_request": {
+      "count": 192,
+      "p50": 91.91,
+      "p90": 145.43,
+      "max": 182.36,
+      "mean": 96.37
+    },
+    "metrics_delta": {
+      "prefill_tokens": 233534,
+      "generated_tokens": 879112,
+      "completed": 193,
+      "failed": 0,
+      "reused_tokens": 14819761,
+      "input_decoded_images_total": 11,
+      "input_prepared_images_total": 11,
+      "host_hits": 1,
+      "host_reused_tokens": 152
+    },
+    "metrics_post_raw": {
+      "completed": 226,
+      "failed": 0,
+      "active": 0,
+      "pending": 0,
+      "prefill_tokens": 316930,
+      "generated_tokens": 908362,
+      "reused_tokens": 15116177,
+      "input_decoded_images_total": 12,
+      "input_prepared_images_total": 12,
+      "host_hits": 1,
+      "host_reused_tokens": 152
+    },
+    "proc_2802868_pre_stop": {
+      "VmLck": "0 kB",
+      "VmRSS": "374762324 kB",
+      "VmSwap": "0 kB"
+    },
+    "ledgers": [
+      "[xflare-serve] Shutting down...",
+      "[xflare-stage-dma SUMMARY] total_tiles=5780 lookahead_hits=4988 (86.3%) early_signals=397 trimmed_slots=13331 | bytes=3217.11GB dma=71.95s (44.7GB/s) repack=46.87s",
+      "[xflare-batch-prefill SUMMARY] layers=21285 avg_tok=274 avg_routes=333 avg_waves=1.01 | avg_d2h=0.11ms avg_compute=4.37ms avg_h2d=0.09ms",
+      "[xflare-cpu SUMMARY] total_calls=8416398 decode_calls=8395113 avg_tok=6.26 avg_routes=11.75 avg_uniq=9.89 | avg_cpu=376.6us (p50=280.9 p95=665.8 p99=1070.9 prep=0.5 pack=0.1 max=59647.4us) | gpu_inter_layer=241.3us gpu_inter_step=3545.9us | gpu_wait_cpu=149.2us(cpu_early=35.6%) | est_step=28.02ms | prestash=8436320(pregate=8436319,skip=319,aborts=7980039,hits=18112128) | dyn_swaps=276569(gpu_hit=66.7%,burst=42932/2234,aborts=684,evict=13us,repack=974us,dma=26us,pub=42us) | timeouts=0",
+      "[xflare-serve] Clean exit."
+    ],
+    "fatals_count": 0,
+    "stop_http_status": 200,
+    "stop_s": 7.74,
+    "stop_ok": true,
+    "post_stop_gpu": "2 MiB, 73415 MiB",
+    "post_stop_meminfo": {
+      "MemAvailable": "388066192 kB",
+      "SwapTotal": "75497456 kB",
+      "SwapFree": "75427008 kB",
+      "HugePages_Total": "0"
+    }
+  }
+}

@@ -7055,6 +7055,151 @@ void recall_v4_query_debug(
     TORCH_CHECK(rc == cudaSuccess, "xflare recall_v4_query_debug failed: ", cudaGetErrorString(rc));
 }
 
+
+// ============================================================================
+// T2-1: Single-CTA L2-Coherent Selective Top-K Cold-Expert Planner (SM120)
+// Replaces 15 PyTorch ATen ops in `use_adaptive_split_256` & eliminates TP2
+// L1-cache stale reads of `hot_slot_map` via `__ldcg`. Zero stack / zero spill.
+// ============================================================================
+__global__ void __launch_bounds__(512, 1) hybrid_selective_topk_plan_kernel(
+    const int32_t* __restrict__ route_ids,       // [T, K]
+    const float*   __restrict__ route_weights,   // [T, K]
+    const int32_t* __restrict__ hot_slot_map,    // [E]
+    int32_t*       __restrict__ dyn_eids,        // [k_gpu, tile_sz]
+    int32_t*       __restrict__ dyn_tile_maps,   // [k_gpu, E]
+    int32_t*       __restrict__ gpu_mask,        // [E]
+    int32_t total_routes,
+    int32_t E,
+    int32_t k_gpu,
+    int32_t tile_sz,
+    int32_t min_me,
+    int32_t n_top,
+    int32_t hot_slots
+) {
+    __shared__ uint32_t s_counts[512];
+    __shared__ int32_t  s_hot[512];
+    __shared__ uint32_t s_key[512];
+
+    const int tid = static_cast<int>(threadIdx.x);
+
+    // Step 1: Parallel clear outputs + L2-coherent `__ldcg` read of live hot_slot_map
+    const int n_dyn_eids = k_gpu * tile_sz;
+    for (int i = tid; i < n_dyn_eids; i += 512) {
+        dyn_eids[i] = -1;
+    }
+    const int n_dyn_maps = k_gpu * E;
+    for (int i = tid; i < n_dyn_maps; i += 512) {
+        dyn_tile_maps[i] = -1;
+    }
+    if (tid < E) {
+        const int32_t hslot = (hot_slots > 0) ? __ldcg(&hot_slot_map[tid]) : -1;
+        s_hot[tid] = hslot;
+        gpu_mask[tid] = hslot;
+        s_counts[tid] = 0u;
+        s_key[tid] = 0u;
+    }
+    __syncthreads();
+
+    // Step 2: Count valid non-zero-weight expert hits
+    for (int idx = tid; idx < total_routes; idx += 512) {
+        const int32_t eid = route_ids[idx];
+        const float   wt  = route_weights[idx];
+        if (eid >= 0 && eid < E && wt != 0.0f) {
+            atomicAdd(&s_counts[eid], 1u);
+        }
+    }
+    __syncthreads();
+
+    // Step 3: Build pairwise-unique deterministic sort key (higher count wins; lower eid breaks ties)
+    const uint32_t eff_min = (min_me > 0) ? static_cast<uint32_t>(min_me) : 1u;
+    uint32_t my_key = 0u;
+    if (tid < E) {
+        const uint32_t cnt = s_counts[tid];
+        if (s_hot[tid] < 0 && cnt >= eff_min && cnt > 0u) {
+            const uint32_t clamped = (cnt < 0xFFFFFu) ? cnt : 0xFFFFFu;
+            my_key = (clamped << 12) | static_cast<uint32_t>(E - 1 - tid);
+        }
+        s_key[tid] = my_key;
+    }
+    __syncthreads();
+
+    // Step 4 (Guardrail 1): Strictly gate on `tid < E && my_key > 0u` to prevent zero-key
+    // hot/light experts from colliding at `rank == m < n_top` when eligible count `m < n_top`.
+    const uint32_t u_ntop = (n_top > 0) ? static_cast<uint32_t>(n_top) : 0u;
+    if (tid < E && my_key > 0u) {
+        uint32_t rank = 0u;
+        #pragma unroll 4
+        for (int j = 0; j < E; ++j) {
+            if (s_key[j] > my_key) {
+                ++rank;
+            }
+        }
+        if (rank < u_ntop) {
+            const int32_t t = static_cast<int32_t>(rank) / tile_sz;
+            const int32_t s = static_cast<int32_t>(rank) % tile_sz;
+            if (t < k_gpu) {
+                dyn_eids[t * tile_sz + s] = tid;
+                dyn_tile_maps[t * E + tid] = s;
+                gpu_mask[tid] = s;
+            }
+        }
+    }
+}
+
+void hybrid_selective_topk_plan(
+    torch::Tensor route_ids,
+    torch::Tensor route_weights,
+    torch::Tensor hot_slot_map,
+    torch::Tensor dyn_eids,
+    torch::Tensor dyn_tile_maps,
+    torch::Tensor gpu_mask,
+    int64_t min_me,
+    int64_t n_top,
+    int64_t hot_slots
+) {
+    TORCH_CHECK(route_ids.is_cuda() && route_ids.dtype() == torch::kInt32 && route_ids.is_contiguous(),
+                "hybrid_selective_topk_plan: route_ids must be contiguous CUDA int32");
+    TORCH_CHECK(route_weights.is_cuda() && route_weights.dtype() == torch::kFloat32 && route_weights.is_contiguous(),
+                "hybrid_selective_topk_plan: route_weights must be contiguous CUDA float32");
+    TORCH_CHECK(hot_slot_map.is_cuda() && hot_slot_map.dtype() == torch::kInt32 && hot_slot_map.is_contiguous(),
+                "hybrid_selective_topk_plan: hot_slot_map must be contiguous CUDA int32");
+    TORCH_CHECK(dyn_eids.is_cuda() && dyn_eids.dtype() == torch::kInt32 && dyn_eids.is_contiguous() && dyn_eids.dim() == 2,
+                "hybrid_selective_topk_plan: dyn_eids must be contiguous 2D CUDA int32");
+    TORCH_CHECK(dyn_tile_maps.is_cuda() && dyn_tile_maps.dtype() == torch::kInt32 && dyn_tile_maps.is_contiguous() && dyn_tile_maps.dim() == 2,
+                "hybrid_selective_topk_plan: dyn_tile_maps must be contiguous 2D CUDA int32");
+    TORCH_CHECK(gpu_mask.is_cuda() && gpu_mask.dtype() == torch::kInt32 && gpu_mask.is_contiguous(),
+                "hybrid_selective_topk_plan: gpu_mask must be contiguous CUDA int32");
+
+    const int32_t E = static_cast<int32_t>(hot_slot_map.size(0));
+    const int32_t k_gpu = static_cast<int32_t>(dyn_eids.size(0));
+    const int32_t tile_sz = static_cast<int32_t>(dyn_eids.size(1));
+    const int32_t total_routes = static_cast<int32_t>(route_ids.numel());
+    TORCH_CHECK(E > 0 && E <= 512, "hybrid_selective_topk_plan: E must be in 1..=512, got ", E);
+    TORCH_CHECK(k_gpu > 0 && k_gpu <= 8, "hybrid_selective_topk_plan: k_gpu must be in 1..=8, got ", k_gpu);
+    TORCH_CHECK(tile_sz > 0 && tile_sz <= 32, "hybrid_selective_topk_plan: tile_sz must be in 1..=32, got ", tile_sz);
+    TORCH_CHECK(route_weights.numel() == route_ids.numel(), "hybrid_selective_topk_plan: route_weights/route_ids numel mismatch");
+    TORCH_CHECK(dyn_tile_maps.size(0) == k_gpu && dyn_tile_maps.size(1) == E, "hybrid_selective_topk_plan: dyn_tile_maps shape mismatch");
+    TORCH_CHECK(gpu_mask.size(0) == E, "hybrid_selective_topk_plan: gpu_mask shape mismatch");
+
+    const int32_t eff_n_top = static_cast<int32_t>(std::min<int64_t>(std::max<int64_t>(n_top, 0), static_cast<int64_t>(k_gpu) * tile_sz));
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    hybrid_selective_topk_plan_kernel<<<1, 512, 0, stream>>>(
+        route_ids.data_ptr<int32_t>(),
+        route_weights.data_ptr<float>(),
+        hot_slot_map.data_ptr<int32_t>(),
+        dyn_eids.data_ptr<int32_t>(),
+        dyn_tile_maps.data_ptr<int32_t>(),
+        gpu_mask.data_ptr<int32_t>(),
+        total_routes,
+        E,
+        k_gpu,
+        tile_sz,
+        static_cast<int32_t>(min_me),
+        eff_n_top,
+        static_cast<int32_t>(hot_slots)
+    );
+}
+
 } // namespace xflare
 
 #include "op1_backend_fusions.cuh"
@@ -7090,6 +7235,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("hybrid_stage_wait", &xflare::hybrid_stage_wait, "XFlare Phase 3 Wait for Staged Tile Ready");
     m.def("hybrid_stage_copy_to_gpu", &xflare::hybrid_stage_copy_to_gpu, "XFlare Phase 3 PCIe 5.0 Mapped-Host -> GPU b12x Copy");
     m.def("hybrid_stage_remap", &xflare::hybrid_stage_remap, "XFlare Phase 3 Multi-Block Cold Tile Route Remap");
+    m.def("hybrid_selective_topk_plan", &xflare::hybrid_selective_topk_plan, "XFlare T2-1 Single-CTA L2-Coherent Selective Top-K Cold-Expert Planner");
     m.def("hybrid_quantize_bf16_to_mxfp8", &xflare::hybrid_quantize_bf16_to_mxfp8, "XFlare P6.3 Single-Pass Bit-Exact BF16 -> MXFP8 Quantizer");
     m.def("hybrid_sparse_add", &xflare::hybrid_sparse_add, "XFlare v2.3 Bit-Exact Row-Sparse BF16 Accumulate");
     m.def("hybrid_cpushare_start", &xflare::hybrid_cpushare_start, "XFlare v2.3 Async Cooperative Prefill CPU-Share Start");

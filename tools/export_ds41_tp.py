@@ -102,7 +102,7 @@ def main(cli_args: list[str] | None = None) -> int:
     ap.add_argument("--stage-tile-experts", type=int, default=32, help="Double-buffered Stage-DMA tile size (default: 32)")
     ap.add_argument("--stage-ring-bufs", type=int, choices=(2, 3, 4, 8), default=None, help="GPU Stage-DMA ring buffers (2=legacy, 4=TP4 0-DMA norm_b, 8=TP2 0-DMA norm_b; default: XFLARE_STAGE_RING_BUFS or 2)")
     ap.add_argument("--stage-double-bank", action="store_true", help="Enable 2x(K/2) ping-pong GPU stage banks (requires --stage-ring-bufs 8; overlaps L+1 DMA across norm_b)")
-    ap.add_argument("--stage-min-tokens", type=int, default=1024, help="Min tokens to engage Stage-DMA (default: 1024)")
+    ap.add_argument("--stage-min-tokens", type=int, default=8192, help="Min tokens to engage Stage-DMA (default: 8192)")
     ap.add_argument("--stage-layer-end", type=int, default=DS41_DECODER_START, help="Stage-DMA layer end (default: 20)")
     ap.add_argument("--max-moe-chunk", type=int, default=16384, help="Max MoE chunk tokens (default: 16384)")
     ap.add_argument("--layer-major-prefill", action="store_true", default=False,
@@ -348,6 +348,7 @@ def main(cli_args: list[str] | None = None) -> int:
         world_size=ws,
         hot_ids_per_layer=info["hot_ids_per_layer"],
         stage_tile_experts=0 if args.no_stage_prefill else args.stage_tile_experts,
+        stage_min_tokens=int(args.stage_min_tokens),
         devices=phys_devices,
         context_recall=bool(args.context_recall),
         recall_tier=resolved_recall_tier,

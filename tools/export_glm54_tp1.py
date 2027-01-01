@@ -70,6 +70,7 @@ def main() -> int:
     ap.add_argument("--stage-prefill", action="store_true")
     ap.add_argument("--no-stage-dma", action="store_true")
     ap.add_argument("--stage-a4-token", action="store_true")
+    ap.add_argument("--stage-min-tokens", type=int, default=8192, help="Min tokens to engage full Stage-DMA (default: 8192)")
     ap.add_argument("--max-moe-chunk-tokens", type=int, default=8192)
     ap.add_argument("--layer-major-prefill", action="store_true",
                     help="Enable Layer-Major superblock prefill (M_sub attention + single-pass Stage-DMA MoE up to 64K)")
@@ -170,6 +171,7 @@ def main() -> int:
         dflash2_checkpoint=args.dflash2_checkpoint,
         stage_a4_token=bool(args.stage_a4_token),
         max_moe_chunk_tokens=int(args.max_moe_chunk_tokens),
+        stage_min_tokens=int(args.stage_min_tokens),
         layer_major_prefill=bool(args.layer_major_prefill),
         lm_sub_chunk=int(args.lm_sub_chunk),
     )
@@ -255,6 +257,7 @@ def main() -> int:
             model_name=Path(args.model).name,
             hot_slots=args.hot_slots,
             cold_rank_order=getattr(prepared, "xflare_cold_rank_order", None),
+            stage_min_tokens=int(args.stage_min_tokens),
             recall_tier=getattr(prepared, "xflare_recall_tier", "v3"),
         )
         exp_s = round(time.monotonic() - t_exp, 2)

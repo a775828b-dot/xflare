@@ -518,7 +518,7 @@ class XFlareTP1Config(BasePreparationConfig):
     stage_prefill: bool = False
     stage_dma: bool = True
     stage_tile_experts: int = 32
-    stage_min_tokens: int = 2048
+    stage_min_tokens: int = 8192
     stage_ring_bufs: int = 2
     max_moe_chunk_tokens: int = 16384
     layer_major_prefill: bool = False
@@ -765,14 +765,24 @@ def prepare_rank_tp1(snapshot, config: XFlareTP1Config, *, progress=None, core_s
         and (eff_elastic_slots > 0 or eff_stage_ring_bufs >= 3)
     )
     if config.layer_major_prefill and config.stage_prefill:
+        from .hybrid_moe import MAX_BATCH_PREFILL_TOKENS
         lm_min_cap = min(
             (c for c in config.prefill_capacities if c > int(config.lm_sub_chunk) and c % int(config.lm_sub_chunk) == 0),
             default=int(config.lm_sub_chunk) * 2,
         )
-        if int(config.stage_min_tokens) > lm_min_cap:
+        lm_stage_floor = min(
+            (
+                c
+                for c in config.prefill_capacities
+                if c > max(int(config.lm_sub_chunk), MAX_BATCH_PREFILL_TOKENS)
+                and c % int(config.lm_sub_chunk) == 0
+            ),
+            default=max(lm_min_cap, MAX_BATCH_PREFILL_TOKENS * 2),
+        )
+        if int(config.stage_min_tokens) > lm_stage_floor:
             raise ValueError(
-                f"stage_min_tokens ({config.stage_min_tokens}) exceeds smallest Layer-Major capacity "
-                f"({lm_min_cap}); refusing to downgrade large-chunk Layer-Major Stage-DMA prefill"
+                f"stage_min_tokens ({config.stage_min_tokens}) exceeds smallest post-BatchPrefill Layer-Major capacity "
+                f"({lm_stage_floor}); refusing to downgrade large-chunk Layer-Major Stage-DMA prefill"
             )
     hybrid_cfg = HybridMoeConfig(
         num_layers=40,
@@ -1570,6 +1580,7 @@ def write_ds41_tp1_hot_init_manifest(
     cold_rank_order: list[list[int]] | None = None,
     cpushare_prefill: bool = False,
     stage_tile_experts: int = 32,
+    stage_min_tokens: int | None = None,
     recall_tier: str = "v3",
 ) -> Path:
     """Write `xflare_hot_init.json` for DS4.1 TP1 with optional per-layer `cold_rank_order`."""
@@ -1583,5 +1594,6 @@ def write_ds41_tp1_hot_init_manifest(
         cold_rank_order=cold_rank_order,
         cpushare_prefill=cpushare_prefill,
         stage_tile_experts=stage_tile_experts,
+        stage_min_tokens=stage_min_tokens,
         recall_tier=recall_tier,
     )
